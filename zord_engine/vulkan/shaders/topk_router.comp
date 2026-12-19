@@ -15,6 +15,11 @@ shared uint indices[64];
 shared float boundary;
 shared uint last_id;
 
+// Keep the common Qwen4 softmax+renorm row in workgroup memory. Larger
+// expert counts and other routing modes retain the uncached path.
+const uint cache_experts = 512u;
+shared float probabilities[cache_experts];
+
 float sigmoid(float x) {
     float z = exp(-abs(x));
     return (x < 0.0 ? z : 1.0) / (1.0 + z);
@@ -25,6 +30,7 @@ void main() {
     uint base = gl_WorkGroupID.x * pc.experts;
     uint out_base = gl_WorkGroupID.x * pc.top_k;
     bool softmax = pc.mode == 0u;
+    bool cached = softmax && pc.normalize > 0u && pc.experts <= cache_experts;
     float neg_inf = uintBitsToFloat(0xff800000u);
     float peak = neg_inf;
     if (softmax) {
@@ -40,7 +46,11 @@ void main() {
     }
     float total = 0.0;
     if (softmax) {
-        for (uint j = lane; j < pc.experts; j += 64u) total += exp(logits[base + j] - peak);
+        for (uint j = lane; j < pc.experts; j += 64u) {
+            float unnormalized = exp(logits[base + j] - peak);
+            if (cached) probabilities[j] = unnormalized;
+            total += unnormalized;
+        }
         sums[lane] = total;
         barrier();
         for (uint s = 32u; s != 0u; s >>= 1u) {
@@ -48,14 +58,20 @@ void main() {
             barrier();
         }
         total = sums[0];
+        if (cached)
+            for (uint j = lane; j < pc.experts; j += 64u) probabilities[j] /= total;
     }
     float weight_sum = 0.0;
     for (uint r = 0u; r < pc.top_k; ++r) {
         float best = neg_inf;
         uint expert = 0xffffffffu;
         for (uint j = lane; j < pc.experts; j += 64u) {
-            float logit = logits[base + j];
-            float score = softmax ? exp(logit - peak) / total : sigmoid(logit);
+            float score;
+            if (cached) score = probabilities[j];
+            else {
+                float logit = logits[base + j];
+                score = softmax ? exp(logit - peak) / total : sigmoid(logit);
+            }
             if (pc.mode == 2u) score += correction[j];
             if (r != 0u && !(score < boundary || (score == boundary && j > last_id))) continue;
             if (score > best || (score == best && j < expert)) { best = score; expert = j; }
@@ -76,8 +92,12 @@ void main() {
             last_id = indices[0];
             // Non-finite logits are not useful for routing, but must never cause an OOB load.
             uint id = min(last_id, pc.experts - 1u);
-            float logit = logits[base + id];
-            float weight = softmax ? exp(logit - peak) / total : sigmoid(logit);
+            float weight;
+            if (cached) weight = probabilities[id];
+            else {
+                float logit = logits[base + id];
+                weight = softmax ? exp(logit - peak) / total : sigmoid(logit);
+            }
             ids[out_base + r] = int(id);
             weights[out_base + r] = weight;
             weight_sum += weight;

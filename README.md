@@ -1,19 +1,33 @@
-# zord-engine 1.18.0
+# zord-engine 1.20.0
 
 A hybrid MoE inference engine with native Zig/Vulkan and optional MLX/Metal for **Qwen4-35B-A3B** (`qwen4_moe`) and **DeepSeek-V4.1-Flash-1214** (`deepseek_v4`). Qwen4 combines gated delta networks (GDN), QSA, per-layer embeddings (PLE) and routed experts. DeepSeek combines compressed latent attention (MLA), Engram embeddings and routed experts. Both use multi-stream hyper-connections and expose Anthropic Messages, OpenAI Responses, chat completions, and embeddings.
 
-## 1.18.0 feature matrix
+## 1.20.0 feature matrix
 
 | Feature | MLX / Metal Turbo | Native Vulkan |
 | --- | --- | --- |
-| Qwen4 GDN/QSA/PLE and DeepSeek MLA/Engram | Compiled single-row decode and batched shared projections | Pure Zig 0.17.1 runtime; compatible 40-layer resident decode in one submission |
-| EXL3 `mul1` inference and quantizer | Packed inference; reduced-state Metal tile quantizer | Packed inference; Vulkan tile quantizer through Zig |
-| HayateQuant `.hple` | File-backed PLE/Engram | File-backed PLE/Engram via Zig I/O |
+| Qwen4 GDN/QSA/PLE and DeepSeek MLA/Engram | Compiled single-row decode, operation-group megakernels (fused HC, fused router top-k, 2-pass EXL3 shared/routed MoE, fused GDN conv), and batched shared projections | Pure Zig 0.17.1 runtime; compatible 40-layer resident decode in one submission |
+| EXL3 `mul1` inference and quantizer | Rate-specialized packed inference (matching native Q4 chain latency); reduced-state Metal tile quantizer | Rate-specialized packed inference (`1.0–6.0 bpw`); Vulkan tile quantizer through Zig |
+| HayateQuant `.hple` | Pre-Layer-0 file-backed PLE/Engram (`0.14 ms` lookup) | File-backed PLE/Engram via Zig I/O |
+| Optional quantized `lm_head` | `--lm-head-bits 8` or `6` (`1.21 ms` / `0.98 ms` on 248K vocab) | Supported |
 | Vision and video | Qwen4 images and sampled frames; DeepSeek still images | Supported Qwen4 images and sampled frames; DeepSeek still images |
 | SAM, Cascade and Tree speculative decode | SAM, neural Cascade (MTP/DSpark) and tree verification on compatible KV | SAM and Cascade with target fallback; native tree mode falls back to linear verification |
 | Chunked prefill, Q4/Q8 KV, prefix cache | Supported | Supported; packed KV uses host-managed cache |
-| Continuous batching | 1–16 independent text streams share the dense, shared-expert and routed projection work | Same scheduling API; per-state Vulkan decode fallback |
+| Continuous batching | 1–16 independent text streams share dense, fused HC, shared-expert and routed projection work | Same scheduling API; per-state Vulkan decode fallback |
 | OpenAI and Anthropic APIs, `zord-chat` | Supported | Supported |
+
+### Verified Apple M4 Max throughput (`Qwen4-35B-A3B-Megazord-Nano-EXL3`, `11.0 GB` active)
+
+| Workload | v1.18.0 | v1.19.0 | **v1.20.0** |
+| --- | ---: | ---: | ---: |
+| `B=1` greedy (BF16 `lm_head`) | `32.55 tok/s` | `44.41 tok/s` | **`61.45 tok/s`** |
+| `B=1` greedy (`--lm-head-bits 8`) | — | `48.30 tok/s` | **`69.01 tok/s`** |
+| `B=1` greedy (`--lm-head-bits 6`) | — | `48.84 tok/s` | **`69.78 tok/s`** |
+| `B=4` Continuous Batch (aggregate) | `47.43 tok/s` | `73.64 tok/s` | **`78.77 tok/s`** |
+| `Cascade` Speculative (coding) | `69.07 tok/s` | `79.59 tok/s` | **`86.09 tok/s`** |
+| `Tree` Speculative (coding) | `33.42 tok/s` | `53.16 tok/s` | **`55.27 tok/s`** |
+
+All modes verified **64/64 exact greedy token parity** against upstream `exl3_mlx`. See [V120_BENCHMARK.md](V120_BENCHMARK.md) for un-fenced subsystem replays (`80× HC`: `7.48 ms → 1.81 ms`, `40× shared`: `1.94 ms → 0.52 ms`, `40× router`: `0.76 ms → 0.32 ms`, `40× routed`: `1.70 ms`) and reproduction commands.
 
 Released under the [MIT License](LICENSE).
 

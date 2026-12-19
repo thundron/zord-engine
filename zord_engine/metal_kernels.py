@@ -45,6 +45,199 @@ def _metal_kernel(name, inputs, source, header=""):
     )
 
 
+_QWEN4_GDN_CONV_SILU = """
+    uint c = thread_position_in_grid.x;
+    if (c >= WIDTH) return;
+    float p = 0.0f;
+    for (uint t = 0; t + 1u < TAPS; ++t) {
+        T v = tail[t * WIDTH + c];
+        p += float(v) * weight[t * WIDTH + c];
+        if (t != 0u) next_tail[(t - 1u) * WIDTH + c] = v;
+    }
+    T v = qkv[c];
+    p += float(v) * weight[(TAPS - 1u) * WIDTH + c];
+    if (TAPS > 1u) next_tail[(TAPS - 2u) * WIDTH + c] = v;
+    activated[c] = T(p * (1.0f / (1.0f + exp(-p))));
+"""
+
+
+@lru_cache(maxsize=1)
+def _gdn_conv_silu_kernel():
+    return mx.fast.metal_kernel(
+        name="zord_qwen4_gdn_conv_silu", input_names=["tail", "qkv", "weight"],
+        output_names=["activated", "next_tail"], source=_QWEN4_GDN_CONV_SILU,
+        header="#pragma clang fp contract(off)\n",
+    )
+
+
+def qwen4_gdn_conv_silu_metal(tail, qkv, weight, *, dtype):
+    """Single-token causal convolution, SiLU and next tail in one dispatch."""
+    _, taps, width = weight.shape
+    if (_metal_ready() and 2 <= taps <= 8 and weight.dtype == mx.float32
+            and qkv.shape == (1, 1, width) and tail.shape == (1, taps - 1, width)
+            and qkv.dtype == tail.dtype == dtype and dtype in (mx.bfloat16, mx.float16)):
+        return tuple(_gdn_conv_silu_kernel()(
+            inputs=[tail, qkv, weight], template=[("T", dtype), ("TAPS", taps), ("WIDTH", width)],
+            grid=(width, 1, 1), threadgroup=(128, 1, 1),
+            output_shapes=[qkv.shape, tail.shape], output_dtypes=[dtype, dtype],
+        ))
+    window = mx.concatenate((tail, qkv), axis=1)
+    summed = mx.sum(window.astype(mx.float32) * weight, axis=1, keepdims=True)
+    return nn.silu(summed).astype(dtype), window[:, 1:, :]
+
+
+_MOE_ROUTER_DOT = """
+    uint lane = thread_index_in_simdgroup;
+    uint e = threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup;
+    uint row = threadgroup_position_in_grid.y;
+    if (e >= E) return;
+    float acc = 0.0f;
+    // Each SIMDgroup reads a single expert. Match the native FP32 GEMV
+    // accumulation order (four consecutive elements/lane, then a shuffle tree).
+    for (uint j = 4u * lane; j < H; j += 128u) {
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i)
+            acc = fma(float(x[row * H + j + i]), float(weight[e * H + j + i]), acc);
+    }
+    for (uint hop = 16u; hop != 0u; hop >>= 1u) acc += simd_shuffle_down(acc, hop);
+    if (lane == 0u) out[row * E + e] = acc;
+"""
+
+_MOE_ROUTER_TOPK = """
+    constexpr uint GROUPS = (E + 127u) / 128u;
+    uint lane = thread_index_in_simdgroup;
+    uint simd = simdgroup_index_in_threadgroup;
+    uint tid = thread_position_in_threadgroup.x;
+    uint row = threadgroup_position_in_grid.x;
+    threadgroup float maxima[GROUPS];
+    threadgroup float sums[GROUPS];
+    threadgroup float partial_values[GROUPS * K];
+    threadgroup uint partial_ids[GROUPS * K];
+    uint first = 4u * tid;
+    float values[4];
+    float high = -INFINITY;
+    for (uint i = 0u; i < 4u; ++i) {
+        values[i] = first + i < E ? logits[row * E + first + i] : -INFINITY;
+        high = max(high, values[i]);
+    }
+    high = simd_max(high);
+    if (lane == 0u) maxima[simd] = high;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint g = 0u; g < GROUPS; ++g) high = max(high, maxima[g]);
+    float total = 0.0f;
+    for (uint i = 0u; i < 4u; ++i) {
+        values[i] = first + i < E ? fast::exp(values[i] - high) : 0.0f;
+        total += values[i];
+    }
+    total = simd_sum(total);
+    if (lane == 0u) sums[simd] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    total = simd_sum(lane < GROUPS ? sums[lane] : 0.0f);
+    if (!(total > 0.0f) || !isfinite(total)) {
+        if (tid < K) { ids[row * K + tid] = int(tid); weights[row * K + tid] = NAN; }
+        return;
+    }
+    float inv = 1.0f / total;
+    for (uint i = 0u; i < 4u; ++i)
+        values[i] = first + i < E ? values[i] * inv : -INFINITY;
+
+    // Stable partial selection in each SIMDgroup, then merge at most 4 lists.
+    // Compare the rounded FP32 probabilities, not logits, as MLX does.
+    for (uint rank = 0u; rank < K; ++rank) {
+        float best = simd_max(max(max(values[0], values[1]), max(values[2], values[3])));
+        uint candidate = 0xffffffffu;
+        for (uint i = 0u; i < 4u; ++i) {
+            if (best >= 0.0f && values[i] == best) candidate = min(candidate, first + i);
+        }
+        uint expert = simd_min(candidate);
+        if (lane == 0u) {
+            partial_ids[simd * K + rank] = expert;
+            partial_values[simd * K + rank] = best;
+        }
+        if (expert >= first && expert < first + 4u) values[expert - first] = -INFINITY;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint offsets[GROUPS] = {};
+        float selected[K];
+        float sum = 0.0f;
+        for (uint rank = 0u; rank < K; ++rank) {
+            uint group = 0u, expert = 0xffffffffu;
+            float best = -INFINITY;
+            for (uint g = 0u; g < GROUPS; ++g) {
+                uint p = g * K + offsets[g];
+                float v = partial_values[p];
+                uint e = partial_ids[p];
+                if (v > best || (v == best && e < expert)) { group = g; expert = e; best = v; }
+            }
+            ++offsets[group];
+            ids[row * K + rank] = int(expert);
+            selected[rank] = best;
+            sum += best;
+        }
+        float denom = max(sum, 1e-12f);
+        for (uint rank = 0u; rank < K; ++rank)
+            weights[row * K + rank] = RENORM ? selected[rank] / denom : selected[rank];
+    }
+"""
+
+
+def _softmax_topk_reference(logits, top_k, renormalize):
+    probs = mx.softmax(logits, axis=-1)
+    ids = mx.argpartition(-probs, kth=top_k - 1, axis=-1)[:, :top_k].astype(mx.int32)
+    weights = mx.take_along_axis(probs, ids, axis=-1)
+    if renormalize:
+        weights = weights / mx.maximum(mx.sum(weights, axis=-1, keepdims=True), 1e-12)
+    return ids, weights
+
+
+@lru_cache(maxsize=1)
+def _moe_router_topk_kernel():
+    return mx.fast.metal_kernel(
+        name="zord_softmax_topk_renorm", input_names=["logits"],
+        output_names=["ids", "weights"], source=_MOE_ROUTER_TOPK,
+    )
+
+
+def softmax_topk_renorm_metal(logits, top_k, *, renormalize=True):
+    """Select sorted expert IDs and FP32 weights in one launch for small decode batches."""
+    m, e = logits.shape
+    if not (_metal_ready() and logits.dtype == mx.float32 and 1 <= m <= 16
+            and 1 <= top_k <= min(16, e) and e <= 512):
+        return _softmax_topk_reference(logits, top_k, renormalize)
+    threads = 32 * ((e + 127) // 128)
+    return tuple(_moe_router_topk_kernel()(
+        inputs=[logits], template=[("E", e), ("K", top_k), ("RENORM", renormalize)],
+        grid=(m * threads, 1, 1), threadgroup=(threads, 1, 1),
+        output_shapes=[(m, top_k)] * 2, output_dtypes=[mx.int32, mx.float32],
+    ))
+
+
+def _moe_router_dot_metal(x, weight):
+    m, h = x.shape
+    e = weight.shape[0]
+    dot = _metal_kernel("zord_moe_router_dot", ("x", "weight"), _MOE_ROUTER_DOT)
+    logits, = dot(
+        inputs=[x, weight], template=[("T", x.dtype), ("H", h), ("E", e)],
+        grid=(256 * ((e + 7) // 8), m, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(m, e)], output_dtypes=[mx.float32],
+    )
+    return logits
+
+
+def fused_moe_router_topk_metal(x, weight, top_k, *, renormalize=True):
+    """FP32 router logits and fused small-batch softmax/top-k on Metal."""
+    m, h = x.shape
+    e = weight.shape[0]
+    if (_metal_ready() and x.dtype == weight.dtype == mx.bfloat16 and (m, e, h) == (1, 256, 2048)):
+        logits = _moe_router_dot_metal(x, weight)
+    else:
+        # In particular, keep the native FP32 GEMM for real packed M>1 lanes;
+        # a BF16 GEMM would round scores and can change the selected experts.
+        logits = x.astype(mx.float32) @ weight.astype(mx.float32).T
+    return softmax_topk_renorm_metal(logits, top_k, renormalize=renormalize)
+
+
 _ARGMAX_HEADER = """
 inline bool better(float v, uint i, float best, uint j) {
     if (isnan(v)) return !isnan(best) || i < j;
@@ -647,7 +840,54 @@ inline half2x4 zord_exl3_tile(device const uint* ring, uint lane, uint rate) {
     return zord_exl3_unpack(ring[at], ring[next], c, offset, rate);
 }
 
+// Instantiate the eight ring windows at compile time. Only the lane's
+// starting position is dynamic, not the shifts for each decoded state.
+template <uint Rate, uint J>
+inline half zord_exl3_state(uint hi, uint lo, uint extra) {
+    constexpr uint shift = ((J + 1u) * Rate) >> 1u;
+    uint bits;
+    if (shift <= 16u) bits = hi >> (16u - shift);
+    else if (shift < 48u) bits = (hi << (shift - 16u)) | (lo >> (48u - shift));
+    else if (shift == 48u) bits = lo;
+    else if (shift < 64u) bits = (lo << (shift - 48u)) | (extra >> (80u - shift));
+    else bits = extra >> 16u;
+    return zord_exl3_mul1(bits & 65535u);
+}
+
+template <uint Rate>
+inline half2x4 zord_exl3_specialized_tile(device const uint* ring, uint lane) {
+    constexpr uint words = 4u * Rate;
+    uint hi, lo, extra = 0u;
+    if (Rate == 8u) {
+        // 4 bpw consumes exactly one word per lane. Exchange the prefixed
+        // 16-bit history with the previous lane, including the ring wrap.
+        const uint b = ring[lane];
+        const uint a = simd_shuffle(b, (lane + 31u) & 31u);
+        return half2x4(half4(zord_exl3_mul1(((a << 4u) | (b >> 28u)) & 65535u),
+                             zord_exl3_mul1(((a << 8u) | (b >> 24u)) & 65535u),
+                             zord_exl3_mul1(((a << 12u) | (b >> 20u)) & 65535u),
+                             zord_exl3_mul1(b >> 16u)),
+                        half4(zord_exl3_mul1((b >> 12u) & 65535u), zord_exl3_mul1((b >> 8u) & 65535u),
+                             zord_exl3_mul1((b >> 4u) & 65535u), zord_exl3_mul1(b & 65535u)));
+    } else {
+        const int first = int(lane * words) - 16;
+        const uint offset = uint(first) & 31u;
+        const uint at = first < 0 ? words - 1u : uint(first) >> 5u;
+        const uint next = at + 1u == words ? 0u : at + 1u;
+        const uint a = ring[at], b = ring[next];
+        const uint c = offset + 16u + words > 64u ? ring[next + 1u] : 0u;
+        hi = offset ? (a << offset) | (b >> (32u - offset)) : a;
+        lo = offset ? (b << offset) | (c >> (32u - offset)) : b;
+        extra = c << offset;
+    }
+    return half2x4(half4(zord_exl3_state<Rate, 0>(hi, lo, extra), zord_exl3_state<Rate, 1>(hi, lo, extra),
+                         zord_exl3_state<Rate, 2>(hi, lo, extra), zord_exl3_state<Rate, 3>(hi, lo, extra)),
+                    half4(zord_exl3_state<Rate, 4>(hi, lo, extra), zord_exl3_state<Rate, 5>(hi, lo, extra),
+                         zord_exl3_state<Rate, 6>(hi, lo, extra), zord_exl3_state<Rate, 7>(hi, lo, extra)));
+}
+
 inline float2 zord_exl3_dot(half2x4 w, float4 x, float2 acc) {
+    #pragma unroll
     for (uint j = 0; j < 4u; ++j)
         acc = metal::fma(float2(x[j]), float2(w[0][j], w[1][j]), acc);
     return acc;
@@ -705,34 +945,32 @@ inline float4 zord_exl3_had128(float4 x, uint lane) {
 """
 
 _EXL3_QMM_FUSED_HEADER = _EXL3_MUL1_HEADER + _EXL3_TILE_HEADER + _EXL3_ROT_HEADER + r"""
-// Consecutive lanes cover consecutive bit windows, sharing aligned uint4
-// loads in the SIMD memory stream. A uint2 supplies the boundary words when
-// an eight-state window crosses into the next vector (or wraps the ring).
-template <uint Rate>
-inline half2x4 zord_exl3_vector_tile(device const uint* ring, uint lane, bool aligned) {
-    constexpr uint word_count = 4u * Rate;
-    const uint first = (lane * word_count + 32u * word_count - 16u) % (32u * word_count);
-    const uint at = first >> 5u, offset = first & 31u;
-    const uint q = at >> 2u, next = (q + 1u) % Rate;
-    // A row-contiguous MLX view can begin at a non-16-byte buffer offset.
-    const device uint* p = ring + q * 4u;
-    const device uint* tail = ring + next * 4u;
-    const uint4 a = aligned ? reinterpret_cast<device const uint4*>(p)[0] : uint4(p[0], p[1], p[2], p[3]);
-    const uint2 b = aligned ? reinterpret_cast<device const uint2*>(tail)[0] : uint2(tail[0], tail[1]);
-    const uint i = at & 3u;
-    const uint w0 = a[i], w1 = i == 3u ? b[0] : a[(i + 1u) & 3u];
-    const uint w2 = offset + 16u + word_count > 64u ? (i >= 2u ? b[i - 2u] : a[i + 2u]) : 0u;
-    return zord_exl3_unpack(w0, w1, w2, offset, Rate);
-}
-
 template <typename T>
 inline float4 zord_exl3_load128_t(device const T* x, uint lane) {
     return float4(float(x[lane]), float(x[lane + 32u]), float(x[lane + 64u]), float(x[lane + 96u]));
 }
 """
 
+_EXL3_QMM_SINGLE_SETUP = r"""
+    const uint c = threadgroup_position_in_grid.x * 128u;
+    const uint local_tile = c / 16u, width = N;
+    const auto* ring = packed;
+    const auto* signs = suh;
+    const bool with_scale = SCALE, with_bias = BIAS;
+"""
+
+_EXL3_QMM_MULTI_SETUP = r"""
+    const uint g = threadgroup_position_in_grid.x;
+    const uint c = g * 128u;
+    const auto* slice = layout + g * 4u;
+    const uint first = slice[0], width = slice[1];
+    const uint local_tile = (c - first) / 16u;
+    const auto* ring = packed + (first / 16u) * (K / 16u) * (RATE * 4u);
+    const auto* signs = suh + slice[2] * K;
+    const bool with_scale = (slice[3] & 1u) != 0u, with_bias = (slice[3] & 2u) != 0u;
+"""
+
 _EXL3_QMM_FUSED = r"""
-    #pragma clang fp contract(off)
     // One full output Had128 per threadgroup. For longer K, put four SIMD
     // groups on each of four independent K ranges; shorter K uses one SIMD
     // group per 16-column tile with no split.
@@ -749,8 +987,6 @@ _EXL3_QMM_FUSED = r"""
     const uint sg = simdgroup_index_in_threadgroup;
     const uint part = sg / tile_groups;
     const uint tile = sg % tile_groups;
-    const uint c = threadgroup_position_in_grid.x * 128u;
-    const bool aligned = (reinterpret_cast<ulong>(packed) & 15ul) == 0ul;
     // Reuse SRAM for the split-K output exchange after the last input chunk.
     threadgroup float shared[B * PARTS * chunk];
     float2 acc[strips][B];
@@ -768,7 +1004,7 @@ _EXL3_QMM_FUSED = r"""
             if (block < block_count * (p + 1u) / PARTS) {
                 const uint k = block * 128u;
                 const float4 v = zord_exl3_had128(zord_exl3_load128_t(x + row * K + k, lane)
-                                               * zord_exl3_load128_t(suh + k, lane), lane);
+                                               * zord_exl3_load128_t(signs + k, lane), lane);
                 for (uint j = 0u; j < 4u; ++j) shared[i * 128u + lane + j * 32u] = v[j];
             }
         }
@@ -779,8 +1015,8 @@ _EXL3_QMM_FUSED = r"""
             const uint r = part * chunk + (k - k0) * 16u + 2u * (lane & 3u);
             #pragma unroll
             for (uint s = 0u; s < strips; ++s) {
-                const uint t = c / 16u + tile + s * tile_groups;
-                const auto w = zord_exl3_vector_tile<RATE>(packed + (k * (N / 16u) + t) * (RATE * 4u), lane, aligned);
+                const uint t = local_tile + tile + s * tile_groups;
+                const auto w = zord_exl3_specialized_tile<RATE>(ring + (k * (width / 16u) + t) * (RATE * 4u), lane);
                 #pragma unroll
                 for (uint m = 0u; m < B; ++m) {
                     const float4 v = zord_exl3_input(shared + m * PARTS * chunk, r);
@@ -811,10 +1047,72 @@ _EXL3_QMM_FUSED = r"""
         for (uint j = 0u; j < 4u; ++j) {
             const uint col = c + lane + j * 32u;
             float dot = v[j] * float(svh[col]);
-            if (SCALE) dot *= float(scale[col]);
+            if (with_scale) dot *= float(scale[col]);
             const float rounded = float(T(dot));
-            out[sg * N + col] = BIAS ? T(rounded + float(T(bias[col]))) : T(rounded);
+            out[sg * N + col] = with_bias ? T(rounded + float(T(bias[col]))) : T(rounded);
         }
+    }
+"""
+
+_EXL3_SPLIT_DOT = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint tile = thread_position_in_grid.x >> 5u;
+    const uint part = threadgroup_position_in_grid.y;
+    constexpr uint blocks = K / 128u;
+    constexpr uint chunk = (blocks + PARTS - 1u) / PARTS;
+    const uint first = blocks * part / PARTS, last = blocks * (part + 1u) / PARTS;
+    const uint k0 = first * 8u, k1 = last * 8u;
+    threadgroup float rotated[B * chunk * 128u];
+    // Rotate only this K range into SRAM and share it across the N tiles.
+    // The only temporary written to device memory is the partial dot.
+    for (uint i = simdgroup_index_in_threadgroup; i < B * chunk; i += GROUPS) {
+        const uint p = i % chunk, row = i / chunk;
+        if (first + p < last) {
+            const uint block = (first + p) * 128u;
+            const float4 v = zord_exl3_had128(zord_exl3_load128_t(x + row * K + block, lane)
+                                           * zord_exl3_load128_t(suh + block, lane), lane);
+            for (uint j = 0u; j < 4u; ++j) rotated[i * 128u + lane + j * 32u] = v[j];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint stride = N / 16u * RATE * 4u;
+    const auto* ring = packed + k0 * stride + tile * RATE * 4u;
+    float2 acc[B];
+    #pragma unroll
+    for (uint m = 0u; m < B; ++m) acc[m] = float2(0.0f);
+    #pragma unroll 2
+    for (uint k = k0; k < k1; ++k, ring += stride) {
+        const auto w = zord_exl3_specialized_tile<RATE>(ring, lane);
+        const uint r = (k - k0) * 16u + 2u * (lane & 3u);
+        #pragma unroll
+        for (uint m = 0u; m < B; ++m)
+            acc[m] = zord_exl3_dot(w, zord_exl3_input(rotated + m * chunk * 128u, r), acc[m]);
+    }
+    #pragma unroll
+    for (uint m = 0u; m < B; ++m) {
+        const float2 v = zord_exl3_reduce(acc[m]);
+        if ((lane & 3u) == 0u) {
+            const uint i = (part * B + m) * N + tile * 16u + (lane >> 2u);
+            out[i] = v.x;
+            out[i + 8u] = v.y;
+        }
+    }
+"""
+
+_EXL3_SPLIT_FINISH = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint col = threadgroup_position_in_grid.x * 128u + lane;
+    const uint row = threadgroup_position_in_grid.y;
+    float4 v(0.0f);
+    #pragma unroll
+    for (uint p = 0u; p < PARTS; ++p) v += zord_exl3_load128(inner + (p * B + row) * N, col);
+    v = zord_exl3_had128(v, lane);
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint c = col + j * 32u;
+        float dot = v[j] * float(svh[c]);
+        if (SCALE) dot *= float(scale[c]);
+        const float rounded = float(T(dot));
+        out[row * N + c] = BIAS ? T(rounded + float(T(bias[c]))) : T(rounded);
     }
 """
 
@@ -837,8 +1135,27 @@ def _exl3_had128(x):
     return mx.hadamard_transform(x.reshape(-1, 128)).reshape(x.shape)
 
 
+def _exl3_split_qmm(x, trellis, suh, svh, out_scales, bias, k, n, b, rate, shape):
+    # Partition along both dimensions: a SIMDgroup computes 16 columns of
+    # one K partition. Had128 runs only once on each input/output block.
+    parts, groups = 4, 2
+    threads = groups * 32
+    dot = _metal_kernel("exl3_mul1_split_dot", ("x", "packed", "suh"), _EXL3_SPLIT_DOT, _EXL3_QMM_FUSED_HEADER)
+    finish = _metal_kernel("exl3_mul1_split_finish", ("inner", "svh", "scale", "bias"),
+                           _EXL3_SPLIT_FINISH, _EXL3_ROT_HEADER)
+    partials, = dot(inputs=[x, trellis.view(mx.uint32), suh],
+                    template=[("K", k), ("N", n), ("B", b), ("RATE", rate), ("PARTS", parts), ("GROUPS", groups)],
+                    grid=(n * 2, parts, 1), threadgroup=(threads, 1, 1),
+                    output_shapes=[(parts, b, n)], output_dtypes=[mx.float32])
+    y, = finish(inputs=[partials, svh, svh if out_scales is None else out_scales, svh if bias is None else bias],
+                template=[("T", x.dtype), ("N", n), ("B", b), ("PARTS", parts),
+                          ("SCALE", out_scales is not None), ("BIAS", bias is not None)],
+                grid=(n // 4, b, 1), threadgroup=(32, 1, 1), output_shapes=[shape], output_dtypes=[x.dtype])
+    return y
+
+
 def exl3_mul1_qmm_metal(x, trellis, suh, svh, *, out_scales=None, bias=None):
-    """Lazy mul1 projection with FP32 dots and one Metal launch for 1–8 rows."""
+    """Lazy mul1 projection with FP32 dots and occupancy-tuned decode tiling."""
     k, n = _exl3_matrix_dims(trellis, suh, svh)
     if not x.ndim or x.shape[-1] != k or x.dtype not in _EXL3_FLOATS:
         raise ValueError(f"Expected floating-point EXL3 input [..., {k}], got {x.shape}")
@@ -852,10 +1169,16 @@ def exl3_mul1_qmm_metal(x, trellis, suh, svh, *, out_scales=None, bias=None):
         return mx.zeros(shape, dtype=x.dtype)
     b = x.size // k
     rate = trellis.shape[-1] // 8
+    # Below 32 output Had128 blocks a one-group-per-block kernel leaves
+    # cores idle. Split both axes only for long dots: a second GPU pass is
+    # not worth its dispatch for narrow or short projections.
+    if b <= 4 and 1024 <= k <= 4096 and 1024 <= n < 4096:
+        return _exl3_split_qmm(x, trellis, suh, svh, out_scales, bias, k, n, b, rate, shape)
     if b <= 8:
         kernel = _metal_kernel("exl3_mul1_qmm_fused", ("x", "packed", "suh", "svh", "scale", "bias"),
-                               _EXL3_QMM_FUSED, _EXL3_QMM_FUSED_HEADER)
-        parts, simd_groups = (4, 16) if k >= 512 else (1, 8)
+                               "#pragma clang fp contract(off)\n" + _EXL3_QMM_SINGLE_SETUP + _EXL3_QMM_FUSED,
+                               _EXL3_QMM_FUSED_HEADER)
+        parts, simd_groups = _exl3_fused_tiling(k, b)
         threads = simd_groups * 32
         result, = kernel(inputs=[x, trellis.view(mx.uint32), suh, svh,
                                  svh if out_scales is None else out_scales, svh if bias is None else bias],
@@ -880,7 +1203,215 @@ def exl3_mul1_qmm_metal(x, trellis, suh, svh, *, out_scales=None, bias=None):
     return y if bias is None else y + bias.astype(x.dtype)
 
 
-_EXL3_GATHER_HEADER = _EXL3_MUL1_HEADER + _EXL3_TILE_HEADER + _EXL3_ROT_HEADER + r"""
+def _exl3_fused_tiling(k, b):
+    if k >= 1024 and b <= 4:
+        return 8, 16
+    return (4, 16) if k >= 512 else (1, 8)
+
+
+def exl3_mul1_qmm_multi_metal(x, packed, suh, svh, scale, bias, layout, *, k, n, rate):
+    """One fused Metal launch, with independent input Had128 bases per slice."""
+    b = x.size // k
+    if not 1 <= b <= 8:
+        raise ValueError("Metal EXL3 multi-projection requires 1–8 activation rows")
+    if not _metal_ready():
+        raise RuntimeError("Metal EXL3 multi-projection requires the Metal GPU device")
+    kernel = _metal_kernel("exl3_mul1_qmm_multi", ("x", "packed", "suh", "svh", "scale", "bias", "layout"),
+                           "#pragma clang fp contract(off)\n" + _EXL3_QMM_MULTI_SETUP + _EXL3_QMM_FUSED,
+                           _EXL3_QMM_FUSED_HEADER)
+    parts, groups = _exl3_fused_tiling(k, b)
+    threads = groups * 32
+    result, = kernel(inputs=[x, packed, suh, svh, scale, bias, layout],
+                     template=[("T", x.dtype), ("K", k), ("N", n), ("B", b), ("RATE", rate),
+                               ("PARTS", parts), ("SIMD_GROUPS", groups)],
+                     grid=(n // 128 * threads, 1, 1), threadgroup=(threads, 1, 1),
+                     output_shapes=[(*x.shape[:-1], n)], output_dtypes=[x.dtype])
+    return result
+
+
+_EXL3_MOE_ROTATION_HEADER = r"""
+template <uint GROUPS, uint BLOCKS, typename X, typename S>
+inline void zord_exl3_rotate_part(X x, S signs, threadgroup float* rotated,
+    uint first, uint last, uint sg, uint lane) {
+    for (uint p = sg; p < BLOCKS; p += GROUPS) {
+        if (first + p < last) {
+            const uint c = (first + p) * 128u;
+            const float4 v = zord_exl3_had128(zord_exl3_load128_t(x + c, lane)
+                                          * zord_exl3_load128_t(signs + c, lane), lane);
+            for (uint j = 0u; j < 4u; ++j) rotated[p * 128u + lane + j * 32u] = v[j];
+        }
+    }
+}
+"""
+
+_EXL3_SHARED_DOT = r"""
+    #pragma clang fp contract(off)
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    constexpr uint groups_per_part = 2u * I / (16u * GROUPS);
+    const uint group = threadgroup_position_in_grid.x;
+    const uint part = group / groups_per_part;
+    if (part == PARTS) {
+        // MLX's half/bfloat16 scalar dot uses four FP32 accumulators per
+        // lane and one SIMDgroup per 1024 values. For K <= 4096 only the
+        // first four SIMDgroups of its dispatch can be nonzero.
+        float4 acc(0.0f);
+        for (uint col = sg * 1024u + lane * 8u; col < min(uint(K), (sg + 1u) * 1024u); col += 256u)
+            for (uint j = 0u; j < 8u; ++j) {
+                if (col + j < K) acc[j & 3u] += float(U(x[col + j])) * float(gate[col + j]);
+            }
+        threadgroup float sums[GROUPS];
+        const float total = simd_sum(acc.x + acc.y + acc.z + acc.w);
+        if (lane == 0u) sums[sg] = total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float dot = simd_sum(lane < GROUPS ? sums[lane] : 0.0f);
+            if (lane == 0u) out[2u * I * PARTS] = float(U(dot));
+        }
+        return;
+    }
+    const uint tile = group % groups_per_part * GROUPS + sg;
+    constexpr uint blocks = K / 128u;
+    constexpr uint chunk = (blocks + PARTS - 1u) / PARTS;
+    const uint first = blocks * part / PARTS, last = blocks * (part + 1u) / PARTS;
+    const uint projection = tile / (I / 16u);
+    threadgroup float rotated[chunk * 128u];
+    zord_exl3_rotate_part<GROUPS, chunk>(x, suh + projection * K, rotated, first, last, sg, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint stride = I / 16u * RATE * 4u;
+    const auto* ring = packed + (projection * K / 16u + first * 8u) * stride
+                     + tile % (I / 16u) * RATE * 4u;
+    float2 acc(0.0f);
+    for (uint t = 0u; t < (last - first) * 8u; ++t, ring += stride) {
+        const auto w = zord_exl3_specialized_tile<RATE>(ring, lane);
+        acc = zord_exl3_dot(w, zord_exl3_input(rotated, t * 16u + 2u * (lane & 3u)), acc);
+    }
+    const float2 v = zord_exl3_reduce(acc);
+    if ((lane & 3u) == 0u) {
+        const uint col = part * 2u * I + tile * 16u + (lane >> 2u);
+        out[col] = v.x;
+        out[col + 8u] = v.y;
+    }
+"""
+
+_EXL3_SHARED_DOWN = r"""
+    #pragma clang fp contract(off)
+    const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    constexpr uint tile_groups = GROUPS / PARTS;
+    constexpr uint strips = 8u / tile_groups;
+    constexpr uint sram = I > PARTS * 128u ? I : PARTS * 128u;
+    threadgroup float scratch[sram];
+    if (sg < I / 128u) {
+        const uint base = sg * 128u;
+        float4 a(0.0f), b(0.0f);
+        #pragma unroll
+        for (uint p = 0u; p < GATE_PARTS; ++p) {
+            a += zord_exl3_load128(dots + p * 2u * I + base, lane);
+            b += zord_exl3_load128(dots + p * 2u * I + I + base, lane);
+        }
+        a = zord_exl3_had128(a, lane);
+        b = zord_exl3_had128(b, lane);
+        float4 v;
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint c = base + lane + j * 32u;
+            float g = a[j] * gu_svh[c], u = b[j] * gu_svh[I + c];
+            if (G_SCALE) g *= gu_scale[c];
+            if (U_SCALE) u *= gu_scale[I + c];
+            if (G_BIAS) g = float(T(g)) + float(T(gu_bias[c]));
+            if (U_BIAS) u = float(T(u)) + float(T(gu_bias[I + c]));
+            const T gate = T(g);
+            const auto neg = 1 / (1 + metal::precise::exp(metal::abs(gate)));
+            const T prob = gate < 0 ? neg : 1 - neg;
+            const T silu = T(gate * prob);
+            v[j] = float(T(float(silu) * float(T(u)))) * float(suh[c]);
+        }
+        v = zord_exl3_had128(v, lane);
+        for (uint j = 0u; j < 4u; ++j) scratch[base + lane + j * 32u] = v[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint part = sg / tile_groups, tile = sg % tile_groups;
+    const uint base = threadgroup_position_in_grid.x * 128u;
+    const uint begin = (I / 128u) * part / PARTS;
+    const uint end = (I / 128u) * (part + 1u) / PARTS;
+    float2 acc[strips];
+    for (uint s = 0u; s < strips; ++s) acc[s] = 0.0f;
+    for (uint k = begin * 8u; k < end * 8u; ++k) {
+        const float4 v = zord_exl3_input(scratch, k * 16u + 2u * (lane & 3u));
+        #pragma unroll
+        for (uint s = 0u; s < strips; ++s) {
+            const uint t = base / 16u + tile + s * tile_groups;
+            const auto w = zord_exl3_specialized_tile<RATE>(packed + (k * (N / 16u) + t) * (RATE * 4u), lane);
+            acc[s] = zord_exl3_dot(w, v, acc[s]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 0u; s < strips; ++s) {
+        const float2 v = zord_exl3_reduce(acc[s]);
+        if ((lane & 3u) == 0u) {
+            const uint c = part * 128u + (tile + s * tile_groups) * 16u + (lane >> 2u);
+            scratch[c] = v.x;
+            scratch[c + 8u] = v.y;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float4 v(0.0f);
+        for (uint p = 0u; p < PARTS; ++p)
+            for (uint j = 0u; j < 4u; ++j) v[j] += scratch[p * 128u + lane + j * 32u];
+        v = zord_exl3_had128(v, lane);
+        const U scalar = U(dots[2u * I * GATE_PARTS]);
+        const auto neg = 1 / (1 + metal::precise::exp(metal::abs(scalar)));
+        const float weight = float(U(scalar < 0 ? neg : 1 - neg));
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint c = base + lane + j * 32u;
+            float dot = v[j] * float(svh[c]);
+            if (D_SCALE) dot *= float(scale[c]);
+            const float rounded = float(T(dot));
+            const T y = D_BIAS ? T(rounded + float(T(bias[c]))) : T(rounded);
+            out[c] = weight * float(y);
+        }
+    }
+"""
+
+
+def exl3_mul1_shared_decode_metal(x, packed_gu, gu_suh, gu_svh, gu_scale, gu_bias, down, gate,
+                                  *, k, i, rate, flags):
+    """Split-K gate/up dots, then SwiGLU, down, and shared scalar epilogue.
+
+    Keep partial (pre-Had128) gate/up dots in FP32. Down threadgroups turn
+    them into a local SwiGLU row instead of launching a separate activation.
+    Partition and round in the same order as the decode projections.
+    """
+    gate_parts, _ = _exl3_fused_tiling(k, 1)
+    # Four tiles share a rotation. One additional threadgroup computes the
+    # scalar gate, avoiding a separate dense dot dispatch on the input row.
+    gate_groups = 4
+    threads = gate_groups * 32
+    dot = _metal_kernel("exl3_shared_decode_dot", ("x", "packed", "suh", "gate"), _EXL3_SHARED_DOT,
+                        _EXL3_QMM_FUSED_HEADER + _EXL3_MOE_ROTATION_HEADER)
+    dots, = dot(inputs=[x, packed_gu, gu_suh, gate],
+                template=[("K", k), ("I", i), ("PARTS", gate_parts), ("GROUPS", gate_groups), ("RATE", rate),
+                          ("U", gate.dtype)],
+                grid=(i * 4 * gate_parts + threads, 1, 1), threadgroup=(threads, 1, 1),
+                output_shapes=[(gate_parts * 2 * i + 1,)], output_dtypes=[mx.float32])
+    parts, groups = _exl3_fused_tiling(i, 1)
+    finish = _metal_kernel("exl3_shared_decode_down", ("dots", "gu_svh", "gu_scale", "gu_bias", "packed", "suh",
+                                                       "svh", "scale", "bias"),
+                           _EXL3_SHARED_DOWN, _EXL3_QMM_FUSED_HEADER)
+    y, = finish(inputs=[dots, gu_svh, gu_scale, gu_bias, down.trellis.view(mx.uint32), down.suh, down.svh,
+                        down.svh if down.out_scales is None else down.out_scales,
+                        down.svh if down.bias is None else down.bias],
+                template=[("T", x.dtype), ("U", gate.dtype), ("I", i), ("N", k), ("PARTS", parts),
+                          ("GATE_PARTS", gate_parts), ("GROUPS", groups), ("RATE", down.trellis.shape[-1] // 8),
+                          ("G_SCALE", bool(flags[0] & 1)), ("U_SCALE", bool(flags[1] & 1)),
+                          ("G_BIAS", bool(flags[0] & 2)), ("U_BIAS", bool(flags[1] & 2)),
+                          ("D_SCALE", down.out_scales is not None), ("D_BIAS", down.bias is not None)],
+                grid=(k // 128 * groups * 32, 1, 1), threadgroup=(groups * 32, 1, 1),
+                output_shapes=[x.shape], output_dtypes=[mx.float32])
+    return y
+
+
+_EXL3_GATHER_HEADER = _EXL3_QMM_FUSED_HEADER + r"""
 struct zord_exl3_bucket {
     uint expert;
     uint3 offset;
@@ -905,30 +1436,65 @@ inline float zord_exl3_epilogue(float y, device const float* p, uint col) {
 // Rate is uniform within each threadgroup. Specialize the common expert
 // rates without replicating the launch or reading a route on the host.
 template <uint N, uint K, uint RATE, typename X>
-inline float2 zord_exl3_tile_dot(device const uint* packed, X x, uint tile, uint lane, uint rate) {
+inline float2 zord_exl3_tile_dot(device const uint* packed, X x, uint tile, uint lane, uint rate,
+                                 uint k0, uint k1) {
+    const uint bits = RATE ? RATE : rate;
+    const uint stride = (N / 16u) * (bits * 4u);
+    device const uint* column = packed + tile * (bits * 4u);
     float2 acc(0.0f);
-    for (uint k = 0u; k < K / 16u; ++k) {
-        const auto w = zord_exl3_tile(packed + (k * (N / 16u) + tile) * (rate * 4u), lane, RATE ? RATE : rate);
+    for (uint k = k0; k < k1; ++k) {
+        const auto* tile_ring = column + k * stride;
+        const auto w = RATE ? zord_exl3_specialized_tile<(RATE ? RATE : 2)>(tile_ring, lane)
+                            : zord_exl3_tile(tile_ring, lane, bits);
         acc = zord_exl3_dot(w, zord_exl3_input(x, k * 16u + 2u * (lane & 3u)), acc);
     }
     return zord_exl3_reduce(acc);
 }
 
 template <uint N, uint K, typename X>
-inline float2 zord_exl3_gather_dot(device const uint* ring, X x, uint tile, uint lane, uint rate) {
+inline float2 zord_exl3_gather_dot(device const uint* ring, X x, uint tile, uint lane, uint rate,
+                                   uint k0 = 0u, uint k1 = K / 16u) {
     switch (rate) {
-        case 2: return zord_exl3_tile_dot<N, K, 2>(ring, x, tile, lane, 2u);
-        case 3: return zord_exl3_tile_dot<N, K, 3>(ring, x, tile, lane, 3u);
-        case 4: return zord_exl3_tile_dot<N, K, 4>(ring, x, tile, lane, 4u);
-        case 5: return zord_exl3_tile_dot<N, K, 5>(ring, x, tile, lane, 5u);
-        case 6: return zord_exl3_tile_dot<N, K, 6>(ring, x, tile, lane, 6u);
-        default: return zord_exl3_tile_dot<N, K, 0>(ring, x, tile, lane, rate);
+        case 2: return zord_exl3_tile_dot<N, K, 2>(ring, x, tile, lane, rate, k0, k1);
+        case 3: return zord_exl3_tile_dot<N, K, 3>(ring, x, tile, lane, rate, k0, k1);
+        case 4: return zord_exl3_tile_dot<N, K, 4>(ring, x, tile, lane, rate, k0, k1);
+        case 5: return zord_exl3_tile_dot<N, K, 5>(ring, x, tile, lane, rate, k0, k1);
+        case 6: return zord_exl3_tile_dot<N, K, 6>(ring, x, tile, lane, rate, k0, k1);
+        case 7: return zord_exl3_tile_dot<N, K, 7>(ring, x, tile, lane, rate, k0, k1);
+        case 8: return zord_exl3_tile_dot<N, K, 8>(ring, x, tile, lane, rate, k0, k1);
+        case 10: return zord_exl3_tile_dot<N, K, 10>(ring, x, tile, lane, rate, k0, k1);
+        case 12: return zord_exl3_tile_dot<N, K, 12>(ring, x, tile, lane, rate, k0, k1);
+        default: return zord_exl3_tile_dot<N, K, 0>(ring, x, tile, lane, rate, k0, k1);
     }
 }
 
 template <uint K, uint N>
 inline device const uint* zord_exl3_expert_ring(device const uint* bank, uint slot, uint offset, uint rate) {
     return bank + offset + slot * ((K / 16u) * (N / 16u) * 4u) * rate;
+}
+
+template <typename T, bool SPLIT, uint I>
+inline float4 zord_exl3_gate_activate(uint base, uint lane, float4 gate4, float4 up4,
+    device const float* gp, device const float* up, device const float* ds) {
+    constexpr uint GN = SPLIT ? I : 2u * I;
+    gate4 = zord_exl3_had128(gate4, lane);
+    up4 = zord_exl3_had128(up4, lane);
+    float4 mid;
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint c = base + lane + j * 32u;
+        const float a = zord_exl3_epilogue<T, GN>(gate4[j], gp, c);
+        const float b = SPLIT ? zord_exl3_epilogue<T, I>(up4[j], up, c)
+                              : zord_exl3_epilogue<T, GN>(up4[j], gp, I + c);
+        float gate;
+        if (SPLIT) {
+            const float p = 1.0f / (1.0f + metal::precise::exp(metal::abs(a)));
+            gate = a * (a < 0.0f ? p : 1.0f - p);
+        } else {
+            gate = a / (1.0f + metal::exp(-a));
+        }
+        mid[j] = float(T(gate * b)) * ds[c];
+    }
+    return zord_exl3_had128(mid, lane);
 }
 
 template <typename T, bool SPLIT, uint K, uint I>
@@ -949,29 +1515,12 @@ inline float4 zord_exl3_gate_block(uint base, uint tid, uint lane, uint tile,
         scratch[136u + c] = b.y;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float4 mid(0.0f);
     if (tid < 32u) {
-        const float4 g4 = zord_exl3_had128(float4(scratch[tid], scratch[tid + 32u],
-                                               scratch[tid + 64u], scratch[tid + 96u]), tid);
-        const float4 u4 = zord_exl3_had128(float4(scratch[tid + 128u], scratch[tid + 160u],
-                                               scratch[tid + 192u], scratch[tid + 224u]), tid);
-        for (uint j = 0u; j < 4u; ++j) {
-            const uint c = base + tid + j * 32u;
-            const float a = zord_exl3_epilogue<T, GN>(g4[j], gp, c);
-            const float b = SPLIT ? zord_exl3_epilogue<T, I>(u4[j], up, c)
-                                  : zord_exl3_epilogue<T, GN>(u4[j], gp, I + c);
-            float gate;
-            if (SPLIT) {
-                const float p = 1.0f / (1.0f + metal::precise::exp(metal::abs(a)));
-                gate = a * (a < 0.0f ? p : 1.0f - p);
-            } else {
-                gate = a / (1.0f + metal::exp(-a));
-            }
-            mid[j] = float(T(gate * b)) * ds[c];
-        }
-        mid = zord_exl3_had128(mid, tid);
+        const float4 a4(scratch[tid], scratch[tid + 32u], scratch[tid + 64u], scratch[tid + 96u]);
+        const float4 b4(scratch[tid + 128u], scratch[tid + 160u], scratch[tid + 192u], scratch[tid + 224u]);
+        return zord_exl3_gate_activate<T, SPLIT, I>(base, lane, a4, b4, gp, up, ds);
     }
-    return mid;
+    return float4(0.0f);
 }
 
 template <typename T, uint I, uint N, typename X>
@@ -1056,23 +1605,94 @@ _EXL3_GATHER_DOWN_BODY = r"""
                                  scratch, out + route * N);
 """
 
+# One 16-column by K-partition dot per SIMDgroup. No local synchronization;
+# only FP32 partial dots are visible to the down kernel.
 _EXL3_GATHER_GATE = _EXL3_GATHER_SETUP + r"""
+    if (id >= E) return;  // Down checks the same ID before reading these dots.
+    const uint t = thread_position_in_grid.x >> 5u;
+    const uint part = threadgroup_position_in_grid.z;
+    const uint k0 = (K / 16u) * part / PARTS;
+    const uint k1 = (K / 16u) * (part + 1u) / PARTS;
+    const bool is_up = SPLIT && t >= I / 16u;
+    const auto bucket = zord_exl3_lookup(lut, buckets, uint(id));
+    const uint slot = uint(lut[2u * uint(id) + 1u]);
+    constexpr uint GN = SPLIT ? I : 2u * I;
+    const uint rate = is_up ? bucket.rate.y : bucket.rate.x;
+    const uint offset = is_up ? bucket.offset.y : bucket.offset.x;
+    const auto* bank = is_up ? u_rings : g_rings;
+    const auto* packed = zord_exl3_expert_ring<K, GN>(bank, slot, offset, rate);
+    const auto* row = rotated + (route * (SPLIT ? 2u : 1u) + is_up) * K;
+    const float2 dot = zord_exl3_gather_dot<GN, K>(packed, row, is_up ? t - I / 16u : t, lane, rate, k0, k1);
+    if ((lane & 3u) == 0u) {
+        device float* dst = out + (route * PARTS + part) * 2u * I + t * 16u + (lane >> 2u);
+        dst[0] = dot.x;
+        dst[8] = dot.y;
+    }
+"""
+
+# Decode's packed gate/up shares one input sign basis. Rotate each K slice
+# inside the gate pass, with exactly the same partition order as GATHER_GATE.
+_EXL3_GATHER_DECODE_GATE = _EXL3_GATHER_SETUP + r"""
+    if (id >= E) return;
+    const uint t = thread_position_in_grid.x >> 5u;
+    const uint part = threadgroup_position_in_grid.z;
+    constexpr uint chunk = K / (128u * PARTS);
+    const uint first = part * chunk;
+    const auto bucket = zord_exl3_lookup(lut, buckets, uint(id));
+    const uint slot = uint(lut[2u * uint(id) + 1u]);
+    const uint rate = bucket.rate.x;
+    const auto* signs = g_params + bucket.expert * (K + 6u * I);
+    const auto* packed = zord_exl3_expert_ring<K, 2u * I>(g_rings, slot, bucket.offset.x, rate);
+    packed += first * 8u * (2u * I / 16u) * (rate * 4u);
+    threadgroup float rotated[chunk * 128u];
+    zord_exl3_rotate_part<4, chunk>(x, signs, rotated, first, first + chunk, tile, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float2 dot = zord_exl3_gather_dot<2u * I, K>(packed, rotated, t, lane, rate, 0u, chunk * 8u);
+    if ((lane & 3u) == 0u) {
+        device float* dst = out + (route * PARTS + part) * 2u * I + t * 16u + (lane >> 2u);
+        dst[0] = dot.x;
+        dst[8] = dot.y;
+    }
+"""
+
+_EXL3_GATHER_WIDE_GATE = _EXL3_GATHER_SETUP + r"""
+    if (id >= E) return;
     const uint base = threadgroup_position_in_grid.x * 128u;
     device float* mid = out + route * I;
-    if (id >= E) {
-        if (tid < 128u) mid[base + tid] = 0.0f;
-        return;
-    }
 """ + _EXL3_GATHER_LOOKUP + _EXL3_GATHER_GATE_SETUP + _EXL3_GATHER_GATE_BODY
 
-_EXL3_GATHER_DOWN = _EXL3_GATHER_SETUP + r"""
+_EXL3_GATHER_DOWN_SETUP = _EXL3_GATHER_SETUP + r"""
     const uint base = threadgroup_position_in_grid.x * 128u;
     if (id >= E) {
         if (tid < 128u) out[route * N + base + tid] = 0.0f;
         return;
     }
+""" + _EXL3_GATHER_LOOKUP
+
+_EXL3_GATHER_DOWN = _EXL3_GATHER_DOWN_SETUP + r"""
     const auto* mid = hidden + route * I;
-""" + _EXL3_GATHER_LOOKUP + _EXL3_GATHER_DOWN_BODY
+""" + _EXL3_GATHER_DOWN_BODY
+
+_EXL3_GATHER_FUSED_DOWN = _EXL3_GATHER_DOWN_SETUP + r"""
+    const auto* raw = dots + route * PARTS * 2u * I;
+    const auto* gp = g_params + bucket.expert * (K + 3u * (SPLIT ? I : 2u * I)) + K;
+    const auto* up = u_params + bucket.expert * (K + 3u * I) + K;
+    const auto* ds = d_params + bucket.expert * (I + 3u * N);
+    // Each SIMD group transforms a whole gate/up block to the rounded and
+    // rotated input for down; the dot sees only this threadgroup-local row.
+    threadgroup float mid[I];
+    for (uint c = tile * 128u; c < I; c += 8u * 128u) {
+        float4 a = zord_exl3_load128(raw + c, lane), b = zord_exl3_load128(raw + I + c, lane);
+        #pragma unroll
+        for (uint p = 1u; p < PARTS; ++p) {
+            a += zord_exl3_load128(raw + p * 2u * I + c, lane);
+            b += zord_exl3_load128(raw + p * 2u * I + I + c, lane);
+        }
+        const float4 v = zord_exl3_gate_activate<T, SPLIT, I>(c, lane, a, b, gp, up, ds);
+        for (uint j = 0u; j < 4u; ++j) mid[c + lane + j * 32u] = v[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+""" + _EXL3_GATHER_DOWN_BODY
 
 _EXL3_GATHER_SRAM = _EXL3_GATHER_SETUP + r"""
     if (id >= E) {
@@ -1120,27 +1740,78 @@ def exl3_mul1_gather_moe_metal(h_mid, top_idx, top_w, *, rings, params, lut, buc
                       output_shapes=[(routes, 2 if split else 1, k)], output_dtypes=[mx.float32])
     gate_keys = ("rotated", *keys, "g_rings", "u_rings", "g_params", "u_params", "d_params")
     gate_args = [rotated, *lookup, g, u, gp, up, dp]
-    # For small experts the whole intermediate fits in one group. For wider
-    # experts use one group per Had128 block to keep the GPU occupied; only
-    # the down-input vector (not gate/up or decoded weights) crosses the split.
+    # For small experts the whole intermediate fits in one group.
     if max(i, k) <= 256:
         kernel = _metal_kernel("exl3_gather_moe_sram", (*gate_keys, "d_rings", "weights"),
                                _EXL3_GATHER_SRAM, _EXL3_GATHER_HEADER)
         rows, = kernel(inputs=[*gate_args, d, top_w], template=tpl,
                        grid=(256, routes, 1), threadgroup=(256, 1, 1),
                        output_shapes=[(routes, k)], output_dtypes=[mx.float32])
+    elif i <= 2048:
+        # Four-way split-K shortens the gate's serial dot for long rows. The
+        # down pass reduces partials and runs Had128/SwiGLU once in SRAM.
+        parts = 4 if k >= 1024 else 1
+        gate_tpl = [*tpl, ("PARTS", parts)]
+        gate = _metal_kernel("exl3_gather_moe_tiled_gate", ("rotated", *keys, "g_rings", "u_rings"),
+                             _EXL3_GATHER_GATE, _EXL3_GATHER_HEADER)
+        dots, = gate(inputs=[rotated, *lookup, g, u], template=gate_tpl,
+                     grid=(i * 4, routes, parts), threadgroup=(128 if parts > 1 else 32, 1, 1),
+                     output_shapes=[(routes, parts, 2 * i)], output_dtypes=[mx.float32])
+        down_keys = ("dots", *keys, "g_params", "u_params", "d_rings", "d_params", "weights")
+        down = _metal_kernel("exl3_gather_moe_fused_down", down_keys, _EXL3_GATHER_FUSED_DOWN, _EXL3_GATHER_HEADER)
+        rows, = down(inputs=[dots, *lookup, gp, up, d, dp, top_w], template=gate_tpl,
+                     grid=(k * 2, routes, 1), threadgroup=(256, 1, 1),
+                     output_shapes=[(routes, k)], output_dtypes=[mx.float32])
     else:
-        gate = _metal_kernel("exl3_gather_moe_gate", gate_keys, _EXL3_GATHER_GATE, _EXL3_GATHER_HEADER)
+        # Wide intermediates already supply more gate groups; avoid repeating
+        # their activation for each down block and cap down's SRAM at 8 KiB + scratch.
+        gate = _metal_kernel("exl3_gather_moe_wide_gate", gate_keys, _EXL3_GATHER_WIDE_GATE, _EXL3_GATHER_HEADER)
         hidden, = gate(inputs=gate_args, template=tpl, grid=(i * 2, routes, 1), threadgroup=(256, 1, 1),
                        output_shapes=[(routes, i)], output_dtypes=[mx.float32])
         down = _metal_kernel("exl3_gather_moe_down", ("hidden", *keys, "d_rings", "d_params", "weights"),
-                            _EXL3_GATHER_DOWN, _EXL3_GATHER_HEADER)
+                             _EXL3_GATHER_DOWN, _EXL3_GATHER_HEADER)
         rows, = down(inputs=[hidden, *lookup, d, dp, top_w], template=tpl,
                      grid=(k * 2, routes, 1), threadgroup=(256, 1, 1),
                      output_shapes=[(routes, k)], output_dtypes=[mx.float32])
     if split:
         return exl3_router_accumulate_metal(rows, top_w, prescaled=True)
     return mx.sum(rows.reshape(b, top_k, k), axis=1)
+
+
+_EXL3_DECODE_MERGE = r"""
+    #pragma clang fp contract(off)
+    const uint c = thread_position_in_grid.x;
+    float routed = 0.0f;
+    // MLX's small column reduction for a single row of up to eight routes
+    // uses this same FP32 slot order. Weights have already been applied.
+    for (uint slot = 0u; slot < TOP_K; ++slot) routed += rows[slot * K + c];
+    out[c] = T(routed + shared[c]);
+"""
+
+
+def exl3_mul1_gather_decode_metal(x, ids, weights, shared, *, rings, params, lut, buckets, intermediate):
+    """Trusted one-token Qwen4 decode: local rotation, gated down, then merge."""
+    _, k = x.shape
+    top_k, i = ids.shape[1], intermediate
+    tpl = [("E", lut.shape[0]), ("K", k), ("N", k), ("I", i), ("T", x.dtype),
+           ("SPLIT", False), ("PARTS", 4)]
+    g, _, d = rings
+    gp, up, dp = params
+    gate = _metal_kernel("exl3_gather_decode_gate", ("x", "ids", "lut", "buckets", "g_rings", "g_params"),
+                         _EXL3_GATHER_DECODE_GATE, _EXL3_GATHER_HEADER + _EXL3_MOE_ROTATION_HEADER)
+    dots, = gate(inputs=[x, ids, lut, buckets, g, gp], template=tpl,
+                 grid=(i * 4, top_k, 4), threadgroup=(128, 1, 1),
+                 output_shapes=[(top_k, 4, 2 * i)], output_dtypes=[mx.float32])
+    down = _metal_kernel("exl3_gather_moe_fused_down",
+                         ("dots", "ids", "lut", "buckets", "g_params", "u_params", "d_rings", "d_params", "weights"),
+                         _EXL3_GATHER_FUSED_DOWN, _EXL3_GATHER_HEADER)
+    rows, = down(inputs=[dots, ids, lut, buckets, gp, up, d, dp, weights], template=tpl,
+                 grid=(k * 2, top_k, 1), threadgroup=(256, 1, 1),
+                 output_shapes=[(top_k, k)], output_dtypes=[mx.float32])
+    merge = _metal_kernel("exl3_gather_decode_merge", ("rows", "shared"), _EXL3_DECODE_MERGE)
+    out, = merge(inputs=[rows, shared], template=[("T", x.dtype), ("TOP_K", top_k), ("K", k)],
+                 grid=(k, 1, 1), threadgroup=(128, 1, 1), output_shapes=[x.shape], output_dtypes=[x.dtype])
+    return out
 
 
 _EXL3_SRAM_HEADER = r"""
@@ -1458,6 +2129,271 @@ def qwen4_gated_residual_metal(
         output_shapes=shapes, output_dtypes=dtypes,
     )
     return (outputs[0], hyper_input, outputs[1]) if with_inject else outputs[0]
+
+
+def _qwen4_hc_mega_weight_shapes(norm, down, up, inject, count, hidden):
+    """The cooperative up tile is tuned for four-stream BF16 checkpoints."""
+    dim = 4 * hidden
+    return (count == 4 and 128 <= hidden <= 4096 and hidden % 32 == 0
+            and norm.shape in ((hidden,), (dim,)) and norm.dtype in (mx.bfloat16, mx.float32)
+            and down.ndim == 2 and down.shape[1] == dim and 128 <= down.shape[0] <= 512
+            and down.shape[0] % 32 == 0 and down.dtype == mx.bfloat16
+            and up.shape == (dim, down.shape[0]) and up.dtype == mx.bfloat16
+            # Keep all packed outputs on the same split-K GEMV reduction as
+            # both separate projections, including the 4-row injection GEMV.
+            and (inject is None or (dim >= 16 * (down.shape[0] + 4)
+                                    and inject.shape == (4, dim) and inject.dtype == mx.bfloat16)))
+
+
+def _qwen4_hc_mega_supported(x, norm, down, up, inject, count, hidden, packed):
+    # One physical row keeps both this and the unfused path on native GEMV.
+    return (x.shape[-1:] == (4 * hidden,) and x.size == 4 * hidden and x.dtype == mx.bfloat16
+            and _qwen4_hc_mega_weight_shapes(norm, down, up, inject, count, hidden)
+            and (inject is None or (packed is not None and packed.dtype == mx.bfloat16
+                                    and packed.shape == (down.shape[0] + 4, 4 * hidden)))
+            and _metal_ready())
+
+
+_QWEN4_HC_MEGA_NORM = r"""
+    #pragma clang fp contract(off)
+    const uint lane = thread_index_in_simdgroup;
+    const uint stream = threadgroup_position_in_grid.y;
+    const uint base = stream * H;
+    const uint first = threadgroup_position_in_grid.x * 256u;
+    const uint last = min(first + 256u, uint(H));
+    // Duplicate the short stream reduction across output tiles. This exposes
+    // up to 32 independent groups at H=2048 without changing its sum order.
+    float squares = 0.0f;
+    for (uint j = lane; j < H; j += 32u) {
+        const float v = float(READ_HC_RESIDUAL);
+        squares += v * v;
+    }
+    const float inv = metal::precise::rsqrt(simd_sum(squares) / float(H) + eps[0]);
+    const uint nw = SHARED_NORM ? 0u : base;
+    for (uint j = first + lane; j < last; j += 32u) {
+        const T raw = READ_HC_RESIDUAL;
+        STORE_HC_RESIDUAL
+        normed[base + j] = T((float(raw) * inv) * (1.0f + float(w[nw + j])));
+    }
+"""
+
+
+@lru_cache(maxsize=2)
+def _qwen4_hc_mega_norm_kernel(with_residual):
+    names = ["x", "w", "eps"]
+    read, store = "x[base + j]", ""
+    if with_residual:
+        names += ["delta", "gate"]
+        # Round the injected residual before both RMS statistics and scaling.
+        read = "T(float(x[base + j]) + float(delta[j]) * gate[stream])"
+        store = "residual[base + j] = raw;"
+    return mx.fast.metal_kernel(
+        name="zord_qwen4_inject_and_hc_norm" if with_residual else "zord_qwen4_hc_tiled_norm",
+        input_names=names, output_names=["normed", "residual"] if with_residual else ["normed"],
+        source=_QWEN4_HC_MEGA_NORM.replace("READ_HC_RESIDUAL", read).replace("STORE_HC_RESIDUAL", store),
+        ensure_row_contiguous=True,
+    )
+
+
+_QWEN4_HC_MEGA_UP = r"""
+    #pragma clang fp contract(off)
+    const uint t = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint first = (threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup) * 4u;
+    threadgroup float mid[R];
+    for (uint k = t; k < R; k += 128u) {
+        const float v = float(lo[k]) * 0.25f;
+        mid[k] = v * zord_qwen4_hc_sigmoid(v);
+    }
+    WRITE_HC_INJECT
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Four consecutive columns per SIMD group, across all four streams.
+    // Keep the SiLU result and up accumulation FP32 (the legacy f32 scale
+    // promotes the native BF16 down result); never materialize FP32 weights.
+    float acc[4][4] = {};
+    for (uint k = lane * 4u; k < R; k += 128u) {
+        #pragma clang loop unroll(full)
+        for (uint s = 0; s < 4u; ++s) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4u; ++j) {
+                const uint idx = ((s * H + first + j) * R + k) / 4u;
+                const packed_vec<T, 4> wt = reinterpret_cast<const device packed_vec<T, 4>*>(up)[idx];
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 4u; ++i) {
+                    acc[s][j] = fma(float(wt[i]), mid[k + i], acc[s][j]);
+                }
+            }
+        }
+    }
+    // Same 4-consecutive-K lane layout and shuffle order as MLX's GEMV.
+    #pragma clang loop unroll(full)
+    for (uint s = 0; s < 4u; ++s) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 4u; ++j) {
+            #pragma clang loop unroll(full)
+            for (ushort step = 16; step > 0; step >>= 1) {
+                acc[s][j] += simd_shuffle_down(acc[s][j], step);
+            }
+        }
+    }
+    if (lane == 0) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 4u; ++j) {
+            float value = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint s = 0; s < 4u; ++s) {
+                value += zord_qwen4_hc_sigmoid(acc[s][j]) * float(normed[s * H + first + j]);
+            }
+            mixed[first + j] = T(value * 0.25f);
+        }
+    }
+"""
+
+
+@lru_cache(maxsize=2)
+def _qwen4_hc_mega_up_kernel(with_inject):
+    write = """
+    if (thread_position_in_grid.x < 4u) {
+        inject[t] = 2.0f * zord_qwen4_hc_sigmoid(float(lo[R + t]) * 0.25f);
+    }
+    """ if with_inject else ""
+    return mx.fast.metal_kernel(
+        name="zord_qwen4_hc_up_collapse_inject" if with_inject else "zord_qwen4_hc_up_collapse",
+        input_names=["normed", "lo", "up"], output_names=["mixed", "inject"] if with_inject else ["mixed"],
+        header=_QWEN4_HC_HEADER, source=_QWEN4_HC_MEGA_UP.replace("WRITE_HC_INJECT", write),
+        ensure_row_contiguous=True,
+    )
+
+
+def _qwen4_gated_residual_mega(x, norm, down, up, hidden, eps, *, with_inject, prior=None):
+    """Three launches: tiled (inject+)norm, native BF16 GEMV, and fused up/collapse.
+
+    `down` is the row pack [w_down; w_inject] when this stage returns an injection.
+    The checked dispatcher handles other shapes/devices before calling this.
+    """
+    inputs, shapes = [x, norm, _eps_mx(eps)], [x.shape]
+    if prior is not None:
+        inputs.extend(prior)
+        shapes.append(x.shape)
+    normed, *residual = _qwen4_hc_mega_norm_kernel(prior is not None)(
+        inputs=inputs, template=[("T", x.dtype), ("H", hidden), ("SHARED_NORM", norm.size == hidden)],
+        grid=(32 * ((hidden + 255) // 256), 4, 1), threadgroup=(32, 1, 1),
+        output_shapes=shapes, output_dtypes=[x.dtype] * len(shapes),
+    )
+    r = down.shape[0] - (4 if with_inject else 0)
+    lo = normed @ down.T
+    shapes, dtypes = [(*x.shape[:-1], hidden)], [x.dtype]
+    if with_inject:
+        shapes.append((*x.shape[:-1], 4))
+        dtypes.append(mx.float32)
+    mixed, *inject = _qwen4_hc_mega_up_kernel(with_inject)(
+        inputs=[normed, lo, up], template=[("T", x.dtype), ("H", hidden), ("R", r)],
+        grid=(128 * (hidden // 16), 1, 1), threadgroup=(128, 1, 1),
+        output_shapes=shapes, output_dtypes=dtypes,
+    )
+    return (mixed, residual[0] if residual else x, inject[0]) if with_inject else mixed
+
+
+@lru_cache(maxsize=1)
+def _qwen4_hc_batch_steel_compatible():
+    # The FP32 accumulation order is tied to MLX's Metal GEMM dispatch.
+    # In particular, newer GPUs can choose NAX/TF32 instead of Steel. Limit
+    # this path to the MLX build and GPU architecture tested for parity.
+    return mx.__version__ == "0.32.4" and mx.device_info().get("architecture") == "applegpu_g16s"
+
+
+def _qwen4_hc_batch_supported(x, norm, down, up, inject, count, hidden):
+    return ((x.ndim == 2 or (x.ndim == 3 and x.shape[0] == 1))
+            and x.shape[-1] == 4 * hidden and 2 <= x.shape[-2] <= 16 and x.dtype == mx.bfloat16
+            and _qwen4_hc_mega_weight_shapes(norm, down, up, inject, count, hidden)
+            and _metal_ready() and _qwen4_hc_batch_steel_compatible())
+
+
+_QWEN4_HC_BATCH_UP = r"""
+    #pragma clang fp contract(off)
+    const uint lane = thread_index_in_simdgroup;
+    const uint first_row = threadgroup_position_in_grid.y * 8u;
+    const uint first_col = threadgroup_position_in_grid.x * 8u;
+    // SIMD matrix fragment layout: each lane owns two adjacent columns.
+    const uint quadrant = lane / 4u;
+    const uint fm = (quadrant & 4u) + ((lane / 2u) % 4u);
+    const uint fn = (quadrant & 2u) * 2u + (lane % 2u) * 2u;
+    simdgroup_float8x8 accum[4];
+    #pragma clang loop unroll(full)
+    for (uint s = 0; s < 4u; ++s) {
+        accum[s] = simdgroup_float8x8(0.0f);
+    }
+    // Use the same FP32 8x8 MMA sequence as the native Steel GEMM. Convert
+    // BF16 weights in registers rather than allocating a FP32 weight matrix.
+    const uint row = first_row + fm;
+    for (uint k = 0; k < R; k += 8u) {
+        simdgroup_float8x8 a, b;
+        const uint i = row * R + k + fn;
+        a.thread_elements()[0] = row < row_count ? mid[i] : 0.0f;
+        a.thread_elements()[1] = row < row_count ? mid[i + 1u] : 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint s = 0; s < 4u; ++s) {
+            const uint idx = (s * H + first_col + fn) * R + k + fm;
+            b.thread_elements()[0] = float(up[idx]);
+            b.thread_elements()[1] = float(up[idx + R]);
+            simdgroup_multiply_accumulate(accum[s], a, b, accum[s]);
+        }
+    }
+    if (row < row_count) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 2u; ++j) {
+            const uint col = first_col + fn + j;
+            float value = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint s = 0; s < 4u; ++s) {
+                value += zord_qwen4_hc_sigmoid(accum[s].thread_elements()[j])
+                         * float(normed[(row * 4u + s) * H + col]);
+            }
+            out[row * H + col] = T(value * 0.25f);
+        }
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _qwen4_hc_batch_up_kernel():
+    return _metal_kernel("zord_qwen4_hc_batch_up", ("normed", "mid", "up", "row_count"),
+                         _QWEN4_HC_BATCH_UP, "#include <metal_simdgroup_matrix>\n" + _QWEN4_HC_HEADER)
+
+
+@lru_cache(maxsize=1)
+def _hc_batch_mid():
+    def activate(normed, down, inv_hc):
+        return nn.silu((normed @ down.T) * inv_hc)
+
+    return mx.compile(activate, shapeless=True)
+
+
+@lru_cache(maxsize=15)
+def _hc_batch_rows(rows):
+    arr = mx.array(rows, dtype=mx.uint32)
+    mx.eval(arr)
+    return arr
+
+
+def _qwen4_gated_residual_batch(x, norm, down, up, inject, hidden, eps):
+    from .qwen4_runtime import _hc_inject_weights, qwen4_rmsnorm
+
+    # Keep the reference RMS, BF16 projections, and injection math. A single
+    # GEMM over [down; inject] can round differently than the separate GEMMs;
+    # use the existing BF16 weight slices without ever unpacking to FP32.
+    rows = x.size // (4 * hidden)
+    normed = qwen4_rmsnorm(x, norm, eps=eps, group_size=hidden)
+    inv_hc = _hc_inv_four()
+    mid = _hc_batch_mid()(normed, down, inv_hc)
+    mixed, = _qwen4_hc_batch_up_kernel()(
+        inputs=[normed, mid, up, _hc_batch_rows(rows)],
+        template=[("T", x.dtype), ("H", hidden), ("R", mid.shape[-1])],
+        grid=(32 * (hidden // 8), (rows + 7) // 8, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(*x.shape[:-1], hidden)], output_dtypes=[x.dtype],
+    )
+    return mixed if inject is None else (mixed, x, _hc_inject_weights(normed, inject, inv_hc))
 
 
 _GDN_DECODE_SRC = r"""

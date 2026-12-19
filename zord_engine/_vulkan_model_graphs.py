@@ -58,8 +58,9 @@ def _qwen_shared(graph, x, layer, dtype, *, single):
 def _qwen_hc(graph, h, hc, cfg, dtype):
     if cfg.hc_count != 4 or hc.w_down.shape[0] > 1024:
         raise UnsupportedGraph
-    return graph.hc(h, hc.hc_norm, hc.w_down, hc.w_up, hc.w_inject, cfg.hidden_size, cfg.rms_norm_eps,
-                    (dtype, _promote(dtype, hc.down_dtype), _promote(dtype, hc.inject_dtype)))
+    return graph.hc(h, *hc.graph_weights(), cfg.hidden_size, cfg.rms_norm_eps,
+                    (dtype, _promote(dtype, hc.down_dtype), _promote(dtype, hc.inject_dtype)),
+                    concat=hc.w_down_inject is not None)
 
 
 def qwen_attention(runtime, h, hc, projections):

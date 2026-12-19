@@ -59,7 +59,7 @@ def _cosine(a, b):
 
 class TestEXL3QuantizerValidation(unittest.TestCase):
     def test_api_validation(self):
-        self.assertEqual(__version__, "1.18.0")
+        self.assertEqual(__version__, "1.20.0")
         self.assertEqual(SERVER_VERSION, __version__)
         x = np.zeros((128, 128), np.float32)
         for w, rate in ((x, 7), (x, 1.25), (x, True), (x[:127], 1), (x + np.nan, 2),

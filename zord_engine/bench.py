@@ -25,8 +25,8 @@ from . import __version__
 from .batch_scheduler import MAX_BATCH_SIZE
 from .prefix_cache import PrefixStateCache
 from .server import (
-    _add_backend_argument, _add_speculative_arguments, _make_speculative_decoder,
-    _add_context_arguments, _build_native_cli_runtime, _context_options, _validate_cli_backend,
+    _add_backend_argument, _add_context_arguments, _add_lm_head_argument, _add_speculative_arguments,
+    _build_native_cli_runtime, _context_options, _make_speculative_decoder, _validate_cli_backend,
     load_qwen4_exl3_runtime,
 )
 
@@ -187,6 +187,7 @@ def run_batch_benchmark(
     prompts = rng.integers(0, runtime.vocab_size, size=(batch_size, prompt_tokens))
     cache = PrefixStateCache(max_entries=batch_size) if use_prefix_cache else None
     fast = getattr(runtime, "decode_batch_tokens", None)
+    greedy_loop = getattr(runtime, "_decode_batch_greedy_loop", None)
     options = dict(temperatures=[0.0] * batch_size, top_ps=[1.0] * batch_size, rngs=[None] * batch_size)
     prefill_seconds = decode_seconds = 0.0
     try:
@@ -208,9 +209,13 @@ def run_batch_benchmark(
                     states.append(state)
                     tokens.append(int(np.argmax(logits)))
                 t1 = time.perf_counter()
-                for _ in range(decode_tokens if run >= 0 else min(3, decode_tokens)):
-                    tokens = (fast(tokens, states, **options) if callable(fast) else
-                              np.argmax(runtime.decode_batch(tokens, states), axis=1).tolist())
+                steps = decode_tokens if run >= 0 else min(3, decode_tokens)
+                if callable(greedy_loop):
+                    greedy_loop(tokens, states, steps)
+                else:
+                    for _ in range(steps):
+                        tokens = (fast(tokens, states, **options) if callable(fast) else
+                                  np.argmax(runtime.decode_batch(tokens, states), axis=1).tolist())
                 if run >= 0:
                     decode_seconds += time.perf_counter() - t1
                     prefill_seconds += t1 - t0
@@ -304,6 +309,7 @@ def build_bench_parser() -> argparse.ArgumentParser:
         "--dense-bits", type=int, choices=(4, 6, 8),
         help="Quantize dense BF16 projections in Megazord or Qwen4 EXL3 exports",
     )
+    _add_lm_head_argument(p)
     _add_speculative_arguments(p)
     p.add_argument("--format", default="markdown", choices=["markdown", "json", "both"])
     p.add_argument("--json-out", default=None, help="Optional path to write JSON benchmark output")
@@ -371,6 +377,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 def _run_legacy_bench(
     args: argparse.Namespace, backend_suffix: str, qwen_context: dict, deepseek_context: dict,
 ) -> dict[str, Any]:
+    head = {} if args.lm_head_bits is None else {"lm_head_bits": args.lm_head_bits}
     if args.synthetic or args.synthetic_deepseek:
         with tempfile.TemporaryDirectory(prefix="zord_bench_") as tmp:
             if args.synthetic_deepseek:
@@ -396,13 +403,14 @@ def _run_legacy_bench(
             **qwen_context,
             quantize_dense_bits=args.dense_bits,
             backend=args.backend,
+            **head,
         )
         dense_suffix = f"-q{args.dense_bits}" if args.dense_bits else ""
         return _benchmark_runtime(rt, args, f"megazord-hadamard-gptq{dense_suffix}{backend_suffix}", synthetic=False)
     elif args.qwen4_exl3_dir:
         dense = {} if args.dense_bits is None else {"quantize_dense_bits": args.dense_bits}
         rt = load_qwen4_exl3_runtime(
-            args.qwen4_exl3_dir, ple_hple_path=args.hple, backend=args.backend, **qwen_context, **dense,
+            args.qwen4_exl3_dir, ple_hple_path=args.hple, backend=args.backend, **qwen_context, **dense, **head,
         )
         return _benchmark_runtime(rt, args, f"qwen4-exl3{backend_suffix}", synthetic=False)
     elif args.deepseek_exl3_dir:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zord-engine"
-version = "1.18.0"
+version = "1.20.0"
 description = "Cross-platform Hybrid MoE & EXL3 inference/quantization engine with Pure-Zig 0.17.1 / Vulkan SPIR-V and Apple Silicon Metal Turbo"
 readme = "README.md"
 license = { file = "LICENSE" }

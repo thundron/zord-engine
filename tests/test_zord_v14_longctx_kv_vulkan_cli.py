@@ -308,8 +308,8 @@ def test_new_vulkan_bridge_rejects_invalid_shapes_before_dispatch(tmp_path):
 
 
 def test_native_cli_version_and_info():
-    for flag, required in (("--version", ("1.18.0",)),
-                           ("info", ("1.18.0", "Metal:", "Vulkan:", "Zig-IO:", "Qwen4", "DeepSeek"))):
+    for flag, required in (("--version", ("1.20.0",)),
+                           ("info", ("1.20.0", "Metal:", "Vulkan:", "Zig-IO:", "Qwen4", "DeepSeek"))):
         res = subprocess.run([sys.executable, "-m", "zord_engine.cli", flag], check=True,
                              capture_output=True, text=True, timeout=20)
         assert all(text in res.stdout for text in required)

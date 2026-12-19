@@ -198,7 +198,7 @@ def test_concurrent_http_streams_share_decode_iterations(build_runtime, monkeypa
                 conn.request("POST", route, json.dumps(payload), {"Content-Type": "application/json"})
                 res = conn.getresponse()
                 assert res.status == 200
-                assert res.getheader("X-Powered-By") == "zord-engine/1.18.0"
+                assert res.getheader("X-Powered-By") == "zord-engine/1.20.0"
                 assert res.getheader("Content-Type") == "text/event-stream"
                 ready.wait()
                 body = res.read().decode()

@@ -345,10 +345,10 @@ def test_zord_engine_branding_and_chat_header(vk):
 
     pyproject_path = Path("pyproject.toml") if Path("pyproject.toml").is_file() else Path("zord_engine/pyproject.toml")
     package = tomllib.loads(pyproject_path.read_text())["project"]
-    assert package["version"] == zord_engine.__version__ == "1.18.0"
+    assert package["version"] == zord_engine.__version__ == "1.20.0"
     assert package["scripts"]["zord-engine"] == "zord_engine.cli:main"
     assert package["scripts"]["zord-chat"] == "zord_engine.cli:chat_main"
-    assert subprocess.check_output([sys.executable, "-m", "zord_engine.cli", "--version"], text=True).strip() == "zord-engine 1.18.0"
+    assert subprocess.check_output([sys.executable, "-m", "zord_engine.cli", "--version"], text=True).strip() == "zord-engine 1.20.0"
     with build_synthetic_vulkan_qwen4(backend=vk, hidden_size=32, num_layers=1, num_experts=2, top_k=1) as rt:
         server = create_server(rt, port=0, prefix_cache_max_entries=0)
         host, port = server.start_background()
@@ -361,7 +361,7 @@ def test_zord_engine_branding_and_chat_header(vk):
                     conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
                     response = conn.getresponse()
                     assert response.status == 200, response.read()
-                    assert response.getheader("X-Powered-By") == "zord-engine/1.18.0"
+                    assert response.getheader("X-Powered-By") == "zord-engine/1.20.0"
                     data = response.read()
                     if stream:
                         assert b"data: [DONE]" in data

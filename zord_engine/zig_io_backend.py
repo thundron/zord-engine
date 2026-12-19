@@ -85,8 +85,9 @@ class ZigIOBackend:
             lib = ct.CDLL(os.fspath(self.library_path))
             lib.zord_io_abi_version.argtypes = []
             lib.zord_io_abi_version.restype = ct.c_uint32
-            if lib.zord_io_abi_version() != _ABI_VERSION:
-                raise OSError(f"incompatible Zig I/O ABI in {self.library_path}")
+            abi = lib.zord_io_abi_version()
+            if abi != _ABI_VERSION:
+                raise OSError(f"incompatible Zig I/O ABI: expected {_ABI_VERSION}, got {abi}")
             i, u, z, w, p = ct.c_int, ct.c_uint32, ct.c_size_t, ct.c_uint64, ct.c_void_p
             f = z if _WINDOWS else i
             lib.zord_hple_decode_rows.argtypes = [f, w, z, z, z, z, u, w, p, p, p, z, p]
@@ -112,7 +113,11 @@ class ZigIOBackend:
 
     def _require(self):
         if self._lib is None:
-            raise RuntimeError(f"Zig I/O library unavailable: {self.library_path}") from self.load_error
+            raise RuntimeError(
+                f"Zig I/O library unavailable at {self.library_path}: {self.load_error}. "
+                "Build zord_engine/zig_io with `zig build -Doptimize=ReleaseFast` "
+                "or point ZORD_IO_LIBRARY at a compatible build."
+            ) from self.load_error
         return self._lib
 
     def decode_rows(self, table: HayatePLETable, row_ids: np.ndarray | list[int]) -> np.ndarray:
@@ -231,15 +236,44 @@ def _valid_output(arr: np.ndarray, shape: tuple[int, ...], dtype) -> bool:
             and arr.flags.c_contiguous and arr.flags.aligned and arr.flags.writeable)
 
 
+def _library_stamp(path: Path):
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+class _LibraryProbe:
+    def __init__(self, path: Path):
+        self.path = path
+        self._result = (_library_stamp(path), ZigIOBackend(path))
+
+    def get(self) -> ZigIOBackend:
+        stamp, backend = self._result
+        # Never stat a working library in the decode hot path. But a failed
+        # probe must not hide a build that appeared or changed since then.
+        if not backend.is_available() and (current := _library_stamp(self.path)) != stamp:
+            backend = ZigIOBackend(self.path)
+            self._result = (current, backend)
+        return backend
+
 
 @lru_cache(maxsize=4)
-def _cached_backend(path: str | None) -> ZigIOBackend:
-    return ZigIOBackend(path)
+def _cached_probe(path: Path) -> _LibraryProbe:
+    return _LibraryProbe(path)
 
 
-def get_zig_io_backend() -> ZigIOBackend | None:
-    """Return the optional library, avoiding repeated dlopen attempts on hot paths."""
-    backend = _cached_backend(os.environ.get("ZORD_IO_LIBRARY"))
+def _probe_zig_io_backend() -> ZigIOBackend:
+    path = Path(os.environ.get("ZORD_IO_LIBRARY") or _DEFAULT_LIBRARY).absolute()
+    return _cached_probe(path).get()
+
+
+def get_zig_io_backend(*, required: bool = False) -> ZigIOBackend | None:
+    """Load the optional default or user-specified library, reusing a successful probe."""
+    backend = _probe_zig_io_backend()
+    if required:
+        backend._require()
     return backend if backend.is_available() else None
 
 
@@ -304,8 +338,7 @@ class ZigSuffixAutomaton:
         self.max_tokens = _unsigned(max_tokens, "max_tokens", 32)
         if not 0 < self.max_tokens <= ((1 << 32) - 2) // 3:
             raise ValueError("max_tokens must be positive and within the SAM index range")
-        backend = (ZigIOBackend(library_path) if library_path is not None
-                   else _cached_backend(os.environ.get("ZORD_IO_LIBRARY")))
+        backend = ZigIOBackend(library_path) if library_path is not None else _probe_zig_io_backend()
         self._lib = backend._sam_lib
         self._lock = threading.Lock()
         self._size = 0

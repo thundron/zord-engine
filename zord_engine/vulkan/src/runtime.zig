@@ -35,6 +35,7 @@ pub const Kernel = enum {
     qmm_dense_affine,
     hc_gated_residual,
     hc_gated_residual_batch,
+    hc_gated_residual_concat,
     swiglu_split,
     round_bf16,
     pointwise,
@@ -57,6 +58,48 @@ pub const Kernel = enum {
     fused_moe_indexed_affine,
     fused_moe_indexed_exl3,
     indexed_exl3_had,
+    exl3_fused1_r3,
+    exl3_fused1_r4,
+    exl3_fused1_r5,
+    exl3_fused1_r6,
+    exl3_fused1_r7,
+    exl3_fused1_r8,
+    exl3_fused1_r10,
+    exl3_fused4_r3,
+    exl3_fused4_r4,
+    exl3_fused4_r5,
+    exl3_fused4_r6,
+    exl3_fused4_r7,
+    exl3_fused4_r8,
+    exl3_fused4_r10,
+    exl3_fused8_r3,
+    exl3_fused8_r4,
+    exl3_fused8_r5,
+    exl3_fused8_r6,
+    exl3_fused8_r7,
+    exl3_fused8_r8,
+    exl3_fused8_r10,
+    exl3_fused1_bias_r3,
+    exl3_fused1_bias_r4,
+    exl3_fused1_bias_r5,
+    exl3_fused1_bias_r6,
+    exl3_fused1_bias_r7,
+    exl3_fused1_bias_r8,
+    exl3_fused1_bias_r10,
+    exl3_fused4_bias_r3,
+    exl3_fused4_bias_r4,
+    exl3_fused4_bias_r5,
+    exl3_fused4_bias_r6,
+    exl3_fused4_bias_r7,
+    exl3_fused4_bias_r8,
+    exl3_fused4_bias_r10,
+    exl3_fused8_bias_r3,
+    exl3_fused8_bias_r4,
+    exl3_fused8_bias_r5,
+    exl3_fused8_bias_r6,
+    exl3_fused8_bias_r7,
+    exl3_fused8_bias_r8,
+    exl3_fused8_bias_r10,
 };
 const KvAppendPush = extern struct { key_words: u32, value_words: u32, pos: u32 };
 const VecPush = extern struct { count: u32, width: u32, streams: u32, op: u32, modes: u32, index: u32 };
@@ -68,7 +111,19 @@ const MlaPush = extern struct { count: u32, heads: u32, nope: u32, rope: u32, va
 const PointwisePush = extern struct { count: u32, width: u32, stride: u32, start: u32, modes: u32, op: u32 };
 const Exl3BatchPush = extern struct { qmm: common.Exl3Push, rows: u32, rounding: u32 = 0 };
 const GdnPush = extern struct { dk: u32, dv: u32, hv: u32, repeat_factor: u32, precision: u32 };
-const specs = std.enums.EnumArray(Kernel, Spec).init(.{
+const SpecTable = std.enums.EnumArray(Kernel, Spec);
+const fixed_exl3_rates = @import("build_options").exl3_fixed_rates;
+const fused_exl3_kernels = [_]Kernel{ .exl3_fused1, .exl3_fused4, .exl3_fused8, .exl3_fused1_bias, .exl3_fused4_bias, .exl3_fused8_bias };
+const fixed_exl3_kernels = blk: {
+    var result: [fused_exl3_kernels.len][fixed_exl3_rates.len]Kernel = undefined;
+    for (fused_exl3_kernels, &result) |base, *variants| {
+        for (fixed_exl3_rates, variants) |rate, *kernel| {
+            kernel.* = @field(Kernel, @tagName(base) ++ exl3RateSuffix(rate));
+        }
+    }
+    break :blk result;
+};
+const specs = addFixedExl3Specs(SpecTable.initDefault(.{ .filename = "", .bindings = 0, .push_bytes = 0 }, .{
     .fwht = .{ .filename = "fwht64_signed.spv", .bindings = 3, .push_bytes = 0 },
     .swiglu = .{ .filename = "fused_swiglu.spv", .bindings = 2, .push_bytes = @sizeOf(u32) },
     .rms = .{ .filename = "fused_rmsnorm_gated_sigmoid.spv", .bindings = 4, .push_bytes = @sizeOf(common.RmsPush) },
@@ -95,6 +150,7 @@ const specs = std.enums.EnumArray(Kernel, Spec).init(.{
     .qmm_dense_affine = .{ .filename = "qmm_dense_affine.spv", .bindings = 5, .push_bytes = @sizeOf(common.DensePush) },
     .hc_gated_residual = .{ .filename = "hc_gated_residual.spv", .bindings = 6, .push_bytes = @sizeOf(common.HcPush) },
     .hc_gated_residual_batch = .{ .filename = "hc_gated_residual_batch.spv", .bindings = 8, .push_bytes = @sizeOf(common.HcBatchPush) },
+    .hc_gated_residual_concat = .{ .filename = "hc_gated_residual_concat.spv", .bindings = 7, .push_bytes = @sizeOf(common.HcBatchPush) },
     .swiglu_split = .{ .filename = "fused_swiglu_split.spv", .bindings = 3, .push_bytes = @sizeOf(u32) },
     .round_bf16 = .{ .filename = "round_bf16.spv", .bindings = 2, .push_bytes = @sizeOf(u32) },
     .pointwise = .{ .filename = "pointwise.spv", .bindings = 3, .push_bytes = @sizeOf(PointwisePush) },
@@ -117,8 +173,27 @@ const specs = std.enums.EnumArray(Kernel, Spec).init(.{
     .fused_moe_indexed_affine = .{ .filename = "fused_moe_indexed_affine.spv", .bindings = 9, .push_bytes = @sizeOf(common.IndexedMoePush) },
     .fused_moe_indexed_exl3 = .{ .filename = "fused_moe_indexed_exl3.spv", .bindings = 8, .push_bytes = @sizeOf(common.IndexedMoePush) },
     .indexed_exl3_had = .{ .filename = "indexed_exl3_had.spv", .bindings = 7, .push_bytes = @sizeOf(common.IndexedMoePush) },
-});
+}));
 const Spec = struct { filename: []const u8, bindings: u32, push_bytes: u32 };
+
+fn exl3RateSuffix(comptime rate: u32) []const u8 {
+    const r: u8 = @intCast(rate);
+    if (r >= 10) return &.{ '_', 'r', '0' + r / 10, '0' + r % 10 };
+    return &.{ '_', 'r', '0' + r };
+}
+
+fn addFixedExl3Specs(base_specs: SpecTable) SpecTable {
+    var table = base_specs;
+    for (fused_exl3_kernels, fixed_exl3_kernels) |base, variants| {
+        for (variants, fixed_exl3_rates) |kernel, rate| {
+            var spec = table.get(base);
+            spec.filename = spec.filename[0 .. spec.filename.len - ".spv".len] ++ exl3RateSuffix(rate) ++ ".spv";
+            table.set(kernel, spec);
+        }
+    }
+    for (table.values) |spec| if (spec.filename.len == 0) @compileError("Missing Vulkan shader spec");
+    return table;
+}
 const moe_stages = [_]Kernel{ .fwht, .qmm, .swiglu, .fwht, .qmm };
 const pipeline_count = specs.values.len;
 const required_pipeline_count = @backingInt(Kernel.exl3_quant); // remaining pipelines are loaded on demand
@@ -1544,19 +1619,32 @@ pub const State = struct {
         return @min(limits.maxPerStageDescriptorStorageBuffers, limits.maxDescriptorSetStorageBuffers);
     }
 
-    fn exl3FusedKernel(self: *const State, rows: u32, packed_offset: vk.VkDeviceSize, bias: bool) ?Kernel {
-        const kernel: Kernel = switch (rows) {
-            1 => if (bias) .exl3_fused1_bias else .exl3_fused1,
-            2...4 => if (bias) .exl3_fused4_bias else .exl3_fused4,
-            5...8 => if (bias) .exl3_fused8_bias else .exl3_fused8,
+    fn exl3FusedKernel(self: *const State, rows: u32, rate: u32, packed_offset: vk.VkDeviceSize, bias: bool) ?Kernel {
+        const tile: usize = switch (rows) {
+            1 => 0,
+            2...4 => 1,
+            5...8 => 2,
             else => return null,
         };
+        const variant = tile + @as(usize, if (bias) 3 else 0);
+        const rate_index = std.mem.indexOfScalar(u32, fixed_exl3_rates, rate);
+        const kernel = if (rate_index) |i| fixed_exl3_kernels[variant][i] else fused_exl3_kernels[variant];
+        // Match packed_tiles, rotated, and exchange in exl3_mul1_qmm.comp.
+        // Leave the legacy gate unchanged for dynamically rated shaders.
+        const shared_bytes = if (rate_index != null)
+            4 * 8 * 16 * rate + common.exl3_block * @sizeOf(f32) * @as(u32, switch (tile) {
+                0 => 2, // scalar rotation and exchange
+                1 => 8, // one vec4 row pack and exchange
+                else => 12, // two vec4 row packs and exchange
+            })
+        else
+            14 * 1024;
         const limits = self.properties.limits;
         // A slab view is legal at the device's storage-offset granularity,
         // but vector loads additionally need a 16-byte aligned trellis base.
         if (packed_offset % 16 != 0 or self.exl3DescriptorLimit() < specs.get(kernel).bindings or
             limits.maxComputeWorkGroupInvocations < common.exl3_block or limits.maxComputeWorkGroupSize[0] < common.exl3_block or
-            limits.maxComputeSharedMemorySize < 14 * 1024) return null;
+            limits.maxComputeSharedMemorySize < shared_bytes) return null;
         return kernel;
     }
 
@@ -1611,7 +1699,7 @@ pub const State = struct {
             }
         }
 
-        const fused = self.exl3FusedKernel(m, if (weights == .host) 0 else w[0].offset, false);
+        const fused = self.exl3FusedKernel(m, shape.push.rate_x2, if (weights == .host) 0 else w[0].offset, false);
         const fallback = exl3FallbackPlan(m, false);
         const qmm = fused orelse fallback.kernel;
         try self.checkGroups(out_groups, if (fused != null) 1 else fallback.row_groups);
@@ -2183,7 +2271,7 @@ pub const State = struct {
         }, rows, 1, 1, &push);
     }
 
-    pub fn batchHc(self: *State, ids: [8]u64, b: u32, hidden: u32, eps: f32, with_inj: bool, modes: [3]u32) !void {
+    pub fn batchHc(self: *State, ids: [8]u64, b: u32, hidden: u32, eps: f32, with_inj: bool, concat: bool, modes: [3]u32) !void {
         try self.requireBatch();
         const width_bytes = try common.tensorBytes(&.{ 4, hidden });
         const norm_bytes = (try self.lookup(ids[1], 0)).bytes;
@@ -2191,9 +2279,12 @@ pub const State = struct {
         if (norm_bytes != shared_norm_bytes and norm_bytes != width_bytes)
             return report("HC norm must contain hidden or 4*hidden FP32 elements", .{});
         const down_bytes = (try self.lookup(ids[2], 0)).bytes;
-        const rank = down_bytes / width_bytes;
+        const rank = (down_bytes / width_bytes) -| (if (concat) @as(usize, 4) else 0);
         if (rank == 0 or rank > 1024 or down_bytes % width_bytes != 0)
-            return report("HC down weight must be FP32 [rank, 4*hidden], rank in 1..1024", .{});
+            return report("HC down weight must be FP32 [rank, 4*hidden] (with four extra rows in concat mode), rank in 1..1024", .{});
+        const up_bytes = rank * width_bytes;
+        if (concat and (try self.lookup(ids[3], 0)).bytes != up_bytes)
+            return report("HC concat requires an up weight of exactly [4*hidden, rank] FP32 elements", .{});
         const h_bytes = try common.tensorBytes(&.{ b, 4, hidden });
         const out_bytes = try common.tensorBytes(&.{ b, hidden });
         const h = try self.bindTensor(ids[0], h_bytes);
@@ -2215,16 +2306,18 @@ pub const State = struct {
             .inject_mode = modes[2],
             .eps = eps,
         }, .copy_prev = @intFromBool(copy_prev) };
-        try self.batchRecord(.hc_gated_residual_batch, &.{
-            h,
-            try self.weightBinding(ids[1], norm_bytes),
-            try self.weightBinding(ids[2], down_bytes),
-            try self.weightBinding(ids[3], down_bytes),
-            if (with_inj) try self.weightBinding(ids[4], try common.tensorBytes(&.{ 4, 4, hidden })) else h,
+        const input = .{ h, try self.weightBinding(ids[1], norm_bytes), try self.weightBinding(ids[2], down_bytes), try self.weightBinding(ids[3], up_bytes) };
+        const output = .{
             try self.bindTensor(ids[5], out_bytes),
             if (copy_prev) try self.bindTensor(ids[6], h_bytes) else h,
             if (with_inj) try self.bindTensor(ids[7], try common.tensorBytes(&.{ b, 4 })) else h,
-        }, b, 1, 1, &push);
+        };
+        if (concat) {
+            try self.batchRecord(.hc_gated_residual_concat, &(input ++ output), b, 1, 1, &push);
+        } else {
+            const inject = if (with_inj) try self.weightBinding(ids[4], try common.tensorBytes(&.{ 4, 4, hidden })) else h;
+            try self.batchRecord(.hc_gated_residual_batch, &(input ++ .{inject} ++ output), b, 1, 1, &push);
+        }
     }
 
     fn ensureBatchRotated(self: *State, bytes: usize) !void {
@@ -2255,7 +2348,7 @@ pub const State = struct {
         const scales = if (ids[4] == 0) svh else try self.weightBinding(ids[4], shape.weights_bytes[3]);
         const bias = if (ids[5] == 0) null else try self.weightBinding(ids[5], shape.weights_bytes[2]);
         const batch_push = Exl3BatchPush{ .qmm = shape.push, .rows = b, .rounding = rounding };
-        if (self.exl3FusedKernel(b, w.offset, bias != null)) |kernel| {
+        if (self.exl3FusedKernel(b, rate, w.offset, bias != null)) |kernel| {
             const bindings = [_]vk.VkDescriptorBufferInfo{ x, w, suh, svh, scales, out, bias orelse svh };
             return self.batchRecord(kernel, bindings[0..specs.get(kernel).bindings], out_groups, 1, 1, &batch_push);
         }
@@ -2555,6 +2648,35 @@ pub const State = struct {
         self.barrier(compute_stage, compute_stage, vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT);
     }
 };
+
+test "EXL3 fixed-rate plans retain the legacy rate and capability fallbacks" {
+    var state: State = undefined;
+    state.properties.limits = std.mem.zeroes(vk.VkPhysicalDeviceLimits);
+    const limits = &state.properties.limits;
+    limits.maxComputeWorkGroupInvocations = 128;
+    limits.maxComputeWorkGroupSize[0] = 128;
+    limits.maxDescriptorSetStorageBuffers = 7;
+    limits.maxPerStageDescriptorStorageBuffers = 7;
+    limits.maxComputeSharedMemorySize = 14 * 1024;
+    const expect = std.testing.expectEqual;
+    try expect(@as(?Kernel, .exl3_fused1_r4), state.exl3FusedKernel(1, 4, 0, false));
+    try expect(@as(?Kernel, .exl3_fused4_bias_r5), state.exl3FusedKernel(3, 5, 16, true));
+    try expect(@as(?Kernel, .exl3_fused8_r6), state.exl3FusedKernel(5, 6, 0, false));
+    try expect(@as(?Kernel, .exl3_fused8_bias_r7), state.exl3FusedKernel(8, 7, 0, true));
+    try expect(@as(?Kernel, .exl3_fused8_r8), state.exl3FusedKernel(8, 8, 0, false));
+    try expect(@as(?Kernel, .exl3_fused4_r3), state.exl3FusedKernel(4, 3, 0, false));
+    try expect(@as(?Kernel, .exl3_fused8_r10), state.exl3FusedKernel(8, 10, 0, false));
+    try expect(@as(?Kernel, .exl3_fused8_bias), state.exl3FusedKernel(8, 16, 0, true));
+    try expect(null, state.exl3FusedKernel(9, 7, 0, true));
+    try expect(null, state.exl3FusedKernel(1, 7, 4, false));
+    limits.maxPerStageDescriptorStorageBuffers = 6;
+    try expect(null, state.exl3FusedKernel(1, 7, 0, true));
+    limits.maxComputeSharedMemorySize = 10 * 1024; // enough for 4 bpw but not 5 bpw at B=8
+    try expect(null, state.exl3FusedKernel(8, 10, 0, false));
+    try expect(@as(?Kernel, .exl3_fused8_r8), state.exl3FusedKernel(8, 8, 0, false));
+    limits.maxComputeSharedMemorySize -= 1;
+    try expect(null, state.exl3FusedKernel(8, 8, 0, false));
+}
 
 test "staging spans encompass unaligned byte ranges without crossing padded storage" {
     const Range = State.TransferRange;

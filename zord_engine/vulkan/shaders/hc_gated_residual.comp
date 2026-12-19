@@ -7,11 +7,17 @@ layout(std430, set = 0, binding = 0) readonly buffer Input { float h[]; };
 layout(std430, set = 0, binding = 1) readonly buffer RMSWeight { float nw[]; };
 layout(std430, set = 0, binding = 2) readonly buffer DownWeight { float down[]; };
 layout(std430, set = 0, binding = 3) readonly buffer UpWeight { float up[]; };
+#ifdef HC_CONCAT
+layout(std430, set = 0, binding = 4) writeonly buffer Output { float out_data[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer PrevOutput { float h_prev[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer InjOutput { float inj_out[]; };
+#else
 layout(std430, set = 0, binding = 4) readonly buffer InWeight { float inject[]; };
 layout(std430, set = 0, binding = 5) writeonly buffer Output { float out_data[]; };
 #ifdef HC_BATCH
 layout(std430, set = 0, binding = 6) writeonly buffer PrevOutput { float h_prev[]; };
 layout(std430, set = 0, binding = 7) writeonly buffer InjOutput { float inj_out[]; };
+#endif
 #endif
 layout(push_constant, std430) uniform Params {
     uint hidden; uint rank; uint norm_stride; uint with_inject;
@@ -69,10 +75,18 @@ void main() {
     // hardware-specific hidden-size limit on the four normalized streams.
     for (uint r = s; r < pc.rank + 4u * pc.with_inject; r += gl_NumSubgroups) {
         bool isDown = r < pc.rank;
+#ifdef HC_CONCAT
+        uint offset = r * width;
+#else
         uint offset = (isDown ? r : r - pc.rank) * width;
+#endif
         float acc = 0.0;
         for (uint j = t; j < width; j += stride) {
+#ifdef HC_CONCAT
+            float w = down[offset + j];
+#else
             float w = isDown ? down[offset + j] : inject[offset + j];
+#endif
             acc = fma(normed(base, j), w, acc);
         }
         float dot = subgroupAdd(acc);

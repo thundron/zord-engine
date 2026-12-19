@@ -328,12 +328,17 @@ class Graph:
                    dispatches=len(shards) + 1)
         return out
 
-    def hc(self, h, norm, down, up, inject, hidden, eps, rounding):
-        handles = tuple(None if w is None else self.ops.graph_weight(w) for w in (norm, down, up, inject))
+    def hc(self, h, norm, down, up, inject, hidden, eps, rounding, *, concat=False):
+        weights = (norm, down, up) if concat else (norm, down, up, inject)
+        handles = tuple(None if w is None else self.ops.graph_weight(w) for w in weights)
         x = _Value(h.rows, hidden)
-        gates = None if inject is None else _Value(h.rows, 4)
-        self._emit("hc_gated_residual", (h, *handles), (x, None, gates), h.rows, 4, hidden, eps,
-                   rounding=rounding)
+        gates = _Value(h.rows, 4) if concat or inject is not None else None
+        if concat:
+            self._emit("hc_gated_residual_concat", (h, *handles), (x, None, gates), h.rows, hidden, eps,
+                       rounding=rounding)
+        else:
+            self._emit("hc_gated_residual", (h, *handles), (x, None, gates), h.rows, 4, hidden, eps,
+                       rounding=rounding)
         return x, gates
 
     def fwht(self, x, signs):

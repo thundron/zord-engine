@@ -28,7 +28,7 @@ def _call(address, method, path, body=None):
             data = json.loads(data)
         else:
             data = data.decode()
-        assert headers["X-Powered-By"] == "zord-engine/1.18.0"
+        assert headers["X-Powered-By"] == "zord-engine/1.20.0"
         assert headers["X-Request-Id"]
         return res.status, headers, data
     finally:
@@ -85,7 +85,7 @@ def _check_embedding_server(rt):
             assert f"# TYPE {key} {'counter' if name in counters else 'gauge'}\n" in text
             assert np.isfinite(samples[key]) and samples[key] >= 0
         assert samples["zord_engine_requests_total"] >= 2 and samples["zord_engine_rss_bytes"] > 0
-        assert _call(address, "GET", "/v1/metrics")[2]["version"] == "1.18.0"
+        assert _call(address, "GET", "/v1/metrics")[2]["version"] == "1.20.0"
     finally:
         server.stop()
 

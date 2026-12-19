@@ -165,6 +165,7 @@ def _bind(lib: C.CDLL) -> None:
         "batch_rmsnorm_per_row": ([h] * 4 + [i, i, f, i], i),
         "batch_hc_gated_residual": ([h] * 9 + [i, i, i, f, i], i),
         "batch_hc_gated_residual_typed": ([h] * 9 + [i, i, i, f, i] + [i] * 3, i),
+        "batch_hc_gated_residual_concat": ([h] * 8 + [i, i, f] + [i] * 3, i),
         "batch_exl3_mul1_qmm": ([h] * 7 + [i] * 4, i),
         "batch_exl3_mul1_qmm_epilogue": ([h] * 8 + [i] * 5, i),
         "batch_fused_swiglu": ([h] * 4 + [i], i),
@@ -653,6 +654,14 @@ class VulkanBackend:
         return (caps.get("rms_projection", False) and all(hasattr(lib, "zord_vk_batch_" + op) for op in
                                                           ("rmsnorm_gemv_bf16", "rmsnorm_qmm_affine")),
                 caps.get("fused_moe_in_sram", False) and hasattr(lib, "zord_vk_batch_fused_moe_in_sram"))
+
+    def supports_hc_down_inject(self) -> bool:
+        """Whether the optional packed HC batch entry and shader are installed."""
+        if not self.supports_batch_graph():
+            return False
+        lib, _ = self._context()
+        return (hasattr(lib, "zord_vk_batch_hc_gated_residual_concat")
+                and (self._paths()[1] / "hc_gated_residual_concat.spv").is_file())
 
     def supports_lm_head_argmax(self) -> bool:
         lib, _ = self._context()
@@ -1402,6 +1411,12 @@ class VulkanBatch:
             self._record("hc_gated_residual", buffers, *params)
         else:
             self._record("hc_gated_residual_typed", buffers, *params, *_rounding_modes(rounding))
+
+    def hc_gated_residual_concat(self, h, norm, down_inject, up, x_out, h_prev, inj_out,
+                                 B, hidden, eps=1e-6, *, rounding=("float32",) * 3):
+        """Record four-stream HC with FP32 down rows followed by four injection rows."""
+        self._record("hc_gated_residual_concat", (h, norm, down_inject, up, x_out, h_prev, inj_out),
+                     B, hidden, eps, *_rounding_modes(rounding))
 
     def exl3_mul1_qmm(self, x, trellis, suh, svh, scales, y, B, K, N, rate_x2):
         self._record("exl3_mul1_qmm", (x, trellis, suh, svh, scales, y), B, K, N, rate_x2)

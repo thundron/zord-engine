@@ -111,7 +111,8 @@ def _linear():
 
     from zord_engine.qwen4_loader import _Qwen4EXL3Runtime
     runtime = object.__new__(_Qwen4EXL3Runtime)
-    q = loader.EXL3LinearAdapter(p.trellis, p.suh, -p.svh, bias=p.bias, out_scales=p.out_scales)
+    runtime._vulkan = None
+    q = loader.EXL3LinearAdapter(p.trellis, -p.suh, -p.svh, bias=p.bias, out_scales=p.out_scales)
     packed, splits = runtime._fuse_projection_group((p, q))
     joined = packed(x)
     assert splits == (n,)
@@ -119,7 +120,7 @@ def _linear():
     _assert_close(mx, joined[..., n:], _reference(mx, upstream, q, x), "packed second")
     view = runtime._view_fused_projection(packed, n, 2*n)
     _assert_close(mx, view(x), joined[..., n:], "packed view")
-    incompatible = loader.EXL3LinearAdapter(p.trellis, -p.suh, p.svh, bias=p.bias, out_scales=p.out_scales)
+    incompatible = loader.EXL3LinearAdapter(p.trellis[..., :64], p.suh, p.svh)
     assert runtime._fuse_projection_group((p, incompatible)) is None
     _rss()
 

@@ -217,7 +217,7 @@ def prepare_qwen(runtime):
             ops._upload(layer.moe.dn_signs)
     hc = runtime.weights.final_hc
     if hc.w_down.shape[0] <= 1024:
-        for weight in (hc.hc_norm, hc.w_down, hc.w_up, hc.w_inject):
+        for weight in hc.graph_weights():
             if weight is not None:
                 ops._upload(weight)
 

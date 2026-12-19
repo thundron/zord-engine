@@ -143,6 +143,26 @@ class _HC:
     w_inject: np.ndarray | None
     down_dtype: str = "float32"
     inject_dtype: str = "float32"
+    w_down_inject: np.ndarray | None = None
+
+    def pack_down_inject(self, hidden, max_bytes):
+        if self.w_inject is None or self.w_down.ndim != 2:
+            return self
+        rank, width = self.w_down.shape
+        if (width != 4 * hidden or not 1 <= rank <= 1024 or self.w_up.shape != (width, rank)
+                or self.w_inject.shape != (4, width) or (rank + 4) * width * 4 > max_bytes):
+            return self if self.w_down_inject is None else replace(self, w_down_inject=None)
+        if self.w_down_inject is not None:
+            return self
+        packed = np.concatenate((self.w_down, self.w_inject), axis=0, dtype=np.float32)
+        # Host HC remains available for prefill; use views so the packed
+        # runtime doesn't keep a second copy of either weight on the host.
+        return replace(self, w_down=packed[:rank], w_inject=packed[rank:], w_down_inject=packed)
+
+    def graph_weights(self):
+        if self.w_down_inject is not None:
+            return self.hc_norm, self.w_down_inject, self.w_up, None
+        return self.hc_norm, self.w_down, self.w_up, self.w_inject
 
     @classmethod
     def from_source(cls, w):
@@ -357,8 +377,6 @@ class VulkanQwen4Runtime(NativeRuntime):
         if not 1 <= cfg.num_experts_per_tok <= cfg.num_experts:
             raise ValueError("Invalid Qwen4 top-k expert count")
         super().__init__(cfg, backend=backend, prefill_chunk_size=prefill_chunk_size, kv_bits=kv_bits)
-        weights = replace(weights, layers=tuple(map(_pack_shared, weights.layers)))
-        self.weights = weights
         self.vision_encoder = vision_encoder
         self._rot_dim = int(cfg.head_dim * cfg.partial_rotary_factor)
         if not 0 <= self._rot_dim <= cfg.head_dim or self._rot_dim % 2:
@@ -380,17 +398,26 @@ class VulkanQwen4Runtime(NativeRuntime):
                 if len(shape) != 2 or shape[0] < rows or shape[1] != cfg.ple_row_dim:
                     raise ValueError(f"Qwen4 PLE table must contain at least {rows} rows of width {cfg.ple_row_dim}")
 
-        graph_weights = (weight for layer in weights.layers for hc in (layer.attn_hc, layer.mlp_hc)
-                         if self.cfg.hc_count == 4 and hc.w_down.shape[0] <= 1024
-                         for weight in (hc.hc_norm, hc.w_down, hc.w_up, hc.w_inject))
         from ._vulkan_decode_graphs import prepare_qwen
         from ._vulkan_indexed_moe import prepare_indexed_layers
-
-        self._decode_indexed_experts = {}
-        self._prepare_weights((weights.layers, weights.lm_head), graph_weights=graph_weights,
-                              prepare_indexed=lambda: prepare_indexed_layers(self, "qwen"))
+        from .vulkan_backend import VulkanBackend
 
         try:
+            can_pack_hc = (cfg.hc_count == 4 and isinstance(self.backend, VulkanBackend)
+                           and self.backend.supports_hc_down_inject())
+            max_bytes = self.backend.storage_buffer_limits()[0] if can_pack_hc else 0
+
+            def pack(hc):
+                return hc.pack_down_inject(cfg.hidden_size, max_bytes)
+
+            layers = tuple(_pack_shared(replace(layer, attn_hc=pack(layer.attn_hc), mlp_hc=pack(layer.mlp_hc)))
+                           for layer in weights.layers)
+            weights = self.weights = replace(weights, layers=layers, final_hc=pack(weights.final_hc))
+            graph_weights = (weight for layer in weights.layers for hc in (layer.attn_hc, layer.mlp_hc)
+                             if cfg.hc_count == 4 and hc.w_down.shape[0] <= 1024 for weight in hc.graph_weights())
+            self._decode_indexed_experts = {}
+            self._prepare_weights((weights.layers, weights.lm_head), graph_weights=graph_weights,
+                                  prepare_indexed=lambda: prepare_indexed_layers(self, "qwen"))
             prepare_qwen(self)
         except BaseException:
             self.close()

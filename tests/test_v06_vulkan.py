@@ -46,7 +46,7 @@ class TestVulkanDispatch(unittest.TestCase):
             backend = VulkanBackend(library_path=Path(tmp) / "missing")
             self.assertFalse(backend.is_available())
             self.assertIn("not found", backend.unavailable_reason)
-        self.assertEqual(__version__, "1.18.0")
+        self.assertEqual(__version__, "1.20.0")
         self.assertEqual(SERVER_VERSION, __version__)
 
     def test_shape_and_dtype_validation_without_library(self):

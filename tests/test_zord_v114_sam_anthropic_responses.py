@@ -102,7 +102,7 @@ def _post(address, route, req):
     with closing(HTTPConnection(*address, timeout=15)) as conn:
         conn.request("POST", route, json.dumps(req), {"Content-Type": "application/json"})
         response = conn.getresponse()
-        assert response.getheader("X-Powered-By") == "zord-engine/1.18.0"
+        assert response.getheader("X-Powered-By") == "zord-engine/1.20.0"
         data = response.read().decode()
         if response.getheader("Content-Type") == "text/event-stream":
             assert "[DONE]" not in data

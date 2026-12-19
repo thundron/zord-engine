@@ -1045,7 +1045,7 @@ export fn zord_vk_batch_rmsnorm_per_row(handle: u64, x: u64, w: u64, y: u64, row
     return status(batchRmsNorm(handle, x, w, y, rows, cols, eps, add_one, true));
 }
 
-fn batchHc(handle: u64, ids: [8]u64, b: i32, hc_count: i32, hidden: i32, eps: f32, has_inj: i32, modes: [3]i32) !void {
+fn batchHc(handle: u64, ids: [8]u64, b: i32, hc_count: i32, hidden: i32, eps: f32, has_inj: i32, concat: bool, modes: [3]i32) !void {
     if (hc_count != 4) return report("Vulkan HC requires four streams", .{});
     if (!std.math.isFinite(eps) or eps < 0) return report("RMS epsilon must be finite and nonnegative", .{});
     if (has_inj != 0 and has_inj != 1) return report("HC has_inj must be 0 or 1", .{});
@@ -1054,19 +1054,25 @@ fn batchHc(handle: u64, ids: [8]u64, b: i32, hc_count: i32, hidden: i32, eps: f3
         if (mode < 0 or mode > 2) return report("HC rounding mode must be 0 (FP32), 1 (BF16) or 2 (FP16)", .{});
         dst.* = @intCast(mode);
     }
-    try (try contextReady(handle)).batchHc(ids, try positive(b), try positive(hidden), eps, has_inj != 0, rounding);
+    try (try contextReady(handle)).batchHc(ids, try positive(b), try positive(hidden), eps, has_inj != 0, concat, rounding);
 }
 
 export fn zord_vk_batch_hc_gated_residual(handle: u64, h: u64, norm: u64, down: u64, up: u64, inj: u64, xout: u64, hprev: u64, injout: u64, b: i32, hc_count: i32, hidden: i32, eps: f32, has_inj: i32) callconv(.c) i32 {
     enter();
     defer leave();
-    return status(batchHc(handle, .{ h, norm, down, up, inj, xout, hprev, injout }, b, hc_count, hidden, eps, has_inj, .{ 0, 0, 0 }));
+    return status(batchHc(handle, .{ h, norm, down, up, inj, xout, hprev, injout }, b, hc_count, hidden, eps, has_inj, false, .{ 0, 0, 0 }));
 }
 
 export fn zord_vk_batch_hc_gated_residual_typed(handle: u64, h: u64, norm: u64, down: u64, up: u64, inj: u64, xout: u64, hprev: u64, injout: u64, b: i32, hc_count: i32, hidden: i32, eps: f32, has_inj: i32, input_mode: i32, down_mode: i32, inject_mode: i32) callconv(.c) i32 {
     enter();
     defer leave();
-    return status(batchHc(handle, .{ h, norm, down, up, inj, xout, hprev, injout }, b, hc_count, hidden, eps, has_inj, .{ input_mode, down_mode, inject_mode }));
+    return status(batchHc(handle, .{ h, norm, down, up, inj, xout, hprev, injout }, b, hc_count, hidden, eps, has_inj, false, .{ input_mode, down_mode, inject_mode }));
+}
+
+export fn zord_vk_batch_hc_gated_residual_concat(handle: u64, h: u64, norm: u64, down_inject: u64, up: u64, xout: u64, hprev: u64, injout: u64, b: i32, hidden: i32, eps: f32, input_mode: i32, down_mode: i32, inject_mode: i32) callconv(.c) i32 {
+    enter();
+    defer leave();
+    return status(batchHc(handle, .{ h, norm, down_inject, up, 0, xout, hprev, injout }, b, 4, hidden, eps, 1, true, .{ input_mode, down_mode, inject_mode }));
 }
 
 fn batchExl3(handle: u64, ids: [7]u64, b: i32, k: i32, n: i32, rate_x2: i32, rounding: i32) !void {

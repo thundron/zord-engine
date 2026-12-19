@@ -47,7 +47,7 @@ def test_native_imports_and_cli_without_mlx():
         import zord_engine.cli
         import zord_engine.server
         import zord_engine.vulkan_runtime as native
-        assert zord_engine.__version__ == '1.18.0'
+        assert zord_engine.__version__ == '1.20.0'
         assert zord_engine.VulkanQwen4Runtime is native.VulkanQwen4Runtime
         assert zord_engine.VulkanDeepSeekRuntime is native.VulkanDeepSeekRuntime
         zord_engine.cli.main(['info'])

@@ -340,7 +340,7 @@ class TestDeepSeekV4Runtime(unittest.TestCase):
 class TestServerV03EndpointsAndCLI(unittest.TestCase):
     def test_deepseek_serving_completions_chat_thinking_and_metrics(self) -> None:
         self.assertEqual(zord_engine.__version__, SERVER_VERSION)
-        self.assertEqual(SERVER_VERSION, "1.18.0")
+        self.assertEqual(SERVER_VERSION, "1.20.0")
 
         with tempfile.TemporaryDirectory(prefix="zord_http_v03_") as tmp:
             rt = build_synthetic_deepseek_v4(tmp, seed=706, moe_backend="tiered", mla_quant=(4.0, 4.0))

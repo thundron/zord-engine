@@ -1,5 +1,9 @@
 const std = @import("std");
 
+// Fixed-rate small batches: 1.5, 2, 2.5, 3, 3.5, 4 and 5 bpw. Other rates
+// use the dynamic-rate shaders; both share the same push constants.
+const exl3_fixed_rates = [_]u32{ 3, 4, 5, 6, 7, 8, 10 };
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -37,6 +41,7 @@ pub fn build(b: *std.Build) void {
     root.addImport("vk", translate.createModule());
     const options = b.addOptions();
     options.addOption([]const u8, "fallback_icd", fallback_icd);
+    options.addOption([]const u32, "exl3_fixed_rates", &exl3_fixed_rates);
     root.addOptions("build_options", options);
     if (loader) |dir| {
         root.addLibraryPath(.{ .cwd_relative = dir });
@@ -115,21 +120,20 @@ pub fn build(b: *std.Build) void {
     batch_hc.addFileArg(b.path("shaders/hc_gated_residual.comp"));
     _ = shader_files.addCopyFile(hc_spv, "hc_gated_residual_batch.spv");
 
+    const concat_hc = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", "-DHC_BATCH=1", "-DHC_CONCAT=1", "-o" });
+    const concat_hc_spv = concat_hc.addOutputFileArg2("hc_gated_residual_concat.spv", .{});
+    concat_hc.addFileArg(b.path("shaders/hc_gated_residual.comp"));
+    _ = shader_files.addCopyFile(concat_hc_spv, "hc_gated_residual_concat.spv");
+
     // The basic single-row EXL3 variant is already compiled above. The
     // others specialize the row tile and avoid a bias descriptor when unused.
     for ([_][]const u8{ "", "rows4", "rows9", "fused1", "fused4", "fused8" }, [_][]const u8{ "-DEXL3_ROWS=1", "-DEXL3_ROWS=4", "-DEXL3_ROWS=9", "-DEXL3_FUSED_ROWS=1", "-DEXL3_FUSED_ROWS=4", "-DEXL3_FUSED_ROWS=8" }) |variant, flag| {
         for ([_]bool{ false, true }) |bias| {
             if (variant.len == 0 and !bias) continue;
-            const name = b.fmt("exl3_mul1_qmm{s}{s}{s}.spv", .{
-                if (variant.len > 0) "_" else "", variant, if (bias) "_bias" else "",
-            });
-            const compile = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", flag });
-            if (bias) compile.addArg("-DEXL3_BIAS=1");
-            compile.addArg("-o");
-            const spv = compile.addOutputFileArg2(name, .{});
-            compile.addFileArg(b.path("shaders/exl3_mul1_qmm.comp"));
-            compile.addFileInput(b.path("shaders/exl3_mul1_decode.glsl"));
-            _ = shader_files.addCopyFile(spv, name);
+            addExl3Shader(b, shader_files, glslang, spirv_target, variant, flag, bias, 0);
+            if (std.mem.startsWith(u8, variant, "fused")) {
+                for (exl3_fixed_rates) |rate| addExl3Shader(b, shader_files, glslang, spirv_target, variant, flag, bias, rate);
+            }
         }
     }
     b.installDirectory(.{
@@ -137,4 +141,23 @@ pub fn build(b: *std.Build) void {
         .install_dir = .prefix,
         .install_subdir = "spv",
     });
+}
+
+fn addExl3Shader(b: *std.Build, shaders: *std.Build.Step.WriteFile, glslang: []const u8, target: []const u8, variant: []const u8, flag: []const u8, bias: bool, rate: u32) void {
+    const name = b.fmt("exl3_mul1_qmm{s}{s}{s}{s}.spv", .{
+        if (variant.len > 0) "_" else "", variant,
+        if (bias) "_bias" else "",        if (rate == 0) "" else b.fmt("_r{d}", .{rate}),
+    });
+    const compile = b.addSystemCommand(&.{ glslang, "-V", "--target-env", target, "--quiet", flag });
+    if (bias) compile.addArg("-DEXL3_BIAS=1");
+    if (rate != 0) {
+        // Inline the window helper and fold the eight literal state offsets
+        // ahead of driver compilation, instead of relying on driver unrolls.
+        compile.addArgs(&.{ "-Os", b.fmt("-DEXL3_RATE_X2={d}", .{rate}) });
+    }
+    compile.addArg("-o");
+    const spv = compile.addOutputFileArg2(name, .{});
+    compile.addFileArg(b.path("shaders/exl3_mul1_qmm.comp"));
+    compile.addFileInput(b.path("shaders/exl3_mul1_decode.glsl"));
+    _ = shaders.addCopyFile(spv, name);
 }

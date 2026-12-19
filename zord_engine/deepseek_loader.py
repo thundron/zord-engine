@@ -40,8 +40,11 @@ from .metal_kernels import (
     _EXL3_RATES,
     _exl3_matrix_dims,
     _metal_ready,
+    exl3_mul1_gather_decode_metal,
     exl3_mul1_gather_moe_metal,
     exl3_mul1_qmm_metal,
+    exl3_mul1_qmm_multi_metal,
+    exl3_mul1_shared_decode_metal,
     fused_swiglu_metal,
     get_active_backend,
 )
@@ -229,6 +232,79 @@ class EXL3LinearAdapter:
         return out if self.bias is None else out + self.bias.astype(x.dtype)
 
 
+class _EXL3ProjectionPack:
+    """Flat packed matrices and independent Had128 signs, in output order."""
+
+    def __init__(self, projections):
+        self.in_features = projections[0].in_features
+        self.out_features = sum(w.out_features for w in projections)
+        self.rate = int(2 * projections[0].bpw)
+        self._packed = mx.concatenate([w.trellis.view(mx.uint32).reshape(-1) for w in projections])
+        self._suh = mx.stack([w.suh.astype(mx.float32) for w in projections])
+        self._svh = mx.concatenate([w.svh.astype(mx.float32) for w in projections])
+        self._scale = mx.concatenate([mx.ones((w.out_features,)) if w.out_scales is None
+                                      else w.out_scales.astype(mx.float32) for w in projections])
+        self._bias = mx.concatenate([mx.zeros((w.out_features,)) if w.bias is None
+                                     else w.bias.astype(mx.float32) for w in projections])
+        layout, views = [], {}
+        self._flags = tuple(int(w.out_scales is not None) | (int(w.bias is not None) << 1)
+                            for w in projections)
+        col = offset = 0
+        for i, w in enumerate(projections):
+            end = col + w.out_features
+            flags = self._flags[i]
+            layout.extend([(col, w.out_features, i, flags)] * (w.out_features // 128))
+            count = w.trellis.size // 2
+            views[col, end] = EXL3LinearAdapter(
+                self._packed[offset:offset+count].view(w.trellis.dtype).reshape(w.trellis.shape),
+                self._suh[i], self._svh[col:end], chunk_size=w.chunk_size,
+                out_scales=self._scale[col:end] if flags & 1 else None,
+                bias=self._bias[col:end] if flags & 2 else None,
+            )
+            col, offset = end, offset + count
+        self._layout = mx.array(layout, dtype=mx.uint32)
+        self._views = views
+        # Load-time materialization makes the packed allocation and its row
+        # views safe to use from another stream / from inside mx.compile.
+        mx.eval(self._packed, self._suh, self._svh, self._scale, self._bias, self._layout,
+                *(a for w in views.values() for a in (w.trellis, w.suh, w.svh, w.out_scales, w.bias)
+                  if a is not None))
+
+    def projection_view(self, start, stop):
+        return self._views[start, stop]
+
+    def __call__(self, x):
+        if (x.ndim and x.shape[-1] == self.in_features and x.dtype in _EXL3_FLOATS
+                and 0 < x.size <= 8 * self.in_features and _metal_ready()):
+            return exl3_mul1_qmm_multi_metal(x, self._packed, self._suh, self._svh, self._scale, self._bias,
+                                            self._layout, k=self.in_features, n=self.out_features, rate=self.rate)
+        return mx.concatenate([w(x) for w in self._views.values()], axis=-1)
+
+    def _shared_decode_metal(self, x, down, gate):
+        """Optional Qwen4 shared decode; caller already selected single-token Metal."""
+        k, i = self.in_features, self.out_features // 2
+        if (x.shape != (1, k) or x.dtype not in _EXL3_FLOATS or not (1024 <= k <= 4096 and 128 <= i < 1024)
+                or (0, i) not in self._views or (i, 2 * i) not in self._views
+                or type(down) is not EXL3LinearAdapter or not down._native_mul1
+                or (down.in_features, down.out_features) != (i, k)
+                or not isinstance(gate, mx.array) or gate.shape != (1, k)
+                or gate.dtype not in (mx.float16, mx.bfloat16)):
+            return None
+        return exl3_mul1_shared_decode_metal(x, self._packed, self._suh, self._svh, self._scale, self._bias,
+                                             down, gate, k=k, i=i, rate=self.rate, flags=self._flags)
+
+
+def fuse_exl3_projections(projections):
+    """Return a Metal pack and split offsets, or None for incompatible weights."""
+    if len(projections) < 2 or not all(type(w) is EXL3LinearAdapter and w._native_mul1 for w in projections):
+        return None
+    first = projections[0]
+    if not all((w.in_features, w.bpw) == (first.in_features, first.bpw) for w in projections[1:]):
+        return None
+    pack = _EXL3ProjectionPack(projections)
+    return pack, tuple(end for _, end in pack._views if end < pack.out_features)
+
+
 @dataclass(frozen=True)
 class _EXL3MetalExperts:
     rings: tuple[mx.array, ...]
@@ -381,6 +457,21 @@ class EXL3MoEBank:
             lut=bank.lut, buckets=bank.buckets, intermediate=bank.intermediate,
             split=self.intermediate_size is None,
         )
+
+    def _forward_decode_metal(self, h_mid, top_idx, top_w, shared):
+        """Qwen4's trusted one-token Metal call, without public routing validation.
+
+        Runtime provides [1, H] and matching [1, top_k] arrays from its router.
+        Keep forward_moe as the validated API and the oracle for this path.
+        """
+        bank = self._gpu_experts
+        k = self.hidden_size
+        if (bank is None or self.intermediate_size is None or k % 512 or not 1024 <= k <= 4096
+                or bank.intermediate > 2048 or h_mid.shape != (1, k) or h_mid.dtype not in _EXL3_FLOATS
+                or top_w.dtype != mx.float32 or not 1 <= top_idx.shape[1] <= 8):
+            return None
+        return exl3_mul1_gather_decode_metal(h_mid, top_idx, top_w, shared, rings=bank.rings, params=bank.params,
+                                               lut=bank.lut, buckets=bank.buckets, intermediate=bank.intermediate)
 
     def forward_batch_moe(self, h_mid: mx.array, top_idx: mx.array, top_w: mx.array) -> mx.array:
         """One packed matmul per selected expert/projection, across all its lanes.

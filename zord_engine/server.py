@@ -1535,6 +1535,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=[4, 6, 8],
         help="Quantize dense BF16 projections in Megazord or Qwen4 EXL3 exports",
     )
+    _add_lm_head_argument(parser)
     _add_speculative_arguments(parser)
     return parser
 
@@ -1616,7 +1617,19 @@ def _add_backend_argument(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_lm_head_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--lm-head-bits", type=int, choices=(8, 6),
+        help="Quantize the dense LM head in MLX Megazord or Qwen4 EXL3 exports; overrides --dense-bits for the head",
+    )
+
+
 def _validate_cli_backend(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if getattr(args, "lm_head_bits", None) is not None:
+        if args.backend == "vulkan-native":
+            parser.error("--lm-head-bits is not supported with --backend vulkan-native")
+        if args.synthetic or args.synthetic_deepseek or not (args.megazord_dir or args.qwen4_exl3_dir):
+            parser.error("--lm-head-bits requires --megazord-dir or --qwen4-exl3-dir without synthetic modes")
     if args.backend == "vulkan-native":
         if sum(map(bool, (args.synthetic, args.synthetic_deepseek, args.megazord_dir,
                           args.qwen4_exl3_dir, args.deepseek_exl3_dir))) != 1:
@@ -1874,6 +1887,8 @@ def _load_cli_runtime(
             synthetic_dir, **qwen_context, backend=args.backend, use_hadamard_moe=args.backend != "auto",
         ), None
 
+    lm_head_bits = getattr(args, "lm_head_bits", None)  # Also called by chat, which has no flag.
+    head = {} if lm_head_bits is None else {"lm_head_bits": lm_head_bits}
     if args.megazord_dir:
         from .qwen4_loader import load_megazord_qwen4
 
@@ -1884,12 +1899,13 @@ def _load_cli_runtime(
             **qwen_context,
             quantize_dense_bits=args.dense_bits,
             backend=args.backend,
+            **head,
         )
         tokenizer_dir = args.megazord_dir
     elif args.qwen4_exl3_dir:
         dense = {} if args.dense_bits is None else {"quantize_dense_bits": args.dense_bits}
         rt = load_qwen4_exl3_runtime(
-            args.qwen4_exl3_dir, ple_hple_path=args.hple, backend=args.backend, **qwen_context, **dense,
+            args.qwen4_exl3_dir, ple_hple_path=args.hple, backend=args.backend, **qwen_context, **dense, **head,
         )
         tokenizer_dir = args.qwen4_exl3_dir
     elif args.deepseek_exl3_dir:

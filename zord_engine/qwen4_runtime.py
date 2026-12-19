@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import abc
 import math
+import os
 import resource
 import sys
 import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from functools import partial
+from functools import lru_cache, partial
 from itertools import accumulate
 from operator import index
 from pathlib import Path
@@ -40,10 +41,16 @@ from .kv_cache import (
 )
 from .metal_kernels import (
     fused_gdn_decode_step_metal, fused_moe_in_sram_affine_metal, fused_rmsnorm_gated_sigmoid_metal, fused_swiglu_metal,
-    _metal_ready, get_active_backend, lm_head_argmax_bf16_metal, qwen4_gated_residual_metal,
+    _metal_ready, _qwen4_gated_residual_batch, _qwen4_gated_residual_mega,
+    _qwen4_hc_batch_supported, _qwen4_hc_mega_supported, _softmax_topk_reference,
+    fused_moe_router_topk_metal, get_active_backend, lm_head_argmax_bf16_metal,
+    qwen4_gated_residual_metal, qwen4_gdn_conv_silu_metal,
 )
 from .prefix_cache import PrefixStateCache
 from .tiered_moe import MoETelemetry, ShadowPreRouter, TieredMoEBank, pack_expert_slab
+
+# Read once before building any compiled decode graphs; set before import for A/B.
+_QWEN4_EXL3_MOE_REFERENCE = os.environ.get("ZORD_QWEN4_EXL3_MOE_REFERENCE") == "1"
 
 if TYPE_CHECKING:
     from .hadamard_gptq_moe import MixedBitrateHadamardLinear
@@ -118,6 +125,22 @@ def _find_nth_prime_after(start: int, count: int) -> int:
         while not _is_prime(p):
             p += 1
     return p
+
+
+@lru_cache(maxsize=32)
+def _ple_head_layout(base_vocab: int, heads: int) -> tuple[np.ndarray, np.ndarray]:
+    # The prime moduli are a property of the checkpoint, not of its tokens.
+    # Re-enumerating all previous primes for every head cost milliseconds per
+    # lookup on the 16-head Nano model, even with a warm Zig row decoder.
+    sizes = np.empty(heads, dtype=np.int64)
+    offsets = np.empty_like(sizes)
+    prime, total = base_vocab - 1, 0
+    for h in range(heads):
+        prime = _find_nth_prime_after(prime, 1)
+        sizes[h], offsets[h] = prime, total
+        total += prime
+    sizes.flags.writeable = offsets.flags.writeable = False
+    return sizes, offsets
 
 
 def build_ple_layer_multipliers(
@@ -414,16 +437,7 @@ def compute_ple_ngram_ids(
     eos_raw = cfg["eos_token_id"]
     eos_id = int(eos_raw[0]) if isinstance(eos_raw, list) else int(eos_raw)
 
-    head_sizes = []
-    head_offsets = []
-    tot = 0
-    for h_i in range(ngram_heads):
-        sz = _find_nth_prime_after(base_v - 1, h_i + 1)
-        head_sizes.append(sz)
-        head_offsets.append(tot)
-        tot += sz
-    head_sizes_np = np.array(head_sizes, dtype=np.int64)
-    head_offsets_np = np.array(head_offsets, dtype=np.int64)
+    head_sizes_np, head_offsets_np = _ple_head_layout(base_v, ngram_heads)
 
     ctx_len = ngram_size - 1
     hist = np.concatenate([np.full(ctx_len, eos_id, dtype=np.int64), input_ids.astype(np.int64)])
@@ -463,7 +477,8 @@ def total_ple_table_rows(cfg: dict) -> int:
     heads_per = int(cfg["heads_per_ngram"])
     ngram_heads = (ngram_size - 1) * heads_per
     base_v = int(cfg["ngram_vocab_size_base"])
-    return sum(_find_nth_prime_after(base_v - 1, h_i + 1) for h_i in range(ngram_heads))
+    sizes, offsets = _ple_head_layout(base_v, ngram_heads)
+    return int(offsets[-1] + sizes[-1]) if ngram_heads else 0
 
 
 def get_process_rss_mb() -> float:
@@ -572,6 +587,19 @@ class HyperConnectionWeights:
     w_down: mx.array
     w_up: mx.array
     w_inject: mx.array | None = None
+    w_down_inject: mx.array | None = field(default=None, kw_only=True)
+    _packed_sources: tuple[mx.array, mx.array] | None = field(default=None, kw_only=True, repr=False, compare=False)
+
+
+@dataclass(slots=True)
+class _HCAttentionResidual:
+    prev: mx.array
+    delta: mx.array
+    gate: mx.array
+
+    def materialize(self, count, hidden):
+        grouped = self.prev.reshape(*self.prev.shape[:-1], count, hidden)
+        return _inject_residual(grouped, self.delta, self.gate).reshape(self.prev.shape)
 
 
 @dataclass
@@ -734,6 +762,7 @@ class BaseHybridMoERuntime(abc.ABC):
     """Abstract runtime contract shared by the hybrid Qwen4 and DeepSeek backends."""
 
     _sample_next_mx = staticmethod(_sample_next_mx)
+    _queue_host_embeddings = False
     prefill_chunk_size: int | None = None
 
     @property
@@ -952,8 +981,20 @@ class BaseHybridMoERuntime(abc.ABC):
             return value if greedy else sample(value)
 
         tok = logits if greedy and logits.ndim == 0 else sample(mx.array(logits) if isinstance(logits, np.ndarray) else logits)
-        mx.async_eval(tok)
         device_only = self._can_pipeline(state)
+        queue_host_embedding = not device_only and self._queue_host_embeddings
+
+        def submit(token, has_successor):
+            # Queue the next embedding in the *same* evaluation as sampling.
+            # PLE still needs the ID on the host; no model state is advanced here.
+            if queue_host_embedding and has_successor:
+                embedding = self._generation_embedding(token.reshape(1))
+                mx.async_eval(token, embedding)
+                return embedding
+            mx.async_eval(token)
+            return None
+
+        embedding = submit(tok, n > 1)
         previous_submit = None
         for i in range(n):
             next_tok, submit_seconds = None, None
@@ -964,10 +1005,9 @@ class BaseHybridMoERuntime(abc.ABC):
                 next_tok = advance(tok)
                 mx.async_eval(next_tok)
                 submit_seconds = time.perf_counter() - started
-            elif i + 1 < n:
-                # Disk n-gram tables, compressed KV and tiered experts have genuine
-                # host dependencies. Queue the token-dependent embedding before the
-                # scalar read, then finish the graph with the host token available.
+            elif i + 1 < n and not queue_host_embedding:
+                # Backends with host-dependent state still queue token-dependent
+                # embedding work before waiting for the scalar ID.
                 embedding = self._generation_embedding(tok.reshape(1))
                 mx.async_eval(embedding)
             wait_start = time.perf_counter()
@@ -984,7 +1024,7 @@ class BaseHybridMoERuntime(abc.ABC):
                 started = time.perf_counter()
                 ids = np.array([token_id], dtype=np.int64)
                 next_tok = advance(ids, inputs_embeds=embedding)
-                mx.async_eval(next_tok)
+                embedding = submit(next_tok, i + 2 < n)
                 submit_seconds = time.perf_counter() - started
             yield token_id
             tok, previous_submit = next_tok, submit_seconds
@@ -1066,22 +1106,44 @@ class _MLXBatchRuntime(BaseHybridMoERuntime, Generic[_DecodeStateT]):
         return result
 
 
+def _decode_ngram_ids(ids, histories, cfg, multipliers, eos):
+    """Hash only the new row of each independent lane, with the original int64 wraparound."""
+    width, heads = cfg["ngram_size"] - 1, cfg["heads_per_ngram"]
+    sizes, offsets = _ple_head_layout(cfg["ngram_vocab_size_base"], width * heads)
+    eos_raw = cfg["eos_token_id"]
+    hash_eos = int(eos_raw[0]) if isinstance(eos_raw, list) else int(eos_raw)
+    tokens = np.full((len(ids), width + 1), hash_eos, dtype=np.int64)
+    tokens[:, 0] = ids
+    for row, history in enumerate(histories):
+        # `eos` pads the runtime's window; the checkpoint EOS splits n-grams.
+        # They can differ when a caller changes generation's stop token.
+        for i in range(1, width + 1):
+            prev = history[-i] if i <= len(history) else eos
+            if prev == hash_eos:
+                break
+            tokens[row, i] = prev
+    mixed = np.bitwise_xor.accumulate(tokens * multipliers[:width + 1], axis=1)[:, 1:]
+    return np.remainder(mixed.repeat(heads, axis=1), sizes) + offsets
+
+
 def _batch_ngram_ids(ids, states, cfg, multipliers, eos):
-    """Hash each token with its own prefix (the packed rows are not a sequence)."""
-    width = cfg["ngram_size"] - 1
-    rows = []
-    for token, state in zip(ids, states):
-        tail = state.token_history[-width:] if width else []
-        window = np.asarray([eos] * (width - len(tail)) + tail + [token], dtype=np.int64)
-        rows.append(compute_ple_ngram_ids(window, cfg, multipliers)[-1:])
-    return np.concatenate(rows, axis=0)
+    return _decode_ngram_ids(ids, (s.token_history for s in states), cfg, multipliers, eos)
+
+
+def _ngram_embedding(table, ng_ids, n):
+    raw = (table.decode_rows(ng_ids) if hasattr(table, "decode_rows") else
+           table[ng_ids].astype(np.float32, copy=False))
+    return mx.array(raw.reshape(1, n, -1))
 
 
 def _ngram_activations(h, ng_ids, weights, cfg, *, signed_sqrt=False):
+    emb = _ngram_embedding(weights.table, ng_ids, h.shape[1])
+    return _apply_ngram_gate(h, emb, weights, cfg, signed_sqrt=signed_sqrt)
+
+
+def _apply_ngram_gate(h, emb, weights, cfg, *, signed_sqrt=False):
     n, width, eps = h.shape[1], cfg.hidden_size, cfg.rms_norm_eps
-    raw = (weights.table.decode_rows(ng_ids) if hasattr(weights.table, "decode_rows") else
-           weights.table[ng_ids].astype(np.float32, copy=False))
-    emb = mx.array(raw.reshape(1, n, -1)).astype(h.dtype)
+    emb = emb.astype(h.dtype)
     k = qwen4_rmsnorm(emb @ weights.w_key.T, weights.norm_key, eps=eps, group_size=width)
     q = qwen4_rmsnorm(h, weights.norm_query, eps=eps, group_size=width)
     gate = mx.sum((k.astype(mx.float32) * q.astype(mx.float32)).reshape(1, n, cfg.hc_count, width),
@@ -1126,8 +1188,13 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
         self.weights = weights
         self._vulkan = vulkan
         self._fuse_projections = fuse_projections
+        self._fuse_moe_router = vulkan is None
+        self._queue_host_embeddings = (vulkan is None and _metal_ready()
+                                       and os.environ.get("ZORD_ASYNC_HOST_EMBEDDINGS") == "1")
         self._projection_packs: dict[tuple[int, str], tuple[tuple, tuple]] = {}
         self.compile_decode = bool(compile_decode)
+        self.use_hc_megakernel = os.environ.get("ZORD_HC_MEGAKERNEL", "1") != "0"
+        self.use_hc_batch = os.environ.get("ZORD_HC_BATCH", "1") != "0"
         self._decode_graphs: dict[int, tuple[tuple[int, ...], Callable]] = {}
         self.vision_encoder = vision_encoder
         self.cfg = weights.config
@@ -1155,6 +1222,8 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
         # Precompute transposed conv1d tap weights [1, ck, C] for vectorized single-token decode
         self._gdn_conv_t: dict[int, mx.array] = {}
         self._ple_conv_t: dict[int, mx.array] = {}
+        if self._ple_layers:
+            total_ple_table_rows(self._cfg_dict)  # cache immutable head moduli before serving
         for layer in self.weights.layers:
             if self._fuse_projections and own_projection_weights:
                 self._own_projection_group(layer, "shared", layer, ("sh_g", "sh_u"))
@@ -1214,9 +1283,15 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
             if not isinstance(packed, list):
                 eval_linear(packed)
                 return packed, tuple(accumulate(widths[:-1]))
+        elif self._vulkan is None and _metal_ready():
+            from .deepseek_loader import fuse_exl3_projections
+
+            return fuse_exl3_projections(weights)
         return None
 
     def _view_fused_projection(self, packed, start, stop):
+        if hasattr(packed, "projection_view"):
+            return packed.projection_view(start, stop)
         return packed_linear_rows(packed, start, stop)
 
     def _pack_projections(self, layer, kind, weights):
@@ -1400,36 +1475,51 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
             baseline_kv.clear()
             baseline_hidden = None
 
+    @property
+    def _ple_layers(self):
+        # Public layer weights can be replaced (including disabling PLE).
+        return tuple(layer for layer in self.weights.layers if layer.ple is not None)
+
+    def _prepare_ple(self, ids, history, tree_state=None):
+        """Materialize token-only PLE rows before running any model layer."""
+        layers = self._ple_layers
+        rows = {}
+        if not layers:
+            return rows
+        cfg, n = self.cfg, len(ids)
+        if tree_state is None and n == 1:
+            for layer in layers:
+                ple = layer.ple
+                ng_ids = _decode_ngram_ids(ids, (history,), self._cfg_dict, ple.multipliers, cfg.eos_token_id)
+                rows[layer.layer_idx] = _ngram_embedding(ple.table, ng_ids, 1)
+            return rows
+        window = ids
+        if tree_state is None and (width := cfg.ngram_size - 1) > 0:
+            tail = history[-width:]
+            prefix = np.asarray([cfg.eos_token_id] * (width - len(tail)) + tail, dtype=np.int64)
+            window = np.concatenate((prefix, ids))
+        for layer in layers:
+            ple = layer.ple
+            if tree_state is None:
+                ng_ids = compute_ple_ngram_ids(window, self._cfg_dict, ple.multipliers)[-n:]
+            else:
+                ng_ids = tree_ngram_ids(tree_state.tokens, tree_state.chains, history,
+                                        self._cfg_dict, ple.multipliers, cfg.eos_token_id)
+            rows[layer.layer_idx] = _ngram_embedding(ple.table, ng_ids, n)
+        return rows
+
     def _run_ple(
         self,
         layer: Qwen4LayerWeights,
         h: mx.array,
-        new_ids: np.ndarray,
+        emb: mx.array,
         state: Qwen4DecodeState,
         tree_state: _Qwen4TreeState | None = None,
     ) -> mx.array:
         ple = layer.ple
         assert ple is not None
-        cfg = self.cfg
-        s_new = len(new_ids)
-
-        # Build exact N-gram context window using previous (ngram_size - 1) tokens
-        ctx_len = cfg.ngram_size - 1
-        if tree_state is not None:
-            ng_ids = tree_ngram_ids(tree_state.tokens, tree_state.chains, state.token_history,
-                                    self._cfg_dict, ple.multipliers, cfg.eos_token_id)
-        elif ctx_len > 0:
-            hist_tail = state.token_history[-ctx_len:] if state.token_history else []
-            if len(hist_tail) < ctx_len:
-                hist_tail = [cfg.eos_token_id] * (ctx_len - len(hist_tail)) + hist_tail
-            window = np.concatenate(
-                [np.array(hist_tail, dtype=np.int64), new_ids.astype(np.int64)]
-            )
-            ng_ids = compute_ple_ngram_ids(window, self._cfg_dict, ple.multipliers)[-s_new:]
-        else:
-            ng_ids = compute_ple_ngram_ids(new_ids, self._cfg_dict, ple.multipliers)
-
-        gv, gv_norm = _ngram_activations(h, ng_ids, ple, cfg, signed_sqrt=True)
+        cfg, s_new = self.cfg, h.shape[1]
+        gv, gv_norm = _apply_ngram_gate(h, emb, ple, cfg, signed_sqrt=True)
 
         conv_k = cfg.ple_conv_kernel_size
         dilation = cfg.ngram_size
@@ -1471,12 +1561,57 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
         c_out = nn.silu(c_acc).astype(h.dtype)
         return (h + gv + c_out).astype(h.dtype)
 
-    def _attention_input(self, layer, h):
-        cfg, hc = self.cfg, layer.attn_hc
-        return qwen4_gated_residual(
-            h, hc.hc_norm, hc.w_down, hc.w_up, hc.w_inject,
-            cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps,
+    def _can_use_hc_mega(self, h, hc, w_inject):
+        cfg = self.cfg
+        if not self.use_hc_megakernel or self._vulkan is not None:
+            return False
+        sources = hc._packed_sources
+        if w_inject is not None and (sources is None or sources[0] is not hc.w_down or sources[1] is not w_inject):
+            return False  # A caller replaced a source field after loading.
+        return _qwen4_hc_mega_supported(
+            h, hc.hc_norm, hc.w_down, hc.w_up, w_inject,
+            cfg.hc_count, cfg.hidden_size, hc.w_down_inject,
         )
+
+    def _apply_hc(self, h, hc, *, with_inject=True, use_metal=True, allow_single_mega=True):
+        cfg = self.cfg
+        prior = h if isinstance(h, _HCAttentionResidual) else None
+        prev = h if prior is None else prior.prev
+        w_inject = hc.w_inject if with_inject else None
+        if use_metal:
+            if allow_single_mega and self._can_use_hc_mega(prev, hc, w_inject):
+                down = hc.w_down if w_inject is None else hc.w_down_inject
+                return _qwen4_gated_residual_mega(
+                    prev, hc.hc_norm, down, hc.w_up, cfg.hidden_size, cfg.rms_norm_eps,
+                    with_inject=w_inject is not None, prior=None if prior is None else (prior.delta, prior.gate),
+                )
+            if (self.use_hc_batch and self.use_hc_megakernel and self._vulkan is None and prior is None
+                    and _qwen4_hc_batch_supported(
+                        prev, hc.hc_norm, hc.w_down, hc.w_up, w_inject, cfg.hc_count, cfg.hidden_size,
+                    )):
+                return _qwen4_gated_residual_batch(
+                    prev, hc.hc_norm, hc.w_down, hc.w_up, w_inject, cfg.hidden_size, cfg.rms_norm_eps,
+                )
+        if prior is not None:
+            h = prior.materialize(cfg.hc_count, cfg.hidden_size)
+        return qwen4_gated_residual(
+            h, hc.hc_norm, hc.w_down, hc.w_up, w_inject,
+            cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps, use_metal=use_metal,
+        )
+
+    def _attention_input(self, layer, h):
+        return self._apply_hc(h, layer.attn_hc)
+
+    def _attention_residual(self, layer, prev, delta, gate, defer_hc):
+        # Only the immediate attention -> MLP edge is deferred. PLE, expert
+        # prefetch, state snapshots and all graph outputs still see tensors.
+        next_hc = layer.mlp_hc
+        if (defer_hc and next_hc.w_inject is not None and gate.dtype == mx.float32
+                and delta.dtype in (mx.bfloat16, mx.float32)
+                and self._can_use_hc_mega(prev, next_hc, next_hc.w_inject)):
+            return _HCAttentionResidual(prev, delta, gate)
+        grouped = prev.reshape(*prev.shape[:-1], self.cfg.hc_count, self.cfg.hidden_size)
+        return _inject_residual(grouped, delta, gate).reshape(prev.shape)
 
     def _gdn_inputs(self, layer, h):
         gdn = layer.gdn
@@ -1487,26 +1622,27 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
         return x_in, h_prev, inj_w, qkv, z, b, a
 
     def _gdn_split(self, conv, dtype):
+        return self._gdn_split_activated(nn.silu(conv).astype(dtype))
+
+    def _gdn_split_activated(self, out):
         cfg = self.cfg
         nk, nv = cfg.linear_num_key_heads, cfg.linear_num_value_heads
         dk, dv = cfg.linear_key_head_dim, cfg.linear_value_head_dim
-        size = conv.shape[1]
+        size = out.shape[1]
         k_dim = nk * dk
-        out = nn.silu(conv).astype(dtype)
         return (out[:, :, :k_dim].reshape(1, size, nk, dk),
                 out[:, :, k_dim:2 * k_dim].reshape(1, size, nk, dk),
                 out[:, :, 2 * k_dim:].reshape(1, size, nv, dv))
 
-    def _gdn_output(self, layer, out, z, h_prev, inj_w):
-        cfg, gdn = self.cfg, layer.gdn
+    def _gdn_output(self, layer, out, z, h_prev, inj_w, *, defer_hc=False):
+        gdn = layer.gdn
+        cfg = self.cfg
         size = out.shape[1]
         out = fused_rmsnorm_gated_sigmoid_metal(
             out, z.reshape(out.shape), gdn.norm_w, eps=cfg.rms_norm_eps,
         ).reshape(1, size, -1)
         attn_out = self._project(out, gdn.w_out)
-        return _inject_residual(
-            h_prev.reshape(1, size, cfg.hc_count, cfg.hidden_size), attn_out, inj_w,
-        ).reshape(1, size, -1)
+        return self._attention_residual(layer, h_prev, attn_out, inj_w, defer_hc)
 
     def _gdn_one(self, q, k, v, a, b, gdn, rec):
         if self.use_gdn_kernel:
@@ -1514,17 +1650,18 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
         q, k = normalize_qk(q, k, inv_scale=q.shape[-1] ** -0.5, eps=1e-6)
         return gated_delta_update(q, k, v, a, b, gdn.A_log, gdn.dt_bias, state=rec, use_kernel=False)
 
-    def _gdn_single(self, layer, h, conv, rec):
+    def _gdn_single(self, layer, h, conv, rec, *, defer_hc=False):
         x_in, h_prev, inj_w, qkv, z, b, a = self._gdn_inputs(layer, h)
-        taps = mx.concatenate((conv, qkv), axis=1)
-        c_acc = mx.sum(taps.astype(mx.float32) * self._gdn_conv_t[layer.layer_idx], axis=1, keepdims=True)
-        q, k, v = self._gdn_split(c_acc, x_in.dtype)
+        activated, tail = qwen4_gdn_conv_silu_metal(
+            conv, qkv, self._gdn_conv_t[layer.layer_idx], dtype=x_in.dtype,
+        )
+        q, k, v = self._gdn_split_activated(activated)
         out, rec = self._gdn_one(q, k, v, a, b, layer.gdn, rec)
-        return self._gdn_output(layer, out, z, h_prev, inj_w), taps[:, 1:, :], rec
+        return self._gdn_output(layer, out, z, h_prev, inj_w, defer_hc=defer_hc), tail, rec
 
     def _run_gdn(
-        self, layer: Qwen4LayerWeights, h: mx.array, state: Qwen4DecodeState
-    ) -> mx.array:
+        self, layer: Qwen4LayerWeights, h: mx.array, state: Qwen4DecodeState, *, defer_hc=False,
+    ) -> mx.array | _HCAttentionResidual:
         gdn = layer.gdn
         cfg = self.cfg
         x_in, h_prev, inj_w, qkv, z, b, a = self._gdn_inputs(layer, h)
@@ -1585,7 +1722,7 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
             )
         state.gdn_recurrent_states[layer.layer_idx] = rec_out
 
-        return self._gdn_output(layer, out, z, h_prev, inj_w)
+        return self._gdn_output(layer, out, z, h_prev, inj_w, defer_hc=defer_hc)
 
     def _run_gdn_tree(self, layer, h, state, branch, parents, levels):
         x_in, h_prev, inj_w, qkv, z, b, a = self._gdn_inputs(layer, h)
@@ -1663,15 +1800,11 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
         q, k = self._rope_apply_metal(q, k, offset=offset, mrope_pos=mrope_pos)
         return q, k, v, gate, x_in, h_prev, inj_w
 
-    def _qsa_output(self, layer, attn, gate, x_in, h_prev, inj_w):
-        cfg, qsa = self.cfg, layer.qsa
-        s_new = x_in.shape[1]
+    def _qsa_output(self, layer, attn, gate, x_in, h_prev, inj_w, *, defer_hc=False):
         attn = attn.transpose(0, 2, 1, 3).reshape(gate.shape)
         attn = _post_attention_gate(attn, gate, x_in)
-        attn_out = self._project(attn, qsa.w_o)
-        return _inject_residual(
-            h_prev.reshape(1, s_new, cfg.hc_count, cfg.hidden_size), attn_out, inj_w,
-        ).reshape(1, s_new, -1)
+        attn_out = self._project(attn, layer.qsa.w_o)
+        return self._attention_residual(layer, h_prev, attn_out, inj_w, defer_hc)
 
     def _qsa_static_update(self, q, k, v, k_buf, v_buf, pos):
         k_buf = static_kv_write(k_buf, k, pos)
@@ -1679,18 +1812,18 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
         attn = static_kv_attention(q, k_buf, v_buf, pos, scale=self.cfg.head_dim ** -0.5)
         return attn, k_buf, v_buf
 
-    def _qsa_single(self, layer, h, k_buf, v_buf, pos, rope_pos):
+    def _qsa_single(self, layer, h, k_buf, v_buf, pos, rope_pos, *, defer_hc=False):
         q, k, v, *post = self._qsa_inputs(layer, h, mrope_pos=rope_pos)
         attn, k_buf, v_buf = self._qsa_static_update(q, k, v, k_buf, v_buf, pos)
-        return self._qsa_output(layer, attn, *post), k_buf, v_buf
+        return self._qsa_output(layer, attn, *post, defer_hc=defer_hc), k_buf, v_buf
 
     def _run_qsa(
         self, layer: Qwen4LayerWeights, h: mx.array, state: Qwen4DecodeState,
-        *, mrope_pos: mx.array | None = None, static_single: bool = True,
-    ) -> mx.array:
+        *, mrope_pos: mx.array | None = None, static_single: bool = True, defer_hc=False,
+    ) -> mx.array | _HCAttentionResidual:
         q, k, v, *post = self._qsa_inputs(layer, h, offset=state.seq_len + state.rope_delta, mrope_pos=mrope_pos)
         attn = self._qsa_attention(q, k, v, state.kv_caches[layer.layer_idx], static_single=static_single)
-        return self._qsa_output(layer, attn, *post)
+        return self._qsa_output(layer, attn, *post, defer_hc=defer_hc)
 
     def _qsa_attention(self, q, k, v, cache, *, static_single=True):
         s_new = q.shape[2]
@@ -1748,53 +1881,34 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
             attn = (weighted / total).reshape(batch, heads, nodes, -1).astype(q.dtype)
         return self._qsa_output(layer, attn, *post)
 
-    def _run_moe(self, layer: Qwen4LayerWeights, h: mx.array, *, continuous=False) -> mx.array:
-        cfg = self.cfg
-        eps = cfg.rms_norm_eps
+    def _route_moe(self, xf, weight):
+        top_k, renorm = self.cfg.num_experts_per_tok, self.cfg.norm_topk_prob
+        if self._fuse_moe_router:
+            return fused_moe_router_topk_metal(xf, weight, top_k, renormalize=renorm)
+        logits = xf.astype(mx.float32) @ weight.astype(mx.float32).T
+        return _softmax_topk_reference(logits, top_k, renorm)
 
-        x_in, h_prev, inj_w = qwen4_gated_residual(
-            h,
-            layer.mlp_hc.hc_norm,
-            layer.mlp_hc.w_down,
-            layer.mlp_hc.w_up,
-            layer.mlp_hc.w_inject,
-            cfg.hc_count,
-            cfg.hidden_size,
-            eps,
-        )
+    def _run_moe(self, layer: Qwen4LayerWeights, h: mx.array | _HCAttentionResidual, *, continuous=False) -> mx.array:
+        cfg = self.cfg
+        x_in, h_prev, inj_w = self._apply_hc(h, layer.mlp_hc)
         s_new = int(x_in.shape[1])
         xf = x_in.reshape(s_new, cfg.hidden_size)
 
-        # Shared expert (supports BF16 dense or Q6/Q8 QuantizedLinear)
-        (gu, splits), *rest = self._pack_projections(layer, "shared", (layer.sh_g, layer.sh_u))
-        packed_pair = not rest and len(splits) == 1 and splits[0] * 2 == (
-            gu.shape[0] if isinstance(gu, mx.array) else gu.out_features
-        )
-        if (s_new == 1 and self._vulkan is None and packed_pair and isinstance(gu, QuantizedLinear)
-                and isinstance(layer.sh_d, QuantizedLinear) and layer.sh_d.in_features == splits[0] <= 2048):
-            shared = fused_moe_in_sram_affine_metal(xf, gu, layer.sh_d, round_silu=True)
-        else:
-            if packed_pair:
-                sh_hid = fused_swiglu_metal(self._project(xf, gu), round_silu=True)
-            else:
-                g, u = self._project_group(xf, layer, "shared", (layer.sh_g, layer.sh_u))
-                sh_hid = nn.silu(g) * u
-            shared = self._project(sh_hid, layer.sh_d)
-        sh_out = mx.sigmoid(self._project(xf, layer.sh_gate)).astype(mx.float32) * shared.astype(mx.float32)
+        fast_decode = not continuous and self._exl3_moe_decode_enabled(s_new)
+        sh_out = self._shared_expert(layer, xf, fast_decode=fast_decode)
 
-        # Router (exact softmax -> topk -> renormalize)
-        r_logits = xf.astype(mx.float32) @ layer.g_w.astype(mx.float32).T
-        r_probs = mx.softmax(r_logits, axis=-1)
         top_k = cfg.num_experts_per_tok
-        top_idx = mx.argpartition(-r_probs, kth=top_k - 1, axis=-1)[:, :top_k].astype(mx.int32)
-        top_w = mx.take_along_axis(r_probs, top_idx, axis=-1)
-        if cfg.norm_topk_prob:
-            top_w = top_w / mx.maximum(mx.sum(top_w, axis=-1, keepdims=True), 1e-12)
+        top_idx, top_w = self._route_moe(xf, layer.g_w)
 
+        combined_out = None
         if layer.moe_bank is not None:
             bank = layer.moe_bank
-            forward = getattr(bank, "forward_batch_moe", bank.forward_moe) if continuous else bank.forward_moe
-            routed_out = forward(xf, top_idx, top_w)
+            decode = getattr(bank, "_forward_decode_metal", None) if fast_decode else None
+            if decode is not None:
+                combined_out = decode(xf, top_idx, top_w, sh_out)
+            if combined_out is None:
+                forward = getattr(bank, "forward_batch_moe", bank.forward_moe) if continuous else bank.forward_moe
+                routed_out = forward(xf, top_idx, top_w)
         else:
             assert layer.dense_exp_gu is not None and layer.dense_exp_dn is not None
             exp_gu_t = layer.dense_exp_gu.swapaxes(-1, -2)
@@ -1822,10 +1936,42 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
             else:
                 routed_out = mx.zeros((s_new, cfg.hidden_size), dtype=mx.float32).at[tok_of].add(y_e)
 
-        moe_out = (routed_out + sh_out).astype(x_in.dtype)[None, :, :]
+        if combined_out is None:
+            combined_out = (routed_out + sh_out).astype(x_in.dtype)
+        moe_out = combined_out[None, :, :]
         return _inject_residual(
             h_prev.reshape(1, s_new, cfg.hc_count, cfg.hidden_size), moe_out, inj_w,
         ).reshape(1, s_new, -1)
+
+    def _exl3_moe_decode_enabled(self, rows):
+        return (not _QWEN4_EXL3_MOE_REFERENCE and rows == 1 and self._vulkan is None and _metal_ready())
+
+    def _shared_expert(self, layer, xf, *, fast_decode=None):
+        """Return the FP32 gated shared output, with native decode when eligible."""
+        rows = xf.shape[0]
+        if fast_decode is None:
+            fast_decode = self._exl3_moe_decode_enabled(rows)
+        (gu, splits), *rest = self._pack_projections(layer, "shared", (layer.sh_g, layer.sh_u))
+        packed_pair = not rest and len(splits) == 1 and splits[0] * 2 == (
+            gu.shape[0] if isinstance(gu, mx.array) else gu.out_features
+        )
+        if fast_decode and packed_pair:
+            decode = getattr(gu, "_shared_decode_metal", None)
+            if decode is not None:
+                sh_out = decode(xf, layer.sh_d, layer.sh_gate)
+                if sh_out is not None:
+                    return sh_out
+        if (rows == 1 and self._vulkan is None and packed_pair and isinstance(gu, QuantizedLinear)
+                and isinstance(layer.sh_d, QuantizedLinear) and layer.sh_d.in_features == splits[0] <= 2048):
+            shared = fused_moe_in_sram_affine_metal(xf, gu, layer.sh_d, round_silu=True)
+        else:
+            if packed_pair:
+                sh_hid = fused_swiglu_metal(self._project(xf, gu), round_silu=True)
+            else:
+                g, u = self._project_group(xf, layer, "shared", (layer.sh_g, layer.sh_u))
+                sh_hid = nn.silu(g) * u
+            shared = self._project(sh_hid, layer.sh_d)
+        return mx.sigmoid(self._project(xf, layer.sh_gate)).astype(mx.float32) * shared.astype(mx.float32)
 
     @staticmethod
     def _projection_dtype(w, input_dtype):
@@ -1846,12 +1992,12 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
         if layer.gdn is not None:
             def run(h, conv, recurrent):
                 runtime = owner()
-                h, conv, recurrent = runtime._gdn_single(layer, h, conv, recurrent)
+                h, conv, recurrent = runtime._gdn_single(layer, h, conv, recurrent, defer_hc=True)
                 return runtime._run_moe(layer, h), conv, recurrent
         else:
             def run(h, k_buf, v_buf, pos, rope_pos):
                 runtime = owner()
-                h, k_buf, v_buf = runtime._qsa_single(layer, h, k_buf, v_buf, pos, rope_pos)
+                h, k_buf, v_buf = runtime._qsa_single(layer, h, k_buf, v_buf, pos, rope_pos, defer_hc=True)
                 return runtime._run_moe(layer, h), k_buf, v_buf
         return run
 
@@ -1867,7 +2013,8 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
         attn_weights = tuple(vars(attn).values())
         if any(self._projection_dtype(w, h.dtype) is None for w in (*attn_weights, *shared)):
             return self._make_decode_graph(layer)
-        sig = (self.use_gdn_kernel, self._fuse_projections, _metal_ready(), *map(id, (
+        sig = (self.use_gdn_kernel, self._fuse_projections, self._fuse_moe_router, _metal_ready(),
+               self.use_hc_megakernel, *map(id, (
             *attn_weights, *shared, *vars(layer.attn_hc).values(), *vars(layer.mlp_hc).values(),
             layer.g_w, bank, layer.dense_exp_gu, layer.dense_exp_dn,
         )))
@@ -1926,9 +2073,7 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
         if self.use_mlphc_prefetch and pr is not None and pr.level == 0:
             # Transfer only the top-k IDs; prefetch across all rows in a batch.
             cfg, hc = self.cfg, layer.mlp_hc
-            x_pre = qwen4_gated_residual(
-                h, hc.hc_norm, hc.w_down, hc.w_up, None, cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps,
-            )
+            x_pre = self._apply_hc(h, hc, with_inject=False)
             kp = min(int(self.k_prefetch) if self.k_prefetch is not None else cfg.num_experts_per_tok + 2,
                      cfg.num_experts)
             logits = x_pre.reshape(-1, cfg.hidden_size).astype(mx.float32) @ layer.g_w.astype(mx.float32).T
@@ -1965,9 +2110,9 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
     ) -> mx.array:
         """Advance state, returning logits or the final collapsed hidden rows.
 
-        A device ID is used only by the pipeline, which commits its history entry
-        after asynchronous submission. A checkpoint always records token IDs so
-        it can commit the verified prefix to history alongside the layer state.
+        A device-only ID is used by the pipeline, which commits its history entry
+        after asynchronous submission. PLE and checkpoints require host IDs for
+        n-gram lookup or committing the verified prefix, respectively.
         """
         verify = state._speculative_step
         if verify is not None:
@@ -1976,7 +2121,7 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
             if verify.started:
                 raise RuntimeError("A speculative checkpoint permits exactly one step")
             verify.started = True
-        device_id = isinstance(input_ids, mx.array) and verify is None
+        device_id = isinstance(input_ids, mx.array) and verify is None and not self._ple_layers
         ids_np = None if device_id else np.asarray(input_ids, dtype=np.int64).reshape(-1)
         s_new = input_ids.size if device_id else len(ids_np)
         if s_new == 0:
@@ -1995,25 +2140,27 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
             e = self._generation_embedding(ids)
         elif e.shape != (s_new, self.cfg.hidden_size):
             raise ValueError(f"inputs_embeds must have shape ({s_new}, {self.cfg.hidden_size})")
+        ple_rows = self._prepare_ple(ids_np, state.token_history)
         h = mx.concatenate([e] * self.cfg.hc_count, axis=-1)[None, :, :].astype(self.weights.dtype)
 
         single_decode = s_new == 1 and not last_only
         if single_decode:
             pos_device = mx.array([state.seq_len], dtype=mx.int32)
-            rope_device = ((pos_device + state.rope_delta).astype(mx.float32).reshape(1, 1)
+            rope_device = (mx.array([[state.seq_len + state.rope_delta]], dtype=mx.float32)
                            if mrope_pos is None else mrope_pos)
         for layer in self.weights.layers:
             if layer.ple is not None:
-                h = self._run_ple(layer, h, ids_np, state)
+                h = self._run_ple(layer, h, ple_rows[layer.layer_idx], state)
             needs_cpu_sync = self._prefetch_layer(layer, h)
             decoded = self._run_single_layer(layer, h, state, pos_device, rope_device) if single_decode else None
             if decoded is not None:
                 h = decoded
             else:
                 if layer.layer_type == "linear_attention":
-                    h = self._run_gdn(layer, h, state)
+                    h = self._run_gdn(layer, h, state, defer_hc=single_decode)
                 else:
-                    h = self._run_qsa(layer, h, state, mrope_pos=mrope_pos, static_single=single_decode)
+                    h = self._run_qsa(layer, h, state, mrope_pos=mrope_pos, static_single=single_decode,
+                                      defer_hc=single_decode)
                 h = self._run_moe(layer, h)
             if needs_cpu_sync:
                 mx.eval(h)
@@ -2032,16 +2179,9 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
                     *(x for x in state.gdn_recurrent_states.values() if x is not None))
             return state.last_hidden
 
-        collapsed = qwen4_gated_residual(
-            state.last_hidden if last_only or _greedy_head else h,
-            self.weights.final_hc.hc_norm,
-            self.weights.final_hc.w_down,
-            self.weights.final_hc.w_up,
-            None,
-            self.cfg.hc_count,
-            self.cfg.hidden_size,
-            self.cfg.rms_norm_eps,
-            use_metal=s_new == 1,
+        collapsed = self._apply_hc(
+            state.last_hidden if last_only or _greedy_head else h, self.weights.final_hc,
+            with_inject=False, use_metal=s_new == 1,
         )
         if return_hidden:
             logits = collapsed
@@ -2082,10 +2222,11 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
                     + (state.seq_len + state.rope_delta)).astype(mx.float32)[:, None]
         ids = np.asarray(tokens, dtype=np.int64)
         e = self._generation_embedding(mx.array(ids.astype(np.int32)))
+        ple_rows = self._prepare_ple(ids, state.token_history, branch)
         h = mx.concatenate([e] * self.cfg.hc_count, axis=-1)[None, :, :].astype(self.weights.dtype)
         for layer in self.weights.layers:
             if layer.ple is not None:
-                h = self._run_ple(layer, h, ids, state, branch)
+                h = self._run_ple(layer, h, ple_rows[layer.layer_idx], state, branch)
             needs_cpu_sync = self._prefetch_layer(layer, h)
             if layer.layer_type == "linear_attention":
                 h = self._run_gdn_tree(layer, h, state, branch, tree.parents, levels)
@@ -2095,10 +2236,7 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
             if needs_cpu_sync:
                 mx.eval(h)
         branch.hidden = h
-        cfg, hc = self.cfg, self.weights.final_hc
-        collapsed = qwen4_gated_residual(
-            h, hc.hc_norm, hc.w_down, hc.w_up, None, cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps,
-        )
+        collapsed = self._apply_hc(h, self.weights.final_hc, with_inject=False, allow_single_mega=False)
         logits = self._project(collapsed, self.weights.lm_head).astype(mx.float32)
         mx.eval(logits)
         return logits, branch
@@ -2128,10 +2266,9 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
         state.token_history.extend(branch.tokens[i] for i in chain)
         self._update_kv_telemetry(state)
 
-    def _batch_ple(self, layer, h, ids, states, ready):
+    def _batch_ple(self, layer, h, emb, states, ready):
         cfg, ple, lid = self.cfg, layer.ple, layer.layer_idx
-        rows = _batch_ngram_ids(ids, states, self._cfg_dict, ple.multipliers, cfg.eos_token_id)
-        gv, normed = _ngram_activations(h, rows, ple, cfg, signed_sqrt=True)
+        gv, normed = _apply_ngram_gate(h, emb, ple, cfg, signed_sqrt=True)
         width = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size
         windows = _batch_conv_window(normed, [s.ple_conv_states.get(lid) for s in states], width)
         if width:
@@ -2162,19 +2299,24 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
             ready.append(state.gdn_recurrent_states[lid])
         return self._gdn_output(layer, out.swapaxes(0, 1), z, prev, inj)
 
-    def _step_batch(self, ids, states):
+    def _step_batch(self, ids, states, *, embeddings=None):
         if any(state._speculative_step is not None for state in states):
             raise ValueError("Cannot batch an open Qwen4 speculative checkpoint")
         cfg = self.cfg
         positions = mx.array([s.seq_len + s.rope_delta for s in states], dtype=mx.float32)[:, None]
-        e = self._generation_embedding(mx.array(ids, dtype=mx.int32))
+        e = self._generation_embedding(mx.array(ids, dtype=mx.int32)) if embeddings is None else embeddings
+        ple_rows = {}
+        for layer in self._ple_layers:
+            ple = layer.ple
+            ng_ids = _batch_ngram_ids(ids, states, self._cfg_dict, ple.multipliers, cfg.eos_token_id)
+            ple_rows[layer.layer_idx] = _ngram_embedding(ple.table, ng_ids, len(ids))
         # Pack request rows on the GEMM M axis, not as B separate GEMV calls.
         # Only stateful ops reinterpret this axis as independent [B,1,...] lanes.
         h = mx.concatenate([e] * cfg.hc_count, axis=-1)[None].astype(self.weights.dtype)
         ready = []
         for layer in self.weights.layers:
             if layer.ple is not None:
-                h = self._batch_ple(layer, h, ids, states, ready)
+                h = self._batch_ple(layer, h, ple_rows[layer.layer_idx], states, ready)
             sync = self._prefetch_layer(layer, h)
             if layer.gdn is not None:
                 h = self._batch_gdn(layer, h, states, ready)
@@ -2195,11 +2337,29 @@ class Qwen4Runtime(_MLXBatchRuntime[Qwen4DecodeState]):
             state.token_history.append(token)
             state.seq_len += 1
         self._update_kv_telemetry(states[-1])
-        hc = self.weights.final_hc
-        collapsed = qwen4_gated_residual(h, hc.hc_norm, hc.w_down, hc.w_up, None,
-                                        cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps)
+        collapsed = self._apply_hc(h, self.weights.final_hc, with_inject=False, allow_single_mega=False)
         logits = self._project(collapsed, self.weights.lm_head)[0].astype(mx.float32)
         return mx.depends(logits, ready)
+
+    def _decode_batch_greedy_loop(self, ids, states, steps):
+        """Fixed lanes only: queue each following embedding while sampling the IDs."""
+        ids, states = batch_inputs(ids, states, self.vocab_size)
+        if len(ids) <= 1 or not self._queue_host_embeddings:
+            options = dict(temperatures=[0.0] * len(ids), top_ps=[1.0] * len(ids), rngs=[None] * len(ids))
+            for _ in range(steps):
+                ids = self.decode_batch_tokens(ids, states, **options)
+            return ids
+        embeddings = None
+        for i in range(steps):
+            start = time.perf_counter()
+            logits = self._step_batch(ids, states, embeddings=embeddings)
+            tokens = mx.argmax(logits, axis=-1).astype(mx.int32)
+            if i + 1 < steps:
+                embeddings = self._generation_embedding(tokens)
+                mx.async_eval(tokens, embeddings)
+            ids = tokens.tolist()
+            self._record_batch(len(ids), start)
+        return ids
 
     def prefill(self, input_ids: np.ndarray | list[int], state: Qwen4DecodeState) -> np.ndarray:
         """Prefill prompt tokens and return last-token logits `[vocab_size]` float32."""

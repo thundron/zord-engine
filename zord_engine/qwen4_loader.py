@@ -35,7 +35,7 @@ from .hadamard_gptq_moe import (
     QuantizedLinear,
 )
 from .hayate import HayatePLETable, HayateQuantizer, _HPLE_MAGIC
-from .metal_kernels import get_active_backend
+from .metal_kernels import _metal_ready, _qwen4_hc_mega_weight_shapes, get_active_backend
 from .qwen4_runtime import (
     GDNWeights,
     HyperConnectionWeights,
@@ -443,6 +443,24 @@ def _maybe_load_vision(load_vision: bool, *dirs: str | Path | None) -> VisionEnc
     return None
 
 
+def _load_hc_weights(read, prefix, cfg, *, with_inject=True, pack=True):
+    norm = read(f"{prefix}.hc_norm.weight")
+    down = read(f"{prefix}.input_mix_weight_down.weight")
+    up = read(f"{prefix}.input_mix_weight_up.weight")
+    inject = read(f"{prefix}.block_inject_weight.weight") if with_inject else None
+    packed = None
+    if (pack and inject is not None and _metal_ready()
+            and _qwen4_hc_mega_weight_shapes(norm, down, up, inject, cfg.hc_count, cfg.hidden_size)):
+        packed = mx.concatenate((down, inject), axis=0)
+        # The legacy projections use contiguous row slices instead of keeping
+        # a second copy of the large down weight resident.
+        rank = down.shape[0]
+        down, inject = packed[:rank], packed[rank:]
+        mx.eval(packed, down, inject)
+    return HyperConnectionWeights(norm, down, up, inject, w_down_inject=packed,
+                                  _packed_sources=(down, inject) if packed is not None else None)
+
+
 def load_real_qwen4_runtime(
     model_dir: str | Path,
     slabs_dir: str | Path,
@@ -487,11 +505,8 @@ def load_real_qwen4_runtime(
 
     embed_tokens = reader.read_mx("model.language_model.embed_tokens.weight")
     lm_head = reader.read_mx("lm_head.weight")
-    final_hc = HyperConnectionWeights(
-        hc_norm=reader.read_mx("model.language_model.hyper_connection_mixer.hc_norm.weight"),
-        w_down=reader.read_mx("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"),
-        w_up=reader.read_mx("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight"),
-        w_inject=None,
+    final_hc = _load_hc_weights(
+        reader.read_mx, "model.language_model.hyper_connection_mixer", cfg, with_inject=False,
     )
     mx.eval(embed_tokens, lm_head, final_hc.hc_norm, final_hc.w_down, final_hc.w_up)
 
@@ -500,18 +515,8 @@ def load_real_qwen4_runtime(
         pfx = f"model.language_model.layers.{L}"
         ltype = cfg.layer_types[L]
 
-        attn_hc = HyperConnectionWeights(
-            hc_norm=reader.read_mx(f"{pfx}.attn_hyper_connection.hc_norm.weight"),
-            w_down=reader.read_mx(f"{pfx}.attn_hyper_connection.input_mix_weight_down.weight"),
-            w_up=reader.read_mx(f"{pfx}.attn_hyper_connection.input_mix_weight_up.weight"),
-            w_inject=reader.read_mx(f"{pfx}.attn_hyper_connection.block_inject_weight.weight"),
-        )
-        mlp_hc = HyperConnectionWeights(
-            hc_norm=reader.read_mx(f"{pfx}.mlp_hyper_connection.hc_norm.weight"),
-            w_down=reader.read_mx(f"{pfx}.mlp_hyper_connection.input_mix_weight_down.weight"),
-            w_up=reader.read_mx(f"{pfx}.mlp_hyper_connection.input_mix_weight_up.weight"),
-            w_inject=reader.read_mx(f"{pfx}.mlp_hyper_connection.block_inject_weight.weight"),
-        )
+        attn_hc = _load_hc_weights(reader.read_mx, f"{pfx}.attn_hyper_connection", cfg)
+        mlp_hc = _load_hc_weights(reader.read_mx, f"{pfx}.mlp_hyper_connection", cfg)
 
         gdn_w: GDNWeights | None = None
         qsa_w: QSAWeights | None = None
@@ -654,6 +659,22 @@ def _maybe_quant_dense(w: mx.array, bits: int | None, group_size: int = 64):
     return QuantizedLinear.from_dense(w, bits=bits, group_size=group_size)
 
 
+def _validate_lm_head_bits(bits: int | None) -> None:
+    if bits is not None and (not isinstance(bits, int) or bits not in (6, 8)):
+        raise ValueError("lm_head_bits must be 6, 8 or None")
+
+
+def _load_affine_lm_head(reader: SafetensorsReader, bits: int) -> QuantizedLinear:
+    key = "lm_head.weight"
+    if key not in reader.weight_map:
+        raise ValueError("lm_head_bits requires a dense lm_head.weight; packed-only heads are not supported")
+    weight = reader.read_mx(key)
+    if (weight.ndim != 2 or not weight.shape[1] or weight.shape[1] % 64
+            or weight.dtype not in (mx.bfloat16, mx.float16, mx.float32)):
+        raise ValueError("lm_head_bits requires a 2D floating-point lm_head.weight with input width divisible by 64")
+    return QuantizedLinear.from_dense(weight, bits=bits, group_size=64)
+
+
 def load_megazord_qwen4(
     export_dir: str | Path,
     *,
@@ -663,6 +684,7 @@ def load_megazord_qwen4(
     prefill_chunk_size: int | None = None,
     kv_bits: int | None = None,
     quantize_dense_bits: int | None = None,
+    lm_head_bits: int | None = None,
     verbose: bool = True,
     backend: str = "auto",
     load_vision: bool = True,
@@ -672,10 +694,13 @@ def load_megazord_qwen4(
     Pass `quantize_dense_bits=8` (or `6`/`4`) to quantize dense BF16 projections (`w_qkv/z/out`,
     `w_q/k/v/o`, shared expert, `lm_head`, `embed_tokens`) into native `QuantizedLinear`,
     cutting active dense bytes/token from 4.6 GB -> ~1.9 GB (>2x bandwidth ceiling).
+    `lm_head_bits=6` or `8` quantizes only the head unless `quantize_dense_bits`
+    is also set, in which case `lm_head_bits` overrides that setting for the head.
     `backend="vulkan"` moves routed experts, affine dense projections, and
     single-token GDN to Vulkan.
     Vision uses the export or fallback model directory unless `load_vision=False`.
     """
+    _validate_lm_head_bits(lm_head_bits)
     vulkan = _resolve_qwen4_backend(backend, resident=True)
     vision_encoder = _maybe_load_vision(load_vision, export_dir, fallback_model_dir)
     with ExitStack() as cleanup:
@@ -687,6 +712,7 @@ def load_megazord_qwen4(
             prefill_chunk_size=prefill_chunk_size,
             kv_bits=kv_bits,
             quantize_dense_bits=quantize_dense_bits,
+            lm_head_bits=lm_head_bits,
             verbose=verbose,
             vulkan=vulkan,
             cleanup=cleanup,
@@ -705,6 +731,7 @@ def _load_megazord_qwen4(
     prefill_chunk_size: int | None,
     kv_bits: int | None,
     quantize_dense_bits: int | None,
+    lm_head_bits: int | None,
     verbose: bool,
     vulkan: VulkanBackend | None,
     cleanup: ExitStack,
@@ -726,14 +753,12 @@ def _load_megazord_qwen4(
     embed_tokens = _maybe_quant_dense(dense["model.language_model.embed_tokens.weight"], qd)
     if qd is not None:
         mx.clear_cache()
-    lm_head = _maybe_quant_dense(dense["lm_head.weight"], qd)
-    if qd is not None:
+    lm_head = (_maybe_quant_dense(dense["lm_head.weight"], qd) if lm_head_bits is None
+               else _load_affine_lm_head(dense, lm_head_bits))
+    if qd is not None or lm_head_bits is not None:
         mx.clear_cache()
-    final_hc = HyperConnectionWeights(
-        hc_norm=dense["model.language_model.hyper_connection_mixer.hc_norm.weight"],
-        w_down=dense["model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"],
-        w_up=dense["model.language_model.hyper_connection_mixer.input_mix_weight_up.weight"],
-        w_inject=None,
+    final_hc = _load_hc_weights(
+        dense.__getitem__, "model.language_model.hyper_connection_mixer", cfg, with_inject=False,
     )
 
     gu_tiers = qcfg["gu_tiers"]
@@ -744,18 +769,8 @@ def _load_megazord_qwen4(
     for L in range(cfg.num_hidden_layers):
         pfx = f"model.language_model.layers.{L}"
         ltype = cfg.layer_types[L]
-        attn_hc = HyperConnectionWeights(
-            hc_norm=dense[f"{pfx}.attn_hyper_connection.hc_norm.weight"],
-            w_down=dense[f"{pfx}.attn_hyper_connection.input_mix_weight_down.weight"],
-            w_up=dense[f"{pfx}.attn_hyper_connection.input_mix_weight_up.weight"],
-            w_inject=dense[f"{pfx}.attn_hyper_connection.block_inject_weight.weight"],
-        )
-        mlp_hc = HyperConnectionWeights(
-            hc_norm=dense[f"{pfx}.mlp_hyper_connection.hc_norm.weight"],
-            w_down=dense[f"{pfx}.mlp_hyper_connection.input_mix_weight_down.weight"],
-            w_up=dense[f"{pfx}.mlp_hyper_connection.input_mix_weight_up.weight"],
-            w_inject=dense[f"{pfx}.mlp_hyper_connection.block_inject_weight.weight"],
-        )
+        attn_hc = _load_hc_weights(dense.__getitem__, f"{pfx}.attn_hyper_connection", cfg, pack=vulkan is None)
+        mlp_hc = _load_hc_weights(dense.__getitem__, f"{pfx}.mlp_hyper_connection", cfg, pack=vulkan is None)
         gdn_w = None
         qsa_w = None
         if ltype == "linear_attention":
@@ -946,34 +961,6 @@ class _Qwen4EXL3Runtime(Qwen4Runtime):
     # projections not belonging to a bank (attention, shared experts, head).
     _dense_cleanup: ExitStack
 
-    def _fuse_projection_group(self, weights):
-        if not all(type(w) is EXL3LinearAdapter and w._native_mul1 for w in weights):
-            return super()._fuse_projection_group(weights)
-        first = weights[0]
-        if not all(w.bpw == first.bpw and w.in_features == first.in_features
-                   and all((getattr(w, key) is None) == (getattr(first, key) is None)
-                           for key in ("out_scales", "bias"))
-                   for w in weights[1:]):
-            return None
-        if not all(w.suh is first.suh or bool(mx.array_equal(w.suh, first.suh).item()) for w in weights[1:]):
-            return None
-        trellis = mx.concatenate([w.trellis.view(mx.uint16) for w in weights], axis=1)
-        svh = mx.concatenate([w.svh for w in weights])
-        extras = {key: mx.concatenate([getattr(w, key) for w in weights])
-                  for key in ("out_scales", "bias") if getattr(first, key) is not None}
-        mx.eval(trellis, svh, *extras.values())
-        splits = tuple(sum(w.out_features for w in weights[:j]) for j in range(1, len(weights)))
-        return EXL3LinearAdapter(trellis, first.suh, svh, chunk_size=first.chunk_size, **extras), splits
-
-    def _view_fused_projection(self, packed, start, stop):
-        if type(packed) is not EXL3LinearAdapter:
-            return super()._view_fused_projection(packed, start, stop)
-        t, v = packed.trellis[:, start // 16:stop // 16], packed.svh[start:stop]
-        extras = {key: getattr(packed, key)[start:stop] for key in ("out_scales", "bias")
-                  if getattr(packed, key) is not None}
-        mx.eval(t, v, *extras.values())
-        return EXL3LinearAdapter(t, packed.suh, v, chunk_size=packed.chunk_size, **extras)
-
     def close(self) -> None:
         with self._dense_cleanup:
             super().close()
@@ -1001,6 +988,7 @@ def load_qwen4_exl3_runtime(
     prefill_chunk_size: int | None = None,
     kv_bits: int | None = None,
     quantize_dense_bits: int | None = None,
+    lm_head_bits: int | None = None,
     backend: str = "auto",
     load_vision: bool = True,
 ) -> Qwen4Runtime:
@@ -1011,9 +999,12 @@ def load_qwen4_exl3_runtime(
     stores ``.trellis``, ``.suh``, ``.svh`` and optional ``.out_scales``/``.bias``.
     PLE stays external: a model with PLE enabled requires a matching ``.hple``.
     `quantize_dense_bits` affects native projection/embedding fallbacks, not EXL3 tensors.
+    `lm_head_bits=6` or `8` requires a dense `lm_head.weight` and overrides
+    `quantize_dense_bits` for the head. Omitting it keeps the original head selection.
     """
     from .vulkan_loader import _qwen_exl3_quantization, _qwen_hple
 
+    _validate_lm_head_bits(lm_head_bits)
     if quantize_dense_bits is not None and quantize_dense_bits not in (4, 6, 8):
         raise ValueError("quantize_dense_bits must be 4, 6, 8 or None")
     if backend not in ("auto", "metal", "vulkan"):
@@ -1040,6 +1031,9 @@ def load_qwen4_exl3_runtime(
         else:
             backend = "metal"
     vulkan = reader.vulkan = _resolve_qwen4_backend(backend, resident=True)
+    affine_head = None if lm_head_bits is None else _load_affine_lm_head(reader, lm_head_bits)
+    if affine_head is not None:
+        mx.clear_cache()
     vision_encoder = _maybe_load_vision(load_vision, root)
     native = reader.read_mx
     stem = "model.language_model"
@@ -1049,12 +1043,7 @@ def load_qwen4_exl3_runtime(
     resident_experts = 2 * cfg.num_hidden_layers * cfg.num_experts <= 512
 
     def hc(prefix: str, inject: bool = True) -> HyperConnectionWeights:
-        return HyperConnectionWeights(
-            hc_norm=native(f"{prefix}.hc_norm.weight"),
-            w_down=native(f"{prefix}.input_mix_weight_down.weight"),
-            w_up=native(f"{prefix}.input_mix_weight_up.weight"),
-            w_inject=native(f"{prefix}.block_inject_weight.weight") if inject else None,
-        )
+        return _load_hc_weights(native, prefix, cfg, with_inject=inject, pack=vulkan is None)
 
     with ExitStack() as dense_cleanup, ExitStack() as layer_cleanup:
         def proj(prefix: str):
@@ -1128,7 +1117,7 @@ def load_qwen4_exl3_runtime(
                 config=cfg, layers=layers, dtype=mx.bfloat16,
                 embed_tokens=_maybe_quant_dense(native(f"{stem}.embed_tokens.weight"), quantize_dense_bits),
                 final_hc=hc(f"{stem}.hyper_connection_mixer", inject=False),
-                lm_head=proj("lm_head"),
+                lm_head=proj("lm_head") if affine_head is None else affine_head,
             ),
             kv_hayate=kv_hayate,
             kv_block_size=min(128, cfg.head_dim & -cfg.head_dim),

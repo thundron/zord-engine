@@ -64,8 +64,17 @@ layout(std430, binding = 6) readonly buffer Bias { float bias[]; };
 #endif
 
 // Eight N tiles form one aligned output Had128 block. Stage four K tiles
-// at a time (8 KiB at 8 bpw). At B=8 the full workgroup uses 14 KiB.
-shared uvec4 packed_tiles[4 * 8 * 16];
+// at a time. Fixed-rate variants reserve just 512 bytes per unit of rate_x2
+// (1.5–5 KiB of packed staging, versus 8 KiB for the generic variant).
+#ifdef EXL3_RATE_X2
+#if EXL3_RATE_X2 < 3 || EXL3_RATE_X2 > 10
+#error Fixed-rate fragment alignment is defined only for 1.5–5 bpw
+#endif
+const uint staged_rate = EXL3_RATE_X2;
+#else
+const uint staged_rate = 16u;
+#endif
+shared uvec4 packed_tiles[4 * 8 * staged_rate];
 shared TileRow rotated[ROW_PACKS][128];
 shared TileRow exchange[128];
 const float norm = 0.08838834764831844;
@@ -99,10 +108,51 @@ float window_decode(uvec3 ring, uint shift) {
 
 struct Fragment { vec4 lo; vec4 hi; };
 
+#ifdef EXL3_RATE_X2
+uint align_words(uint hi, uint lo, uint shift) {
+    // Two right shifts keep both counts in range even when shift is zero.
+    return (hi << shift) | ((lo >> 1u) >> (31u - shift));
+}
+#endif
+
 Fragment load_fragment(uint vec_base, uint lane, uint rate) {
-    uint words = 4u * rate;
     // The inverse fragment permutation puts eight consecutive states here:
     // four K coordinates (r,r+1,r+8,r+9) and the two columns c,c+8.
+#ifdef EXL3_RATE_X2
+    const uint words = 4u * EXL3_RATE_X2;
+#if EXL3_RATE_X2 == 8
+    // Exactly one word per fragment: the aligned window always starts
+    // halfway through the previous word, including fragment zero.
+    uint word = (lane + 31u) & 31u;
+    const uint shift = 16u;
+    uint next = lane;
+#else
+    // Prepend the 16-bit history, wrapping fragments that start before zero.
+    uint start = lane * words;
+    uint bit = start + (start < 16u ? words * 32u : 0u) - 16u;
+    uint word = bit / 32u, shift = bit % 32u;
+    uint next = word + 1u;
+    if (next == words) next = 0u;
+#endif
+    uint hi = ring_word(vec_base, word);
+    uint lo = ring_word(vec_base, next);
+    uint third = 0u;
+#if EXL3_RATE_X2 == 7 || EXL3_RATE_X2 > 8
+    // A window can straddle a third word at 3.5 or 5 bpw.
+    if (shift + words > 48u) {
+        uint last = word + 2u;
+        third = ring_word(vec_base, last < words ? last : last - words);
+    }
+#endif
+    // Align once, then recover the eight states at compile-time bit offsets.
+    // This leaves the exact half-rounded mul1 codebook computation unchanged.
+    uvec3 ring = uvec3(align_words(hi, lo, shift), align_words(lo, third, shift), 0u);
+#define STATE(i) window_decode(ring, ((i) * EXL3_RATE_X2) / 2u)
+    return Fragment(vec4(STATE(1u), STATE(2u), STATE(3u), STATE(4u)),
+                    vec4(STATE(5u), STATE(6u), STATE(7u), STATE(8u)));
+#undef STATE
+#else
+    uint words = 4u * rate;
     uint bit = (lane * words + words * 32u - 16u) % (words * 32u);
     uint word = bit / 32u, shift = bit % 32u;
     uvec3 ring;
@@ -115,6 +165,7 @@ Fragment load_fragment(uint vec_base, uint lane, uint rate) {
         w.hi[i] = window_decode(ring, shift + ((i + 5u) * rate) / 2u);
     }
     return w;
+#endif
 }
 
 TileRow dot4(vec4 w, TileRow x0, TileRow x1, TileRow x2, TileRow x3, TileRow a) {
@@ -152,7 +203,11 @@ void main() {
     uint fragment = lane % 32u;
     uint nt = lane / 32u;
     uint block_col = gl_WorkGroupID.x * 128u;
+#ifdef EXL3_RATE_X2
+    const uint rate = EXL3_RATE_X2;
+#else
     uint rate = shape.rate_x2;
+#endif
     uint slice_vecs = 8u * rate;
     uint tile_stride = (shape.width_out / 16u) * rate;
     TileRow a[ROW_PACKS], b[ROW_PACKS], c[ROW_PACKS], d[ROW_PACKS];

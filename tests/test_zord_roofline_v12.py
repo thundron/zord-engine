@@ -168,9 +168,10 @@ def runtime(request, tmp_path):
         rt.close()
 
 
-@pytest.mark.parametrize("with_host_table", [True, False])
-def test_gpu_generation_matches_legacy_and_queues_next(runtime, with_host_table, monkeypatch):
+@pytest.mark.parametrize("with_host_table,bundle", [(True, False), (False, False), (True, True)])
+def test_gpu_generation_matches_legacy_and_queues_next(runtime, with_host_table, bundle, monkeypatch):
     rt = runtime
+    monkeypatch.setattr(rt, "_queue_host_embeddings", bundle)
     if not with_host_table:
         for layer in rt.weights.layers:
             for name in ("ple", "engram"):
@@ -193,7 +194,7 @@ def test_gpu_generation_matches_legacy_and_queues_next(runtime, with_host_table,
         return orig_step(ids, *args, **kwargs)
 
     def record_async(*args):
-        events.append("submit")
+        events.append("submit_pair" if len(args) == 2 else "submit")
         return orig_async(*args)
 
     def record_item(x):
@@ -210,8 +211,12 @@ def test_gpu_generation_matches_legacy_and_queues_next(runtime, with_host_table,
     monkeypatch.setattr(mx.array, "item", record_item)
     gen = rt.generate(prompt, max_new_tokens=n)
     first = next(gen)
-    assert events[:4] == (["submit", "submit", "read", "host"] if with_host_table else
-                           ["submit", "device", "submit", "read"])
+    if not with_host_table:
+        assert events[:4] == ["submit", "device", "submit", "read"]
+    elif rt._queue_host_embeddings:
+        assert events[:4] == ["submit_pair", "read", "host", "submit_pair"]
+    else:
+        assert events[:4] == ["submit", "submit", "read", "host"]
     assert [first, *gen] == expected
     assert events.count("host" if with_host_table else "device") == n - 1
     assert run_benchmark(rt, prompt_tokens=4, decode_tokens=3)["decode_tok_per_sec"] > 0

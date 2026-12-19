@@ -1,7 +1,7 @@
 """zord-engine: hybrid MoE inference with continuous batching and native KV compression."""
 from importlib import import_module as _import_module
 
-__version__ = "1.18.0"
+__version__ = "1.20.0"
 SERVER_VERSION = __version__
 
 # Keep the NumPy/Vulkan entry points usable without MLX or mlx-lm installed.

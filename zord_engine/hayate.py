@@ -295,10 +295,7 @@ def _hple_backend(name: str, block_size: int):
         if name == "zig":
             raise ValueError("Zig .hple backend requires block_size=128")
         return None
-    zig = get_zig_io_backend()
-    if zig is None and name == "zig":
-        raise RuntimeError("Zig I/O library unavailable; build zord_engine/zig_io first")
-    return zig
+    return get_zig_io_backend(required=name == "zig")
 
 
 class HayatePLETable:
