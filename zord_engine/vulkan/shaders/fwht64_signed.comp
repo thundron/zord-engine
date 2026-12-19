@@ -1,0 +1,63 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Signs { float signs[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
+
+shared float exchange[2][64];
+
+float combine(float v, float peer, uint lane, uint step) {
+    // Boolean mix keeps the butterfly branchless between shuffles.
+    return peer + mix(v, -v, (lane & step) != 0u);
+}
+
+float butterfly(float v, uint step) {
+    return combine(v, subgroupShuffleXor(v, step), gl_SubgroupInvocationID, step);
+}
+
+void main() {
+    uint base = gl_WorkGroupID.x * 64u;
+    uint size = gl_SubgroupSize;
+    // The subgroup count proves the lanes are full on these paths. Assign
+    // vector indices by subgroup and lane, independent of local-ID mapping.
+    if ((size == 64u && gl_NumSubgroups == 1u) ||
+        (size == 32u && gl_NumSubgroups == 2u)) {
+        uint lane = gl_SubgroupID * size + gl_SubgroupInvocationID;
+        float v = x[base + lane] * signs[lane];
+        v = butterfly(v, 1u);
+        v = butterfly(v, 2u);
+        v = butterfly(v, 4u);
+        v = butterfly(v, 8u);
+        v = butterfly(v, 16u);
+        if (size == 64u) {
+            v = butterfly(v, 32u);
+        } else {
+            exchange[0][lane] = v;
+            barrier();
+            float peer = exchange[0][lane ^ 32u];
+            v = combine(v, peer, lane, 32u);
+        }
+        y[base + lane] = v * 0.125;
+    } else {
+        // Other sizes or partial subgroups: use workgroup-local indexing and
+        // ping-pong shared storage, never shuffling from an inactive lane.
+        uint lane = gl_LocalInvocationIndex;
+        float v = x[base + lane] * signs[lane];
+        exchange[0][lane] = v;
+        barrier();
+        for (uint stage = 0u; stage < 6u; ++stage) {
+            uint step = 1u << stage;
+            float peer = exchange[stage & 1u][lane ^ step];
+            v = combine(v, peer, lane, step);
+            if (stage < 5u) {
+                exchange[(stage + 1u) & 1u][lane] = v;
+                barrier();
+            }
+        }
+        y[base + lane] = v * 0.125;
+    }
+}

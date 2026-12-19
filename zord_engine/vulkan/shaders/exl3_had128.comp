@@ -1,0 +1,30 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) readonly buffer Signs { float suh[]; };
+layout(std430, binding = 2) writeonly buffer Rotated { float xh[]; };
+layout(push_constant) uniform Shape { uint width; } shape;
+
+shared float values[128];
+const float norm = 0.08838834764831844; // 1/sqrt(128)
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x * 128u + lane;
+    uint i = gl_WorkGroupID.y * shape.width + col;
+    float a = x[i] * suh[col];
+    float b = x[i + 64u] * suh[col + 64u];
+    for (uint stride = 1u; stride < 64u; stride <<= 1u) {
+        values[lane] = a;
+        values[lane + 64u] = b;
+        barrier();
+        uint peer = lane ^ stride;
+        float c = values[peer], d = values[peer + 64u];
+        a = (lane & stride) == 0u ? a + c : c - a;
+        b = (lane & stride) == 0u ? b + d : d - b;
+        barrier();
+    }
+    xh[i] = (a + b) * norm;
+    xh[i + 64u] = (a - b) * norm;
+}

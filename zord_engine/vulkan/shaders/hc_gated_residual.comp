@@ -1,0 +1,108 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { float h[]; };
+layout(std430, set = 0, binding = 1) readonly buffer RMSWeight { float nw[]; };
+layout(std430, set = 0, binding = 2) readonly buffer DownWeight { float down[]; };
+layout(std430, set = 0, binding = 3) readonly buffer UpWeight { float up[]; };
+layout(std430, set = 0, binding = 4) readonly buffer InWeight { float inject[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Output { float out_data[]; };
+#ifdef HC_BATCH
+layout(std430, set = 0, binding = 6) writeonly buffer PrevOutput { float h_prev[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer InjOutput { float inj_out[]; };
+#endif
+layout(push_constant, std430) uniform Params {
+    uint hidden; uint rank; uint norm_stride; uint with_inject;
+    uint input_mode; uint down_mode; uint inject_mode; float eps;
+#ifdef HC_BATCH
+    uint copy_prev;
+#endif
+} pc;
+
+shared float inv_rms[4];
+shared float mid[1024];
+
+// Match the MLX casts at the edge of RMSNorm and the low-precision dot products.
+float rounded(float x, uint mode) {
+    if (mode == 1u) {
+        uint b = floatBitsToUint(x);
+        if (isnan(x)) return x;
+        return uintBitsToFloat((b + 0x7fffu + ((b >> 16u) & 1u)) & 0xffff0000u);
+    }
+    if (mode == 2u) return unpackHalf2x16(packHalf2x16(vec2(x, 0.0))).x;
+    return x;
+}
+
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+float normed(uint base, uint i) {
+    precise float v = h[base + i] * inv_rms[i / pc.hidden];
+    return rounded(v * (1.0 + nw[pc.norm_stride == 0u ? i % pc.hidden : i]), pc.input_mode);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint width = 4u * pc.hidden;
+    uint base = row * width;
+#ifdef HC_BATCH
+    uint outBase = row * pc.hidden;
+#else
+    uint outBase = row * (pc.hidden + 4u * pc.with_inject);
+#endif
+    uint s = gl_SubgroupID;
+    uint t = gl_SubgroupInvocationID;
+    uint stride = gl_SubgroupSize;
+    for (uint stream = s; stream < 4u; stream += gl_NumSubgroups) {
+        float square = 0.0;
+        for (uint j = t; j < pc.hidden; j += stride) {
+            float v = h[base + stream * pc.hidden + j];
+            square = fma(v, v, square);
+        }
+        float sum = subgroupAdd(square);
+        if (subgroupElect()) inv_rms[stream] = inversesqrt(sum / float(pc.hidden) + pc.eps);
+    }
+    barrier();
+    // One subgroup per rank component (and optional injection score). Keeping
+    // only the inverse RMS and low-rank activations in shared memory avoids a
+    // hardware-specific hidden-size limit on the four normalized streams.
+    for (uint r = s; r < pc.rank + 4u * pc.with_inject; r += gl_NumSubgroups) {
+        bool isDown = r < pc.rank;
+        uint offset = (isDown ? r : r - pc.rank) * width;
+        float acc = 0.0;
+        for (uint j = t; j < width; j += stride) {
+            float w = isDown ? down[offset + j] : inject[offset + j];
+            acc = fma(normed(base, j), w, acc);
+        }
+        float dot = subgroupAdd(acc);
+        if (subgroupElect()) {
+            float v = rounded(dot, isDown ? pc.down_mode : pc.inject_mode) * 0.25;
+            if (isDown) mid[r] = v * sigmoid(v);
+#ifdef HC_BATCH
+            else inj_out[row * 4u + r - pc.rank] = 2.0 * sigmoid(v);
+#else
+            else out_data[outBase + pc.hidden + r - pc.rank] = 2.0 * sigmoid(v);
+#endif
+        }
+    }
+    barrier();
+    for (uint j = gl_LocalInvocationIndex; j < pc.hidden; j += 64u) {
+        precise float collapse = 0.0;
+        for (uint stream = 0u; stream < 4u; ++stream) {
+            uint i = stream * pc.hidden + j;
+            float gate = 0.0;
+            for (uint r = 0u; r < pc.rank; ++r)
+                gate = fma(mid[r], up[i * pc.rank + r], gate);
+            collapse += sigmoid(gate) * normed(base, i);
+        }
+        out_data[outBase + j] = rounded(collapse * 0.25, pc.input_mode);
+    }
+    // Qwen4's h_prev is the original h. Only copy it when the batch
+    // caller requested a distinct output buffer; it can also alias h.
+#ifdef HC_BATCH
+    if (pc.copy_prev != 0u)
+        for (uint j = gl_LocalInvocationIndex; j < width; j += 64u)
+            h_prev[base + j] = h[base + j];
+#endif
+}

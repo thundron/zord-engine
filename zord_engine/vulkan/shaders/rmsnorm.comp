@@ -1,0 +1,29 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Weight { float w[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Output { float y[]; };
+layout(push_constant, std430) uniform Push { uint width; float eps; uint add_one; uint weight_stride; } pc;
+
+shared float sums[64];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.x * pc.width;
+    float squares = 0.0;
+    for (uint j = lane; j < pc.width; j += 64u) {
+        float value = x[base + j];
+        squares = fma(value, value, squares);
+    }
+    sums[lane] = squares;
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) sums[lane] += sums[lane + stride];
+        barrier();
+    }
+    float inv = inversesqrt(sums[0] / float(pc.width) + pc.eps);
+    for (uint j = lane; j < pc.width; j += 64u) {
+        y[base + j] = x[base + j] * inv * (w[gl_WorkGroupID.x * pc.weight_stride + j] + float(pc.add_one));
+    }
+}

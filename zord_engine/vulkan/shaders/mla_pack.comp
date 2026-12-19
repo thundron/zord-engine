@@ -1,0 +1,24 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Expanded { float kv[]; };
+layout(std430, set = 0, binding = 1) readonly buffer SharedRope { float rope[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Keys { float k[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Values { float v[]; };
+layout(push_constant, std430) uniform Params {
+    uint count; uint heads; uint nope; uint rope_width; uint value_width;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_WorkGroupID.y * (gl_NumWorkGroups.x * 64u);
+    if (i >= pc.count) return;
+    uint width = max(pc.nope + pc.rope_width, pc.value_width);
+    uint row = i / width, col = i % width;
+    uint token = row / pc.heads;
+    uint base = row * (pc.nope + pc.value_width);
+    if (col < pc.nope + pc.rope_width) {
+        k[row * (pc.nope + pc.rope_width) + col] = col < pc.nope ? kv[base + col]
+            : rope[token * pc.rope_width + col - pc.nope];
+    }
+    if (col < pc.value_width) v[row * pc.value_width + col] = kv[base + pc.nope + col];
+}

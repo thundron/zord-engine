@@ -1,0 +1,145 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Query { float q[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Key { float k[]; };
+#ifdef GDN_BATCH
+layout(std430, set = 0, binding = 2) readonly buffer Values { float v[]; };
+layout(std430, set = 0, binding = 5) readonly buffer DecayGate { float a[]; };
+layout(std430, set = 0, binding = 6) readonly buffer UpdateGate { float b_gate[]; };
+layout(std430, set = 0, binding = 7) readonly buffer Parameters { float params[]; };
+#else
+// v[B*Hv*Dv], a[B*Hv], b[B*Hv], A_log[Hv], dt_bias[Hv].
+layout(std430, set = 0, binding = 2) readonly buffer ValuesAndGates { float data[]; };
+#endif
+layout(std430, set = 0, binding = 3) buffer Recurrent { float state[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Result { float y[]; };
+layout(push_constant, std430) uniform Params {
+    uint dk;
+    uint dv;
+    uint hv;
+    uint repeat_factor;
+    uint rounding; // two bits each: Q/K, A + dt_bias, B (0=f32, 1=bf16, 2=f16)
+} pc;
+
+shared vec3 partial[64];
+shared float decay;
+shared float beta;
+shared float delta;
+shared float q_scale;
+shared float k_scale;
+
+float rounded(float x, uint mode) {
+    if (mode == 1u) {
+        uint bits = floatBitsToUint(x);
+        if (isnan(x) || isinf(x)) return x;
+        return uintBitsToFloat((bits + 0x7fffu + ((bits >> 16u) & 1u)) & 0xffff0000u);
+    }
+    if (mode == 2u) return unpackHalf2x16(packHalf2x16(vec2(x, 0.0))).x;
+    return x;
+}
+
+float softplus(float x, uint mode) {
+    float z = rounded(exp(-abs(x)), mode);
+    // Preserve the tail when 1 + z would round to 1.
+    float log1p_z = z < 0.0625
+        ? z * (1.0 + z * (-0.5 + z * (1.0 / 3.0 + z * (-0.25 + z * 0.2))))
+        : log(1.0 + z);
+    return rounded(max(x, 0.0) + rounded(log1p_z, mode), mode);
+}
+
+void reduce_to_zero(uint lane, vec3 x) {
+    partial[lane] = x;
+    barrier();
+    for (uint stride = 32u; stride != 0u; stride >>= 1u) {
+        if (lane < stride) partial[lane] += partial[lane + stride];
+        barrier();
+    }
+}
+
+void main() {
+    // Each group owns one state row; each lane exclusively owns its columns.
+    uint lane = gl_LocalInvocationIndex;
+    uint bh = gl_WorkGroupID.y;
+    uint head = bh % pc.hv;
+    uint batch = bh / pc.hv;
+    uint hk = pc.hv / pc.repeat_factor;
+    uint qk_base = (batch * hk + head / pc.repeat_factor) * pc.dk;
+    uint out_index = bh * pc.dv + gl_WorkGroupID.x;
+    uint state_base = out_index * pc.dk;
+#ifdef GDN_BATCH
+    float value = v[out_index];
+#else
+    uint heads = gl_NumWorkGroups.y;
+    uint a_base = heads * pc.dv;
+    uint b_base = a_base + heads;
+    uint log_base = b_base + heads;
+    uint bias_base = log_base + pc.hv;
+    float value = data[out_index];
+#endif
+
+    uint qmode = pc.rounding & 3u;
+    uint amode = (pc.rounding >> 2u) & 3u;
+    uint bmode = (pc.rounding >> 4u) & 3u;
+    float dim = float(pc.dk);
+    if (lane == 0u) {
+#ifdef GDN_BATCH
+        float dt = softplus(rounded(a[bh] + params[pc.hv + head], amode), amode);
+        decay = exp(-exp(params[head]) * dt);
+        float b = b_gate[bh];
+#else
+        float dt = softplus(rounded(data[a_base + bh] + data[bias_base + head], amode), amode);
+        decay = exp(-exp(data[log_base + head]) * dt);
+        float b = data[b_base + bh];
+#endif
+        float neg_sig = rounded(1.0 / rounded(1.0 + rounded(exp(abs(b)), bmode), bmode), bmode);
+        beta = rounded(b < 0.0 ? neg_sig : 1.0 - neg_sig, bmode);
+    }
+    barrier();
+
+    float row[16]; // runtime bounds dk to 1024
+    vec3 stats = vec3(0.0);
+    for (uint j = lane, slot = 0; j < pc.dk; j += 64u, ++slot) {
+        float qi = q[qk_base + j], ki = k[qk_base + j];
+        row[slot] = state[state_base + j] * decay;
+        stats.xy += vec2(qi * qi, ki * ki);
+        // FP32 can fold the key normalization into the reduced dot product.
+        if (qmode == 0u) stats.z += row[slot] * ki;
+    }
+    reduce_to_zero(lane, stats);
+    if (lane == 0u) {
+        if (qmode == 0u) {
+            q_scale = inversesqrt((partial[0].x + 1e-6) * dim);
+            k_scale = inversesqrt(partial[0].y + 1e-6);
+            delta = (value - partial[0].z * k_scale) * beta;
+        } else {
+            q_scale = inversesqrt(partial[0].x / dim + 1e-6 / dim);
+            k_scale = inversesqrt(partial[0].y / dim + 1e-6 / dim);
+        }
+    }
+    barrier();
+    if (qmode != 0u) {
+        float pred = 0.0;
+        float k_out = rounded(inversesqrt(dim), qmode);
+        for (uint j = lane, slot = 0; j < pc.dk; j += 64u, ++slot) {
+            float kn = rounded(rounded(k[qk_base + j] * k_scale, qmode) * k_out, qmode);
+            pred += row[slot] * kn;
+        }
+        reduce_to_zero(lane, vec3(pred, 0.0, 0.0));
+        if (lane == 0u) delta = (value - partial[0].x) * beta;
+        barrier();
+    }
+
+    float readout = 0.0;
+    float q_out = rounded(1.0 / dim, qmode), k_out = rounded(inversesqrt(dim), qmode);
+    for (uint j = lane, slot = 0; j < pc.dk; j += 64u, ++slot) {
+        float qi = q[qk_base + j], ki = k[qk_base + j];
+        float kn = qmode == 0u ? ki * k_scale : rounded(rounded(ki * k_scale, qmode) * k_out, qmode);
+        float qn = qmode == 0u ? qi : rounded(rounded(qi * q_scale, qmode) * q_out, qmode);
+        float next = row[slot] + kn * delta;
+        state[state_base + j] = next;
+        readout += next * qn;
+    }
+    reduce_to_zero(lane, vec3(readout, 0.0, 0.0));
+    if (lane == 0u) y[out_index] = rounded(partial[0].x * (qmode == 0u ? q_scale : 1.0), qmode);
+}

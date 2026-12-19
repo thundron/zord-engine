@@ -1,0 +1,153 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Input4 { vec4 x4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer PackedWeight { uint w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer PackedWeight4 { uvec4 w4[]; };
+layout(std430, set = 0, binding = 2) readonly buffer PackedScale { uint scales[]; };
+layout(std430, set = 0, binding = 3) readonly buffer PackedBias { uint biases[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Output { float y[]; };
+layout(push_constant, std430) uniform Params {
+    uint N; uint K; uint group_size; uint bits; uint scale_mode; uint bias_mode; uint scalar_weights;
+} pc;
+
+shared float partial[64];
+
+float meta(uint packed, uint idx, uint bf16) {
+    if (bf16 != 0u)
+        return uintBitsToFloat((packed >> ((idx & 1u) * 16u)) << 16u);
+    return unpackHalf2x16(packed)[idx & 1u];
+}
+
+vec2 affine(uint g) {
+    float scale = pc.scale_mode == 2u ? uintBitsToFloat(scales[g]) : meta(scales[g >> 1u], g, pc.scale_mode);
+    float bias = pc.bias_mode == 2u ? uintBitsToFloat(biases[g]) : meta(biases[g >> 1u], g, pc.bias_mode);
+    return vec2(scale, bias);
+}
+
+float addScalar(float acc, uint k, uint xBase, uint wordBase, uint groupBase, uint gShift) {
+    uint bit = k * pc.bits;
+    uint wi = wordBase + (bit >> 5u);
+    uint offset = bit & 31u;
+    uint q = w[wi] >> offset;
+    if (offset + pc.bits > 32u) q |= w[wi + 1u] << (32u - offset);
+    vec2 sb = affine(groupBase + (k >> gShift));
+    return fma(x[xBase + k], fma(float(q & ((1u << pc.bits) - 1u)), sb.x, sb.y), acc);
+}
+
+vec4 addQuad(vec4 acc, uint xi, uvec4 q, vec2 sb) {
+    return fma(x4[xi], fma(vec4(q), vec4(sb.x), vec4(sb.y)), acc);
+}
+
+vec4 add4(uint lane, uint xVec, uint wVec, uint groupBase, uint gShift) {
+    vec4 acc = vec4(0.0);
+    for (uint j = lane; j < (pc.K >> 5u); j += gl_WorkGroupSize.x) {
+        uvec4 packed = w4[wVec + j];
+        vec2 sb = affine(groupBase + ((32u * j) >> gShift));
+        uint xi = xVec + 8u * j;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint word = packed[i];
+            acc = addQuad(acc, xi + 2u * i, (uvec4(word) >> uvec4(0, 4, 8, 12)) & 15u, sb);
+            acc = addQuad(acc, xi + 2u * i + 1u, (uvec4(word) >> uvec4(16, 20, 24, 28)) & 15u, sb);
+        }
+    }
+    return acc;
+}
+
+vec4 add8(uint lane, uint xVec, uint wVec, uint groupBase, uint gShift) {
+    vec4 acc = vec4(0.0);
+    for (uint j = lane; j < (pc.K >> 4u); j += gl_WorkGroupSize.x) {
+        uvec4 packed = w4[wVec + j];
+        vec2 sb = affine(groupBase + ((16u * j) >> gShift));
+        uint xi = xVec + 4u * j;
+        for (uint i = 0u; i < 4u; ++i)
+            acc = addQuad(acc, xi + i, (uvec4(packed[i]) >> uvec4(0, 8, 16, 24)) & 255u, sb);
+    }
+    return acc;
+}
+
+uvec4 unpack6(uvec4 words, uint bridge, uint bit) {
+    uint wi = bit >> 5u;
+    uint offset = bit & 31u;
+    uint q = words[wi] >> offset;
+    if (offset > 8u) {
+        uint next = wi == 3u ? bridge : words[(wi + 1u) & 3u];
+        q |= next << (32u - offset);
+    }
+    return (uvec4(q) >> uvec4(0, 6, 12, 18)) & 63u;
+}
+
+vec4 add6(uint lane, uint xVec, uint wVec, uint vectors, uint groupBase, uint gShift) {
+    vec4 acc = vec4(0.0);
+    // Each 64 weights form a three-uvec4 block. Assign each quad of four
+    // values (24 bits) to the vector containing its first bit: 6 + 5 + 5.
+    // Adjacent lanes start on adjacent vectors. Only phases 0 and 1 need
+    // the next vector's first word, which is always in the same full block.
+    for (uint j = lane; j < vectors; j += gl_WorkGroupSize.x) {
+        uint phase = j % 3u;
+        uint quad = (j / 3u) * 16u + (phase == 0u ? 0u : (phase == 1u ? 6u : 11u));
+        uint bit = phase == 0u ? 0u : (phase == 1u ? 16u : 8u);
+        uint wi = wVec + j;
+        uvec4 packed = w4[wi];
+        uint bridge = phase == 2u ? 0u : w[(wi + 1u) * 4u];
+        uint g = groupBase + ((quad * 4u) >> gShift);
+        vec2 sb = affine(g);
+        // At GS32, phase 1 starts at k=24 within the block. The third quad
+        // starts the next group. Other phases stay inside their first group.
+        vec2 next = sb;
+        if (phase == 1u && gShift == 5u) next = affine(g + 1u);
+        uint count = phase == 0u ? 6u : 5u;
+        for (uint i = 0u; i < count; ++i)
+            acc = addQuad(acc, xVec + quad + i, unpack6(packed, bridge, bit + i * 24u), i < 2u ? sb : next);
+    }
+    return acc;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    uint col = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+    if (col >= pc.N) return;
+    uint local = gl_LocalInvocationIndex;
+    // For full, fixed-size subgroups, assign a contiguous range to each one.
+    // Fall back to the guaranteed contiguous workgroup indices otherwise.
+    uint lane = gl_NumSubgroups * gl_SubgroupSize == gl_WorkGroupSize.x
+        ? gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID : local;
+    uint xBase = row * pc.K;
+    uint wordBase = col * ((pc.K >> 5u) * pc.bits);
+    uint gShift = pc.group_size == 32u ? 5u : 6u;
+    uint groupBase = col * (pc.K >> gShift);
+    float acc = 0.0;
+    if (pc.K < 256u || pc.scalar_weights != 0u || pc.bits < 4u) {
+        for (uint k = lane; k < pc.K; k += gl_WorkGroupSize.x)
+            acc = addScalar(acc, k, xBase, wordBase, groupBase, gShift);
+    } else if (pc.bits == 4u) {
+        acc = dot(add4(lane, xBase >> 2u, wordBase >> 2u, groupBase, gShift), vec4(1.0));
+    } else if (pc.bits == 8u) {
+        acc = dot(add8(lane, xBase >> 2u, wordBase >> 2u, groupBase, gShift), vec4(1.0));
+    } else {
+        // At 6 bits, an odd count of 32-value blocks means the next row
+        // alternates between 0 and 2 mod 4 words. Peel one 6-word group
+        // off that row's head (or tail on aligned rows), never overreading.
+        // GS64 has no such peel: its rows are already uvec4-aligned.
+        uint head = (wordBase & 3u) == 0u ? 0u : 32u;
+        uint blocks = (pc.K - head) >> 6u;
+        uint tail = head + 64u * blocks;
+        if (lane < head) acc = addScalar(acc, lane, xBase, wordBase, groupBase, gShift);
+        if (tail + lane < pc.K) acc = addScalar(acc, tail + lane, xBase, wordBase, groupBase, gShift);
+        acc += dot(add6(lane, (xBase + head) >> 2u, (wordBase + (head >> 5u) * 6u) >> 2u,
+                        blocks * 3u, groupBase + (head >> gShift), gShift), vec4(1.0));
+    }
+    float sum = subgroupAdd(acc);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) partial[gl_SubgroupID] = sum;
+        barrier();
+        if (local == 0u) {
+            sum = partial[0];
+            for (uint s = 1u; s < gl_NumSubgroups; ++s) sum += partial[s];
+        }
+    }
+    if (local == 0u) y[row * pc.N + col] = sum;
+}

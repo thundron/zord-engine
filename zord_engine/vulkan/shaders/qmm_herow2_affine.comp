@@ -1,0 +1,80 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 1) readonly buffer PackedWeight { uint w_q[]; };
+layout(std430, set = 0, binding = 2) readonly buffer PackedScale { uint scales[]; };
+layout(std430, set = 0, binding = 3) readonly buffer PackedBias { uint biases[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Output { float y[]; };
+layout(push_constant, std430) uniform Params { uint Out; uint In; uint group_size; uint bits; } pc;
+
+shared float partial[64];
+
+float dequantize(uint word, uint offset, uint mask, uint group) {
+    uint q = w_q[word] >> offset;
+    if (pc.bits == 3u) {
+        // LSB-first 3-bit fields starting at bit 30 or 31 straddle words.
+        // Read the next word only at those offsets (otherwise it may be OOB).
+        bool crosses = offset > 29u;
+        uint carry = w_q[word + uint(crosses)] << ((32u - offset) & 31u);
+        q |= mix(0u, carry, crosses);
+    }
+    // Group indices run across rows before packing into pairs. Both arrays
+    // have a padded last word if the total group count is odd.
+    uint halfIndex = group & 1u;
+    float scale = unpackHalf2x16(scales[group >> 1u])[halfIndex];
+    float bias = unpackHalf2x16(biases[group >> 1u])[halfIndex];
+    return fma(float(q & mask), scale, bias);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    uint outCol = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationIndex;
+    uint groupShift = pc.group_size == 32u ? 5u : 6u;
+    uint mask = (1u << pc.bits) - 1u;
+    uint xBase = row * pc.In;
+    uint wordBase = outCol * ((pc.In >> 5u) * pc.bits);
+    uint groupBase = outCol * (pc.In >> groupShift);
+
+    uint bit = lane * pc.bits;
+    uint word = wordBase + (bit >> 5u);
+    uint group = groupBase + (lane >> groupShift);
+    uint full = pc.In & ~63u;
+    float acc = 0.0;
+    for (uint block = 0u; block < full; block += 64u) {
+        float w = dequantize(word, bit & 31u, mask, group);
+        acc = fma(x[xBase + block + lane], w, acc);
+        word += 2u * pc.bits;
+        group += 64u >> groupShift;
+    }
+    if (full < pc.In) {
+        // In is a multiple of group_size, so the only possible tail is 32
+        // values (group_size == 32). Mask out the upper 32 lanes' contributions.
+        uint tailLane = lane & 31u;
+        uint tailBit = tailLane * pc.bits;
+        uint tailWord = wordBase + (full >> 5u) * pc.bits + (tailBit >> 5u);
+        float w = dequantize(tailWord, tailBit & 31u, mask, groupBase + (full >> groupShift));
+        float v = x[xBase + full + tailLane];
+        acc = mix(acc, fma(v, w, acc), lane < 32u);
+    }
+
+    float sum = subgroupAdd(acc);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) {
+            partial[gl_SubgroupID] = sum;
+        }
+        barrier();
+        if (lane == 0u) {
+            sum = partial[0] + partial[1];
+            for (uint sg = 2u; sg < gl_NumSubgroups; ++sg) {
+                sum += partial[sg];
+            }
+        }
+    }
+    if (lane == 0u) {
+        y[row * pc.Out + outCol] = sum;
+    }
+}

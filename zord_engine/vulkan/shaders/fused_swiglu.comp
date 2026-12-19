@@ -1,0 +1,39 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { float gu[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Output { float y[]; };
+layout(push_constant, std430) uniform Params { uint inter; } pc;
+
+vec4 load4(uint i) {
+    // Scalar-addressable storage also supports unaligned rows and tails.
+    return vec4(gu[i], gu[i + 1u], gu[i + 2u], gu[i + 3u]);
+}
+
+void main() {
+    uint col = gl_GlobalInvocationID.x * 4u;
+    if (col >= pc.inter) {
+        return;
+    }
+
+    // Each input row is [gate[inter], up[inter]].
+    uint row = gl_WorkGroupID.y;
+    uint dst = row * pc.inter + col;
+    uint gate = row * (2u * pc.inter) + col;
+    uint up = gate + pc.inter;
+    uint remaining = pc.inter - col;
+    if (remaining >= 4u) {
+        vec4 g = load4(gate);
+        vec4 u = load4(up);
+        vec4 v = (g / (1.0 + exp(-g))) * u;
+        y[dst] = v.x;
+        y[dst + 1u] = v.y;
+        y[dst + 2u] = v.z;
+        y[dst + 3u] = v.w;
+    } else {
+        for (uint i = 0u; i < remaining; ++i) {
+            float g = gu[gate + i];
+            y[dst + i] = (g / (1.0 + exp(-g))) * gu[up + i];
+        }
+    }
+}

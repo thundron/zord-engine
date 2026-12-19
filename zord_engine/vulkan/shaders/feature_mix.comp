@@ -1,0 +1,28 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Key { float k[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Query { float q[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Value { float v[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Output { float y[]; };
+layout(push_constant, std430) uniform Params { uint width; uint signed_sqrt; } pc;
+
+shared float sum[64];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint base = gl_WorkGroupID.x * pc.width;
+    float dot_product = 0.0;
+    for (uint j = lane; j < pc.width; j += 64u) dot_product += k[base + j] * q[base + j];
+    sum[lane] = dot_product;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lane < s) sum[lane] += sum[lane + s];
+        barrier();
+    }
+    float score = sum[0] / sqrt(float(pc.width));
+    if (pc.signed_sqrt != 0u) score = sign(score) * sqrt(max(abs(score), 1e-6));
+    float z = exp(-abs(score));
+    float gate = (score < 0.0 ? z : 1.0) / (1.0 + z);
+    for (uint j = lane; j < pc.width; j += 64u) y[base + j] = v[j] * gate;
+}

@@ -1,0 +1,159 @@
+#version 450
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Tiles { float targets[]; };
+layout(std430, binding = 1) coherent buffer Trace { uint records[]; };
+layout(std430, binding = 2) writeonly buffer Packed { uint rings[]; };
+layout(std430, binding = 3) writeonly buffer States { uint states[]; };
+layout(push_constant) uniform Shape { uint rate_x2; } shape;
+
+const uint length = 256u;
+const uint suffix_bits = 10u;
+const uint suffixes = 1u << suffix_bits;
+const uint suffix_mask = suffixes - 1u;
+const uint full_mask = 65535u;
+const uint unreachable = 65536u;
+const uint warm_half = 32u;
+const uint lanes = gl_WorkGroupSize.x;
+
+// Two ping-pong banks, exactly 16 KiB total. The trace lives in device storage.
+shared float costs[2u * suffixes];
+shared uint full_states[2u * suffixes];
+
+float mul1(uint code) {
+    uint x = code * 0x83DCD12Du;
+    uint b = (x & 255u) + ((x >> 8u) & 255u) + ((x >> 16u) & 255u) + (x >> 24u);
+    // IEEE 0x1eee = 1774 * 2^-18, 0xc931 = -1329 * 2^-7. Apply a single
+    // rounding to binary16 (ties to even), as in exl3_mul1_qmm.comp.
+    int num = int(1024u + b) * 1774 - 1329 * 2048;
+    uint mag = uint(abs(num));
+    uint shift = uint(max(findMSB(mag) - 10, 0));
+    uint step = 1u << shift;
+    uint q = mag >> shift;
+    uint rem = mag & (step - 1u);
+    if (rem * 2u > step || (rem * 2u == step && (q & 1u) != 0u)) q++;
+    return (num < 0 ? -float(q << shift) : float(q << shift)) * (1.0 / 262144.0);
+}
+
+uint bits_at(uint i) {
+    // Half rates alternate floor(K), ceil(K), starting with floor(K).
+    return (shape.rate_x2 >> 1u) + (shape.rate_x2 & i & 1u);
+}
+
+uint survivor(uint prev, uint next, uint q, uint ki, float target, uint mask, uint required) {
+    uint rank_count = 1u << ki;
+    uint b = q & (rank_count - 1u);
+    uint best_full = unreachable;
+    float best_cost = uintBitsToFloat(0x7f800000u);
+    if ((b & mask) == required) {
+        for (uint rank = 0u; rank < rank_count; ++rank) {
+            uint p = (q >> ki) | (rank << (suffix_bits - ki));
+            uint old_full = full_states[prev + p];
+            if (old_full == unreachable) continue;
+            uint candidate = ((old_full << ki) | b) & full_mask;
+            precise float delta = target - mul1(candidate);
+            precise float score = costs[prev + p] + delta * delta;
+            // Keep the first rank on ties, including reachable +INF from overflow.
+            if (best_full == unreachable || score < best_cost) {
+                best_cost = score;
+                best_full = candidate;
+            }
+        }
+    }
+    costs[next + q] = best_cost;
+    full_states[next + q] = best_full;
+    return best_full == unreachable ? q : best_full;
+}
+
+void advance(uint t, uint ki, float target, uint mask, uint required, uint trace_base) {
+    uint prev = (t & 1u) * suffixes;
+    uint next = prev ^ suffixes;
+    for (uint q = 2u * gl_LocalInvocationID.x; q < suffixes; q += 2u * lanes) {
+        uint a = survivor(prev, next, q, ki, target, mask, required);
+        uint b = survivor(prev, next, q + 1u, ki, target, mask, required);
+        records[trace_base + (t * suffixes + q) / 2u] = a | (b << 16u);
+    }
+    barrier();
+}
+
+uint trace_state(uint trace_base, uint t, uint q) {
+    uint word = records[trace_base + (t * suffixes + q) / 2u];
+    return (word >> ((q & 1u) * 16u)) & full_mask;
+}
+
+void main() {
+    uint tile = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint trace_base = tile * length * (suffixes / 2u);
+    uint tile_base = tile * length;
+    for (uint q = lane; q < suffixes; q += lanes) {
+        costs[q] = 0.0;
+        full_states[q] = q;
+    }
+    barrier();
+
+    // Warm up across the seam with every suffix equally likely. The trace is
+    // indexed by chronological step (not by the wrapped input index).
+    for (uint t = 0u; t < 2u * warm_half; ++t) {
+        uint i = (length - warm_half + t) % length;
+        advance(t, bits_at(i), targets[tile_base + i], 0u, 0u, trace_base);
+    }
+    groupMemoryBarrier();
+    barrier();
+    if (lane == 0u) {
+        // An even number of advances leaves the terminal costs in bank zero.
+        uint q = 0u;
+        for (uint s = 1u; s < suffixes; ++s) {
+            if (costs[s] < costs[q]) q = s;
+        }
+        // Each stored full state still contains the predecessor's 10-bit
+        // suffix after shifting out the new bits (ki <= 6).
+        for (uint t = 2u * warm_half - 1u; t >= warm_half; --t)
+            q = (trace_state(trace_base, t, q) >> bits_at(t - warm_half)) & suffix_mask;
+        full_states[suffixes] = trace_state(trace_base, warm_half - 1u, q);
+    }
+    barrier();
+    uint initial = full_states[suffixes];
+    uint terminal = initial & suffix_mask;
+    for (uint q = lane; q < suffixes; q += lanes) {
+        costs[q] = q == terminal ? 0.0 : uintBitsToFloat(0x7f800000u);
+        full_states[q] = q == terminal ? initial : unreachable;
+    }
+    barrier();
+
+    // Overwrite the warm trace. Force the last sixteen emitted bits to equal
+    // the initial state, even when a group only partially overlaps that suffix.
+    uint ring_bits = (length / 2u) * shape.rate_x2;
+    uint remaining = ring_bits;
+    for (uint i = 0u; i < length; ++i) {
+        uint ki = bits_at(i);
+        remaining -= ki;
+        uint mask = remaining < 16u ? (1u << min(16u - remaining, ki)) - 1u : 0u;
+        uint required = remaining < 16u ? (initial >> remaining) & mask : 0u;
+        advance(i, ki, targets[tile_base + i], mask, required, trace_base);
+    }
+    groupMemoryBarrier();
+    barrier();
+    if (lane != 0u) return;
+
+    // Trace backwards from the enforced terminal suffix. Groups are MSB first
+    // in the logical uint32 ring; walking backwards fills each word from its LSB.
+    uint word = (tile + 1u) * (ring_bits / 32u);
+    uint acc = 0u, filled = 0u, state_hi = 0u, q = terminal;
+    for (uint t = length; t != 0u; --t) {
+        uint i = t - 1u;
+        uint ki = bits_at(i);
+        uint state = trace_state(trace_base, i, q);
+        q = (state >> ki) & suffix_mask;
+        if ((i & 1u) != 0u) state_hi = state << 16u;
+        else states[(tile_base + i) / 2u] = state_hi | state;
+        uint b = state & ((1u << ki) - 1u);
+        acc |= b << filled;
+        filled += ki;
+        if (filled >= 32u) {
+            rings[--word] = acc;
+            acc = filled == 32u ? 0u : b >> (32u - (filled - ki));
+            filled -= 32u;
+        }
+    }
+}

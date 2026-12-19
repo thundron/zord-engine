@@ -1,0 +1,148 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Query { float q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Key { float k[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Value { float v[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer Output { float y[]; };
+#ifdef SDPA_STREAM
+layout(set = 0, binding = 4, std430) buffer Stream { float carry[]; };
+#endif
+layout(push_constant, std430) uniform Push {
+    uint heads;
+    uint kv_heads;
+    uint seq;
+    uint width;
+    uint value_width;
+    float scale;
+    uint token_major;
+    uint bf16;
+#ifdef SDPA_STREAM
+    uint first;
+    uint last;
+    uint value_pass;
+#endif
+} pc;
+
+shared float reduction[64];
+shared float probabilities[64];
+const uint TILE = 64u;
+const uint OUTPUTS_PER_LANE = 16u; // host checks value_width <= TILE * OUTPUTS_PER_LANE
+
+float bf16_round(float x) {
+    if (isnan(x) || isinf(x)) return x;
+    uint b = floatBitsToUint(x);
+    return uintBitsToFloat((b + 0x7fffu + ((b >> 16u) & 1u)) & 0xffff0000u);
+}
+
+uint kv_index(uint t, uint head, uint batch) {
+    return pc.token_major != 0u ? (batch * pc.seq + t) * pc.kv_heads + head
+                                : (batch * pc.kv_heads + head) * pc.seq + t;
+}
+
+float attention_score(uint t, uint q_base, uint kv_head, uint batch) {
+    uint k_base = kv_index(t, kv_head, batch) * pc.width;
+    float dot_product = 0.0;
+    for (uint d = 0u; d < pc.width; ++d) {
+        float query = q[q_base + d];
+        if (pc.bf16 != 0u) query = bf16_round(query * bf16_round(pc.scale));
+        dot_product = fma(query, k[k_base + d], dot_product);
+    }
+    return pc.bf16 != 0u ? bf16_round(dot_product) : dot_product * pc.scale;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint batch = gl_WorkGroupID.y;
+    uint q_head = batch * pc.heads + head;
+    uint kv_head = head / (pc.heads / pc.kv_heads);
+    uint q_base = q_head * pc.width;
+    float neg_inf = uintBitsToFloat(0xff800000u);
+    float running_max = neg_inf;
+    float running_sum = 0.0;
+    float acc[OUTPUTS_PER_LANE];
+    for (uint j = 0u; j < OUTPUTS_PER_LANE; ++j) acc[j] = 0.0;
+#ifdef SDPA_STREAM
+    uint carry_base = q_head * (pc.value_width + 2u);
+    if (pc.first == 0u || pc.value_pass != 0u) {
+        running_max = carry[carry_base];
+        running_sum = carry[carry_base + 1u];
+    }
+    if (pc.first == 0u && (pc.bf16 == 0u || pc.value_pass != 0u)) {
+        for (uint d = lane; d < pc.value_width; d += TILE) acc[d / TILE] = carry[carry_base + 2u + d];
+    }
+    if (pc.value_pass == 0u)
+#endif
+    for (uint start = 0u; start < pc.seq; start += TILE) {
+        uint count = min(pc.seq - start, TILE);
+        float score = neg_inf;
+        if (lane < count) score = attention_score(start + lane, q_base, kv_head, batch);
+        reduction[lane] = score;
+        barrier();
+        for (uint stride = TILE / 2u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) reduction[lane] = max(reduction[lane], reduction[lane + stride]);
+            barrier();
+        }
+        float next_max = max(running_max, reduction[0]);
+        float fade = exp(running_max - next_max);
+        float p = exp(score - next_max);
+        barrier(); // all lanes have read the maximum before reusing reduction
+        reduction[lane] = p;
+        probabilities[lane] = p;
+        barrier();
+        for (uint stride = TILE / 2u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) reduction[lane] += reduction[lane + stride];
+            barrier();
+        }
+        running_sum = fma(running_sum, fade, reduction[0]);
+        running_max = next_max;
+        if (pc.bf16 == 0u) {
+            for (uint d = lane; d < pc.value_width; d += TILE) {
+                float weighted = 0.0;
+                for (uint i = 0u; i < count; ++i) {
+                    uint idx = kv_index(start + i, kv_head, batch) * pc.value_width + d;
+                    weighted = fma(probabilities[i], v[idx], weighted);
+                }
+                acc[d / TILE] = fma(acc[d / TILE], fade, weighted);
+            }
+        }
+        barrier(); // finish reading the current tile's probabilities and sum
+    }
+    // Metal's unequal-width BF16 path rounds *globally* normalized probabilities.
+#ifdef SDPA_STREAM
+    if (pc.value_pass != 0u) {
+#else
+    if (pc.bf16 != 0u) {
+#endif
+        for (uint start = 0u; start < pc.seq; start += TILE) {
+            uint count = min(pc.seq - start, TILE);
+            if (lane < count) {
+                float score = attention_score(start + lane, q_base, kv_head, batch);
+                probabilities[lane] = bf16_round(exp(score - running_max) / running_sum);
+            }
+            barrier();
+            for (uint d = lane; d < pc.value_width; d += TILE) {
+                for (uint i = 0u; i < count; ++i) {
+                    uint idx = kv_index(start + i, kv_head, batch) * pc.value_width + d;
+                    acc[d / TILE] = fma(probabilities[i], v[idx], acc[d / TILE]);
+                }
+            }
+            barrier();
+        }
+    }
+#ifdef SDPA_STREAM
+    if (pc.value_pass == 0u && lane == 0u) {
+        carry[carry_base] = running_max;
+        carry[carry_base + 1u] = running_sum;
+    }
+    if (pc.bf16 != 0u && pc.value_pass == 0u) return;
+    if (pc.last == 0u) {
+        for (uint d = lane; d < pc.value_width; d += TILE) carry[carry_base + 2u + d] = acc[d / TILE];
+        return;
+    }
+#endif
+    for (uint d = lane; d < pc.value_width; d += TILE) {
+        y[q_head * pc.value_width + d] = pc.bf16 != 0u ? acc[d / TILE] : acc[d / TILE] / running_sum;
+    }
+}

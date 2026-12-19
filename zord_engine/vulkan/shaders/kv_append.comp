@@ -1,0 +1,14 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Key { float k[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Value { float v[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Keys { float keys[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Values { float values[]; };
+layout(push_constant, std430) uniform Params { uint key_words; uint value_words; uint pos; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_WorkGroupID.y * (gl_NumWorkGroups.x * 64u);
+    if (i < pc.key_words) keys[pc.pos * pc.key_words + i] = k[i];
+    if (i < pc.value_words) values[pc.pos * pc.value_words + i] = v[i];
+}

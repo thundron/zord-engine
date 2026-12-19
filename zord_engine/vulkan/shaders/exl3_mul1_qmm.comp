@@ -1,0 +1,368 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "exl3_mul1_decode.glsl"
+
+#ifdef EXL3_FUSED_ROWS
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_EXT_control_flow_attributes : require
+#endif
+
+// Keep FP32 buffers and match pointwise.comp's BF16/FP16 rounding, including
+// rounding the bias independently before a typed addition.
+float exl3_rounded(float x, uint mode) {
+    if (mode == 1u) {
+        if (isnan(x)) return x;
+        uint b = floatBitsToUint(x);
+        return uintBitsToFloat((b + 0x7fffu + ((b >> 16u) & 1u)) & 0xffff0000u);
+    }
+    if (mode == 2u) return unpackHalf2x16(packHalf2x16(vec2(x, 0.0))).x;
+    return x;
+}
+
+layout(push_constant) uniform Shape {
+    uint width_out;
+    uint width_in;
+    uint rate_x2;
+    uint use_out_scales;
+    uint rows;
+    uint rounding;
+} shape;
+
+float exl3_epilogue(float value, float offset) {
+    float rounded = exl3_rounded(value, shape.rounding);
+#ifdef EXL3_BIAS
+    // Do not contract scale and bias into an FMA in FP32 mode.
+    precise float sum = rounded + offset;
+    return exl3_rounded(sum, shape.rounding);
+#else
+    return rounded;
+#endif
+}
+
+#ifdef EXL3_FUSED_ROWS
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) readonly buffer Trellis { uvec4 rings[]; };
+layout(std430, binding = 2) readonly buffer InputSigns { float suh[]; };
+layout(std430, binding = 3) readonly buffer OutputSigns { float svh[]; };
+layout(std430, binding = 4) readonly buffer OutScales { float scales[]; };
+layout(std430, binding = 5) writeonly buffer Output { float y[]; };
+#ifdef EXL3_BIAS
+layout(std430, binding = 6) readonly buffer Bias { float bias[]; };
+#endif
+
+#if EXL3_FUSED_ROWS == 1
+#define TileRow float
+#define TileMask bool
+#define ROW_PACKS 1
+#else
+#define TileRow vec4
+#define TileMask bvec4
+#define ROW_PACKS (EXL3_FUSED_ROWS / 4)
+#endif
+
+// Eight N tiles form one aligned output Had128 block. Stage four K tiles
+// at a time (8 KiB at 8 bpw). At B=8 the full workgroup uses 14 KiB.
+shared uvec4 packed_tiles[4 * 8 * 16];
+shared TileRow rotated[ROW_PACKS][128];
+shared TileRow exchange[128];
+const float norm = 0.08838834764831844;
+
+TileRow had128(TileRow a, uint lane, uint subgroup_width) {
+    for (uint step = 1u; step < subgroup_width; step <<= 1u) {
+        TileRow b = subgroupShuffleXor(a, step);
+        // Select the sign without splitting the subgroup between shuffles.
+        a = b + mix(a, -a, TileMask((lane & step) != 0u));
+    }
+    for (uint step = subgroup_width; step < 128u; step <<= 1u) {
+        exchange[lane] = a;
+        barrier();
+        TileRow b = exchange[lane ^ step];
+        a = b + mix(a, -a, TileMask((lane & step) != 0u));
+        barrier();
+    }
+    return a * norm;
+}
+
+uint ring_word(uint vec_base, uint word) {
+    return packed_tiles[vec_base + word / 4u][word % 4u];
+}
+
+float window_decode(uvec3 ring, uint shift) {
+    if (shift < 32u) return exl3_decode(ring.x, ring.y, shift);
+    if (shift < 64u) return exl3_decode(ring.y, ring.z, shift - 32u);
+    // Supported rates never need a fourth word: shift <= 80 here.
+    return exl3_decode(ring.z, 0u, shift - 64u);
+}
+
+struct Fragment { vec4 lo; vec4 hi; };
+
+Fragment load_fragment(uint vec_base, uint lane, uint rate) {
+    uint words = 4u * rate;
+    // The inverse fragment permutation puts eight consecutive states here:
+    // four K coordinates (r,r+1,r+8,r+9) and the two columns c,c+8.
+    uint bit = (lane * words + words * 32u - 16u) % (words * 32u);
+    uint word = bit / 32u, shift = bit % 32u;
+    uvec3 ring;
+    ring.x = ring_word(vec_base, word);
+    ring.y = ring_word(vec_base, (word + 1u) % words);
+    ring.z = shift + words > 48u ? ring_word(vec_base, (word + 2u) % words) : 0u;
+    Fragment w;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        w.lo[i] = window_decode(ring, shift + ((i + 1u) * rate) / 2u);
+        w.hi[i] = window_decode(ring, shift + ((i + 5u) * rate) / 2u);
+    }
+    return w;
+}
+
+TileRow dot4(vec4 w, TileRow x0, TileRow x1, TileRow x2, TileRow x3, TileRow a) {
+    a = fma(x0, TileRow(w.x), a);
+    a = fma(x1, TileRow(w.y), a);
+    a = fma(x2, TileRow(w.z), a);
+    return fma(x3, TileRow(w.w), a);
+}
+
+TileRow subgroup_dot(TileRow a) {
+    // Adjacent lanes accumulated four disjoint K slices of this dot.
+    a += subgroupShuffleXor(a, 1u);
+    return a + subgroupShuffleXor(a, 2u);
+}
+
+void put_shared_dot(TileRow a, uint pack, uint col, uint lane) {
+    // Do not assume a mapping between local IDs and partial subgroups.
+    exchange[lane] = a;
+    barrier();
+    if ((lane & 3u) == 0u) {
+        rotated[pack][col] = (a + exchange[lane + 1u]) + (exchange[lane + 2u] + exchange[lane + 3u]);
+    }
+    barrier();
+}
+
+void main() {
+    uint subgroup_width = gl_SubgroupSize;
+    // With exactly enough subgroup slots for 128 invocations, every subgroup
+    // is full. Assign logical indices by subgroup, independent of local IDs.
+    bool full = subgroup_width >= 4u && subgroup_width <= 128u &&
+                (subgroup_width & (subgroup_width - 1u)) == 0u &&
+                gl_NumSubgroups * subgroup_width == 128u;
+    uint lane = full ? (gl_SubgroupID * subgroup_width + gl_SubgroupInvocationID) : gl_LocalInvocationIndex;
+    if (!full) subgroup_width = 1u;
+    uint fragment = lane % 32u;
+    uint nt = lane / 32u;
+    uint block_col = gl_WorkGroupID.x * 128u;
+    uint rate = shape.rate_x2;
+    uint slice_vecs = 8u * rate;
+    uint tile_stride = (shape.width_out / 16u) * rate;
+    TileRow a[ROW_PACKS], b[ROW_PACKS], c[ROW_PACKS], d[ROW_PACKS];
+    [[unroll]] for (uint p = 0u; p < ROW_PACKS; ++p) {
+        a[p] = TileRow(0.0); b[p] = TileRow(0.0); c[p] = TileRow(0.0); d[p] = TileRow(0.0);
+    }
+    for (uint kb = 0u; kb < shape.width_in; kb += 128u) {
+        uint k = kb + lane;
+        float sign_in = suh[k];
+        [[unroll]] for (uint p = 0u; p < ROW_PACKS; ++p) {
+#if EXL3_FUSED_ROWS == 1
+            TileRow v = x[k] * sign_in;
+#else
+            TileRow v = TileRow(0.0);
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                uint row = p * 4u + j;
+                if (row < shape.rows) v[j] = x[row * shape.width_in + k] * sign_in;
+            }
+#endif
+            rotated[p][lane] = had128(v, lane, subgroup_width);
+        }
+        // Each output workgroup rotates this K block once. The eight packed
+        // N tiles for each K tile are contiguous, so each active lane loads
+        // one aligned 128-bit vector with no per-coefficient storage reads.
+        for (uint chunk = 0u; chunk < 8u; chunk += 4u) {
+            uint base = (kb / 16u + chunk) * tile_stride + (block_col / 16u) * rate;
+            for (uint i = lane; i < 4u * slice_vecs; i += 128u) {
+                packed_tiles[i] = rings[base + (i / slice_vecs) * tile_stride + i % slice_vecs];
+            }
+            barrier();
+            for (uint kt = 0u; kt < 4u; ++kt) {
+                uint t = kt * slice_vecs + nt * rate;
+                Fragment w0 = load_fragment(t, fragment, rate);
+                Fragment w1 = load_fragment(t + 4u * rate, fragment, rate);
+                uint r = (chunk + kt) * 16u + 2u * (lane & 3u);
+                [[unroll]] for (uint p = 0u; p < ROW_PACKS; ++p) {
+                    TileRow x0 = rotated[p][r], x1 = rotated[p][r + 1u];
+                    TileRow x2 = rotated[p][r + 8u], x3 = rotated[p][r + 9u];
+                    a[p] = dot4(w0.lo, x0, x1, x2, x3, a[p]);
+                    b[p] = dot4(w0.hi, x0, x1, x2, x3, b[p]);
+                    c[p] = dot4(w1.lo, x0, x1, x2, x3, c[p]);
+                    d[p] = dot4(w1.hi, x0, x1, x2, x3, d[p]);
+                }
+            }
+            // No lane overwrites the packed or rotation tile while another
+            // is still consuming it (including the next Had128 iteration).
+            barrier();
+        }
+    }
+    // Reuse the now-dead input rotation storage to transpose fragment
+    // leaders' dots back to consecutive output columns for the final Had128.
+    uint col = nt * 16u + fragment / 4u;
+    if (full) {
+        [[unroll]] for (uint p = 0u; p < ROW_PACKS; ++p) {
+            a[p] = subgroup_dot(a[p]);
+            b[p] = subgroup_dot(b[p]);
+            c[p] = subgroup_dot(c[p]);
+            d[p] = subgroup_dot(d[p]);
+        }
+        if ((lane & 3u) == 0u) {
+            [[unroll]] for (uint p = 0u; p < ROW_PACKS; ++p) {
+                rotated[p][col] = a[p];
+                rotated[p][col + 8u] = b[p];
+                rotated[p][col + 64u] = c[p];
+                rotated[p][col + 72u] = d[p];
+            }
+        }
+    } else {
+        [[unroll]] for (uint p = 0u; p < ROW_PACKS; ++p) {
+            put_shared_dot(a[p], p, col, lane);
+            put_shared_dot(b[p], p, col + 8u, lane);
+            put_shared_dot(c[p], p, col + 64u, lane);
+            put_shared_dot(d[p], p, col + 72u, lane);
+        }
+    }
+    barrier();
+    col = block_col + lane;
+    float sign_out = svh[col];
+    float offset = 0.0;
+#ifdef EXL3_BIAS
+    offset = exl3_rounded(bias[col], shape.rounding);
+#endif
+    [[unroll]] for (uint p = 0u; p < ROW_PACKS; ++p) {
+        TileRow v = had128(rotated[p][lane], lane, subgroup_width) * sign_out;
+        if (shape.use_out_scales != 0u) v *= scales[col];
+#if EXL3_FUSED_ROWS == 1
+        y[col] = exl3_epilogue(v, offset);
+#else
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint row = p * 4u + j;
+            if (row < shape.rows) y[row * shape.width_out + col] = exl3_epilogue(v[j], offset);
+        }
+#endif
+    }
+}
+
+#else // Original two-stage path for larger batches or restricted devices.
+
+#ifndef EXL3_ROWS
+#define EXL3_ROWS 1
+#endif
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Rotated { float xh[]; };
+layout(std430, binding = 1) readonly buffer Trellis { uint rings[]; };
+layout(std430, binding = 2) readonly buffer Signs { float svh[]; };
+layout(std430, binding = 3) readonly buffer OutScales { float scales[]; };
+layout(std430, binding = 4) writeonly buffer Output { float y[]; };
+#ifdef EXL3_BIAS
+layout(std430, binding = 5) readonly buffer Bias { float bias[]; };
+#endif
+
+#if EXL3_ROWS == 9
+#define RowTile mat3
+mat3 tile_fma(mat3 x, float w, mat3 acc) {
+    vec3 ww = vec3(w);
+    return mat3(fma(x[0], ww, acc[0]), fma(x[1], ww, acc[1]), fma(x[2], ww, acc[2]));
+}
+#define tile_get(tile, row) tile[row / 3u][row % 3u]
+#elif EXL3_ROWS == 4
+#define RowTile vec4
+#define tile_fma(x, w, acc) fma(x, vec4(w), acc)
+#define tile_get(tile, row) tile[row]
+#else
+#define RowTile float
+#define tile_fma(x, w, acc) fma(x, w, acc)
+#endif
+shared RowTile values[128];
+const float norm = 0.08838834764831844;
+
+float decode(uint base, uint r, uint c, uint words) {
+    uint start = exl3_start(r, c, words);
+    uint word = start / 32u;
+    return exl3_decode(rings[base + word], rings[base + (word + 1u) % words], start % 32u);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x * 128u + lane;
+    uint words = shape.rate_x2 * 4u; // uint32 words per 16x16 tile
+    uint delta = 4u * words; // second column is four tiles to the right
+    uint tile_stride = (shape.width_out / 16u) * words;
+    uint base = (col / 16u) * words;
+#if EXL3_ROWS > 1
+    uint first_row = gl_WorkGroupID.y * uint(EXL3_ROWS);
+    // Duplicate the last valid row in unused lanes to keep loads branch-free.
+#endif
+#if EXL3_ROWS == 9
+    uvec3 xbase[3];
+    for (uint j = 0u; j < 3u; ++j) {
+        xbase[j] = min(first_row + 3u * j + uvec3(0u, 1u, 2u), uvec3(shape.rows - 1u)) * shape.width_in;
+    }
+#elif EXL3_ROWS == 4
+    uvec4 xbase = min(first_row + uvec4(0u, 1u, 2u, 3u), uvec4(shape.rows - 1u)) * shape.width_in;
+#else
+    uint xbase = gl_WorkGroupID.y * shape.width_in;
+#endif
+    RowTile a = RowTile(0.0), b = RowTile(0.0);
+    // Decode two output columns per invocation, once for the whole row tile.
+    // Each row retains the single-row FP32 FMA order.
+    for (uint k = 0u; k < shape.width_in; k += 16u, base += tile_stride) {
+        for (uint r = 0u; r < 16u; ++r) {
+#if EXL3_ROWS == 9
+            mat3 v;
+            for (uint j = 0u; j < 3u; ++j) {
+                uvec3 i = xbase[j] + (k + r);
+                v[j] = vec3(xh[i.x], xh[i.y], xh[i.z]);
+            }
+#elif EXL3_ROWS == 4
+            uvec4 i = xbase + (k + r);
+            vec4 v = vec4(xh[i.x], xh[i.y], xh[i.z], xh[i.w]);
+#else
+            float v = xh[xbase + k + r];
+#endif
+            a = tile_fma(v, decode(base, r, col % 16u, words), a);
+            b = tile_fma(v, decode(base + delta, r, col % 16u, words), b);
+        }
+    }
+    for (uint stride = 1u; stride < 64u; stride <<= 1u) {
+        values[lane] = a;
+        values[lane + 64u] = b;
+        barrier();
+        uint peer = lane ^ stride;
+        RowTile c = values[peer], d = values[peer + 64u];
+        a = (lane & stride) == 0u ? a + c : c - a;
+        b = (lane & stride) == 0u ? b + d : d - b;
+        barrier();
+    }
+    RowTile u = ((a + b) * norm) * svh[col];
+    RowTile v = ((a - b) * norm) * svh[col + 64u];
+    if (shape.use_out_scales != 0u) {
+        u *= scales[col];
+        v *= scales[col + 64u];
+    }
+    float offset_u = 0.0, offset_v = 0.0;
+#ifdef EXL3_BIAS
+    offset_u = exl3_rounded(bias[col], shape.rounding);
+    offset_v = exl3_rounded(bias[col + 64u], shape.rounding);
+#endif
+#if EXL3_ROWS > 1
+    uint valid = min(shape.rows - first_row, uint(EXL3_ROWS));
+    for (uint row = 0u; row < valid; ++row) {
+        uint dst = (first_row + row) * shape.width_out + col;
+        y[dst] = exl3_epilogue(tile_get(u, row), offset_u);
+        y[dst + 64u] = exl3_epilogue(tile_get(v, row), offset_v);
+    }
+#else
+    uint dst = gl_WorkGroupID.y * shape.width_out + col;
+    y[dst] = exl3_epilogue(u, offset_u);
+    y[dst + 64u] = exl3_epilogue(v, offset_v);
+#endif
+}
+#endif

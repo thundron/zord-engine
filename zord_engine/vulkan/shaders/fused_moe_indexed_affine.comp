@@ -1,0 +1,128 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "indexed_moe.glsl"
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 6) readonly buffer Router { float mixture[]; };
+layout(std430, binding = 7) buffer Output { float y[]; };
+layout(std430, binding = 8) readonly buffer Signs { float signs[]; };
+shared float mid[2048];
+
+bool valid(Projection p, uint k, uint n, uint size) {
+    if (p.p == 0u) {
+        uint words = ((k + 1u) / 2u) * n;
+        return p.q >= 1u && p.q <= 3u && span(size, p.w, words) &&
+               (p.q < 2u || span(size, p.a, words)) && (p.q < 3u || span(size, p.b, words));
+    }
+    if (!(p.p == 2u || p.p == 3u || p.p == 4u || p.p == 6u || p.p == 8u) ||
+        !(p.q == 32u || p.q == 64u) || k % p.q != 0u || p.s > 2u || p.t > 2u) return false;
+    uint groups = n * (k / p.q);
+    uint half_groups = (groups + 1u) / 2u;
+    return span(size, p.w, n * (k / 32u) * p.p) &&
+           span(size, p.a, p.s == 2u ? groups : half_groups) &&
+           span(size, p.b, p.t == 2u ? groups : half_groups);
+}
+
+float meta(uint slot, uint off, uint idx, uint mode) {
+    uint packed = slab_word(slot, off + (mode == 2u ? idx : idx >> 1u));
+    if (mode == 2u) return uintBitsToFloat(packed);
+    if (mode == 1u) return uintBitsToFloat((packed >> ((idx & 1u) * 16u)) << 16u);
+    return unpackHalf2x16(packed)[idx & 1u];
+}
+
+float affine(uint slot, Projection p, uint width, uint row, uint k) {
+    uint bit = k * p.p, shift = bit & 31u;
+    uint wi = p.w + row * ((width >> 5u) * p.p) + (bit >> 5u);
+    uint q = slab_word(slot, wi) >> shift;
+    if (shift + p.p > 32u) q |= slab_word(slot, wi + 1u) << (32u - shift);
+    uint g = row * (width / p.q) + k / p.q;
+    return fma(float(q & ((1u << p.p) - 1u)), meta(slot, p.a, g, p.s), meta(slot, p.b, g, p.t));
+}
+
+float activation(uint k, bool from_mid, uint mode) { return rounded(from_mid ? mid[k] : x[k], mode); }
+
+float project(uint slot, Projection p, uint width, uint row, bool from_mid, uint mode) {
+    uint lane = gl_SubgroupInvocationID;
+    if (p.p != 0u) {
+        float dot_sum = 0.0;
+        for (uint k = lane; k < width; k += gl_SubgroupSize)
+            dot_sum = fma(activation(k, from_mid, mode), affine(slot, p, width, row, k), dot_sum);
+        return subgroupAdd(dot_sum);
+    }
+    // Accumulate each BF16 limb independently, as in gemv_bf16, before
+    // combining the reduced dots in the same order as the standalone graph.
+    uint words = (width + 1u) / 2u;
+    vec3 lo = vec3(0.0), hi = vec3(0.0);
+    for (uint j = lane; j < words; j += gl_SubgroupSize) {
+        uint off = row * words + j, k = j * 2u;
+        float a = activation(k, from_mid, mode);
+        float b = k + 1u < width ? activation(k + 1u, from_mid, mode) : 0.0;
+        uvec3 v = uvec3(slab_word(slot, p.w + off),
+                        p.q >= 2u ? slab_word(slot, p.a + off) : 0u,
+                        p.q == 3u ? slab_word(slot, p.b + off) : 0u);
+        lo = fma(vec3(a), uintBitsToFloat(v << 16u), lo);
+        if (k + 1u < width) hi = fma(vec3(b), uintBitsToFloat(v & 0xffff0000u), hi);
+    }
+    vec3 v = subgroupAdd(lo + hi);
+    precise float sum = v.x + (v.y + v.z);
+    return sum;
+}
+
+float silu(float v, uint mode) {
+    if (mode == 0u) return v / (1.0 + exp(-v));
+    precise float ex = rounded(exp(abs(v)), mode);
+    precise float r = rounded(1.0 / rounded(1.0 + ex, mode), mode);
+    return rounded(v * rounded(v < 0.0 ? r : 1.0 - r, mode), mode);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex, expert = expert_id();
+    bool split = split_up();
+    Projection g, d, u;
+    bool good = expert < pc.experts;
+    if (good) {
+        g = lut[expert * 3u]; d = lut[expert * 3u + 1u];
+        u = split ? lut[expert * 3u + 2u] : g;
+        good = valid(g, pc.K, split ? pc.I : 2u * pc.I, slab_size(0u)) &&
+               valid(d, pc.I, pc.N, slab_size(1u)) && (!split || valid(u, pc.K, pc.I, slab_size(2u)));
+    }
+    if (!good) {
+        if (pc.rank == 0u) for (uint j = tid; j < pc.N; j += 128u) y[j] = 0.0;
+        return;
+    }
+    for (uint j = gl_SubgroupID; j < pc.I; j += gl_NumSubgroups) {
+        float a = project(0u, g, pc.K, j, false, (pc.modes >> 12u) & 3u);
+        float b = project(split ? 2u : 0u, u, pc.K, split ? j : pc.I + j, false, (pc.modes >> 14u) & 3u);
+        if (subgroupElect()) {
+            float gv = rounded(a, pc.modes & 3u), uv = rounded(b, (pc.modes >> 10u) & 3u);
+            mid[j] = rounded(silu(gv, (pc.modes >> 8u) & 3u) * uv, (pc.modes >> 2u) & 3u);
+        }
+    }
+    barrier();
+    if ((pc.flags & 2u) != 0u) {
+        for (uint j = tid; j < pc.I; j += 128u) mid[j] *= signs[j & 63u];
+        barrier();
+        for (uint step = 1u; step < 64u; step <<= 1u) {
+            for (uint j = tid; j < pc.I / 2u; j += 128u) {
+                uint low = (j / step) * (2u * step) + j % step;
+                uint high = low + step;
+                float a = mid[low], b = mid[high];
+                mid[low] = a + b; mid[high] = a - b;
+            }
+            barrier();
+        }
+        for (uint j = tid; j < pc.I; j += 128u) mid[j] *= 0.125;
+        barrier();
+    }
+    float weight = mixture[pc.rank];
+    for (uint n = gl_SubgroupID; n < pc.N; n += gl_NumSubgroups) {
+        float v = project(1u, d, pc.I, n, true, (pc.modes >> 4u) & 3u);
+        if (subgroupElect()) {
+            precise float scaled = rounded(v, (pc.modes >> 6u) & 3u) * weight;
+            y[n] = pc.rank == 0u ? scaled : y[n] + scaled;
+        }
+    }
+}

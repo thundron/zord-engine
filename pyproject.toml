@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zord-engine"
+version = "1.18.0"
+description = "Cross-platform Hybrid MoE & EXL3 inference/quantization engine with Pure-Zig 0.17.1 / Vulkan SPIR-V and Apple Silicon Metal Turbo"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26"]
+
+[project.urls]
+Homepage = "https://github.com/thundron/zord-engine"
+Repository = "https://github.com/thundron/zord-engine"
+Issues = "https://github.com/thundron/zord-engine/issues"
+
+[project.optional-dependencies]
+metal = ["mlx>=0.32.4", "mlx-lm>=0.32.0"]
+vision = ["Pillow>=10"]
+tokenizer = ["transformers>=5"]
+dev = ["pytest>=8", "build>=1.2"]
+
+[project.scripts]
+zord-engine = "zord_engine.cli:main"
+zord-serve = "zord_engine.cli:serve_main"
+zord-bench = "zord_engine.cli:bench_main"
+zord-quantize = "zord_engine.cli:quantize_main"
+zord-chat = "zord_engine.cli:chat_main"
+
+[tool.setuptools]
+packages = ["zord_engine"]
+
+[tool.setuptools.package-data]
+zord_engine = [
+    "vulkan/build.zig", "vulkan/vulkan_headers.h", "vulkan/src/*.zig", "vulkan/shaders/*.comp", "vulkan/shaders/*.glsl",
+    "zig_io/build.zig", "zig_io/src/*.zig",
+]

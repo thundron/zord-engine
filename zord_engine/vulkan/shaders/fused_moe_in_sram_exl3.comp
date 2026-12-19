@@ -1,0 +1,152 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "exl3_mul1_decode.glsl"
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Input { float x_rot[]; };
+layout(std430, binding = 1) readonly buffer GateUpTrellis { uint gu[]; };
+layout(std430, binding = 2) readonly buffer GateUpSigns { float gu_svh[]; };
+layout(std430, binding = 3) readonly buffer GateUpScales { float gu_scales[]; };
+layout(std430, binding = 4) readonly buffer DownTrellis { uint dn[]; };
+layout(std430, binding = 5) readonly buffer DownInputSigns { float dn_suh[]; };
+layout(std430, binding = 6) readonly buffer DownOutputSigns { float dn_svh[]; };
+layout(std430, binding = 7) readonly buffer DownScales { float dn_scales[]; };
+layout(std430, binding = 8) readonly buffer Router { float mixture[]; };
+#ifdef EXL3_SPLIT
+layout(std430, binding = 9) readonly buffer InputUp { float x_up[]; };
+layout(std430, binding = 10) readonly buffer UpTrellis { uint up[]; };
+layout(std430, binding = 11) readonly buffer UpSigns { float up_svh[]; };
+layout(std430, binding = 12) readonly buffer UpScales { float up_scales[]; };
+layout(std430, binding = 13) buffer Output { float y[]; };
+#else
+layout(std430, binding = 9) buffer Output { float y[]; };
+#endif
+layout(push_constant) uniform Params {
+    uint K; uint I; uint N;
+    uint gu_rate; uint up_rate; uint dn_rate;
+    uint flags; uint modes; uint rank;
+} pc;
+
+// Two independent 128-wide output Hadamard blocks share a workgroup. The
+// whole activation stays local between Gate/Up and Down; no storage binding
+// (including scratch) exists for the SwiGLU or its rotation.
+shared vec4 butterfly[128];
+shared float mid[2048];
+const float norm = 0.08838834764831844;
+
+float decode(uint which, uint width, uint out_col, uint k, uint words, uint word, uint shift) {
+    uint b = ((k / 16u) * (width / 16u) + out_col / 16u) * words;
+    uint j = (word + 1u) % words;
+    if (which == 0u) return exl3_decode(gu[b + word], gu[b + j], shift);
+#ifdef EXL3_SPLIT
+    if (which == 1u) return exl3_decode(up[b + word], up[b + j], shift);
+#endif
+    return exl3_decode(dn[b + word], dn[b + j], shift);
+}
+
+vec4 had(vec4 v, uint tid) {
+    for (uint step = 1u; step < 64u; step <<= 1u) {
+        butterfly[tid] = v;
+        barrier();
+        vec4 peer = butterfly[tid ^ step];
+        v = (tid & step) == 0u ? v + peer : peer - v;
+        barrier();
+    }
+    return vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w) * norm;
+}
+
+float rounded(float v, uint mode) {
+    if (mode == 1u && !isnan(v)) {
+        uint b = floatBitsToUint(v);
+        return uintBitsToFloat((b + 0x7fffu + ((b >> 16u) & 1u)) & 0xffff0000u);
+    }
+    if (mode == 2u) return unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x;
+    return v;
+}
+
+float activate(vec4 v, uint pair, uint col) {
+    float g = v[pair] * gu_svh[col];
+#ifdef EXL3_SPLIT
+    float u = v[pair+2u] * up_svh[col];
+    if ((pc.flags & 8u) != 0u) u *= up_scales[col];
+#else
+    uint ucol = col + pc.I;
+    float u = v[pair+2u] * gu_svh[ucol];
+    if ((pc.flags & 1u) != 0u) u *= gu_scales[ucol];
+#endif
+    if ((pc.flags & 1u) != 0u) g *= gu_scales[col];
+    g = rounded(g, pc.modes & 3u);
+    u = rounded(u, (pc.modes >> 6u) & 3u);
+    return rounded((g / (1.0 + exp(-g))) * u, (pc.modes >> 2u) & 3u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint lane = tid & 63u;
+    uint block_col = (tid / 64u) * 128u + lane;
+    uint gwords = pc.gu_rate * 4u, uwords = pc.up_rate * 4u, dwords = pc.dn_rate * 4u;
+    for (uint j = 0u; j < pc.I; j += 256u) {
+        uint col = j + block_col;
+        vec4 v = vec4(0.0);
+        if (col < pc.I) {
+            for (uint k = 0u; k < pc.K; ++k) {
+                uint s = exl3_start(k % 16u, lane % 16u, gwords);
+#ifdef EXL3_SPLIT
+                uint t = exl3_start(k % 16u, lane % 16u, uwords);
+                vec4 weights = vec4(decode(0u, pc.I, col, k, gwords, s/32u, s%32u),
+                                    decode(0u, pc.I, col+64u, k, gwords, s/32u, s%32u),
+                                    decode(1u, pc.I, col, k, uwords, t/32u, t%32u),
+                                    decode(1u, pc.I, col+64u, k, uwords, t/32u, t%32u));
+                float a = x_rot[k], b = x_up[k];
+                v = fma(vec4(a, a, b, b), weights, v);
+#else
+                vec4 weights = vec4(decode(0u, 2u*pc.I, col, k, gwords, s/32u, s%32u),
+                                    decode(0u, 2u*pc.I, col+64u, k, gwords, s/32u, s%32u),
+                                    decode(0u, 2u*pc.I, col+pc.I, k, gwords, s/32u, s%32u),
+                                    decode(0u, 2u*pc.I, col+pc.I+64u, k, gwords, s/32u, s%32u));
+                v = fma(vec4(x_rot[k]), weights, v);
+#endif
+            }
+        }
+        v = had(v, tid);
+        if (col < pc.I) {
+            mid[col] = activate(v, 0u, col) * dn_suh[col];
+            mid[col+64u] = activate(v, 1u, col+64u) * dn_suh[col+64u];
+        }
+    }
+    barrier();
+    for (uint step = 1u; step < 128u; step <<= 1u) {
+        for (uint j = tid; j < pc.I / 2u; j += 128u) {
+            uint a = (j / step) * (2u * step) + j % step, b = a + step;
+            float lo = mid[a], hi = mid[b];
+            mid[a] = lo + hi;
+            mid[b] = lo - hi;
+        }
+        barrier();
+    }
+    for (uint j = tid; j < pc.I; j += 128u) mid[j] *= norm;
+    barrier();
+
+    float weight = (pc.flags & 16u) != 0u ? mixture[pc.rank] : 1.0;
+    for (uint j = 0u; j < pc.N; j += 256u) {
+        uint col = j + block_col;
+        vec4 v = vec4(0.0);
+        if (col < pc.N) {
+            for (uint k = 0u; k < pc.I; ++k) {
+                uint s = exl3_start(k % 16u, lane % 16u, dwords);
+                v.xy = fma(vec2(mid[k]), vec2(decode(2u, pc.N, col, k, dwords, s/32u, s%32u),
+                                             decode(2u, pc.N, col+64u, k, dwords, s/32u, s%32u)), v.xy);
+            }
+        }
+        v = had(v, tid);
+        if (col < pc.N) {
+            for (uint d = 0u; d < 2u; ++d) {
+                uint dst = col + 64u*d;
+                float out_value = v[d] * dn_svh[dst];
+                if ((pc.flags & 2u) != 0u) out_value *= dn_scales[dst];
+                precise float scaled = rounded(out_value, (pc.modes >> 4u) & 3u) * weight;
+                y[dst] = (pc.flags & 32u) != 0u ? y[dst] + scaled : scaled;
+            }
+        }
+    }
+}

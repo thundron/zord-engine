@@ -1,0 +1,34 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Taps { float w[]; };
+layout(std430, set = 0, binding = 2) readonly buffer History { float history[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer NextHistory { float next[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Output { float y[]; };
+layout(push_constant, std430) uniform Params { uint width; uint taps; uint has_history; uint mode; uint dilation; } pc;
+
+float round_activation(float x) {
+    if (pc.mode == 1u && !isnan(x) && !isinf(x)) {
+        uint b = floatBitsToUint(x);
+        return uintBitsToFloat((b + 0x7fffu + ((b >> 16u) & 1u)) & 0xffff0000u);
+    }
+    if (pc.mode == 2u) return unpackHalf2x16(packHalf2x16(vec2(x, 0.0))).x;
+    return x;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_WorkGroupID.y * (gl_NumWorkGroups.x * 64u);
+    if (i >= pc.width) return;
+    precise float sum = 0.0;
+    uint delayed = (pc.taps - 1u) * pc.dilation;
+    for (uint j = 0u; j < delayed; ++j) {
+        float value = pc.has_history == 0u ? 0.0 : history[j * pc.width + i];
+        if (j % pc.dilation == 0u) sum += value * w[(j / pc.dilation) * pc.width + i];
+        if (j > 0u) next[(j - 1u) * pc.width + i] = value;
+    }
+    sum += x[i] * w[(pc.taps - 1u) * pc.width + i];
+    if (delayed > 0u) next[(delayed - 1u) * pc.width + i] = x[i];
+    float z = exp(-abs(sum));
+    y[i] = round_activation(sum * ((sum < 0.0 ? z : 1.0) / (1.0 + z)));
+}

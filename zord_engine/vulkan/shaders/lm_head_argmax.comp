@@ -1,0 +1,119 @@
+#version 450
+#ifndef ARGMAX_FINAL
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+layout(local_size_x = 64) in;
+struct Result { float value; uint token; };
+shared Result candidates[64];
+const uint invalid = 0xffffffffu;
+
+Result empty_result() { return Result(uintBitsToFloat(0xff800000u), invalid); }
+bool better(Result a, Result b) {
+    if (isnan(a.value)) return !isnan(b.value) || a.token < b.token;
+    if (isnan(b.value)) return false;
+    return a.value > b.value || (a.value == b.value && a.token < b.token);
+}
+
+#ifdef ARGMAX_FINAL
+layout(std430, binding = 0) readonly buffer Pairs { Result pairs[]; };
+layout(std430, binding = 1) writeonly buffer Token { int token[]; };
+layout(push_constant) uniform Params { uint count; } pc;
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    Result best = empty_result();
+    for (uint i = lane; i < pc.count; i += 64u)
+        if (better(pairs[i], best)) best = pairs[i];
+    candidates[lane] = best;
+    barrier();
+    for (uint step = 32u; step != 0u; step >>= 1u) {
+        if (lane < step && better(candidates[lane + step], candidates[lane]))
+            candidates[lane] = candidates[lane + step];
+        barrier();
+    }
+    if (lane == 0u) token[0] = int(candidates[0].token);
+}
+#else
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) readonly buffer Weight { uint w[]; };
+layout(std430, binding = 2) readonly buffer Scale { uint scales[]; };
+layout(std430, binding = 3) readonly buffer Bias { uint biases[]; };
+layout(std430, binding = 4) writeonly buffer Pairs { Result pairs[]; };
+layout(push_constant) uniform Params {
+    uint N; uint K; uint bits; uint group_size; uint scale_mode; uint bias_mode;
+    uint rounding; uint token_offset; uint pair_offset;
+} pc;
+
+float meta(uint packed, uint idx, uint mode) {
+    if (mode == 2u) return uintBitsToFloat(packed);
+    if (mode == 1u) return uintBitsToFloat((packed >> ((idx & 1u) * 16u)) << 16u);
+    return unpackHalf2x16(packed)[idx & 1u];
+}
+float dot_bf16(uint row, uint lane) {
+    uint words = (pc.K + 1u) >> 1u;
+    vec2 acc = vec2(0.0);
+    for (uint j = lane; j < words; j += 64u) {
+        uint packed = w[row * words + j];
+        acc.x = fma(x[2u*j], uintBitsToFloat(packed << 16u), acc.x);
+        if (2u*j + 1u < pc.K)
+            acc.y = fma(x[2u*j+1u], uintBitsToFloat(packed & 0xffff0000u), acc.y);
+    }
+    return acc.x + acc.y;
+}
+float dot_affine(uint row, uint lane) {
+    uint base = row * ((pc.K >> 5u) * pc.bits);
+    float acc = 0.0;
+    for (uint k = lane; k < pc.K; k += 64u) {
+        uint bit = k * pc.bits, shift = bit & 31u, wi = base + (bit >> 5u);
+        uint q = w[wi] >> shift;
+        if (shift + pc.bits > 32u) q |= w[wi+1u] << (32u-shift);
+        uint g = row * (pc.K/pc.group_size) + k/pc.group_size;
+        float s = meta(scales[pc.scale_mode == 2u ? g : g >> 1u], g, pc.scale_mode);
+        float b = meta(biases[pc.bias_mode == 2u ? g : g >> 1u], g, pc.bias_mode);
+        acc = fma(x[k], fma(float(q & ((1u << pc.bits)-1u)), s, b), acc);
+    }
+    return acc;
+}
+float rounded(float v) {
+    if (pc.rounding == 1u && !isnan(v)) {
+        uint b = floatBitsToUint(v);
+        return uintBitsToFloat((b + 0x7fffu + ((b >> 16u) & 1u)) & 0xffff0000u);
+    }
+    if (pc.rounding == 2u) return unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x;
+    return v;
+}
+
+void main() {
+    uint block = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+    uint blocks = (pc.N - 1u) / 128u + 1u;
+    if (block >= blocks) return;
+    uint begin = block * 128u;
+    uint count = min(pc.N - begin, 128u);
+    Result best = empty_result();
+    for (uint j = gl_SubgroupID; j < count; j += gl_NumSubgroups) {
+        uint row = begin + j;
+        // Recreate the 64 logical GEMV lanes and sum the hardware subgroup
+        // totals in their original order, without global writes for each row.
+        float dot = 0.0;
+        for (uint base = 0u; base < 64u; base += gl_SubgroupSize) {
+            uint lane = base + gl_SubgroupInvocationID;
+            float v = pc.bits == 0u ? dot_bf16(row, lane) : dot_affine(row, lane);
+            dot += subgroupAdd(v);
+        }
+        if (subgroupElect()) {
+            Result r = Result(rounded(dot), pc.token_offset + row);
+            if (better(r, best)) best = r;
+        }
+    }
+    if (subgroupElect()) candidates[gl_SubgroupID] = best;
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        best = candidates[0];
+        for (uint s = 1u; s < gl_NumSubgroups; ++s)
+            if (better(candidates[s], best)) best = candidates[s];
+        pairs[pc.pair_offset + block] = best;
+    }
+}
+#endif

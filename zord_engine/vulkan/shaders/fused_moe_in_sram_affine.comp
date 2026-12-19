@@ -1,0 +1,111 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 1) readonly buffer GateUpWeight { uint gu_w[]; };
+layout(std430, set = 0, binding = 2) readonly buffer GateUpScales { uint gu_s[]; };
+layout(std430, set = 0, binding = 3) readonly buffer GateUpBiases { uint gu_b[]; };
+layout(std430, set = 0, binding = 4) readonly buffer DownWeight { uint dn_w[]; };
+layout(std430, set = 0, binding = 5) readonly buffer DownScales { uint dn_s[]; };
+layout(std430, set = 0, binding = 6) readonly buffer DownBiases { uint dn_b[]; };
+layout(std430, set = 0, binding = 7) readonly buffer Signs { float signs[]; };
+layout(std430, set = 0, binding = 8) readonly buffer Router { float mixture[]; };
+layout(std430, set = 0, binding = 9) buffer Output { float y[]; };
+layout(push_constant, std430) uniform Params {
+    uint K; uint I; uint N;
+    uint gu_bits; uint gu_group; uint gu_scale; uint gu_bias;
+    uint dn_bits; uint dn_group; uint dn_scale; uint dn_bias;
+    uint flags; uint modes; uint rank;
+} pc;
+
+// A workgroup owns an expert. Subgroups cooperate on individual dot products;
+// only the activated intermediate is shared. No gate/up or SwiGLU buffers.
+shared float mid[2048];
+
+float meta(uint packed, uint idx, uint mode) {
+    if (mode == 2u) return uintBitsToFloat(packed);
+    if (mode == 1u) return uintBitsToFloat((packed >> ((idx & 1u) * 16u)) << 16u);
+    return unpackHalf2x16(packed)[idx & 1u];
+}
+
+float affine(bool gu, uint row, uint k) {
+    uint bits = gu ? pc.gu_bits : pc.dn_bits;
+    uint width = gu ? pc.K : pc.I;
+    uint group = gu ? pc.gu_group : pc.dn_group;
+    uint sm = gu ? pc.gu_scale : pc.dn_scale, bm = gu ? pc.gu_bias : pc.dn_bias;
+    uint bit = k * bits, shift = bit & 31u;
+    uint wi = row * ((width >> 5u) * bits) + (bit >> 5u);
+    uint q = (gu ? gu_w[wi] : dn_w[wi]) >> shift;
+    if (shift + bits > 32u) q |= (gu ? gu_w[wi+1u] : dn_w[wi+1u]) << (32u-shift);
+    uint g = row * (width/group) + k/group;
+    uint si = sm == 2u ? g : g >> 1u, bi = bm == 2u ? g : g >> 1u;
+    return fma(float(q & ((1u << bits)-1u)), meta(gu ? gu_s[si] : dn_s[si], g, sm),
+               meta(gu ? gu_b[bi] : dn_b[bi], g, bm));
+}
+
+float rounded(float v, uint mode) {
+    if (mode == 1u && !isnan(v)) {
+        uint b = floatBitsToUint(v);
+        return uintBitsToFloat((b + 0x7fffu + ((b >> 16u) & 1u)) & 0xffff0000u);
+    }
+    if (mode == 2u) return unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x;
+    return v;
+}
+
+float silu(float v, uint mode) {
+    precise float ex = rounded(exp(abs(v)), mode);
+    precise float r = rounded(1.0 / rounded(1.0 + ex, mode), mode);
+    return rounded(v * rounded(v < 0.0 ? r : 1.0-r, mode), mode);
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint gu_mode = pc.modes & 3u;
+    uint mid_mode = (pc.modes >> 2u) & 3u;
+    uint silu_mode = (pc.modes >> 8u) & 3u;
+    for (uint j = gl_SubgroupID; j < pc.I; j += gl_NumSubgroups) {
+        vec2 dot_pair = vec2(0.0);
+        for (uint k = lane; k < pc.K; k += gl_SubgroupSize) {
+            float v = x[k];
+            dot_pair = fma(vec2(v), vec2(affine(true, j, k), affine(true, pc.I+j, k)), dot_pair);
+        }
+        vec2 g_u = subgroupAdd(dot_pair);
+        if (subgroupElect()) {
+            float g = rounded(g_u.x, gu_mode), u = rounded(g_u.y, gu_mode);
+            mid[j] = rounded(silu(g, silu_mode) * u, mid_mode);
+        }
+    }
+    barrier();
+    if ((pc.flags & 1u) != 0u) {
+        // HERO gate/up already consumed the signed block-64 transform of x.
+        // Rotate the down input in place, keeping the complete SwiGLU in SRAM.
+        uint tid = gl_LocalInvocationIndex;
+        for (uint j = tid; j < pc.I; j += 128u) mid[j] *= signs[j & 63u];
+        barrier();
+        for (uint step = 1u; step < 64u; step <<= 1u) {
+            for (uint j = tid; j < pc.I/2u; j += 128u) {
+                uint low = (j/step)*(2u*step) + j%step;
+                uint high = low + step;
+                float a = mid[low], b = mid[high];
+                mid[low] = b+a;
+                mid[high] = a-b;
+            }
+            barrier();
+        }
+        for (uint j = tid; j < pc.I; j += 128u) mid[j] = rounded(mid[j] * 0.125, (pc.modes >> 4u) & 3u);
+        barrier();
+    }
+    float weight = (pc.flags & 2u) != 0u ? mixture[pc.rank] : 1.0;
+    for (uint n = gl_SubgroupID; n < pc.N; n += gl_NumSubgroups) {
+        float dot_sum = 0.0;
+        for (uint j = lane; j < pc.I; j += gl_SubgroupSize)
+            dot_sum = fma(mid[j], affine(false, n, j), dot_sum);
+        float value = subgroupAdd(dot_sum);
+        if (subgroupElect()) {
+            precise float scaled = rounded(value, (pc.modes >> 6u) & 3u) * weight;
+            y[n] = (pc.flags & 4u) != 0u ? y[n] + scaled : scaled;
+        }
+    }
+}

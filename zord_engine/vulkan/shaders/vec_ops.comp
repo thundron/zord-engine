@@ -1,0 +1,62 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { float a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Other { float b[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Gates { float c[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Output { float y[]; };
+layout(push_constant, std430) uniform Params {
+    uint count; uint width; uint streams; uint op; uint modes; uint index;
+} pc;
+
+float rounded(float x, uint mode) {
+    if (mode == 1u && !isnan(x) && !isinf(x)) {
+        uint bits = floatBitsToUint(x);
+        return uintBitsToFloat((bits + 0x7fffu + ((bits >> 16u) & 1u)) & 0xffff0000u);
+    }
+    if (mode == 2u) return unpackHalf2x16(packHalf2x16(vec2(x, 0.0))).x;
+    return x;
+}
+
+float sigmoid(float x, uint mode) {
+    if (mode == 0u) {
+        float z = exp(-abs(x));
+        return (x < 0.0 ? z : 1.0) / (1.0 + z);
+    }
+    float r = rounded(1.0 / rounded(1.0 + rounded(exp(abs(x)), mode), mode), mode);
+    return rounded(x < 0.0 ? r : 1.0 - r, mode);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_WorkGroupID.y * (gl_NumWorkGroups.x * 64u);
+    if (i >= pc.count) return;
+    uint row = i / pc.width;
+    uint token = row / pc.streams;
+    uint base = token * pc.width + i % pc.width;
+    // Do not contract the multiply/add: the CPU path rounds the FP32 product first.
+    precise float result;
+    switch (pc.op) {
+        case 0u: result = a[i] + b[i]; break;
+        case 1u: result = a[i] * sigmoid(b[pc.index == 0u ? i : token], (pc.modes >> 2u) & 3u); break;
+        case 2u: result = a[i] + b[base] * c[row]; break;
+        case 3u: result = a[i] * b[i]; break;
+        case 4u: result = a[i] + b[i] * c[pc.index]; break;
+        case 5u: result = a[i] * c[pc.index]; break;
+        case 6u: {
+            float z = a[i] / float(max(pc.index, 1u));
+            result = z * sigmoid(z, (pc.modes >> 2u) & 3u);
+            break;
+        }
+        case 7u: result = 2.0 * sigmoid(a[i] / float(max(pc.index, 1u)), 0u); break;
+        default: {
+            result = 0.0;
+            for (uint s = 0u; s < pc.index; ++s) {
+                uint j = (row * pc.index + s) * pc.width + i % pc.width;
+                result += a[j] * sigmoid(b[j], 0u);
+            }
+            result /= float(pc.index);
+            break;
+        }
+    }
+    y[i] = rounded(result, pc.modes & 3u);
+}

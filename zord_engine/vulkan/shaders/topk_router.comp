@@ -1,0 +1,91 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { float logits[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Bias { float correction[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Indices { int ids[]; };
+layout(std430, set = 0, binding = 3) buffer Weights { float weights[]; };
+layout(push_constant, std430) uniform Params {
+    uint experts; uint top_k; uint mode; uint normalize;
+} pc;
+
+shared float ranks[64];
+shared float sums[64];
+shared uint indices[64];
+shared float boundary;
+shared uint last_id;
+
+float sigmoid(float x) {
+    float z = exp(-abs(x));
+    return (x < 0.0 ? z : 1.0) / (1.0 + z);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint base = gl_WorkGroupID.x * pc.experts;
+    uint out_base = gl_WorkGroupID.x * pc.top_k;
+    bool softmax = pc.mode == 0u;
+    float neg_inf = uintBitsToFloat(0xff800000u);
+    float peak = neg_inf;
+    if (softmax) {
+        for (uint j = lane; j < pc.experts; j += 64u) peak = max(peak, logits[base + j]);
+        ranks[lane] = peak;
+        barrier();
+        for (uint s = 32u; s != 0u; s >>= 1u) {
+            if (lane < s) ranks[lane] = max(ranks[lane], ranks[lane + s]);
+            barrier();
+        }
+        peak = ranks[0];
+        barrier();
+    }
+    float total = 0.0;
+    if (softmax) {
+        for (uint j = lane; j < pc.experts; j += 64u) total += exp(logits[base + j] - peak);
+        sums[lane] = total;
+        barrier();
+        for (uint s = 32u; s != 0u; s >>= 1u) {
+            if (lane < s) sums[lane] += sums[lane + s];
+            barrier();
+        }
+        total = sums[0];
+    }
+    float weight_sum = 0.0;
+    for (uint r = 0u; r < pc.top_k; ++r) {
+        float best = neg_inf;
+        uint expert = 0xffffffffu;
+        for (uint j = lane; j < pc.experts; j += 64u) {
+            float logit = logits[base + j];
+            float score = softmax ? exp(logit - peak) / total : sigmoid(logit);
+            if (pc.mode == 2u) score += correction[j];
+            if (r != 0u && !(score < boundary || (score == boundary && j > last_id))) continue;
+            if (score > best || (score == best && j < expert)) { best = score; expert = j; }
+        }
+        ranks[lane] = best;
+        indices[lane] = expert;
+        barrier();
+        for (uint s = 32u; s != 0u; s >>= 1u) {
+            if (lane < s && (ranks[lane + s] > ranks[lane] ||
+                    (ranks[lane + s] == ranks[lane] && indices[lane + s] < indices[lane]))) {
+                ranks[lane] = ranks[lane + s];
+                indices[lane] = indices[lane + s];
+            }
+            barrier();
+        }
+        if (lane == 0u) {
+            boundary = ranks[0];
+            last_id = indices[0];
+            // Non-finite logits are not useful for routing, but must never cause an OOB load.
+            uint id = min(last_id, pc.experts - 1u);
+            float logit = logits[base + id];
+            float weight = softmax ? exp(logit - peak) / total : sigmoid(logit);
+            ids[out_base + r] = int(id);
+            weights[out_base + r] = weight;
+            weight_sum += weight;
+        }
+        barrier();
+    }
+    if (lane == 0u && pc.normalize > 0u) {
+        float divisor = max(weight_sum, pc.normalize == 1u ? 1.17549435e-38 : 1e-12);
+        for (uint r = 0u; r < pc.top_k; ++r) weights[out_base + r] /= divisor;
+    }
+}

@@ -1,0 +1,15 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { uint x[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Output { uint y[]; };
+layout(push_constant, std430) uniform Params {
+    uint count; uint width; uint src_stride; uint dst_stride; uint src_start; uint dst_start; uint clear;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_WorkGroupID.y * (gl_NumWorkGroups.x * 64u);
+    if (i >= pc.count) return;
+    uint row = i / pc.width, col = i % pc.width;
+    y[pc.dst_start + row * pc.dst_stride + col] = pc.clear != 0u ? 0u : x[pc.src_start + row * pc.src_stride + col];
+}

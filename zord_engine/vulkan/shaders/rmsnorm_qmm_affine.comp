@@ -1,0 +1,83 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Norm { float norm[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Weight { uint w[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Scales { uint scales[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Biases { uint biases[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Output { float y[]; };
+layout(push_constant, std430) uniform Params {
+    uint N; uint K; float eps; uint add_one; uint round_mode;
+    uint group_size; uint bits; uint scale_mode; uint bias_mode;
+} pc;
+
+// Four output rows reuse one reduction and each normalized scalar.
+shared float partial[4*64];
+shared float inv_rms;
+
+float rounded(float v) {
+    if (pc.round_mode == 1u && !isnan(v)) {
+        uint b = floatBitsToUint(v);
+        return uintBitsToFloat((b + 0x7fffu + ((b >> 16u) & 1u)) & 0xffff0000u);
+    }
+    if (pc.round_mode == 2u) return unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x;
+    return v;
+}
+
+float meta(uint packed, uint idx, uint mode) {
+    if (mode == 2u) return uintBitsToFloat(packed);
+    if (mode == 1u) return uintBitsToFloat((packed >> ((idx & 1u) * 16u)) << 16u);
+    return unpackHalf2x16(packed)[idx & 1u];
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint base = gl_WorkGroupID.y * pc.K;
+    uint first = 4u * (gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x);
+    if (first >= pc.N) return;
+    float squares = 0.0;
+    for (uint k = lane; k < pc.K; k += 64u) squares = fma(x[base+k], x[base+k], squares);
+    float sum_sq = subgroupAdd(squares);
+    if (subgroupElect()) partial[gl_SubgroupID] = sum_sq;
+    barrier();
+    if (lane == 0u) {
+        float total = partial[0];
+        for (uint s = 1u; s < gl_NumSubgroups; ++s) total += partial[s];
+        inv_rms = inversesqrt(total / float(pc.K) + pc.eps);
+    }
+    barrier();
+    float inv = inv_rms;
+
+    uint words = (pc.K >> 5u) * pc.bits;
+    uint groups = pc.K / pc.group_size;
+    uint mask = (1u << pc.bits) - 1u;
+    uint count = min(4u, pc.N - first);
+    vec4 acc = vec4(0.0);
+    for (uint k = lane; k < pc.K; k += 64u) {
+        uint bit = k * pc.bits, shift = bit & 31u;
+        float value = rounded(x[base+k] * inv * (norm[k] + float(pc.add_one)));
+        for (uint c = 0u; c < count; ++c) {
+            uint wi = (first+c)*words + (bit >> 5u);
+            uint q = w[wi] >> shift;
+            if (shift + pc.bits > 32u) q |= w[wi+1u] << (32u-shift);
+            uint g = (first+c)*groups + k/pc.group_size;
+            float s = meta(scales[pc.scale_mode == 2u ? g : g >> 1u], g, pc.scale_mode);
+            float b = meta(biases[pc.bias_mode == 2u ? g : g >> 1u], g, pc.bias_mode);
+            acc[c] = fma(value, fma(float(q & mask), s, b), acc[c]);
+        }
+    }
+    vec4 dot_sum = subgroupAdd(acc);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) for (uint c = 0u; c < count; ++c) partial[4u*gl_SubgroupID+c] = dot_sum[c];
+        barrier();
+        if (lane == 0u) {
+            dot_sum = vec4(0.0);
+            for (uint s = 0u; s < gl_NumSubgroups; ++s)
+                for (uint c = 0u; c < count; ++c) dot_sum[c] += partial[4u*s+c];
+        }
+    }
+    if (lane == 0u) for (uint c = 0u; c < count; ++c) y[gl_WorkGroupID.y*pc.N + first+c] = dot_sum[c];
+}

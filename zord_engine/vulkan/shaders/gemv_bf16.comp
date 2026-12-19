@@ -1,0 +1,82 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+// Scalar and vector views of the same read-only descriptors. Vector loads
+// never span the ends of rows; the scalar view handles unaligned heads/tails.
+layout(std430, set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Input4 { vec4 x4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Weight { uint w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Weight4 { uvec4 w4[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant, std430) uniform Params { uint N; uint K; uint scalar_weights; } pc;
+
+shared float partial[64];
+
+void addWord(uint j, uint xBase, uint wBase, inout vec2 acc) {
+    uint packed = w[wBase + j];
+    uint k = j * 2u;
+    acc.x = fma(x[xBase + k], uintBitsToFloat(packed << 16u), acc.x);
+    // The unused high half of the last word can contain arbitrary bits.
+    if (k + 1u < pc.K)
+        acc.y = fma(x[xBase + k + 1u], uintBitsToFloat(packed & 0xffff0000u), acc.y);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    uint col = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+    if (col >= pc.N) return;
+    uint local = gl_LocalInvocationIndex;
+    // The runtime uses a fixed subgroup size. Only use subgroup-linear indices
+    // when all slots are occupied; local indices cover partial subgroups too.
+    uint lane = gl_NumSubgroups * gl_SubgroupSize == gl_WorkGroupSize.x
+        ? gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID : local;
+    uint words = (pc.K + 1u) >> 1u;
+    uint xBase = row * pc.K;
+    uint wBase = col * words;
+    vec2 acc = vec2(0.0);
+    if (pc.K < 128u || pc.scalar_weights != 0u) {
+        // Spread short dot products over lanes, and support slab offsets that
+        // satisfy the device's storage alignment but not 16-byte alignment.
+        for (uint j = lane; j < words; j += gl_WorkGroupSize.x)
+            addWord(j, xBase, wBase, acc);
+    } else {
+        uint head = (4u - (wBase & 3u)) & 3u;
+        uint vectors = ((pc.K >> 1u) - head) >> 2u;
+        uint wVec = (wBase + head) >> 2u;
+        uint xStart = xBase + 2u * head;
+        bool alignedX = (xStart & 3u) == 0u;
+        vec4 even = vec4(0.0), odd = vec4(0.0);
+        // Adjacent subgroup lanes load successive 16-byte weight vectors, with
+        // eight BF16 elements per lane. Activation rows need no padding.
+        for (uint j = lane; j < vectors; j += gl_WorkGroupSize.x) {
+            uvec4 packed = w4[wVec + j];
+            uint k = xStart + j * 8u;
+            vec4 a, b;
+            if (alignedX) {
+                a = x4[k >> 2u];
+                b = x4[(k >> 2u) + 1u];
+            } else {
+                a = vec4(x[k], x[k + 1u], x[k + 2u], x[k + 3u]);
+                b = vec4(x[k + 4u], x[k + 5u], x[k + 6u], x[k + 7u]);
+            }
+            even = fma(vec4(a.xz, b.xz), uintBitsToFloat(packed << 16u), even);
+            odd = fma(vec4(a.yw, b.yw), uintBitsToFloat(packed & 0xffff0000u), odd);
+        }
+        if (lane < head) addWord(lane, xBase, wBase, acc);
+        uint tail = head + vectors * 4u + lane;
+        if (tail < words) addWord(tail, xBase, wBase, acc);
+        acc += vec2(dot(even, vec4(1.0)), dot(odd, vec4(1.0)));
+    }
+    float sum = subgroupAdd(acc.x + acc.y);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) partial[gl_SubgroupID] = sum;
+        barrier();
+        if (local == 0u) {
+            sum = partial[0];
+            for (uint s = 1u; s < gl_NumSubgroups; ++s) sum += partial[s];
+        }
+    }
+    if (local == 0u) y[row * pc.N + col] = sum;
+}

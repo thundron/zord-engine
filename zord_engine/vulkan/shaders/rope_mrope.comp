@@ -1,0 +1,29 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { float x[]; };
+// One or three [seq, rot_dim/2] radian phase tables, shared across heads.
+layout(set = 0, binding = 1, std430) readonly buffer Angles { float phase[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Axes { uint axis[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer Output { float y[]; };
+layout(push_constant, std430) uniform Push { uint seq; uint width; uint rot_dim; uint three_axes; uint offset; } pc;
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    uint j = gl_GlobalInvocationID.x;
+    uint half_dim = pc.rot_dim / 2u;
+    uint base = row * pc.width;
+    if (j < half_dim) {
+        uint table = pc.three_axes != 0u ? min(axis[j], 2u) : 0u;
+        float angle = phase[(table * pc.seq + (row % pc.seq)) * half_dim + j];
+        float c = cos(angle), s = sin(angle);
+        uint idx = base + pc.offset + j;
+        float lo = x[idx], hi = x[idx + half_dim];
+        y[idx] = lo * c - hi * s;
+        y[idx + half_dim] = hi * c + lo * s;
+    } else if (j < pc.width - half_dim) {
+        uint copy = j - half_dim;
+        uint tail = base + copy + (copy >= pc.offset ? pc.rot_dim : 0u);
+        y[tail] = x[tail];
+    }
+}

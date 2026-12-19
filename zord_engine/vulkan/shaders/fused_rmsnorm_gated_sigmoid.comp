@@ -1,0 +1,49 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Gate { float gate[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Weight { float w[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Output { float y[]; };
+layout(push_constant, std430) uniform Params { uint D; float eps; } pc;
+
+shared float partial[64];
+
+void main() {
+    uint base = gl_WorkGroupID.x * pc.D;
+    uint lane = gl_LocalInvocationIndex;
+    uint full = pc.D & ~63u;
+    float squares = 0.0;
+    for (uint block = 0u; block < full; block += 64u) {
+        float v = x[base + block + lane];
+        squares = fma(v, v, squares);
+    }
+    if (full < pc.D) {
+        // Clamp the load and mask the contribution so all lanes reach the sum.
+        uint col = full + lane;
+        float v = x[base + min(col, pc.D - 1u)];
+        squares += mix(0.0, v * v, col < pc.D);
+    }
+
+    float sum = subgroupAdd(squares);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) {
+            partial[gl_SubgroupID] = sum;
+        }
+        barrier();
+        // The usual wave32 path broadcasts just two shared reads.
+        sum = partial[0] + partial[1];
+        for (uint sg = 2u; sg < gl_NumSubgroups; ++sg) {
+            sum += partial[sg];
+        }
+    }
+
+    float invRms = inversesqrt(sum / float(pc.D) + pc.eps);
+    for (uint col = lane; col < pc.D; col += 64u) {
+        uint idx = base + col;
+        float sigmoid = 1.0 / (1.0 + exp(-gate[idx]));
+        y[idx] = (x[idx] * invRms) * w[col] * sigmoid;
+    }
+}

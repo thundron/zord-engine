@@ -1,0 +1,40 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Other { float other[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant, std430) uniform Params {
+    uint count; uint width; uint stride; uint start; uint modes; uint op;
+} pc;
+
+float rounded(float x, uint mode) {
+    if (mode == 1u) {
+        if (isnan(x)) return x;
+        uint b = floatBitsToUint(x);
+        return uintBitsToFloat((b + 0x7fffu + ((b >> 16u) & 1u)) & 0xffff0000u);
+    }
+    if (mode == 2u) return unpackHalf2x16(packHalf2x16(vec2(x, 0.0))).x;
+    return x;
+}
+
+float typed_silu(float x, uint mode) {
+    // Match NumPy's _low_precision_silu: stable signs and explicit rounding
+    // at the exponential, sum, reciprocal, sigmoid, and product boundaries.
+    precise float ex = rounded(exp(abs(x)), mode);
+    precise float reciprocal = rounded(1.0 / rounded(1.0 + ex, mode), mode);
+    precise float gate = rounded(x < 0.0 ? reciprocal : 1.0 - reciprocal, mode);
+    return rounded(x * gate, mode);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_WorkGroupID.y * (gl_NumWorkGroups.x * 64u);
+    if (i >= pc.count) return;
+    switch (pc.op) {
+        case 0u: y[i] = rounded(x[i] + other[i], pc.modes); break;
+        case 1u: y[i] = rounded(x[i], pc.modes); break;
+        case 2u: y[i] = rounded(x[(i / pc.width) * pc.stride + pc.start + i % pc.width], pc.modes); break;
+        case 3u: y[i] = rounded(typed_silu(x[i], pc.modes & 3u) * other[i], pc.modes >> 2u); break;
+        case 4u: y[i] = rounded(x[i] + rounded(other[i % pc.width], pc.modes), pc.modes); break;
+    }
+}
