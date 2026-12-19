@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const vk = @import("vk");
+const dispatch_api = @import("dispatch.zig");
 const common = @import("common.zig");
 const alloc = common.allocator;
 const io = common.io;
@@ -230,7 +231,7 @@ fn check(result: vk.VkResult, operation: []const u8) common.Failure!void {
     if (result != vk.VK_SUCCESS) return report("{s} failed (VkResult {d})", .{ operation, result });
 }
 
-fn enumerate(comptime T: type, comptime query: anytype, prefix: anytype) ![]T {
+fn enumerate(comptime T: type, query: anytype, prefix: anytype) ![]T {
     for (0..8) |_| {
         var count: u32 = 0;
         try check(@call(.auto, query, prefix ++ .{ &count, null }), @typeName(T));
@@ -267,11 +268,11 @@ const Candidate = struct {
         return a.score > b.score;
     }
 
-    fn probe(device: vk.VkPhysicalDevice) !?Candidate {
+    fn probe(instance_api: *const dispatch_api.Instance, device: vk.VkPhysicalDevice) !?Candidate {
         var subgroup = info(vk.VkPhysicalDeviceSubgroupProperties, vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES);
         var props = info(vk.VkPhysicalDeviceProperties2, vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
         props.pNext = &subgroup;
-        vk.vkGetPhysicalDeviceProperties2(device, &props);
+        instance_api.vkGetPhysicalDeviceProperties2(device, &props);
         // SPIR-V classifies OpGroupNonUniformShuffleXor as Shuffle, not ShuffleRelative.
         const required = vk.VK_SUBGROUP_FEATURE_BASIC_BIT | vk.VK_SUBGROUP_FEATURE_SHUFFLE_BIT | vk.VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
         const limits = props.properties.limits;
@@ -285,17 +286,17 @@ const Candidate = struct {
             return null;
 
         var memory: vk.VkPhysicalDeviceMemoryProperties = undefined;
-        vk.vkGetPhysicalDeviceMemoryProperties(device, &memory);
+        instance_api.vkGetPhysicalDeviceMemoryProperties(device, &memory);
         for (memory.memoryTypes[0..memory.memoryTypeCount]) |mem| {
             if (usableMemory(mem.propertyFlags) and mem.propertyFlags & vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT != 0) break;
         } else return null;
 
         var count: u32 = 0;
-        vk.vkGetPhysicalDeviceQueueFamilyProperties(device, &count, null);
+        instance_api.vkGetPhysicalDeviceQueueFamilyProperties(device, &count, null);
         if (count == 0) return null;
         const families = try alloc.alloc(vk.VkQueueFamilyProperties, count);
         defer alloc.free(families);
-        vk.vkGetPhysicalDeviceQueueFamilyProperties(device, &count, families.ptr);
+        instance_api.vkGetPhysicalDeviceQueueFamilyProperties(device, &count, families.ptr);
         var family: ?u32 = null;
         for (families[0..count], 0..) |q, i| {
             if (q.queueCount == 0 or q.queueFlags & vk.VK_QUEUE_COMPUTE_BIT == 0) continue;
@@ -320,17 +321,17 @@ const Candidate = struct {
     }
 };
 
-fn deviceCaps(physical: vk.VkPhysicalDevice, extensions: []const vk.VkExtensionProperties) u32 {
+fn deviceCaps(instance_api: *const dispatch_api.Instance, physical: vk.VkPhysicalDevice, extensions: []const vk.VkExtensionProperties) u32 {
     if (!hasExtension(extensions, cooperative_matrix)) return 0;
     if (@hasDecl(vk, "VkPhysicalDeviceCooperativeMatrixFeaturesKHR")) {
         var coop = info(vk.VkPhysicalDeviceCooperativeMatrixFeaturesKHR, vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR);
         var features = info(vk.VkPhysicalDeviceFeatures2, vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
         features.pNext = &coop;
-        vk.vkGetPhysicalDeviceFeatures2(physical, &features);
+        instance_api.vkGetPhysicalDeviceFeatures2(physical, &features);
         var stages = info(vk.VkPhysicalDeviceCooperativeMatrixPropertiesKHR, vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR);
         var properties = info(vk.VkPhysicalDeviceProperties2, vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
         properties.pNext = &stages;
-        vk.vkGetPhysicalDeviceProperties2(physical, &properties);
+        instance_api.vkGetPhysicalDeviceProperties2(physical, &properties);
         if (coop.cooperativeMatrix != 0 and stages.cooperativeMatrixSupportedStages & vk.VK_SHADER_STAGE_COMPUTE_BIT != 0)
             return 3;
     }
@@ -343,10 +344,10 @@ const Pipeline = struct {
     pipeline: vk.VkPipeline = nil(vk.VkPipeline),
     set: vk.VkDescriptorSet = nil(vk.VkDescriptorSet),
 
-    fn destroy(p: Pipeline, device: vk.VkDevice) void {
-        if (p.pipeline != nil(vk.VkPipeline)) vk.vkDestroyPipeline(device, p.pipeline, null);
-        if (p.layout != nil(vk.VkPipelineLayout)) vk.vkDestroyPipelineLayout(device, p.layout, null);
-        if (p.set_layout != nil(vk.VkDescriptorSetLayout)) vk.vkDestroyDescriptorSetLayout(device, p.set_layout, null);
+    fn destroy(p: Pipeline, api: *const dispatch_api.Device, device: vk.VkDevice) void {
+        if (p.pipeline != nil(vk.VkPipeline)) api.vkDestroyPipeline(device, p.pipeline, null);
+        if (p.layout != nil(vk.VkPipelineLayout)) api.vkDestroyPipelineLayout(device, p.layout, null);
+        if (p.set_layout != nil(vk.VkDescriptorSetLayout)) api.vkDestroyDescriptorSetLayout(device, p.set_layout, null);
     }
 };
 
@@ -542,21 +543,38 @@ pub const Input = struct {
 const ShaderCode = []align(@alignOf(u32)) u8;
 const Code = [required_pipeline_count]ShaderCode;
 
-fn readShader(directory: []const u8, filename: []const u8) !ShaderCode {
-    const path = try std.fs.path.join(alloc, &.{ directory, filename });
-    defer alloc.free(path);
-    const data = std.Io.Dir.cwd().readFileAllocOptions(io, path, alloc, .limited(64 * 1024 * 1024 + 1), .of(u32), null) catch |err|
-        return report("Cannot read SPIR-V {s}: {s}", .{ path, @errorName(err) });
+fn embeddedShader(filename: []const u8) !ShaderCode {
+    if (@import("build_options").embed_shaders) {
+        @setEvalBranchQuota(5000);
+        inline for (specs.values) |spec| {
+            if (std.mem.eql(u8, spec.filename, filename)) {
+                const bytes = @import("spirv").shader(spec.filename);
+                const aligned = try alloc.alignedAlloc(u8, .of(u32), bytes.len);
+                @memcpy(aligned, bytes);
+                return aligned;
+            }
+        }
+    }
+    return report("Embedded SPIR-V unavailable: {s}", .{filename});
+}
+
+fn readShader(directory: ?[]const u8, filename: []const u8) !ShaderCode {
+    const data = if (directory) |dir| blk: {
+        const path = try std.fs.path.join(alloc, &.{ dir, filename });
+        defer alloc.free(path);
+        break :blk std.Io.Dir.cwd().readFileAllocOptions(io, path, alloc, .limited(64 * 1024 * 1024 + 1), .of(u32), null) catch |err|
+            return report("Cannot read SPIR-V {s}: {s}", .{ path, @errorName(err) });
+    } else try embeddedShader(filename);
     errdefer alloc.free(data);
     if (data.len < 20 or data.len % 4 != 0 or std.mem.readInt(u32, data[0..4], .little) != 0x07230203)
-        return report("Invalid SPIR-V: {s}", .{path});
+        return report("Invalid SPIR-V: {s}", .{filename});
     if (builtin.cpu.arch.endian() == .big) {
         for (std.mem.bytesAsSlice(u32, data)) |*word| word.* = @byteSwap(word.*);
     }
     return data;
 }
 
-fn readShaders(directory: []const u8) !Code {
+fn readShaders(directory: ?[]const u8) !Code {
     var code: Code = undefined;
     var loaded: usize = 0;
     errdefer for (code[0..loaded]) |data| alloc.free(data);
@@ -579,9 +597,18 @@ fn fallbackAvailable(fallback: [:0]const u8) bool {
 }
 
 pub fn open(directory: []const u8) !*State {
+    return openSource(directory, false);
+}
+
+/// The executable uses embedded SPIR-V, and does not silently select a CPU ICD.
+pub fn openEmbedded() !*State {
+    return openSource(null, true);
+}
+
+fn openSource(directory: ?[]const u8, require_gpu: bool) !*State {
     const code = try readShaders(directory);
     defer for (code) |data| alloc.free(data);
-    return State.probe(directory, &code) catch |original| {
+    return State.probe(directory, &code, require_gpu) catch |original| {
         if (builtin.os.tag != .macos or original == error.OutOfMemory) return original;
         const fallback: [:0]const u8 = @import("build_options").fallback_icd ++ "";
         if (!fallbackAvailable(fallback)) return original;
@@ -599,7 +626,7 @@ pub fn open(directory: []const u8) !*State {
             }
         }
         common.clearError();
-        return State.probe(directory, &code) catch |err| {
+        return State.probe(directory, &code, require_gpu) catch |err| {
             common.ensureError(err);
             var detail: [1024]u8 = undefined;
             const text = std.mem.span(common.lastError());
@@ -610,7 +637,10 @@ pub fn open(directory: []const u8) !*State {
 }
 
 pub const State = struct {
-    directory: []u8,
+    directory: ?[]u8,
+    loader: ?dispatch_api.Loader = null,
+    instance_api: dispatch_api.Instance = undefined,
+    device_api: dispatch_api.Device = undefined,
     instance: vk.VkInstance = null,
     device: vk.VkDevice = null,
     queue: vk.VkQueue = null,
@@ -664,24 +694,25 @@ pub const State = struct {
         return self.resident.count();
     }
 
-    fn probe(directory: []const u8, code: *const Code) !*State {
+    fn probe(directory: ?[]const u8, code: *const Code, require_gpu: bool) !*State {
         const self = try alloc.create(State);
         errdefer alloc.destroy(self);
-        self.* = .{ .directory = try alloc.dupe(u8, directory) };
+        self.* = .{ .directory = if (directory) |dir| try alloc.dupe(u8, dir) else null };
         errdefer self.destroyResources();
-        try self.openDevice();
+        self.loader = try dispatch_api.Loader.open();
+        try self.openDevice(require_gpu);
         try self.setup(code);
         return self;
     }
 
-    fn openDevice(self: *State) !void {
-        const get_version: vk.PFN_vkEnumerateInstanceVersion = @ptrCast(vk.vkGetInstanceProcAddr(null, "vkEnumerateInstanceVersion"));
-        const enumerate_version = get_version orelse return report("Vulkan 1.1 loader required", .{});
+    fn openDevice(self: *State, require_gpu: bool) !void {
+        const loader = self.loader.?;
+        const global = try loader.global();
         var version: u32 = 0;
-        try check(enumerate_version(&version), "vkEnumerateInstanceVersion");
+        try check(global.vkEnumerateInstanceVersion(&version), "vkEnumerateInstanceVersion");
         if (version < api_1_1) return report("Vulkan 1.1 loader required", .{});
 
-        const extensions = try enumerate(vk.VkExtensionProperties, vk.vkEnumerateInstanceExtensionProperties, .{@as([*c]const u8, null)});
+        const extensions = try enumerate(vk.VkExtensionProperties, global.vkEnumerateInstanceExtensionProperties, .{@as([*c]const u8, null)});
         defer alloc.free(extensions);
         var app = info(vk.VkApplicationInfo, vk.VK_STRUCTURE_TYPE_APPLICATION_INFO);
         app.pApplicationName = "zord_vk";
@@ -695,21 +726,34 @@ pub const State = struct {
             create.enabledExtensionCount = ext_names.len;
             create.ppEnabledExtensionNames = &ext_names;
         }
-        try check(vk.vkCreateInstance(&create, null, &self.instance), "vkCreateInstance");
+        var instance: vk.VkInstance = null;
+        try check(global.vkCreateInstance(&create, null, &instance), "vkCreateInstance");
+        self.instance_api = loader.instance(instance) catch |err| {
+            const destroy: vk.PFN_vkDestroyInstance = @ptrCast(loader.get_instance_proc(instance, "vkDestroyInstance"));
+            if (destroy) |proc| proc(instance, null);
+            return err;
+        };
+        self.instance = instance;
 
-        const physical = try enumerate(vk.VkPhysicalDevice, vk.vkEnumeratePhysicalDevices, .{self.instance});
+        const physical = try enumerate(vk.VkPhysicalDevice, self.instance_api.vkEnumeratePhysicalDevices, .{self.instance});
         defer alloc.free(physical);
         var candidates: std.ArrayList(Candidate) = .empty;
         defer candidates.deinit(alloc);
         for (physical) |pd| {
-            if (try Candidate.probe(pd)) |candidate| try candidates.append(alloc, candidate);
+            if (try Candidate.probe(&self.instance_api, pd)) |candidate| {
+                if (require_gpu) switch (candidate.properties.deviceType) {
+                    vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, vk.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, vk.VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => {},
+                    else => continue,
+                };
+                try candidates.append(alloc, candidate);
+            }
         }
         if (candidates.items.len == 0)
-            return report("No Vulkan 1.1 compute device with BASIC, SHUFFLE and ARITHMETIC subgroups", .{});
+            return report("No Vulkan 1.1 compute {s} with BASIC, SHUFFLE and ARITHMETIC subgroups", .{if (require_gpu) "GPU" else "device"});
         std.mem.sort(Candidate, candidates.items, {}, Candidate.better);
         var creation_result: vk.VkResult = vk.VK_ERROR_INITIALIZATION_FAILED;
         for (candidates.items) |candidate| {
-            const device_exts = try enumerate(vk.VkExtensionProperties, vk.vkEnumerateDeviceExtensionProperties, .{ candidate.device, @as([*c]const u8, null) });
+            const device_exts = try enumerate(vk.VkExtensionProperties, self.instance_api.vkEnumerateDeviceExtensionProperties, .{ candidate.device, @as([*c]const u8, null) });
             defer alloc.free(device_exts);
             const priority: f32 = 1;
             var queue = info(vk.VkDeviceQueueCreateInfo, vk.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
@@ -725,15 +769,20 @@ pub const State = struct {
                 device.ppEnabledExtensionNames = &device_ext_names;
             }
             var result: vk.VkDevice = null;
-            creation_result = vk.vkCreateDevice(candidate.device, &device, null, &result);
+            creation_result = self.instance_api.vkCreateDevice(candidate.device, &device, null, &result);
             if (creation_result != vk.VK_SUCCESS) continue;
+            self.device_api = self.instance_api.device(result) catch |err| {
+                const destroy: vk.PFN_vkDestroyDevice = @ptrCast(self.instance_api.vkGetDeviceProcAddr(result, "vkDestroyDevice"));
+                if (destroy) |proc| proc(result, null);
+                return err;
+            };
             self.device = result;
-            self.caps = deviceCaps(candidate.device, device_exts);
+            self.caps = deviceCaps(&self.instance_api, candidate.device, device_exts);
             self.subgroup_size = candidate.subgroup_size;
             self.properties = candidate.properties;
             self.memory = candidate.memory;
             self.queue_family = candidate.family;
-            vk.vkGetDeviceQueue(self.device, self.queue_family, 0, &self.queue);
+            self.device_api.vkGetDeviceQueue(self.device, self.queue_family, 0, &self.queue);
             return;
         }
         return check(creation_result, "vkCreateDevice");
@@ -747,7 +796,7 @@ pub const State = struct {
         pool.maxSets = pipeline_count + moe_stages.len;
         pool.poolSizeCount = 1;
         pool.pPoolSizes = &pool_size;
-        try check(vk.vkCreateDescriptorPool(self.device, &pool, null, &self.descriptor_pool), "vkCreateDescriptorPool");
+        try check(self.device_api.vkCreateDescriptorPool(self.device, &pool, null, &self.descriptor_pool), "vkCreateDescriptorPool");
         var sets = info(vk.VkDescriptorSetAllocateInfo, vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
         sets.descriptorPool = self.descriptor_pool;
         sets.descriptorSetCount = 1;
@@ -758,24 +807,24 @@ pub const State = struct {
         for (&moe_layouts, moe_stages) |*layout, kernel| layout.* = self.pipelines[@backingInt(kernel)].set_layout;
         sets.descriptorSetCount = moe_layouts.len;
         sets.pSetLayouts = &moe_layouts;
-        try check(vk.vkAllocateDescriptorSets(self.device, &sets, &self.moe_sets), "vkAllocateDescriptorSets (MoE)");
+        try check(self.device_api.vkAllocateDescriptorSets(self.device, &sets, &self.moe_sets), "vkAllocateDescriptorSets (MoE)");
 
         var commands = info(vk.VkCommandPoolCreateInfo, vk.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
         commands.flags = vk.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         commands.queueFamilyIndex = self.queue_family;
-        try check(vk.vkCreateCommandPool(self.device, &commands, null, &self.command_pool), "vkCreateCommandPool");
+        try check(self.device_api.vkCreateCommandPool(self.device, &commands, null, &self.command_pool), "vkCreateCommandPool");
         var command = info(vk.VkCommandBufferAllocateInfo, vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
         command.commandPool = self.command_pool;
         command.level = vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         command.commandBufferCount = 1;
-        try check(vk.vkAllocateCommandBuffers(self.device, &command, &self.command), "vkAllocateCommandBuffers");
+        try check(self.device_api.vkAllocateCommandBuffers(self.device, &command, &self.command), "vkAllocateCommandBuffers");
         const fence = info(vk.VkFenceCreateInfo, vk.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
-        try check(vk.vkCreateFence(self.device, &fence, null, &self.fence), "vkCreateFence");
+        try check(self.device_api.vkCreateFence(self.device, &fence, null, &self.fence), "vkCreateFence");
     }
 
     fn createPipeline(self: *State, spec: Spec, data: ShaderCode) !Pipeline {
         var p: Pipeline = .{};
-        errdefer p.destroy(self.device);
+        errdefer p.destroy(&self.device_api, self.device);
         var bindings: [max_bindings]vk.VkDescriptorSetLayoutBinding = @splat(nil(vk.VkDescriptorSetLayoutBinding));
         for (bindings[0..spec.bindings], 0..) |*binding, i| {
             binding.binding = @intCast(i);
@@ -786,20 +835,20 @@ pub const State = struct {
         var set_layout = info(vk.VkDescriptorSetLayoutCreateInfo, vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
         set_layout.bindingCount = spec.bindings;
         set_layout.pBindings = &bindings;
-        try self.checkRun(vk.vkCreateDescriptorSetLayout(self.device, &set_layout, null, &p.set_layout), "vkCreateDescriptorSetLayout");
+        try self.checkRun(self.device_api.vkCreateDescriptorSetLayout(self.device, &set_layout, null, &p.set_layout), "vkCreateDescriptorSetLayout");
         const push = vk.VkPushConstantRange{ .stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = spec.push_bytes };
         var layout = info(vk.VkPipelineLayoutCreateInfo, vk.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
         layout.setLayoutCount = 1;
         layout.pSetLayouts = &p.set_layout;
         layout.pushConstantRangeCount = @intFromBool(spec.push_bytes != 0);
         layout.pPushConstantRanges = if (spec.push_bytes != 0) &push else null;
-        try self.checkRun(vk.vkCreatePipelineLayout(self.device, &layout, null, &p.layout), "vkCreatePipelineLayout");
+        try self.checkRun(self.device_api.vkCreatePipelineLayout(self.device, &layout, null, &p.layout), "vkCreatePipelineLayout");
         var shader = info(vk.VkShaderModuleCreateInfo, vk.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
         shader.codeSize = data.len;
         shader.pCode = @ptrCast(data.ptr);
         var module = nil(vk.VkShaderModule);
-        try self.checkRun(vk.vkCreateShaderModule(self.device, &shader, null, &module), spec.filename);
-        defer vk.vkDestroyShaderModule(self.device, module, null);
+        try self.checkRun(self.device_api.vkCreateShaderModule(self.device, &shader, null, &module), spec.filename);
+        defer self.device_api.vkDestroyShaderModule(self.device, module, null);
         var pipeline = info(vk.VkComputePipelineCreateInfo, vk.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
         pipeline.stage = info(vk.VkPipelineShaderStageCreateInfo, vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
         pipeline.stage.stage = vk.VK_SHADER_STAGE_COMPUTE_BIT;
@@ -807,13 +856,13 @@ pub const State = struct {
         pipeline.stage.pName = "main";
         pipeline.layout = p.layout;
         pipeline.basePipelineIndex = -1;
-        try self.checkRun(vk.vkCreateComputePipelines(self.device, nil(vk.VkPipelineCache), 1, &pipeline, null, &p.pipeline), spec.filename);
+        try self.checkRun(self.device_api.vkCreateComputePipelines(self.device, nil(vk.VkPipelineCache), 1, &pipeline, null, &p.pipeline), spec.filename);
         // Allocate last so a failed lazy load never consumes descriptor sets.
         var sets = info(vk.VkDescriptorSetAllocateInfo, vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
         sets.descriptorPool = self.descriptor_pool;
         sets.descriptorSetCount = 1;
         sets.pSetLayouts = &p.set_layout;
-        try self.checkRun(vk.vkAllocateDescriptorSets(self.device, &sets, &p.set), "vkAllocateDescriptorSets");
+        try self.checkRun(self.device_api.vkAllocateDescriptorSets(self.device, &sets, &p.set), "vkAllocateDescriptorSets");
         return p;
     }
 
@@ -821,7 +870,7 @@ pub const State = struct {
         if (self.pending) {
             // A wait failure other than device loss can leave work in flight.
             // Never destroy resources until work is done or the device is lost.
-            const result = vk.vkDeviceWaitIdle(self.device);
+            const result = self.device_api.vkDeviceWaitIdle(self.device);
             if (result != vk.VK_ERROR_DEVICE_LOST) try check(result, "vkDeviceWaitIdle");
             self.pending = false;
         }
@@ -832,14 +881,14 @@ pub const State = struct {
     fn destroyResources(self: *State) void {
         std.debug.assert(!self.pending);
         if (self.device != null) {
-            if (self.fence != nil(vk.VkFence)) vk.vkDestroyFence(self.device, self.fence, null);
-            if (self.command_pool != nil(vk.VkCommandPool)) vk.vkDestroyCommandPool(self.device, self.command_pool, null);
-            if (self.descriptor_pool != nil(vk.VkDescriptorPool)) vk.vkDestroyDescriptorPool(self.device, self.descriptor_pool, null);
-            for (self.batch_pools.items) |pool| vk.vkDestroyDescriptorPool(self.device, pool, null);
+            if (self.fence != nil(vk.VkFence)) self.device_api.vkDestroyFence(self.device, self.fence, null);
+            if (self.command_pool != nil(vk.VkCommandPool)) self.device_api.vkDestroyCommandPool(self.device, self.command_pool, null);
+            if (self.descriptor_pool != nil(vk.VkDescriptorPool)) self.device_api.vkDestroyDescriptorPool(self.device, self.descriptor_pool, null);
+            for (self.batch_pools.items) |pool| self.device_api.vkDestroyDescriptorPool(self.device, pool, null);
             self.batch_pools.deinit(alloc);
             self.destroyBuffer(&self.batch_rotated);
             self.clearOldBatchScratch();
-            for (self.pipelines) |pipeline| pipeline.destroy(self.device);
+            for (self.pipelines) |pipeline| pipeline.destroy(&self.device_api, self.device);
             for (&self.solo) |*buffer| self.destroyBuffer(buffer);
             self.destroyBuffer(&self.exl3_rotated);
             self.destroyBuffer(&self.quant_trace);
@@ -850,11 +899,12 @@ pub const State = struct {
             while (buffers.next()) |entry| if (entry.parent == 0) self.destroyBuffer(&entry.storage);
             for (self.resident_blocks) |block| std.debug.assert(block == null);
             std.debug.assert(self.memory_count == 0);
-            vk.vkDestroyDevice(self.device, null);
+            self.device_api.vkDestroyDevice(self.device, null);
         }
         self.resident.deinit(alloc);
-        if (self.instance != null) vk.vkDestroyInstance(self.instance, null);
-        alloc.free(self.directory);
+        if (self.instance != null) self.instance_api.vkDestroyInstance(self.instance, null);
+        if (self.loader) |*loader| loader.close();
+        if (self.directory) |directory| alloc.free(directory);
     }
 
     fn checkRun(self: *State, result: vk.VkResult, label: []const u8) common.Failure!void {
@@ -866,7 +916,7 @@ pub const State = struct {
         // The limit counts live VkDeviceMemory objects, not buffer bindings.
         if (self.memory_count >= self.properties.limits.maxMemoryAllocationCount) return vk.VK_ERROR_TOO_MANY_OBJECTS;
         var memory: vk.VkDeviceMemory = undefined;
-        const result = vk.vkAllocateMemory(self.device, ai, null, &memory);
+        const result = self.device_api.vkAllocateMemory(self.device, ai, null, &memory);
         if (result == vk.VK_SUCCESS) {
             output.* = memory;
             self.memory_count += 1;
@@ -875,7 +925,7 @@ pub const State = struct {
     }
 
     fn releaseMemory(self: *State, memory: vk.VkDeviceMemory) void {
-        vk.vkFreeMemory(self.device, memory, null);
+        self.device_api.vkFreeMemory(self.device, memory, null);
         self.memory_count -= 1;
     }
 
@@ -965,7 +1015,7 @@ pub const State = struct {
         desc.usage = usage;
         desc.sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE;
         var buffer: vk.VkBuffer = undefined;
-        try self.checkRun(vk.vkCreateBuffer(self.device, &desc, null, &buffer), "vkCreateBuffer");
+        try self.checkRun(self.device_api.vkCreateBuffer(self.device, &desc, null, &buffer), "vkCreateBuffer");
         var b: Buffer = .{ .capacity = bytes, .buffer = buffer };
         errdefer self.destroyBuffer(&b);
 
@@ -974,7 +1024,7 @@ pub const State = struct {
         var reqs = info(vk.VkMemoryRequirements2, vk.VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2);
         var dedicated = info(vk.VkMemoryDedicatedRequirements, vk.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS);
         reqs.pNext = &dedicated;
-        vk.vkGetBufferMemoryRequirements2(self.device, &req_info, &reqs);
+        self.device_api.vkGetBufferMemoryRequirements2(self.device, &req_info, &reqs);
         const req = reqs.memoryRequirements;
 
         var choices: [vk.VK_MAX_MEMORY_TYPES]MemoryChoice = undefined;
@@ -1025,7 +1075,7 @@ pub const State = struct {
         }
         if (result == vk.VK_ERROR_TOO_MANY_OBJECTS) return report("Vulkan memory allocation limit reached", .{});
         try self.checkRun(result, "vkAllocateMemory");
-        try self.checkRun(vk.vkBindBufferMemory(self.device, b.buffer, b.memory, b.offset), "vkBindBufferMemory");
+        try self.checkRun(self.device_api.vkBindBufferMemory(self.device, b.buffer, b.memory, b.offset), "vkBindBufferMemory");
         if (placement == .host) try self.map(&b);
         return b;
     }
@@ -1036,20 +1086,20 @@ pub const State = struct {
         // State calls are serialized, and resident spans are only mapped while
         // copying, so a shared VkDeviceMemory is never mapped twice at once.
         const range = b.mappedRange();
-        try self.checkRun(vk.vkMapMemory(self.device, range.memory, range.offset, range.size, 0, &mem), "vkMapMemory");
+        try self.checkRun(self.device_api.vkMapMemory(self.device, range.memory, range.offset, range.size, 0, &mem), "vkMapMemory");
         b.mapped = @ptrCast(mem);
     }
 
     fn unmap(self: *State, b: *Buffer) void {
         if (b.mapped != null) {
-            vk.vkUnmapMemory(self.device, b.memory);
+            self.device_api.vkUnmapMemory(self.device, b.memory);
             b.mapped = null;
         }
     }
 
     fn destroyBuffer(self: *State, b: *Buffer) void {
         self.unmap(b);
-        if (b.buffer != nil(vk.VkBuffer)) vk.vkDestroyBuffer(self.device, b.buffer, null);
+        if (b.buffer != nil(vk.VkBuffer)) self.device_api.vkDestroyBuffer(self.device, b.buffer, null);
         if (b.block) |block| {
             self.releaseResidentRegion(block, b.region.?);
         } else if (b.memory != nil(vk.VkDeviceMemory)) {
@@ -1068,14 +1118,14 @@ pub const State = struct {
     fn flush(self: *State, b: Buffer) !void {
         if (!b.coherent()) {
             const range = b.mappedRange();
-            try self.checkRun(vk.vkFlushMappedMemoryRanges(self.device, 1, &range), "vkFlushMappedMemoryRanges");
+            try self.checkRun(self.device_api.vkFlushMappedMemoryRanges(self.device, 1, &range), "vkFlushMappedMemoryRanges");
         }
     }
 
     fn invalidate(self: *State, b: Buffer) !void {
         if (!b.coherent()) {
             const range = b.mappedRange();
-            try self.checkRun(vk.vkInvalidateMappedMemoryRanges(self.device, 1, &range), "vkInvalidateMappedMemoryRanges");
+            try self.checkRun(self.device_api.vkInvalidateMappedMemoryRanges(self.device, 1, &range), "vkInvalidateMappedMemoryRanges");
         }
     }
 
@@ -1101,35 +1151,35 @@ pub const State = struct {
 
     fn resetCommand(self: *State) !void {
         std.debug.assert(!self.pending);
-        try self.checkRun(vk.vkResetCommandBuffer(self.command, 0), "vkResetCommandBuffer");
+        try self.checkRun(self.device_api.vkResetCommandBuffer(self.command, 0), "vkResetCommandBuffer");
     }
 
     fn begin(self: *State) !void {
         var start = info(vk.VkCommandBufferBeginInfo, vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
         start.flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        try self.checkRun(vk.vkBeginCommandBuffer(self.command, &start), "vkBeginCommandBuffer");
+        try self.checkRun(self.device_api.vkBeginCommandBuffer(self.command, &start), "vkBeginCommandBuffer");
     }
 
     fn barrier(self: *const State, src_stage: vk.VkPipelineStageFlags, dst_stage: vk.VkPipelineStageFlags, src_access: vk.VkAccessFlags, dst_access: vk.VkAccessFlags) void {
         var memory = info(vk.VkMemoryBarrier, vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER);
         memory.srcAccessMask = src_access;
         memory.dstAccessMask = dst_access;
-        vk.vkCmdPipelineBarrier(self.command, src_stage, dst_stage, 0, 1, &memory, 0, null, 0, null);
+        self.device_api.vkCmdPipelineBarrier(self.command, src_stage, dst_stage, 0, 1, &memory, 0, null, 0, null);
     }
 
     fn submit(self: *State) !void {
-        try self.checkRun(vk.vkEndCommandBuffer(self.command), "vkEndCommandBuffer");
-        try self.checkRun(vk.vkResetFences(self.device, 1, &self.fence), "vkResetFences");
+        try self.checkRun(self.device_api.vkEndCommandBuffer(self.command), "vkEndCommandBuffer");
+        try self.checkRun(self.device_api.vkResetFences(self.device, 1, &self.fence), "vkResetFences");
         var submission = info(vk.VkSubmitInfo, vk.VK_STRUCTURE_TYPE_SUBMIT_INFO);
         submission.commandBufferCount = 1;
         submission.pCommandBuffers = &self.command;
-        const submitted = vk.vkQueueSubmit(self.queue, 1, &submission, self.fence);
+        const submitted = self.device_api.vkQueueSubmit(self.queue, 1, &submission, self.fence);
         if (submitted != vk.VK_SUCCESS) self.broken = true;
         try check(submitted, "vkQueueSubmit");
         self.total_submits +|= 1;
         if (self.batch_recording) self.total_batched_dispatches +|= self.batch_dispatches;
         self.pending = true;
-        const waited = vk.vkWaitForFences(self.device, 1, &self.fence, vk.VK_TRUE, std.math.maxInt(u64));
+        const waited = self.device_api.vkWaitForFences(self.device, 1, &self.fence, vk.VK_TRUE, std.math.maxInt(u64));
         self.pending = waited != vk.VK_SUCCESS and waited != vk.VK_ERROR_DEVICE_LOST;
         if (waited != vk.VK_SUCCESS) self.broken = true;
         try check(waited, "vkWaitForFences");
@@ -1154,11 +1204,11 @@ pub const State = struct {
         }
         // Record each stage with its own set: updating an already-bound set
         // without UPDATE_AFTER_BIND would invalidate this command buffer.
-        vk.vkUpdateDescriptorSets(self.device, spec.bindings, &writes, 0, null);
-        vk.vkCmdBindPipeline(self.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
-        vk.vkCmdBindDescriptorSets(self.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, null);
-        if (spec.push_bytes != 0) vk.vkCmdPushConstants(self.command, pipeline.layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, spec.push_bytes, push);
-        vk.vkCmdDispatch(self.command, x, y, z);
+        self.device_api.vkUpdateDescriptorSets(self.device, spec.bindings, &writes, 0, null);
+        self.device_api.vkCmdBindPipeline(self.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
+        self.device_api.vkCmdBindDescriptorSets(self.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, null);
+        if (spec.push_bytes != 0) self.device_api.vkCmdPushConstants(self.command, pipeline.layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, spec.push_bytes, push);
+        self.device_api.vkCmdDispatch(self.command, x, y, z);
     }
 
     fn ensurePipeline(self: *State, kernel: Kernel) !void {
@@ -1259,10 +1309,10 @@ pub const State = struct {
                 try self.flush(self.staging);
                 try self.begin();
                 const copy = vk.VkBufferCopy{ .srcOffset = 0, .dstOffset = 0, .size = padded };
-                vk.vkCmdCopyBuffer(self.command, self.staging.buffer, storage.buffer, 1, &copy);
+                self.device_api.vkCmdCopyBuffer(self.command, self.staging.buffer, storage.buffer, 1, &copy);
             } else {
                 try self.begin();
-                vk.vkCmdFillBuffer(self.command, storage.buffer, 0, padded, 0);
+                self.device_api.vkCmdFillBuffer(self.command, storage.buffer, 0, padded, 0);
             }
             // Make GPU writes available to later compute and download submissions.
             self.afterTransferWrite();
@@ -1361,7 +1411,7 @@ pub const State = struct {
         try self.ensureBuffer(&self.staging, r.bytes, transfer_usage, .host);
         try self.begin();
         const copy = vk.VkBufferCopy{ .srcOffset = r.start, .dstOffset = 0, .size = r.bytes };
-        vk.vkCmdCopyBuffer(self.command, b.buffer, self.staging.buffer, 1, &copy);
+        self.device_api.vkCmdCopyBuffer(self.command, b.buffer, self.staging.buffer, 1, &copy);
         self.barrier(transfer_stage, host_stage, vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_HOST_READ_BIT);
         try self.submit();
         try self.invalidate(self.staging);
@@ -1414,7 +1464,7 @@ pub const State = struct {
             try self.reset();
             try self.begin();
             const copy = vk.VkBufferCopy{ .srcOffset = 0, .dstOffset = r.start, .size = r.bytes };
-            vk.vkCmdCopyBuffer(self.command, self.staging.buffer, b.buffer, 1, &copy);
+            self.device_api.vkCmdCopyBuffer(self.command, self.staging.buffer, b.buffer, 1, &copy);
             self.afterTransferWrite();
             try self.submit();
         }
@@ -1830,7 +1880,7 @@ pub const State = struct {
         try self.reset();
         self.clearOldBatchScratch();
         for (self.batch_pools.items) |pool| {
-            try self.checkRun(vk.vkResetDescriptorPool(self.device, pool, 0), "vkResetDescriptorPool (batch)");
+            try self.checkRun(self.device_api.vkResetDescriptorPool(self.device, pool, 0), "vkResetDescriptorPool (batch)");
         }
         try self.begin();
         self.batch_dispatches = 0;
@@ -1894,14 +1944,14 @@ pub const State = struct {
             pool.poolSizeCount = 1;
             pool.pPoolSizes = &size;
             var slab = nil(vk.VkDescriptorPool);
-            try self.checkRun(vk.vkCreateDescriptorPool(self.device, &pool, null, &slab), "vkCreateDescriptorPool (batch)");
+            try self.checkRun(self.device_api.vkCreateDescriptorPool(self.device, &pool, null, &slab), "vkCreateDescriptorPool (batch)");
             self.batch_pools.appendAssumeCapacity(slab);
         }
         var request = info(vk.VkDescriptorSetAllocateInfo, vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
         request.descriptorPool = self.batch_pools.items[index];
         request.descriptorSetCount = @intCast(kernels.len);
         request.pSetLayouts = &layouts;
-        try self.checkRun(vk.vkAllocateDescriptorSets(self.device, &request, sets.ptr), "vkAllocateDescriptorSets (batch)");
+        try self.checkRun(self.device_api.vkAllocateDescriptorSets(self.device, &request, sets.ptr), "vkAllocateDescriptorSets (batch)");
         self.batch_pool_index = index;
         self.batch_pool_used = (if (next_pool) @as(u32, 0) else self.batch_pool_used) + request.descriptorSetCount;
     }

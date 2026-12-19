@@ -23,6 +23,10 @@ const Slab = struct {
     }
 };
 
+fn bindingAt(buffer: metal.Buffer, offset: usize) metal.Binding {
+    return .{ .buffer = buffer, .offset = offset };
+}
+
 fn dispatch(enc: metal.Encoder, pipe: metal.Pipeline, bindings: []const metal.Binding, params: [7]u32, cols: usize, rows: usize, threads: usize) void {
     enc.setPipeline(pipe);
     for (bindings, 0..) |b, i| enc.setBuffer(i, b);
@@ -103,6 +107,82 @@ test "odd QSA slab matches separate causal steps bit for bit" {
     try std.testing.expectEqualSlices(u8, slabs[1].keys.contents(), slabs[0].keys.contents());
     try std.testing.expectEqualSlices(u8, slabs[1].values.contents(), slabs[0].values.contents());
     try std.testing.expectEqualSlices(u8, slabs[1].context.contents(), slabs[0].context.contents());
+}
+
+test "Metal visual M-RoPE selects each axis without changing physical KV addressing" {
+    const t = std.testing;
+    const pool = metal.Pool.init();
+    defer pool.deinit();
+    const device = try metal.Device.init();
+    defer device.deinit();
+    const lib = try device.loadLibrary(@embedFile("zord_qwen4.metallib"));
+    defer lib.deinit();
+    const scalar = try lib.pipeline(device, "qwen4_qsa_prepare");
+    defer scalar.deinit();
+    const axial = try lib.pipeline(device, "qwen4_qsa_prepare_mrope64");
+    defer axial.deinit();
+    const queue = try device.newQueue();
+    defer queue.deinit();
+    const raw = try device.newBuffer(raw_stride);
+    defer raw.deinit();
+    const norm = try device.newBuffer(width * @sizeOf(u16));
+    defer norm.deinit();
+    const rope = try device.newBuffer(rotary / 2 * @sizeOf(f32));
+    defer rope.deinit();
+    const positions = try device.newBuffer(3 * @sizeOf(f32));
+    defer positions.deinit();
+    const physical = 3;
+    const capacity = 6;
+    const stride = q_stride + 2 * capacity * kv_stride;
+    const output = try device.newBuffer(4 * stride);
+    defer output.deinit();
+    const coords = [_]f32{ 5, 12, 27 };
+    @memcpy(positions.contents(), std.mem.asBytes(&coords));
+    var prng = std.Random.DefaultPrng.init(2897);
+    const rng = prng.random();
+    for (std.mem.bytesAsSlice(u16, raw.contents())) |*x| x.* = 0x3e00 | (rng.int(u16) & 0x80ff);
+    @memset(norm.contents(), 0);
+    for (std.mem.bytesAsSlice(f32, rope.contents())) |*x| x.* = rng.float(f32);
+    @memset(output.contents(), 0xfe);
+    const cmd = try queue.commandBuffer();
+    const enc = try cmd.encoder();
+    for (0..4) |i| {
+        const params = [7]u32{ heads, kv_heads, width, rotary, physical, @bitCast(if (i < 3) coords[i] else @as(f32, -1)), @bitCast(@as(f32, 1e-6)) };
+        const bindings = [_]metal.Binding{
+            raw.binding(),                 bindingAt(raw, 2 * q_stride),             bindingAt(raw, 2 * q_stride + kv_stride),
+            norm.binding(),                norm.binding(),                           rope.binding(),
+            bindingAt(output, i * stride), bindingAt(output, i * stride + q_stride), bindingAt(output, i * stride + q_stride + capacity * kv_stride),
+        };
+        if (i < 3) {
+            dispatch(enc, scalar, &bindings, params, heads + kv_heads, 1, 32);
+        } else {
+            dispatch(enc, axial, &(bindings ++ [1]metal.Binding{positions.binding()}), params, heads + kv_heads, 1, 32);
+        }
+    }
+    enc.end();
+    _ = try cmd.submitAndWait();
+    const bytes = output.contents();
+    const result = bytes[3 * stride ..][0..stride];
+    for (0..heads) |h| for (0..width) |j| {
+        const axis = if (j < rotary) j % (rotary / 2) % 3 else 0;
+        const at = (h * width + j) * 2;
+        try t.expectEqualSlices(u8, bytes[axis * stride + at ..][0..2], result[at..][0..2]);
+    };
+    for (0..capacity) |row| {
+        const key = q_stride + row * kv_stride;
+        const value = key + capacity * kv_stride;
+        if (row == physical) {
+            for (0..kv_heads) |h| for (0..width) |j| {
+                const axis = if (j < rotary) j % (rotary / 2) % 3 else 0;
+                const at = key + (h * width + j) * 2;
+                try t.expectEqualSlices(u8, bytes[axis * stride + at ..][0..2], result[at..][0..2]);
+            };
+            try t.expectEqualSlices(u8, raw.contents()[2 * q_stride + kv_stride ..][0..kv_stride], result[value..][0..kv_stride]);
+        } else {
+            for (result[key..][0..kv_stride]) |b| try t.expectEqual(@as(u8, 0xfe), b);
+            for (result[value..][0..kv_stride]) |b| try t.expectEqual(@as(u8, 0xfe), b);
+        }
+    }
 }
 
 test "live QSA prefill crosses the 512-position switch in an odd slab without changing greedy" {

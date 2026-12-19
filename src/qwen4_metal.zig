@@ -1,15 +1,18 @@
-//! Single-encoder text inference graph for the Nano-EXL3 35B-A3B checkpoint.
+//! Single-encoder inference graph for the Nano-EXL3 35B-A3B checkpoint.
 const std = @import("std");
 const metal = @import("metal.zig");
 const exl3 = @import("exl3.zig");
+const shape = @import("qwen4_native.zig");
 const checkpoint = @import("qwen4_model.zig");
 const Model = checkpoint.Model;
 const Config = @import("qwen4_config.zig").Config;
 const Hple = @import("hple.zig").Hple;
+const speculative = @import("speculative.zig");
 const B = metal.Binding;
 
 test {
     _ = @import("hc_metal_test.zig");
+    _ = speculative;
 }
 
 // The first native graph is for the verified Nano export. Validate its config
@@ -42,13 +45,14 @@ const ple_dilation = 3;
 const ple_taps = 4;
 const vocab = 248320;
 const ex_moe: exl3.MoeParams = .{ .k = hidden, .i = intermediate, .expert_count = experts, .flags = exl3.MoeParams.add_shared };
-pub const max_prefill_chunk = 64;
-pub const default_prefill_chunk = 64;
-pub const batch_width = 4;
+pub const max_prefill_chunk = shape.max_prefill_chunk;
+pub const default_prefill_chunk = shape.default_prefill_chunk;
+pub const batch_width = shape.batch_width;
 
 const Kernel = enum {
     qwen4_embed_bf16,
     qwen4_rows_embed,
+    qwen4_replace_vision_rows,
     qwen4_rows_gemv,
     qwen4_rows_gemv_f32,
     qwen4_hc_down_matrix,
@@ -72,12 +76,15 @@ const Kernel = enum {
     qwen4_hc_residual,
     qwen4_gdn_ba_vec,
     qwen4_gdn_conv,
+    qwen4_gdn_conv_branch,
     qwen4_gdn_step_gate,
+    qwen4_gdn_step_gate_branch,
     qwen4_gdn_rows_conv,
     qwen4_gdn_rows_params,
     qwen4_gdn_rows_state,
     qwen4_gdn_rows_post,
     qwen4_qsa_prepare,
+    qwen4_qsa_prepare_mrope64,
     qwen4_qsa_scores,
     qwen4_qsa_attend,
     qwen4_qsa_online,
@@ -86,8 +93,8 @@ const Kernel = enum {
     qwen4_router_dot_vec,
     qwen4_router_topk,
     qwen4_router_fused,
-    exl3_shared_dot,
-    exl3_shared_down,
+    exl3_shared_decode_dot,
+    exl3_shared_decode_down,
     exl3_shared_rows_dot,
     exl3_shared_rows_down,
     qwen4_head_bf16,
@@ -183,9 +190,14 @@ const Scratch = struct {
     expert_dots: B,
     expert_rows: B,
     sh_out: B,
+    sh_dots: B,
+    sh_sigmoid: B,
     candidates: B,
     winner: B,
     logits: B,
+
+    // Matches exl3_sig_stride in exl3.metal, one padded row per sign.
+    const sh_sigmoid_count = 2 * 2304;
 
     fn init(engine: *Engine) !Scratch {
         var self: Scratch = undefined;
@@ -217,6 +229,8 @@ const Scratch = struct {
         self.expert_dots = try engine.alloc(f32, top_k * ex_moe.parts() * 2 * intermediate);
         self.expert_rows = try engine.alloc(f32, top_k * hidden);
         self.sh_out = try engine.alloc(f32, hidden);
+        self.sh_dots = try engine.alloc(f32, exl3.SharedParams.dot_count);
+        self.sh_sigmoid = try engine.alloc(u16, sh_sigmoid_count);
         self.candidates = try engine.alloc(u32, div(vocab, 128) * 2 * engine.lane_count);
         self.winner = try engine.alloc(u32, engine.lane_count);
         self.logits = try engine.alloc(f32, vocab);
@@ -278,7 +292,111 @@ const Rows = struct {
     }
 };
 
-const State = struct { history: []u32 = &.{}, position: usize = 0, valid: bool = true };
+const State = struct {
+    history: []u32 = &.{},
+    position: usize = 0,
+    valid: bool = true,
+    rope_delta: i32 = 0,
+    greedy_ready: bool = false,
+};
+
+const MediaBuffers = struct { mask: B, features: B, positions: B };
+
+pub const VisionPrompt = shape.VisionPrompt;
+
+const spec_ple_bytes = hc_width * (ple_taps - 1) * ple_dilation * @sizeOf(u16);
+const spec_conv_bytes = gdn_qkv * (conv_taps - 1) * @sizeOf(u16);
+const spec_gdn_bytes = gdn_out * gdn_dim * @sizeOf(f32);
+const spec_kv_bytes = kv_width * @sizeOf(u16);
+
+const GdnStateBindings = struct { tail: B, recurrent: B };
+const CandidateState = struct {
+    ple: B,
+    layers: [layers]union { gdn: GdnStateBindings, qsa: struct { key: B, value: B } },
+
+    fn alloc(engine: *Engine) !CandidateState {
+        var size: usize = spec_ple_bytes;
+        for (engine.weights) |l| size += switch (l.attention) {
+            .gdn => spec_conv_bytes + spec_gdn_bytes,
+            .qsa => 2 * spec_kv_bytes,
+        };
+        const storage = try engine.alloc(u8, size);
+        var self: CandidateState = .{ .ple = storage, .layers = undefined };
+        var off: usize = spec_ple_bytes;
+        for (engine.weights, &self.layers) |l, *slot| switch (l.attention) {
+            .gdn => {
+                slot.* = .{ .gdn = .{ .tail = sub(storage, u8, off), .recurrent = sub(storage, u8, off + spec_conv_bytes) } };
+                off += spec_conv_bytes + spec_gdn_bytes;
+            },
+            .qsa => {
+                slot.* = .{ .qsa = .{ .key = sub(storage, u8, off), .value = sub(storage, u8, off + spec_kv_bytes) } };
+                off += 2 * spec_kv_bytes;
+            },
+        };
+        return self;
+    }
+};
+
+const SpecWorkspace = struct {
+    copy: metal.Pipeline,
+    nodes: [speculative.max_nodes]CandidateState = undefined,
+    ready: usize = 0,
+    tokens: B,
+    ple_in: B,
+    h: [2]B,
+    normed: B,
+    low: B,
+    x: B,
+    gate: B,
+    inject: B,
+    delta: B,
+    ba: B,
+    head_x: B,
+    head_pairs: B,
+    predictions: B,
+
+    comptime {
+        std.debug.assert(speculative.max_nodes % batch_width == 0 and ple_width == hidden);
+        for (.{ spec_ple_bytes, spec_conv_bytes, spec_gdn_bytes, spec_kv_bytes }) |size| std.debug.assert(size % 16 == 0);
+    }
+
+    fn init(engine: *Engine) !SpecWorkspace {
+        const pool = metal.Pool.init();
+        defer pool.deinit();
+        // Only the integer copy helper is compiled lazily. All arithmetic
+        // uses the same offline-built kernels as ordinary greedy decoding.
+        const lib = try engine.device.compileLibrary(@embedFile("shaders/speculative_copy.metal"));
+        defer lib.deinit();
+        const copy = try lib.pipeline(engine.device, "qwen4_speculative_copy");
+        errdefer copy.deinit();
+        const n = speculative.max_nodes;
+        return .{
+            .copy = copy,
+            .tokens = try engine.alloc(u32, n),
+            .ple_in = try engine.alloc(f32, n * ple_width),
+            .h = .{ try engine.alloc(u16, n * hc_width), try engine.alloc(u16, n * hc_width) },
+            .normed = try engine.alloc(u16, n * hc_width),
+            .low = try engine.alloc(u16, n * (hc_rank + streams)),
+            .x = try engine.alloc(u16, n * hidden),
+            .gate = try engine.alloc(f32, n * streams),
+            .inject = try engine.alloc(f32, n * streams),
+            .delta = try engine.alloc(u16, n * hidden),
+            .ba = try engine.alloc(u16, n * 2 * value_heads),
+            .head_x = try engine.alloc(u16, n * hidden),
+            .head_pairs = try engine.alloc(u32, batch_width * div(vocab, 128) * 2),
+            .predictions = try engine.alloc(u32, n),
+        };
+    }
+
+    fn copyBits(self: *const SpecWorkspace, enc: metal.Encoder, dst: B, src: B, bytes: usize) void {
+        std.debug.assert(bytes % 16 == 0);
+        enc.setPipeline(self.copy);
+        enc.setBuffer(0, src);
+        enc.setBuffer(1, dst);
+        enc.setBytes(2, std.mem.asBytes(&@as(u32, @intCast(bytes / 16))));
+        enc.dispatchGroups(.{ .width = div(bytes / 16, 128) }, .{ .width = 128 });
+    }
+};
 
 pub const Output = enum { none, greedy, logits };
 
@@ -370,9 +488,11 @@ pub const Engine = struct {
     fused_router: bool = false,
     pending: ?Pending = null,
     batch_pending: ?BatchPending = null,
+    spec_workspace: ?SpecWorkspace = null,
     weights: [layers]Layer = undefined,
     scratch: Scratch = undefined,
     rows: Rows = undefined,
+    media: ?MediaBuffers = null,
     embed: B = undefined,
     ple: Ple = undefined,
     rope_freq: B = undefined,
@@ -414,6 +534,7 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         self.discardPending();
         for (self.pipeline[0..self.pipelines_ready]) |p| p.deinit();
+        if (self.spec_workspace) |workspace| workspace.copy.deinit();
         for (self.owned.items) |b| b.deinit();
         self.owned.deinit(self.allocator);
         self.queue.deinit();
@@ -434,11 +555,14 @@ pub const Engine = struct {
         self.discardPending();
         self.state[lane].position = 0;
         self.state[lane].valid = true;
-        @memset(self.ple.tail[lane].buffer.contents(), 0);
+        self.state[lane].rope_delta = 0;
+        self.state[lane].greedy_ready = false;
+        // Speculative commit may install an offset into a branch-state slab.
+        @memset(bindingBytes(self.ple.tail[lane], spec_ple_bytes), 0);
         for (self.weights) |l| switch (l.attention) {
             .gdn => |g| {
-                @memset(g.tail[lane].buffer.contents(), 0);
-                @memset(g.recurrent[lane].buffer.contents(), 0);
+                @memset(bindingBytes(g.tail[lane], spec_conv_bytes), 0);
+                @memset(bindingBytes(g.recurrent[lane], spec_gdn_bytes), 0);
             },
             // Every KV position is overwritten before being attended to.
             .qsa => {},
@@ -474,6 +598,58 @@ pub const Engine = struct {
             gpu += try self.advance(hple, lane, ids[i..end], if (end == ids.len) output else .none);
             i = end;
         }
+        return gpu;
+    }
+
+    /// Begin a single-stream prompt with precomputed vision features and
+    /// M-RoPE coordinates. Only the embedding rows and QSA rotation change;
+    /// GDN, PLE and KV continue to use physical token order.
+    pub fn prefillVision(self: *Engine, hple: *Hple, ids: []const u32, input: VisionPrompt, output: Output) !f64 {
+        if (self.lane_count != 1) return error.UnsupportedVisionBatch;
+        if (ids.len == 0) return error.EmptyPrompt;
+        const state = &self.state[0];
+        if (state.position != 0) return error.VisionRequiresFreshState;
+        try self.checkTokens(0, ids);
+        const delta = try input.validate(ids.len, hidden);
+        if (self.media == null) {
+            const storage = try self.alloc(u32, max_prefill_chunk * (4 + hidden));
+            self.media = .{
+                .positions = storage,
+                .mask = sub(storage, f32, 3 * max_prefill_chunk),
+                .features = sub(storage, f32, 4 * max_prefill_chunk),
+            };
+        }
+        self.discardPending();
+        const media = self.media.?;
+        const coords = asSlice(f32, media.positions);
+        const mask = asSlice(u32, media.mask);
+        const features = asSlice(f32, media.features);
+        const chunk = std.math.clamp(self.prefill_chunk, 1, max_prefill_chunk);
+        var visual: usize = 0;
+        var gpu: f64 = 0;
+        errdefer state.valid = false;
+        while (state.position < ids.len) {
+            const start = state.position;
+            const end = @min(start + chunk, ids.len);
+            @memset(mask[0 .. end - start], 0);
+            for (ids[start..end], input.positions[start..end], 0..) |id, axes, row| {
+                try prepareRow(state, hple, id, start + row, sub(self.rows.tokens, u32, row), sub(self.rows.ple_in, f32, row * ple_width), null);
+                for (coords[3 * row ..][0..3], axes) |*p, v| p.* = @floatFromInt(v);
+                if (visual < input.rows.len and start + row == input.rows[visual]) {
+                    mask[row] = 1;
+                    @memcpy(features[row * hidden ..][0..hidden], input.features[visual * hidden ..][0..hidden]);
+                    visual += 1;
+                }
+            }
+            const pool = metal.Pool.init();
+            defer pool.deinit();
+            const plan: RowPlan = .{ .count = end - start, .stream = 0, .start = start, .media = media };
+            const cmd = try self.encodeBuffer(plan, if (end == ids.len) output else .none);
+            gpu += try cmd.submitAndWait();
+            state.position = end;
+        }
+        state.rope_delta = delta;
+        state.greedy_ready = output == .greedy;
         return gpu;
     }
 
@@ -533,6 +709,7 @@ pub const Engine = struct {
         try self.encodeSingle(&graph, 0, state.position, .greedy);
         try graph.flush();
         state.position += 1;
+        state.greedy_ready = true;
     }
 
     const HostProfile = struct { io: std.Io, report: *Profile };
@@ -560,10 +737,15 @@ pub const Engine = struct {
         stream: usize,
         start: usize,
         batch_positions: ?[batch_width]usize = null,
+        media: ?MediaBuffers = null,
 
         fn at(self: RowPlan, slot: usize) struct { lane: usize, position: usize } {
             if (self.batch_positions) |positions| return .{ .lane = slot, .position = positions[slot] };
             return .{ .lane = self.stream, .position = self.start + slot };
+        }
+
+        fn mediaPositions(self: RowPlan, slot: usize) ?B {
+            return if (self.media) |media| sub(media.positions, f32, 3 * slot) else null;
         }
     };
 
@@ -603,7 +785,215 @@ pub const Engine = struct {
             return err;
         };
         state.position = end;
+        state.greedy_ready = output == .greedy;
         return gpu;
+    }
+
+    pub const SpeculativeResult = struct {
+        tokens: [speculative.max_nodes]u32 = undefined,
+        retained: usize,
+        processed: usize,
+        next: u32,
+        gpu: f64,
+
+        pub fn committed(self: *const SpeculativeResult) []const u32 {
+            return self.tokens[0..self.retained];
+        }
+
+        pub fn record(self: SpeculativeResult, metrics: *speculative.Metrics) void {
+            metrics.recordVerification(self.processed, self.retained);
+        }
+    };
+
+    pub fn supportsSpeculative(self: *const Engine) bool {
+        return self.lane_count == 1 and (self.head.bits == 16 or self.head.bits == 8);
+    }
+
+    /// One target submission for an anchored linear draft or branching trie.
+    /// Batch embeddings, HC, projections, MoE, residuals and the BF16/Q8
+    /// head. The GDN recurrence and QSA cache access stay branch-local.
+    /// The greedy winner from the live prefix is the pending anchor. The
+    /// emission budget includes it. Only the selected root-to-node path is
+    /// committed; `next` stays pending. No draft is an explicit error, never
+    /// a disguised one-token step. Q6 and independent-stream batches reject.
+    pub fn verifyTree(self: *Engine, hple: *Hple, tree: *const speculative.CandidateTree, max_commit: usize, eos: []const usize) !SpeculativeResult {
+        if (!self.supportsSpeculative()) return error.UnsupportedSpeculativeBackend;
+        const state = &self.state[0];
+        if (!state.valid) return error.ResetRequired;
+        if (!state.greedy_ready) return error.SpeculativeGreedyOutputRequired;
+        const start = state.position;
+        if (start == self.capacity) return error.ContextFull;
+        const anchor = self.winner();
+        const bounded = try tree.bounded(anchor, @min(self.capacity - start, max_commit), eos);
+        if (bounded.count < 2) return error.NoSpeculativeCandidates;
+        for (bounded.nodes()) |node| if (node.token >= vocab) return error.TokenOutOfRange;
+        const linear = for (bounded.nodes()[1..], 0..) |node, i| {
+            if (node.parent == null or node.parent.? != i) break false;
+        } else true;
+        if (self.spec_workspace == null) {
+            const old_len = self.owned.items.len;
+            errdefer {
+                for (self.owned.items[old_len..]) |buf| buf.deinit();
+                self.owned.items.len = old_len;
+            }
+            self.spec_workspace = try SpecWorkspace.init(self);
+        }
+        const work = &self.spec_workspace.?;
+        while (work.ready < bounded.count) {
+            work.nodes[work.ready] = try CandidateState.alloc(self);
+            work.ready += 1;
+        }
+
+        var chains: [speculative.max_nodes]speculative.Path = undefined;
+        // HPLE only uses the last configured n-gram (ple_dilation tokens).
+        // Assemble each input from the live tail and its own ancestor chain.
+        for (bounded.nodes(), 0..) |node, i| {
+            chains[i] = try bounded.chain(@intCast(i));
+            const chain = chains[i].nodes();
+            const branch_len = @min(chain.len, ple_dilation);
+            const prefix_len = @min(start, ple_dilation - branch_len);
+            var context: [ple_dilation]u32 = undefined;
+            @memcpy(context[0..prefix_len], state.history[start - prefix_len .. start]);
+            for (chain[chain.len - branch_len ..], context[prefix_len..][0..branch_len]) |ancestor, *dst| {
+                dst.* = bounded.storage[ancestor].token;
+            }
+            asSlice(u32, work.tokens)[i] = node.token;
+            try hple.lookup(context[0 .. prefix_len + branch_len], asSlice(f32, work.ple_in)[i * ple_width ..][0..ple_width]);
+        }
+
+        self.discardPending();
+        const pool = metal.Pool.init();
+        defer pool.deinit();
+        const cmd = try self.queue.commandBuffer();
+        var enc = try cmd.encoder();
+        var cache: metal.BindingCache = .{};
+        enc.cache = &cache;
+        // The last physical head tile can be partial; never read uninitialized
+        // padding. Padded activations do not advance any model state.
+        @memset(asSlice(u16, work.head_x)[bounded.count * hidden ..], 0);
+        self.encodeSpeculativeRows(enc, work, start, &bounded, chains[0..bounded.count], linear);
+        enc.end();
+        const gpu = try cmd.submitAndWait();
+        const predictions = asSlice(u32, work.predictions)[0..bounded.count];
+        for (predictions) |prediction| if (prediction >= vocab) return error.InvalidSpeculativePrediction;
+        const selection = try bounded.greedy(anchor, predictions, eos);
+        const path = selection.path.nodes();
+        const last = path[path.len - 1];
+
+        // No fallible operation follows this point. Linear QSA already wrote
+        // canonical slots, so advancing position alone discards its suffix.
+        // Branching QSA restores the accepted path to canonical positions.
+        // Swap exact PLE/GDN bindings without replay or a CPU recurrence copy.
+        std.mem.swap(B, &self.ple.tail[0], &work.nodes[last].ple);
+        for (&self.weights, 0..) |*layer, idx| switch (layer.attention) {
+            .gdn => |*g| {
+                std.mem.swap(B, &g.tail[0], &work.nodes[last].layers[idx].gdn.tail);
+                std.mem.swap(B, &g.recurrent[0], &work.nodes[last].layers[idx].gdn.recurrent);
+            },
+            .qsa => |q| if (!linear) {
+                for (path, start..) |slot, pos| {
+                    const accepted = work.nodes[slot].layers[idx].qsa;
+                    @memcpy(bindingBytes(sub(q.k_cache[0], u16, pos * kv_width), spec_kv_bytes), bindingBytes(accepted.key, spec_kv_bytes));
+                    @memcpy(bindingBytes(sub(q.v_cache[0], u16, pos * kv_width), spec_kv_bytes), bindingBytes(accepted.value, spec_kv_bytes));
+                }
+            },
+        };
+        var result: SpeculativeResult = .{ .retained = path.len, .processed = bounded.count, .next = selection.next, .gpu = gpu };
+        for (path, 0..) |slot, i| result.tokens[i] = bounded.storage[slot].token;
+        @memcpy(state.history[start..][0..path.len], result.committed());
+        @memcpy(asSlice(u16, self.scratch.x)[0..hidden], asSlice(u16, work.head_x)[@as(usize, last) * hidden ..][0..hidden]);
+        asSlice(u32, self.scratch.winner)[0] = result.next;
+        state.position += path.len;
+        return result;
+    }
+
+    fn encodeSpeculativeRows(self: *Engine, enc: metal.Encoder, work: *SpecWorkspace, start: usize, tree: *const speculative.CandidateTree, chains: []const speculative.Path, linear: bool) void {
+        const graph: SerialGraph = .{ .enc = enc };
+        self.launch(enc, .qwen4_rows_embed, &.{ self.embed, work.tokens, work.h[0] }, words(.{ hidden, streams, vocab }), 128, .{ .width = div(hc_width, 128), .height = tree.count });
+        const rows: u32 = @intCast(tree.count);
+        for (&self.weights, 0..) |*layer, idx| {
+            const h = work.h[idx % 2];
+            const h_next = work.h[1 - idx % 2];
+            if (idx == ple_layer) {
+                self.launch(enc, .qwen4_float_to_bf16, &.{ work.ple_in, work.x }, words(.{rows * ple_width}), 128, .{ .width = div(rows * ple_width, 128) });
+                self.rowsGemv(enc, work.x, self.ple.key, work.normed, ple_width, hc_width, rows);
+                self.rowsGemv(enc, work.x, self.ple.value, work.delta, ple_width, hidden, rows);
+                for (tree.nodes(), chains, 0..) |node, chain, i| {
+                    const slot = work.nodes[i].ple;
+                    work.copyBits(enc, slot, if (node.parent) |parent| work.nodes[parent].ple else self.ple.tail[0], spec_ple_bytes);
+                    self.encodePleTail(enc, slot, @intCast(start + chain.len - 1), sub(h, u16, i * hc_width), sub(work.normed, u16, i * hc_width), sub(work.delta, u16, i * hidden));
+                }
+            }
+            self.encodeSpeculativeHc(enc, work, rows, layer.attn_hc, h, work.x, work.gate, null);
+            const group, const project_out, const attn_width = switch (layer.attention) {
+                .gdn => |g| .{ g.input, g.out, @as(usize, gdn_out) },
+                .qsa => |q| .{ q.input, q.out, @as(usize, q_width) },
+            };
+            const r = &self.rows;
+            self.projectGroup(enc, group, work.x, r.raw, rows);
+            if (layer.attention == .gdn) self.rowsGemv(enc, work.x, layer.attention.gdn.ba, work.ba, hidden, 2 * value_heads, rows);
+            var previous: []const speculative.NodeIndex = &.{};
+            for (tree.nodes(), chains, 0..) |node, *chain, i| {
+                const slot = &work.nodes[i];
+                const parent = if (node.parent) |p| &work.nodes[p] else null;
+                const ancestors = chain.nodes();
+                const pos = start + ancestors.len - 1;
+                const raw = sub(r.raw, u16, i * group.params.output_width);
+                const ctx = sub(r.ctx, u16, i * attn_width);
+                switch (layer.attention) {
+                    .gdn => |g| {
+                        const prior = if (parent) |p| p.layers[idx].gdn else GdnStateBindings{ .tail = g.tail[0], .recurrent = g.recurrent[0] };
+                        self.encodeGdnBranchState(enc, g, prior, slot.layers[idx].gdn, raw, sub(work.ba, u16, i * 2 * value_heads), ctx);
+                    },
+                    .qsa => |q| {
+                        // QSA arithmetic sees precisely the canonical, contiguous
+                        // path. Reuse shared ancestors already staged by the
+                        // preceding row; reinstall any displaced ancestors.
+                        if (!linear) {
+                            const prefix = ancestors[0 .. ancestors.len - 1];
+                            var common: usize = 0;
+                            while (common < @min(prefix.len, previous.len) and prefix[common] == previous[common]) : (common += 1) {}
+                            for (prefix[common..], start + common..) |ancestor, p| {
+                                const kv = work.nodes[ancestor].layers[idx].qsa;
+                                work.copyBits(enc, sub(q.k_cache[0], u16, p * kv_width), kv.key, spec_kv_bytes);
+                                work.copyBits(enc, sub(q.v_cache[0], u16, p * kv_width), kv.value, spec_kv_bytes);
+                            }
+                        }
+                        self.encodeQsa(graph, q, 0, @intCast(pos), raw, ctx) catch unreachable;
+                        if (!linear) {
+                            const dst = slot.layers[idx].qsa;
+                            work.copyBits(enc, dst.key, sub(q.k_cache[0], u16, pos * kv_width), spec_kv_bytes);
+                            work.copyBits(enc, dst.value, sub(q.v_cache[0], u16, pos * kv_width), spec_kv_bytes);
+                        }
+                    },
+                }
+                previous = ancestors;
+            }
+            self.encodeRowsProjection(enc, project_out, work.delta, rows);
+            self.encodeSpeculativeHc(enc, work, rows, layer.mlp_hc, h, work.x, work.inject, h_next);
+            self.encodeRowsMoe(enc, layer, work.x, work.delta, rows);
+            self.launch(enc, .qwen4_rows_residual, &.{ h_next, work.delta, work.inject }, words(.{ hidden, streams }), 128, .{ .width = div(hc_width, 128), .height = rows });
+        }
+        self.encodeSpeculativeHc(enc, work, rows, self.final_hc, work.h[layers % 2], work.head_x, work.inject, null);
+        var i: usize = 0;
+        while (i < tree.count) : (i += batch_width) {
+            self.encodeBatchedHeadFrom(enc, sub(work.head_x, u16, i * hidden), work.head_pairs, sub(work.predictions, u32, i), @min(tree.count - i, batch_width));
+        }
+    }
+
+    fn encodeSpeculativeHc(self: *const Engine, enc: metal.Encoder, work: *const SpecWorkspace, m: u32, hc: Hc, h: B, x: B, inject: B, h_next: ?B) void {
+        // Unlike the matrix-prefill path, vector HC preserves the canonical
+        // per-lane FMA/shuffle order, norm reduction, and BF16 boundaries.
+        const params = words(.{ hidden, hidden, @as(u32, @bitCast(eps)) });
+        const grid: metal.Size = .{ .width = 1, .height = streams, .depth = m };
+        if (h_next) |next| {
+            self.launch(enc, .qwen4_rows_hc_residual_norm, &.{ h, hc.norm, work.delta, work.gate, work.normed, next }, params, 32, grid);
+        } else {
+            self.launch(enc, .qwen4_rows_hc_norm, &.{ h, hc.norm, work.normed }, params, 32, grid);
+        }
+        const n: u32 = if (hc.inject) hc_rank + streams else hc_rank;
+        self.rowsGemv(enc, work.normed, hc.down, work.low, hc_width, n, m);
+        self.launch(enc, .qwen4_rows_hc_up, &.{ work.normed, work.low, hc.up, x, inject }, words(.{ hidden, streams, hc_rank, m, n }), 128, .{ .width = div(hidden, 4), .height = div(m, 4) });
     }
 
     pub const BatchResult = struct { tokens: [batch_width]u32, gpu: f64 };
@@ -653,10 +1043,11 @@ pub const Engine = struct {
 
     fn encodeBuffer(self: *Engine, plan: RowPlan, output: Output) !metal.CommandBuffer {
         const cmd = try self.queue.commandBuffer();
-        var enc = if (plan.count == 1 and self.concurrent) try cmd.concurrentEncoder() else try cmd.encoder();
+        const single = plan.count == 1 and plan.media == null;
+        var enc = if (single and self.concurrent) try cmd.concurrentEncoder() else try cmd.encoder();
         var cache: metal.BindingCache = .{};
         enc.cache = &cache;
-        if (plan.count == 1) {
+        if (single) {
             try self.encodeSingle(SerialGraph{ .enc = enc }, plan.stream, plan.start, output);
         } else {
             self.encodeRows(enc, plan, output);
@@ -746,28 +1137,9 @@ pub const Engine = struct {
         for (&self.weights, 0..) |*layer, idx| {
             const h = s.h[idx % 2];
             const h_next = s.h[1 - idx % 2];
-            if (idx == ple_layer) self.encodePle(try graph.stage(.ple, 0), lane, @intCast(position), s.ple_in, h);
+            if (idx == ple_layer) self.encodePle(try graph.stage(.ple, 0), self.ple.tail[lane], @intCast(position), s.ple_in, h);
             try self.encodeHc(graph, false, layer.attn_hc, h, s.attn_in, s.attn_gate, null);
-            const group = switch (layer.attention) {
-                .gdn => |g| g.input,
-                .qsa => |q| q.input,
-            };
-            const input_stage: Stage = switch (layer.attention) {
-                .gdn => .gdn_exl3_qkvz,
-                .qsa => .qsa_exl3_qkv,
-            };
-            var bytes: usize = 0;
-            if (isProfiling(@TypeOf(graph))) for (group.params.projections[0..group.params.count]) |p| {
-                bytes += matrixBytes(p.matrix, p.k, p.n);
-            };
-            self.projectGroup(try graph.stage(input_stage, bytes), group, s.attn_in, s.attn_raw, 1);
-            switch (layer.attention) {
-                .gdn => |g| try self.encodeGdn(graph, g, lane, s.attn_in, s.attn_raw),
-                .qsa => |q| {
-                    try self.encodeQsa(graph, q, lane, @intCast(position), s.attn_raw, s.gdn_y);
-                    self.project(try graph.stage(.qsa_exl3_w_o, if (isProfiling(@TypeOf(graph))) projectionBytes(q.out.params) else 0), q.out, s.gdn_y, s.attn_delta);
-                },
-            }
+            try self.encodeSingleAttention(graph, layer, .{ .lane = lane, .position = position }, s.attn_in);
             try self.encodeHc(graph, false, layer.mlp_hc, h, s.x, s.inject, .{ .h_next = h_next, .gate = s.attn_gate });
             try self.encodeMoe(graph, layer, s.x, s.attn_delta);
             self.residual(try graph.stage(.hc_post_moe_residual, 0), h_next);
@@ -779,12 +1151,42 @@ pub const Engine = struct {
         }
     }
 
+    const RowLocation = struct { lane: usize, position: usize };
+
+    fn encodeSingleAttention(self: *const Engine, graph: anytype, layer: *const Layer, at: RowLocation, x: B) !void {
+        const s = &self.scratch;
+        const group = switch (layer.attention) {
+            .gdn => |g| g.input,
+            .qsa => |q| q.input,
+        };
+        const input_stage: Stage = switch (layer.attention) {
+            .gdn => .gdn_exl3_qkvz,
+            .qsa => .qsa_exl3_qkv,
+        };
+        var bytes: usize = 0;
+        if (isProfiling(@TypeOf(graph))) for (group.params.projections[0..group.params.count]) |p| {
+            bytes += matrixBytes(p.matrix, p.k, p.n);
+        };
+        self.projectGroup(try graph.stage(input_stage, bytes), group, x, s.attn_raw, 1);
+        switch (layer.attention) {
+            .gdn => |g| try self.encodeGdn(graph, g, at.lane, x, s.attn_raw),
+            .qsa => |q| {
+                try self.encodeQsa(graph, q, at.lane, @intCast(at.position), s.attn_raw, s.gdn_y);
+                self.project(try graph.stage(.qsa_exl3_w_o, if (isProfiling(@TypeOf(graph))) projectionBytes(q.out.params) else 0), q.out, s.gdn_y, s.attn_delta);
+            },
+        }
+    }
+
     fn encodeRows(self: *Engine, enc: metal.Encoder, plan: RowPlan, output: Output) void {
         const r = &self.rows;
         const s = &self.scratch;
         const m: u32 = @intCast(plan.count);
         const graph: SerialGraph = .{ .enc = enc };
-        self.launch(enc, .qwen4_rows_embed, &.{ self.embed, r.tokens, r.h[0] }, words(.{ hidden, streams, vocab }), 128, .{ .width = div(hc_width, 128), .height = m });
+        const embed_grid: metal.Size = .{ .width = div(hc_width, 128), .height = m };
+        self.launch(enc, .qwen4_rows_embed, &.{ self.embed, r.tokens, r.h[0] }, words(.{ hidden, streams, vocab }), 128, embed_grid);
+        if (plan.media) |media| {
+            self.launch(enc, .qwen4_replace_vision_rows, &.{ r.h[0], media.features, media.mask }, words(.{ hidden, streams }), 128, embed_grid);
+        }
         for (&self.weights, 0..) |*layer, idx| {
             const h = r.h[idx % 2];
             const h_next = r.h[1 - idx % 2];
@@ -796,7 +1198,7 @@ pub const Engine = struct {
                 self.rowsGemv(enc, r.x, self.ple.value, r.ctx, ple_width, hidden, m);
                 for (0..m) |i| {
                     const at = plan.at(i);
-                    self.encodePleTail(enc, at.lane, @intCast(at.position), sub(h, u16, i * hc_width), sub(r.normed, u16, i * hc_width), sub(r.ctx, u16, i * hidden));
+                    self.encodePleTail(enc, self.ple.tail[at.lane], @intCast(at.position), sub(h, u16, i * hc_width), sub(r.normed, u16, i * hc_width), sub(r.ctx, u16, i * hidden));
                 }
             }
             self.encodeRowsHc(enc, m, layer.attn_hc, h, r.gate, null);
@@ -815,20 +1217,20 @@ pub const Engine = struct {
                 const q = layer.attention.qsa;
                 const position: u32 = @intCast(plan.start);
                 const rows = @min(m, 512 - position);
-                const params = words(.{ q_heads, kv_heads, head_dim, rotary, position, @as(u32, @bitCast(@as(f32, @floatFromInt(position)))), @as(u32, @bitCast(eps)) });
+                const params = self.qsaParams(plan.stream, position);
                 const k_cache, const v_cache = .{ q.k_cache[plan.stream], q.v_cache[plan.stream] };
                 const k = sub(r.raw, u16, 2 * q_width);
                 const v = sub(k, u16, kv_width);
                 // The HC-normalized rows are dead. Use this slab for normalized Q.
                 comptime std.debug.assert(q_width <= hc_width);
                 std.debug.assert(group.params.output_width == 2 * (q_width + kv_width));
-                self.launch(enc, .qwen4_qsa_prepare, &.{ r.raw, k, v, q.q_norm, q.k_norm, self.rope_freq, r.normed, k_cache, v_cache }, params, 32, .{ .width = q_heads + kv_heads, .height = rows });
+                self.prepareQsa(enc, .{ r.raw, k, v, q.q_norm, q.k_norm, self.rope_freq, r.normed, k_cache, v_cache }, params, rows, if (plan.media) |media| media.positions else null);
                 self.launch(enc, .qwen4_qsa_online, &.{ r.raw, r.normed, k_cache, v_cache, r.ctx }, params, 128, .{ .width = q_heads, .height = rows });
                 // Leave rows on the long-prefix side of the switch on scores + attend.
                 for (rows..m) |i| {
                     const raw = sub(r.raw, u16, i * group.params.output_width);
                     const ctx = sub(r.ctx, u16, i * attn_width);
-                    self.encodeQsa(graph, q, plan.stream, position + @as(u32, @intCast(i)), raw, ctx) catch unreachable;
+                    self.encodeQsaWithPositions(graph, q, plan.stream, position + @as(u32, @intCast(i)), raw, ctx, plan.mediaPositions(i)) catch unreachable;
                 }
             } else for (0..m) |i| {
                 const at = plan.at(i);
@@ -836,19 +1238,12 @@ pub const Engine = struct {
                 const ctx = sub(r.ctx, u16, i * attn_width);
                 switch (layer.attention) {
                     .gdn => |g| self.encodeGdnState(graph, g, at.lane, raw, sub(r.ba, u16, i * 2 * value_heads), ctx) catch unreachable,
-                    .qsa => |q| self.encodeQsa(graph, q, at.lane, @intCast(at.position), raw, ctx) catch unreachable,
+                    .qsa => |q| self.encodeQsaWithPositions(graph, q, at.lane, @intCast(at.position), raw, ctx, plan.mediaPositions(i)) catch unreachable,
                 }
             }
-            if (canSplitOutput(project_out)) {
-                // The routed dots slab is dead until the MoE gates below.
-                const params: extern struct { proj: exl3.ProjectionParams, rows: u32 } = .{ .proj = project_out.params, .rows = m };
-                self.launch(enc, .exl3_out_pair_dot, &.{ r.ctx, project_out.shard, r.expert_dots }, params, 256, .{ .width = hidden / 128, .height = 4, .depth = div(m, 2) });
-                self.launch(enc, .exl3_out_finish, &.{ r.expert_dots, project_out.shard, r.delta }, project_out.params, 32, .{ .width = hidden / 128, .height = m });
-            } else {
-                self.projectGroup(enc, groupProjections(&.{project_out}) catch unreachable, r.ctx, r.delta, m);
-            }
+            self.encodeRowsProjection(enc, project_out, r.delta, m);
             self.encodeRowsHc(enc, m, layer.mlp_hc, h, r.inject, h_next);
-            self.encodeRowsMoe(enc, layer, m);
+            self.encodeRowsMoe(enc, layer, r.x, r.delta, m);
             self.launch(enc, .qwen4_rows_residual, &.{ h_next, r.delta, r.inject }, words(.{ hidden, streams }), 128, .{ .width = div(hc_width, 128), .height = m });
         }
         if (output == .none) return;
@@ -875,15 +1270,27 @@ pub const Engine = struct {
         self.launch(enc, .qwen4_gdn_rows_post, &.{ r.gdn_y, r.raw, g.norm, r.ctx }, params, 32, grid);
     }
 
-    fn encodeRowsMoe(self: *const Engine, enc: metal.Encoder, l: *const Layer, m: u32) void {
+    fn encodeRowsProjection(self: *const Engine, enc: metal.Encoder, proj: Proj, out: B, rows: u32) void {
         const r = &self.rows;
-        self.launch(enc, .qwen4_rows_gemv_f32, &.{ r.x, l.router, r.route_logits }, words(.{ hidden, experts, m }), 64, .{ .width = div(experts, 2), .height = div(m, 4) });
+        if (canSplitOutput(proj)) {
+            // The routed dots slab is dead until the MoE gates below.
+            const params: extern struct { proj: exl3.ProjectionParams, rows: u32 } = .{ .proj = proj.params, .rows = rows };
+            self.launch(enc, .exl3_out_pair_dot, &.{ r.ctx, proj.shard, r.expert_dots }, params, 256, .{ .width = hidden / 128, .height = 4, .depth = div(rows, 2) });
+            self.launch(enc, .exl3_out_finish, &.{ r.expert_dots, proj.shard, out }, proj.params, 32, .{ .width = hidden / 128, .height = rows });
+        } else {
+            self.projectGroup(enc, groupProjections(&.{proj}) catch unreachable, r.ctx, out, rows);
+        }
+    }
+
+    fn encodeRowsMoe(self: *const Engine, enc: metal.Encoder, l: *const Layer, x: B, out: B, m: u32) void {
+        const r = &self.rows;
+        self.launch(enc, .qwen4_rows_gemv_f32, &.{ x, l.router, r.route_logits }, words(.{ hidden, experts, m }), 64, .{ .width = div(experts, 2), .height = div(m, 4) });
         self.launch(enc, .qwen4_router_topk, &.{ r.route_logits, r.route_ids, r.route_weights }, words(.{ experts, top_k, 1 }), 32 * div(experts, 128), .{ .width = m });
 
         // Shared weights are identical across prompt rows and batch lanes.
         const shared_height = div(m, 4);
         enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_rows_dot)]);
-        enc.setBuffer(0, r.x);
+        enc.setBuffer(0, x);
         enc.setBuffer(1, l.shared_shard);
         enc.setBytes(2, std.mem.asBytes(&l.shared_params));
         enc.setBuffer(3, l.shared_scalar);
@@ -904,7 +1311,7 @@ pub const Engine = struct {
         // after top-k, and down can overwrite the rotated gate inputs.
         const route_groups = r.route_logits;
         const inputs = r.expert_rows;
-        self.launch(enc, .exl3_moe_rows_prepare, &.{ r.x, r.route_ids, l.expert_shard, l.expert_desc, inputs, route_groups }, m * top_k, 512, .{ .width = m * top_k });
+        self.launch(enc, .exl3_moe_rows_prepare, &.{ x, r.route_ids, l.expert_shard, l.expert_desc, inputs, route_groups }, m * top_k, 512, .{ .width = m * top_k });
         self.launch(enc, .exl3_moe_rows_gate, &.{ inputs, r.route_ids, l.expert_shard, l.expert_desc, route_groups, r.expert_dots }, [0]u32{}, 256, .{ .width = intermediate / 64, .height = top_k, .depth = ex_moe.parts() * m });
         self.launch(enc, .exl3_moe_rows_activate, &.{ r.expert_dots, r.route_ids, l.expert_shard, l.expert_desc }, [0]u32{}, 128, .{ .width = top_k, .height = m });
         self.launch(enc, .exl3_moe_rows_down, &.{ r.expert_dots, r.route_ids, l.expert_shard, l.expert_desc, r.route_weights, r.expert_rows, route_groups }, [0]u32{}, 256, .{ .width = hidden / 128, .height = top_k, .depth = m });
@@ -912,7 +1319,7 @@ pub const Engine = struct {
         enc.setBuffer(0, r.expert_rows);
         enc.setBuffer(1, r.shared_out);
         enc.setBytes(2, std.mem.asBytes(&ex_moe));
-        enc.setBuffer(3, r.delta);
+        enc.setBuffer(3, out);
         enc.dispatchGroups(.{ .width = hidden / 128, .height = m }, .{ .width = 128 });
     }
 
@@ -1046,13 +1453,41 @@ pub const Engine = struct {
         self.launch(try graph.stage(.gdn_step_gate, 0), .qwen4_gdn_step_gate, &.{ s.conv, sub(ba, u16, value_heads), ba, l.a_log, l.dt_bias, l.recurrent[lane], sub(qkv, u16, gdn_qkv), l.norm, out }, words(.{ key_heads, value_heads, gdn_dim, gdn_dim, @as(u32, @bitCast(eps)) }), 512, .{ .width = value_heads });
     }
 
+    fn encodeGdnBranchState(self: *const Engine, enc: metal.Encoder, l: Gdn, prior: GdnStateBindings, next: GdnStateBindings, qkv: B, ba: B, out: B) void {
+        // Siblings share the read-only parent; the two kernels direct their
+        // updated tail and recurrence to the child without an extra copy.
+        const conv = self.scratch.conv;
+        self.launch(enc, .qwen4_gdn_conv_branch, &.{ qkv, l.conv, prior.tail, next.tail, conv }, words(.{ gdn_qkv, conv_taps }), 128, .{ .width = div(gdn_qkv, 128) });
+        const params = words(.{ key_heads, value_heads, gdn_dim, gdn_dim, @as(u32, @bitCast(eps)) });
+        self.launch(enc, .qwen4_gdn_step_gate_branch, &.{ conv, sub(ba, u16, value_heads), ba, l.a_log, l.dt_bias, prior.recurrent, next.recurrent, sub(qkv, u16, gdn_qkv), l.norm, out }, params, 512, .{ .width = value_heads });
+    }
+
+    fn qsaParams(self: *const Engine, lane: usize, position: u32) [7]u32 {
+        const rope_position: f32 = @floatFromInt(@as(i32, @intCast(position)) + self.state[lane].rope_delta);
+        return words(.{ q_heads, kv_heads, head_dim, rotary, position, @as(u32, @bitCast(rope_position)), @as(u32, @bitCast(eps)) });
+    }
+
+    fn prepareQsa(self: *const Engine, enc: metal.Encoder, bindings: [9]B, params: [7]u32, rows: u32, positions: ?B) void {
+        comptime std.debug.assert(rotary == 64);
+        const grid: metal.Size = .{ .width = q_heads + kv_heads, .height = rows };
+        if (positions) |p| {
+            self.launch(enc, .qwen4_qsa_prepare_mrope64, &(bindings ++ [1]B{p}), params, 32, grid);
+        } else {
+            self.launch(enc, .qwen4_qsa_prepare, &bindings, params, 32, grid);
+        }
+    }
+
     fn encodeQsa(self: *const Engine, graph: anytype, l: Qsa, lane: usize, position: u32, q: B, out: B) !void {
+        try self.encodeQsaWithPositions(graph, l, lane, position, q, out, null);
+    }
+
+    fn encodeQsaWithPositions(self: *const Engine, graph: anytype, l: Qsa, lane: usize, position: u32, q: B, out: B, positions: ?B) !void {
         const s = &self.scratch;
         const k = sub(q, u16, 2 * q_width);
         const v = sub(k, u16, kv_width);
-        const params = words(.{ q_heads, kv_heads, head_dim, rotary, position, @as(u32, @bitCast(@as(f32, @floatFromInt(position)))), @as(u32, @bitCast(eps)) });
+        const params = self.qsaParams(lane, position);
         const k_cache, const v_cache = .{ l.k_cache[lane], l.v_cache[lane] };
-        self.launch(try graph.stage(.qsa_prepare, 0), .qwen4_qsa_prepare, &.{ q, k, v, l.q_norm, l.k_norm, self.rope_freq, s.q_norm, k_cache, v_cache }, params, 32, .{ .width = q_heads + kv_heads });
+        self.prepareQsa(try graph.stage(.qsa_prepare, 0), .{ q, k, v, l.q_norm, l.k_norm, self.rope_freq, s.q_norm, k_cache, v_cache }, params, 1, positions);
         const enc = try graph.stage(.qsa_scores_attend, 0);
         if (position < 512) {
             self.launch(enc, .qwen4_qsa_online, &.{ q, s.q_norm, k_cache, v_cache, out }, params, 128, .{ .width = q_heads });
@@ -1064,7 +1499,7 @@ pub const Engine = struct {
         }
     }
 
-    fn encodePle(self: *const Engine, enc: metal.Encoder, lane: usize, position: u32, raw: B, h: B) void {
+    fn encodePle(self: *const Engine, enc: metal.Encoder, tail: B, position: u32, raw: B, h: B) void {
         const s = self.scratch;
         const w = self.ple;
         self.launch(enc, .qwen4_float_to_bf16, &.{ raw, s.ple_emb }, words(.{ple_width}), 128, .{ .width = div(ple_width, 128) });
@@ -1072,10 +1507,10 @@ pub const Engine = struct {
         self.gemv(enc, s.ple_emb, w.key, s.ple_k, ple_width, hc_width, false);
         self.gemv(enc, s.ple_emb, w.value, s.ple_v, ple_width, hidden, false);
         enc.synchronize();
-        self.encodePleTail(enc, lane, position, h, s.ple_k, s.ple_v);
+        self.encodePleTail(enc, tail, position, h, s.ple_k, s.ple_v);
     }
 
-    fn encodePleTail(self: *const Engine, enc: metal.Encoder, lane: usize, position: u32, h: B, k: B, v: B) void {
+    fn encodePleTail(self: *const Engine, enc: metal.Encoder, tail: B, position: u32, h: B, k: B, v: B) void {
         const s = &self.scratch;
         const w = self.ple;
         self.norm(enc, .qwen4_rmsnorm, &.{ h, w.norm_query, s.ple_q }, hidden, hidden, streams);
@@ -1085,7 +1520,7 @@ pub const Engine = struct {
         enc.synchronize();
         self.norm(enc, .qwen4_rmsnorm, &.{ s.ple_gv, w.norm_conv, s.ple_gv_norm }, hidden, hidden, streams);
         enc.synchronize();
-        self.launch(enc, .qwen4_ple_conv, &.{ h, s.ple_gv, s.ple_gv_norm, w.conv, w.tail[lane] }, words(.{ hc_width, ple_taps, ple_dilation, position }), 128, .{ .width = div(hc_width, 128) });
+        self.launch(enc, .qwen4_ple_conv, &.{ h, s.ple_gv, s.ple_gv_norm, w.conv, tail }, words(.{ hc_width, ple_taps, ple_dilation, position }), 128, .{ .width = div(hc_width, 128) });
     }
 
     fn encodeMoe(self: *const Engine, graph: anytype, l: *const Layer, x: B, delta: B) !void {
@@ -1108,25 +1543,29 @@ pub const Engine = struct {
         const shared_bytes = if (isProfiling(@TypeOf(graph))) matrixBytes(l.shared_params.gate, hidden, intermediate) +
             matrixBytes(l.shared_params.up, hidden, intermediate) + matrixBytes(l.shared_params.down, intermediate, hidden) + hidden * 2 else 0;
         enc = try graph.stage(.shared_exl3, shared_bytes);
-        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_dot)]);
+        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_decode_dot)]);
         enc.setBuffer(0, x);
         enc.setBuffer(1, l.shared_shard);
         enc.setBytes(2, std.mem.asBytes(&l.shared_params));
         enc.setBuffer(3, l.shared_scalar);
-        enc.setBuffer(4, s.expert_dots);
-        enc.dispatchGroups(.{ .width = exl3.SharedParams.dot_groups }, .{ .width = 128 });
+        enc.setBuffer(4, s.sh_dots);
+        enc.setBuffer(5, s.sh_sigmoid);
+        const dot_threads = 256;
+        // B=1 doubles the SIMDgroups sharing a rotation. Layer 0 adds the
+        // table builders; the existing shared-dot barrier also orders them.
+        const table_groups: usize = if (l == &self.weights[0]) Scratch.sh_sigmoid_count / dot_threads else 0;
+        enc.dispatchGroups(.{ .width = (exl3.SharedParams.dot_groups - 1) / 2 + 1 + table_groups }, .{ .width = dot_threads });
         if (enc.concurrent) {
             enc.barrier();
             if (!self.fused_router) self.routerTopk(enc, s.route_ids, s.route_weights);
         }
-        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_down)]);
-        enc.setBuffer(0, s.expert_dots);
-        enc.setBuffer(1, l.shared_shard);
-        enc.setBytes(2, std.mem.asBytes(&l.shared_params));
-        enc.setBuffer(3, s.sh_out);
-        enc.dispatchGroups(.{ .width = exl3.SharedParams.down_groups }, .{ .width = 512 });
+        const overlap = enc.concurrent;
+        if (!overlap) self.encodeSharedDown(enc, l);
 
         enc = try graph.stage(.routed_exl3, 0);
+        // Router top-k and the shared dot are complete here. The two passes
+        // use disjoint scratch; overlap shared down with routed gate/up.
+        if (overlap) self.encodeSharedDown(enc, l);
         if (comptime isProfiling(@TypeOf(graph))) {
             // stage() waited for the router; descriptors identify the actual
             // quantization rates of the experts selected for this input row.
@@ -1136,6 +1575,8 @@ pub const Engine = struct {
                     matrixBytes(desc[id].down, intermediate, hidden);
             };
         }
+        // B=1 MoE shader SRAM and indexing are specialized for this shape.
+        comptime std.debug.assert(hidden == 2048 and intermediate == 512 and top_k == 8 and ex_moe.parts() == 4);
         // Routed stage constants precede an output binding (unlike Qwen4 stages).
         enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_moe_gate)]);
         for ([_]B{ x, s.route_ids, l.expert_shard, l.expert_desc }, 0..) |b, i| enc.setBuffer(i, b);
@@ -1156,6 +1597,17 @@ pub const Engine = struct {
         enc.setBytes(2, std.mem.asBytes(&ex_moe));
         enc.setBuffer(3, delta);
         enc.dispatchGroups(.{ .width = hidden / 128 }, .{ .width = 128 });
+    }
+
+    fn encodeSharedDown(self: *const Engine, enc: metal.Encoder, l: *const Layer) void {
+        const s = &self.scratch;
+        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_decode_down)]);
+        enc.setBuffer(0, s.sh_dots);
+        enc.setBuffer(1, l.shared_shard);
+        enc.setBytes(2, std.mem.asBytes(&l.shared_params));
+        enc.setBuffer(3, s.sh_out);
+        enc.setBuffer(4, s.sh_sigmoid);
+        enc.dispatchGroups(.{ .width = exl3.SharedParams.down_groups }, .{ .width = 512 });
     }
 
     fn routerTopk(self: *const Engine, enc: metal.Encoder, ids: B, weights: B) void {
@@ -1185,22 +1637,26 @@ pub const Engine = struct {
     }
 
     fn encodeBatchHead(self: *const Engine, enc: metal.Encoder) void {
-        const h = self.head;
         const s = &self.scratch;
         const x = self.rows.x;
+        if (self.head.bits == 6) {
+            for (0..batch_width) |i| self.encodeHeadFrom(enc, sub(x, u16, i * hidden), sub(s.winner, u32, i), .greedy);
+        } else {
+            self.encodeBatchedHeadFrom(enc, x, s.candidates, s.winner, batch_width);
+        }
+    }
+
+    fn encodeBatchedHeadFrom(self: *const Engine, enc: metal.Encoder, x: B, pairs: B, winners: B, active: usize) void {
+        const h = self.head;
         const groups = div(vocab, 128);
         const grid: metal.Size = .{ .width = groups };
         const params = words(.{ hidden, vocab, 64, 1 });
         switch (h.bits) {
-            16 => self.launch(enc, .qwen4_head_argmax_bf16_batch4, &.{ x, h.weight, s.candidates }, params, 128, grid),
-            8 => self.launch(enc, .qwen4_head_argmax_q8_batch4, &.{ x, h.weight, h.scales.?, h.biases.?, s.candidates }, params, 128, grid),
-            6 => {
-                for (0..batch_width) |i| self.encodeHeadFrom(enc, sub(x, u16, i * hidden), sub(s.winner, u32, i), .greedy);
-                return;
-            },
+            16 => self.launch(enc, .qwen4_head_argmax_bf16_batch4, &.{ x, h.weight, pairs }, params, 128, grid),
+            8 => self.launch(enc, .qwen4_head_argmax_q8_batch4, &.{ x, h.weight, h.scales.?, h.biases.?, pairs }, params, 128, grid),
             else => unreachable,
         }
-        for (0..batch_width) |i| self.launch(enc, .qwen4_argmax_final, &.{ sub(s.candidates, u32, i * groups * 2), sub(s.winner, u32, i) }, words(.{groups}), 128, .{ .width = 1 });
+        for (0..active) |i| self.launch(enc, .qwen4_argmax_final, &.{ sub(pairs, u32, i * groups * 2), sub(winners, u32, i) }, words(.{groups}), 128, .{ .width = 1 });
     }
 
     fn encodeHead(self: *const Engine, enc: metal.Encoder, output: Output) void {
@@ -1323,6 +1779,10 @@ fn sub(binding: B, comptime T: type, elements: usize) B {
     return .{ .buffer = binding.buffer, .offset = binding.offset + elements * @sizeOf(T) };
 }
 
+fn bindingBytes(binding: B, len: usize) []u8 {
+    return binding.buffer.contents()[binding.offset..][0..len];
+}
+
 fn asSlice(comptime T: type, binding: B) []T {
     return std.mem.bytesAsSlice(T, @as([]align(@alignOf(T)) u8, @alignCast(binding.buffer.contents()[binding.offset..])));
 }
@@ -1335,4 +1795,148 @@ fn words(items: anytype) [items.len]u32 {
     var result: [items.len]u32 = undefined;
     inline for (items, 0..) |v, i| result[i] = @intCast(v);
     return result;
+}
+
+fn expectSpeculativeState(want: *const Engine, got: *const Engine) !void {
+    const pos = want.state[0].position;
+    try std.testing.expectEqual(pos, got.state[0].position);
+    try std.testing.expectEqual(want.winner(), got.winner());
+    try std.testing.expectEqualSlices(u32, want.state[0].history[0..pos], got.state[0].history[0..pos]);
+    try std.testing.expectEqualSlices(u16, asSlice(u16, want.scratch.x), asSlice(u16, got.scratch.x));
+    try std.testing.expect(std.mem.eql(u8, bindingBytes(want.ple.tail[0], spec_ple_bytes), bindingBytes(got.ple.tail[0], spec_ple_bytes)));
+    for (want.weights, got.weights) |wl, gl| switch (wl.attention) {
+        .gdn => |w| {
+            const g = gl.attention.gdn;
+            try std.testing.expect(std.mem.eql(u8, bindingBytes(w.tail[0], spec_conv_bytes), bindingBytes(g.tail[0], spec_conv_bytes)));
+            try std.testing.expect(std.mem.eql(u8, bindingBytes(w.recurrent[0], spec_gdn_bytes), bindingBytes(g.recurrent[0], spec_gdn_bytes)));
+        },
+        .qsa => |w| {
+            const g = gl.attention.qsa;
+            try std.testing.expect(std.mem.eql(u8, bindingBytes(w.k_cache[0], pos * spec_kv_bytes), bindingBytes(g.k_cache[0], pos * spec_kv_bytes)));
+            try std.testing.expect(std.mem.eql(u8, bindingBytes(w.v_cache[0], pos * spec_kv_bytes), bindingBytes(g.v_cache[0], pos * spec_kv_bytes)));
+        },
+    };
+}
+
+fn alternate(token: u32) u32 {
+    return (token + 1) % vocab;
+}
+
+test "live Nano speculative tree exactly commits canonical BF16/Q8 state" {
+    const root = std.mem.span(std.c.getenv("ZORD_QWEN4_CHECKPOINT") orelse return error.SkipZigTest);
+    const hple_path = std.mem.span(std.c.getenv("ZORD_NANO_HPLE") orelse return error.SkipZigTest);
+    const a = std.testing.allocator;
+    const pool = metal.Pool.init();
+    defer pool.deinit();
+    const device = try metal.Device.init();
+    defer device.deinit();
+    const lib = try device.loadLibrary(@embedFile("zord_qwen4.metallib"));
+    defer lib.deinit();
+    var model = try Model.openWithOptions(a, device, root, .{ .affine_head_bits = 8, .quant_library = lib });
+    defer model.deinit();
+    var hple = try Hple.openWithIo(a, std.testing.io, hple_path);
+    defer hple.deinit();
+    const capacity = 520;
+    var prefix: [511]u32 = undefined;
+    for (&prefix, 0..) |*token, i| token.* = (&[_]u32{ 3812, 5444, 411, 12654, 709, 310, 884, 248044 })[i % 8];
+
+    for ([_]u8{ 16, 8 }, [_]usize{ 17, 511 }) |bits, prefix_len| {
+        var serial = try Engine.init(a, device, &model, capacity, bits);
+        defer serial.deinit();
+        var batched = try Engine.init(a, device, &model, capacity, bits);
+        defer batched.deinit();
+        const blank: speculative.CandidateTree = .{};
+        try std.testing.expectError(error.SpeculativeGreedyOutputRequired, batched.verifyTree(&hple, &blank, 4, &.{}));
+        _ = try serial.prefill(&hple, prefix[0..prefix_len], .greedy);
+        _ = try batched.prefill(&hple, prefix[0..prefix_len], .greedy);
+        try expectSpeculativeState(&serial, &batched);
+        const anchor = serial.winner();
+        const invalid = try speculative.CandidateTree.fromPaths(&.{&.{ anchor, vocab }});
+        try std.testing.expectError(error.TokenOutOfRange, batched.verifyTree(&hple, &invalid, 4, &.{}));
+        try std.testing.expectError(error.NoSpeculativeCandidates, batched.verifyTree(&hple, &invalid, 1, &.{}));
+        try std.testing.expectError(error.NoSpeculativeCandidates, batched.verifyTree(&hple, &invalid, 4, &.{anchor}));
+        batched.head.bits = 6;
+        try std.testing.expectError(error.UnsupportedSpeculativeBackend, batched.verifyTree(&hple, &invalid, 4, &.{}));
+        batched.head.bits = bits;
+        try std.testing.expect(batched.spec_workspace == null);
+        try expectSpeculativeState(&serial, &batched);
+
+        var canonical: [4]u32 = undefined;
+        for (&canonical) |*token| {
+            token.* = serial.winner();
+            _ = try serial.step(&hple, token.*, .greedy);
+        }
+        // Interleave nodes so QSA must reinstall ancestors of a displaced
+        // sibling before subsequent rows, not just truncate the last branch.
+        const tree = try speculative.CandidateTree.fromNodes(&.{
+            .{ .token = anchor },
+            .{ .token = alternate(canonical[1]), .parent = 0 },
+            .{ .token = 25, .parent = 1 },
+            .{ .token = canonical[1], .parent = 0 },
+            .{ .token = 26, .parent = 1 },
+            .{ .token = canonical[2], .parent = 3 },
+            .{ .token = alternate(canonical[3]), .parent = 5 },
+            .{ .token = canonical[3], .parent = 5 },
+        });
+        var metrics: speculative.Metrics = .{};
+        const accepted = try batched.verifyTree(&hple, &tree, canonical.len, &.{});
+        accepted.record(&metrics);
+        try std.testing.expect(accepted.gpu > 0);
+        try std.testing.expectEqualSlices(u32, &canonical, accepted.committed());
+        try std.testing.expectEqual(serial.winner(), accepted.next);
+        try expectSpeculativeState(&serial, &batched);
+
+        const mismatch = serial.winner();
+        _ = try serial.step(&hple, mismatch, .greedy);
+        const reject = try speculative.CandidateTree.fromPaths(&.{&.{ mismatch, alternate(serial.winner()) }});
+        const rejected = try batched.verifyTree(&hple, &reject, 2, &.{});
+        rejected.record(&metrics);
+        try std.testing.expectEqualSlices(u32, &.{mismatch}, rejected.committed());
+        try expectSpeculativeState(&serial, &batched);
+        try std.testing.expectEqual(speculative.Metrics{
+            .drafted = 8,
+            .accepted = 3,
+            .target_forward_calls = 2,
+            .target_tokens_processed = 10,
+            .target_tokens_committed = 5,
+            .verification_calls = 2,
+        }, metrics);
+
+        const next = serial.winner();
+        _ = try serial.step(&hple, next, .greedy);
+        _ = try batched.step(&hple, next, .greedy);
+        try expectSpeculativeState(&serial, &batched);
+        serial.reset();
+        batched.reset();
+        _ = try serial.prefill(&hple, &.{ 12, 34, 56 }, .greedy);
+        _ = try batched.prefill(&hple, &.{ 12, 34, 56 }, .greedy);
+        try expectSpeculativeState(&serial, &batched);
+
+        if (bits == 16) {
+            // v1.20 coding-prompt oracle: the generated function header
+            // repeats an earlier n-gram, so prove the real drafter→GPU seam
+            // on a nontrivial, fully accepted proposal (not an oracle draft).
+            const prompt = [_]u32{
+                3812,  5444, 411,   12654, 709,  310,  884, 913,   29642, 321, 20480, 4581, 7465, 25,
+                198,   727,  73111, 11198, 1393, 1590, 198, 262,   20781, 283, 313,   15,   25,   220,
+                15,    11,   220,   16,    25,   220,  16,  92,    198,   262, 364,   585,  303,  2020,
+                7,     17,   11,    307,   478,  220,  16,  1590,  198,   285, 20781, 957,  60,   283,
+                20781, 957,  471,   220,   16,   60,   478, 20781, 957,   471, 220,   17,   60,   198,
+                262,   460,  20781, 7426,  60,   198,
+            };
+            serial.reset();
+            batched.reset();
+            _ = try serial.prefill(&hple, &prompt, .greedy);
+            _ = try batched.prefill(&hple, &prompt, .greedy);
+            var drafter = try speculative.Drafter.init(a, capacity, 2);
+            defer drafter.deinit();
+            try drafter.start(&prompt);
+            const plan = try drafter.propose(batched.winner(), 4, &.{}, .sam);
+            const verified = try batched.verifyTree(&hple, &plan, 4, &.{});
+            try drafter.commit(verified.committed());
+            try std.testing.expectEqualSlices(u32, &.{ 727, 73111, 11198, 1393 }, verified.committed());
+            for (verified.committed()) |token| _ = try serial.step(&hple, token, .greedy);
+            try expectSpeculativeState(&serial, &batched);
+        }
+    }
 }

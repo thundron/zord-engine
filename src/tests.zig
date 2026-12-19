@@ -3,6 +3,13 @@ const metal = @import("metal.zig");
 
 test {
     _ = @import("main.zig");
+    _ = @import("model_family.zig");
+    _ = @import("quantize_cli.zig");
+    _ = @import("quantize.zig");
+    _ = @import("vision.zig");
+    _ = @import("vision_cli.zig");
+    _ = @import("deepseek.zig");
+    _ = @import("deepseek_metal.zig");
     _ = @import("metal.zig");
     _ = @import("safetensors.zig");
     _ = @import("qwen4_config.zig");

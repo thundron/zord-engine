@@ -1,14 +1,15 @@
-# zord-engine 1.21.1
+# zord-engine 1.22.0
 
-## Native Metal (Apple Silicon)
+## Standalone Zig executable
 
-The repository-root build produces a standalone Zig 0.17.1 binary for text inference on `Qwen4-35B-A3B-Megazord-Nano-EXL3`. Build with Xcode's Metal toolchain available; the result embeds its shaders and does not require Python, MLX, or Xcode at runtime.
+The repository-root build produces `zig-out/bin/zord-engine` with Zig 0.17.1. It embeds its Metal and SPIR-V shaders and does not require Python, MLX, or C++ at runtime. Apple Silicon needs Xcode's Metal tools at build time. Building Vulkan needs the Vulkan headers and `glslangValidator`; the executable loads the Vulkan driver at runtime. Use `-Dvulkan=false` for a Metal-only build without those build tools.
 
 ```sh
 zig build -Doptimize=ReleaseFast
 zig build test
 ./zig-out/bin/zord-engine --version
-./zig-out/bin/zord-engine info
+./zig-out/bin/zord-engine info --backend auto
+./zig-out/bin/zord-engine info --backend vulkan
 ./zig-out/bin/zord-engine run --model "$MODEL" --hple "$MODEL/layer_1_ple_3.0bpw.hple" \
   --tokenizer "$TOKENIZER" --prompt 'Write a Fibonacci function in Zig.' --max-tokens 64
 ./zig-out/bin/zord-engine bench --model "$MODEL" --hple "$MODEL/layer_1_ple_3.0bpw.hple" \
@@ -17,9 +18,13 @@ zig build test
   --prompt-tokens 64 --decode-tokens 64 --batch-size 4 --lm-head-bits 8
 ```
 
-The native binary supports greedy generation, temperature/top-p sampling, and BF16, Q8 and Q6 heads. B=1 decode defaults to concurrent Metal dispatch and lookahead; `--serial` and `--no-lookahead` disable them. `--profile` reports real command-buffer GPU timestamps for each B=1 stage and a paired unsplit decode. B=4 greedy decode shares weights in one submission per step, with independent stream state and lane replacement in the Zig engine API. The benchmark uses a fixed four-lane workload, not an HTTP batching server.
+- **Metal:** Qwen4 Nano-EXL3 greedy and sampled generation, BF16/Q8/Q6 heads, B=1 concurrent dispatch and lookahead, and a B=4 greedy benchmark with independent stream state. `--serial` and `--no-lookahead` disable the B=1 optimizations. `--profile` measures stage timestamps with split submissions plus a paired unsplit decode.
+- **Speculation:** `run` and `bench` accept `--speculative sam|tree` and optional `--draft-tokens` (default 4). Verification and prefix commit are greedy, Metal-only, B=1, with BF16 or Q8 heads. `bench` reports real accepted drafts and target submissions, including ordinary advances when no draft exists.
+- **Vulkan:** `--backend auto` selects Metal on macOS and Vulkan on Linux/Windows. Explicit backends do not fall back. The Vulkan text graph supports the Nano export, B=1 serial inference, and the BF16 head. It does not support Metal profiling or speculative options. See [the Vulkan build notes](zord_engine/vulkan/NATIVE.md).
+- **Vision:** `run --image image.png` or `run --video frame1.jpg,frame2.jpg,...` prepends one visual attachment to the raw prompt on Metal/Qwen4. The video input is already sampled frames, not a container. `vision` runs the Qwen4 or DeepSeek tower without loading the text model and writes a `features` F32 safetensors matrix. Supported inputs include noninterlaced 8-bit PNG, baseline JPEG, and PPM. The **DeepSeek text forward is not available**; `info --model DIR` distinguishes its checkpoint layouts without treating them as Qwen4.
+- **Quantization:** `quantize --input F32LE --output FILE --rate 2.5 [--backend auto|cpu|metal|vulkan]` encodes ring-order EXL3 tiles. With `--in-features K --out-features N`, it writes a single input-major projection as safetensors. Optional `--hessian F32LE` supplies the K×K input Gram matrix for LDLQ. GPU backends run the trellis search; LDLQ and scaling run in Zig on the CPU. Tile and projection artifacts are not complete checkpoints.
 
-See [the native benchmark](V121_PURE_ZIG_BENCHMARK.md) for the real-checkpoint results, exact oracle parity, and reproduction commands.
+See [the 1.22.0 verification report](V122_PURE_ZIG_BENCHMARK.md) and [the 1.21.1 baseline](V121_PURE_ZIG_BENCHMARK.md).
 
 ## Existing Python package (1.20.0)
 

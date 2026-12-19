@@ -356,7 +356,7 @@ fn openJson(comptime T: type, allocator: Allocator, path: []const u8) !T {
     defer source.close();
     if (source.size > max_config_len) return error.ConfigTooLarge;
     const mapping = try source.map();
-    defer std.posix.munmap(mapping);
+    defer safetensors.RegularFile.unmap(mapping);
     return T.parse(allocator, mapping);
 }
 

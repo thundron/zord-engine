@@ -590,15 +590,14 @@ kernel void qwen4_hc_up_collapse_streams(
     hc_up_collapse_streams<false>(normed, lo, w_up, mixed, nullptr, p, mid, block, simd, lane, tid);
 }
 
-kernel void qwen4_gdn_conv(
-    device const ushort* qkv [[buffer(0)]], device const ushort* w_conv [[buffer(1)]],
-    device ushort* tail [[buffer(2)]], device ushort* activated [[buffer(3)]],
-    constant Conv& p [[buffer(4)]], uint c [[thread_position_in_grid]]) {
+inline void gdn_conv(device const ushort* qkv, device const ushort* w_conv,
+                     device const ushort* prior, device ushort* tail, device ushort* activated,
+                     constant Conv& p, uint c) {
     if (c >= p.width) return;
     device const ushort* w = w_conv + size_t(c) * p.taps;
     float a = 0.0f;
     for (uint t = 0; t + 1u < p.taps; ++t) {
-        const ushort v = tail[size_t(t) * p.width + c];
+        const ushort v = prior[size_t(t) * p.width + c];
         a += bf16_load(v) * bf16_load(w[t]);
         if (t) tail[size_t(t - 1u) * p.width + c] = v;
     }
@@ -606,6 +605,21 @@ kernel void qwen4_gdn_conv(
     a += bf16_load(v) * bf16_load(w[p.taps - 1u]);
     if (p.taps > 1u) tail[size_t(p.taps - 2u) * p.width + c] = v;
     activated[c] = bf16_store(a * (1.0f / (1.0f + precise::exp(-a))));
+}
+
+kernel void qwen4_gdn_conv(
+    device const ushort* qkv [[buffer(0)]], device const ushort* w_conv [[buffer(1)]],
+    device ushort* tail [[buffer(2)]], device ushort* activated [[buffer(3)]],
+    constant Conv& p [[buffer(4)]], uint c [[thread_position_in_grid]]) {
+    gdn_conv(qkv, w_conv, tail, tail, activated, p, c);
+}
+
+kernel void qwen4_gdn_conv_branch(
+    device const ushort* qkv [[buffer(0)]], device const ushort* w_conv [[buffer(1)]],
+    device const ushort* prior [[buffer(2)]], device ushort* tail [[buffer(3)]],
+    device ushort* activated [[buffer(4)]], constant Conv& p [[buffer(5)]],
+    uint c [[thread_position_in_grid]]) {
+    gdn_conv(qkv, w_conv, prior, tail, activated, p, c);
 }
 
 inline float gdn_softplus_bf16(float x) {
@@ -626,7 +640,7 @@ inline float sigmoid_bf16(float x) {
 template <typename Y>
 inline void gdn_state(device const ushort* activated, device const ushort* a,
                       device const ushort* b, device const ushort* A_log,
-                      device const ushort* dt_bias, device float* state, Y y, GDN p,
+                      device const ushort* dt_bias, device const float* prior, device float* state, Y y, GDN p,
                       uint h, uint simd, uint lane, uint simds, threadgroup float* qs,
                       threadgroup float* ks, threadgroup float* gates) {
     const uint dk = p.key_width, dv = p.value_width;
@@ -666,8 +680,10 @@ inline void gdn_state(device const ushort* activated, device const ushort* a,
         const float4 k = float4(ks[i], ks[i + 1u], ks[i + 2u], ks[i + 3u]);
         const float decay = gates[0], beta = gates[1];
         for (uint row = simd; row < dv; row += simds) {
-            device packed_float4* sr = reinterpret_cast<device packed_float4*>(state + (size_t(h) * dv + row) * 128u);
-            const float4 s = float4(sr[lane]) * decay;
+            const size_t base = (size_t(h) * dv + row) * 128u;
+            device const packed_float4* prev = reinterpret_cast<device const packed_float4*>(prior + base);
+            device packed_float4* sr = reinterpret_cast<device packed_float4*>(state + base);
+            const float4 s = float4(prev[lane]) * decay;
             float pred = 0.0f;
             #pragma unroll
             for (uint j = 0; j < 4u; ++j) pred = fma(s[j], k[j], pred);
@@ -684,12 +700,14 @@ inline void gdn_state(device const ushort* activated, device const ushort* a,
     }
     const uint n = (dk + 31u) / 32u;
     for (uint row = simd; row < dv; row += simds) {
-        device float* srow = state + ((size_t(h) * dv + row) * dk);
+        const size_t base = (size_t(h) * dv + row) * dk;
+        device const float* prev = prior + base;
+        device float* srow = state + base;
         float s[32], pred = 0.0f;
         for (uint j = 0; j < n; ++j) {
             const uint i = lane * n + j;
             if (i < dk) {
-                s[j] = srow[i] * gates[0];
+                s[j] = prev[i] * gates[0];
                 pred = fma(s[j], ks[i], pred);
             }
         }
@@ -716,24 +734,19 @@ kernel void qwen4_gdn_step(
     uint h [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float qs[1024], ks[1024], gates[2];
-    gdn_state(activated, a, b, A_log, dt_bias, state, y + size_t(h) * p.value_width, p, h, simd, lane, 4u, qs, ks, gates);
+    gdn_state(activated, a, b, A_log, dt_bias, state, state, y + size_t(h) * p.value_width, p, h, simd, lane, 4u, qs, ks, gates);
 }
 
 struct GDNPost { GDN dims; float epsilon; };
 
-kernel void qwen4_gdn_step_gate(
-    device const ushort* activated [[buffer(0)]], device const ushort* a [[buffer(1)]],
-    device const ushort* b [[buffer(2)]], device const ushort* A_log [[buffer(3)]],
-    device const ushort* dt_bias [[buffer(4)]], device float* state [[buffer(5)]],
-    device const ushort* z [[buffer(6)]], device const ushort* w_norm [[buffer(7)]],
-    device ushort* out [[buffer(8)]], constant GDNPost& p [[buffer(9)]],
-    uint h [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-    uint n [[threads_per_threadgroup]]) {
-    threadgroup float qs[128], ks[128], gates[2];
-    threadgroup ushort y[128];
-    threadgroup float inv[1];
-    gdn_state(activated, a, b, A_log, dt_bias, state, y, p.dims, h, simd, lane, n / 32u, qs, ks, gates);
+inline void gdn_step_gate(
+    device const ushort* activated, device const ushort* a, device const ushort* b,
+    device const ushort* A_log, device const ushort* dt_bias, device const float* prior,
+    device float* state, device const ushort* z, device const ushort* w_norm, device ushort* out,
+    constant GDNPost& p, uint h, uint tid, uint simd, uint lane, uint n,
+    threadgroup float* qs, threadgroup float* ks, threadgroup float* gates,
+    threadgroup ushort* y, threadgroup float* inv) {
+    gdn_state(activated, a, b, A_log, dt_bias, prior, state, y, p.dims, h, simd, lane, n / 32u, qs, ks, gates);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd == 0u) {
         const float local = rms_inverse(y, 128u, lane, p.epsilon);
@@ -745,6 +758,34 @@ kernel void qwen4_gdn_step_gate(
     const float sig = 1.0f / (1.0f + precise::exp(-bf16_load(z[j])));
     const float rms = bf16_load(y[tid]) * inv[0] * bf16_load(w_norm[tid]);
     out[j] = bf16_store(rms * sig);
+}
+
+kernel void qwen4_gdn_step_gate(
+    device const ushort* activated [[buffer(0)]], device const ushort* a [[buffer(1)]],
+    device const ushort* b [[buffer(2)]], device const ushort* A_log [[buffer(3)]],
+    device const ushort* dt_bias [[buffer(4)]], device float* state [[buffer(5)]],
+    device const ushort* z [[buffer(6)]], device const ushort* w_norm [[buffer(7)]],
+    device ushort* out [[buffer(8)]], constant GDNPost& p [[buffer(9)]],
+    uint h [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint n [[threads_per_threadgroup]]) {
+    threadgroup float qs[128], ks[128], gates[2], inv[1];
+    threadgroup ushort y[128];
+    gdn_step_gate(activated, a, b, A_log, dt_bias, state, state, z, w_norm, out, p, h, tid, simd, lane, n, qs, ks, gates, y, inv);
+}
+
+kernel void qwen4_gdn_step_gate_branch(
+    device const ushort* activated [[buffer(0)]], device const ushort* a [[buffer(1)]],
+    device const ushort* b [[buffer(2)]], device const ushort* A_log [[buffer(3)]],
+    device const ushort* dt_bias [[buffer(4)]], device const float* prior [[buffer(5)]],
+    device float* state [[buffer(6)]], device const ushort* z [[buffer(7)]],
+    device const ushort* w_norm [[buffer(8)]], device ushort* out [[buffer(9)]],
+    constant GDNPost& p [[buffer(10)]], uint h [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint n [[threads_per_threadgroup]]) {
+    threadgroup float qs[128], ks[128], gates[2], inv[1];
+    threadgroup ushort y[128];
+    gdn_step_gate(activated, a, b, A_log, dt_bias, prior, state, z, w_norm, out, p, h, tid, simd, lane, n, qs, ks, gates, y, inv);
 }
 
 kernel void qwen4_gdn_gate(
@@ -867,13 +908,12 @@ inline float qsa_norm_value(device const ushort* x, device const ushort* w, uint
 }
 
 // Grid Y walks a causal slab in one stream; a single token has Y=0.
-kernel void qwen4_qsa_prepare(
-    device const ushort* qg [[buffer(0)]], device const ushort* k [[buffer(1)]],
-    device const ushort* v [[buffer(2)]], device const ushort* q_norm [[buffer(3)]],
-    device const ushort* k_norm [[buffer(4)]], device const float* inv_freq [[buffer(5)]],
-    device ushort* q [[buffer(6)]], device ushort* kcache [[buffer(7)]],
-    device ushort* vcache [[buffer(8)]], constant QSA& p [[buffer(9)]],
-    uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+template <bool Axial>
+inline void qsa_prepare(
+    device const ushort* qg, device const ushort* k, device const ushort* v,
+    device const ushort* q_norm, device const ushort* k_norm, device const float* inv_freq,
+    device ushort* q, device ushort* kcache, device ushort* vcache,
+    device const float* positions, constant QSA& p, uint2 g, uint lane) {
     const uint h = g.x, row = g.y, d = p.width;
     const size_t raw_offset = size_t(row) * (2u * (p.heads + p.kv_heads) * d);
     qg += raw_offset;
@@ -895,13 +935,47 @@ kernel void qwen4_qsa_prepare(
             const uint f = upper ? j - half_rot : j;
             const uint partner = upper ? f : j + half_rot;
             const float other = qsa_norm_value(x, w, partner, inv);
-            const float angle = (p.rope_position + float(row)) * inv_freq[f];
+            // [11,11,10] interleaved mRoPE: the last bin (31) uses H;
+            // there is no W bin at index 32. Cache addressing stays physical.
+            const float pos = Axial ? positions[3u * row + f % 3u] : p.rope_position + float(row);
+            const float angle = pos * inv_freq[f];
             const float cosine = precise::cos(angle), sine = precise::sin(angle);
             value = value * cosine + (upper ? other : -other) * sine;
         }
         dst[j] = bf16_store(value);
         if (key) vcache[cache_base + j] = v[size_t(kh) * d + j];
     }
+}
+
+kernel void qwen4_qsa_prepare(
+    device const ushort* qg [[buffer(0)]], device const ushort* k [[buffer(1)]],
+    device const ushort* v [[buffer(2)]], device const ushort* q_norm [[buffer(3)]],
+    device const ushort* k_norm [[buffer(4)]], device const float* inv_freq [[buffer(5)]],
+    device ushort* q [[buffer(6)]], device ushort* kcache [[buffer(7)]],
+    device ushort* vcache [[buffer(8)]], constant QSA& p [[buffer(9)]],
+    uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    qsa_prepare<false>(qg, k, v, q_norm, k_norm, inv_freq, q, kcache, vcache, nullptr, p, g, lane);
+}
+
+kernel void qwen4_qsa_prepare_mrope64(
+    device const ushort* qg [[buffer(0)]], device const ushort* k [[buffer(1)]],
+    device const ushort* v [[buffer(2)]], device const ushort* q_norm [[buffer(3)]],
+    device const ushort* k_norm [[buffer(4)]], device const float* inv_freq [[buffer(5)]],
+    device ushort* q [[buffer(6)]], device ushort* kcache [[buffer(7)]],
+    device ushort* vcache [[buffer(8)]], device const float* positions [[buffer(9)]],
+    constant QSA& p [[buffer(10)]], uint2 g [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    qsa_prepare<true>(qg, k, v, q_norm, k_norm, inv_freq, q, kcache, vcache, positions, p, g, lane);
+}
+
+struct MediaEmbed { uint hidden, streams; };
+kernel void qwen4_replace_vision_rows(
+    device ushort* output [[buffer(0)]], device const float* features [[buffer(1)]],
+    device const uint* mask [[buffer(2)]], constant MediaEmbed& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    const uint width = p.hidden * p.streams;
+    if (gid.x >= width || mask[gid.y] == 0u) return;
+    output[size_t(gid.y) * width + gid.x] = bf16_store(features[size_t(gid.y) * p.hidden + gid.x % p.hidden]);
 }
 
 kernel void qwen4_qsa_scores(

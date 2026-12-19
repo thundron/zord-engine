@@ -47,7 +47,7 @@ fn init(spv_dir: ?[*:0]const u8) !void {
         return report("Cannot resolve SPIR-V directory {s}: {s}", .{ path, @errorName(err) });
     defer common.allocator.free(directory);
     if (state) |s| {
-        if (!s.broken and std.mem.eql(u8, s.directory, directory)) return;
+        if (!s.broken and std.mem.eql(u8, s.directory.?, directory)) return;
     }
     if (next_handle == 0) return report("Vulkan handle space exhausted", .{});
     const fresh = try runtime.open(directory);

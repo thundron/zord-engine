@@ -1,31 +1,42 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const metal = @import("metal.zig");
-const checkpoint = @import("qwen4_model.zig");
+const metal = if (has_metal) @import("metal.zig") else struct {};
+const checkpoint = if (has_metal) @import("qwen4_model.zig") else struct {};
+const shape = @import("qwen4_native.zig");
 const config = @import("qwen4_config.zig");
-const engine_mod = @import("qwen4_metal.zig");
-const Engine = engine_mod.Engine;
+const model_family = @import("model_family.zig");
+const vulkan = @import("vulkan.zig");
+const quantize_cli = @import("quantize_cli.zig");
+const vision_cli = @import("vision_cli.zig");
+const spec_cli = @import("spec_cli.zig");
+const vk_engine = @import("qwen4_vulkan.zig");
+const engine_mod = if (has_metal) @import("qwen4_metal.zig") else struct {};
+const Engine = if (has_metal) engine_mod.Engine else opaque {};
 const Hple = @import("hple.zig").Hple;
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
 const Clock = std.Io.Clock.Timestamp;
 
-const version = "1.21.1";
+const version = "1.22.0";
+const has_metal = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 const usage = "zord-engine " ++ version ++ " (pure-zig)\n" ++
     \\Usage:
-    \\  zord-engine --version | info | --help
+    \\  zord-engine --version | --help
+    \\  zord-engine info [--backend auto|metal|vulkan] [--model DIR]
     \\  zord-engine tokenize --tokenizer DIR --prompt TEXT
-    \\  zord-engine run --model DIR --hple FILE [--tokenizer DIR]
+    \\  zord-engine vision --model DIR (--image FILE | --video FRAME,FRAME,...) --output FILE
+    \\  zord-engine run --model DIR --hple FILE [--tokenizer DIR] [--backend auto|metal|vulkan]
     \\                  (--prompt TEXT | --prompt-ids ID,ID,...) [--max-tokens 64]
     \\                  [--lm-head-bits 16|8|6] [--print-ids] [--ignore-eos]
     \\                  [--temperature 0] [--top-p 1] [--seed 42] [--no-lookahead] [--serial] [--fused-router]
-    \\  zord-engine bench --model DIR --hple FILE [--lm-head-bits 16|8|6]
-    \\                    [--prompt-tokens 64 | --prompt-ids ID,ID,...]
+    \\                  [--image FILE | --video FRAME,FRAME,...] [--speculative sam|tree [--draft-tokens 4]]
+    \\  zord-engine bench --model DIR --hple FILE [--lm-head-bits 16|8|6] [--backend auto|metal|vulkan]
+    \\                    [--prompt-tokens 64 | --prompt-ids ID,ID,... | --prompt TEXT [--tokenizer DIR]]
     \\                    [--decode-tokens 64] [--warmup 1] [--runs 3] [--seed 42] [--no-lookahead] [--serial] [--fused-router] [--prefill-chunk 1..64] [--vector-prefill]
-    \\                    [--profile [--verify-router]] [--batch-size 1|4]
+    \\                    [--profile [--verify-router]] [--batch-size 1|4] [--speculative sam|tree [--draft-tokens 4]]
     \\
-;
+++ quantize_cli.usage;
 
 pub fn main(init: std.process.Init) u8 {
     var out_buf: [4096]u8 = undefined;
@@ -34,6 +45,10 @@ pub fn main(init: std.process.Init) u8 {
         var err_buf: [4096]u8 = undefined;
         var stderr = std.Io.File.stderr().writerStreaming(init.io, &err_buf);
         stderr.interface.print("zord-engine: {s}\n", .{@errorName(err)}) catch {};
+        if (err == error.VulkanUnavailable or err == error.OperationFailed) {
+            const detail = vulkan.lastError();
+            if (detail.len != 0) stderr.interface.print("  {s}\n", .{detail}) catch {};
+        }
         if (err == error.InvalidArguments) stderr.interface.writeAll(usage) catch {};
         stderr.interface.flush() catch {};
         return 1;
@@ -55,10 +70,7 @@ fn mainInner(init: std.process.Init, out: *Writer) !void {
         if (args.len != 2) return error.InvalidArguments;
         return out.writeAll("zord-engine " ++ version ++ " (pure-zig)\n");
     }
-    if (eq(cmd, "info")) {
-        if (args.len != 2) return error.InvalidArguments;
-        return info(out);
-    }
+    if (eq(cmd, "quantize")) return quantize_cli.execute(a, init.io, out, args[2..]);
     const mode: Mode = std.meta.stringToEnum(Mode, cmd) orelse return error.InvalidArguments;
     const opt = try Options.parse(mode, args[2..]);
     if (mode == .tokenize) {
@@ -68,6 +80,45 @@ fn mainInner(init: std.process.Init, out: *Writer) !void {
         defer a.free(ids);
         return printIds(out, ids);
     }
+    const model = if (opt.model) |dir| try identifyModel(a, dir) else null;
+    if (mode == .vision) return vision_cli.extract(a, init.io, out, opt.model.?, model.?.family, opt.attachment.?, opt.output.?);
+    const backend = opt.backend.resolve(builtin.os.tag);
+    if (backend == .metal and !has_metal) return error.MetalBackendUnavailable;
+    if (mode == .info) {
+        switch (backend) {
+            .metal => if (has_metal) try infoMetal(out) else unreachable,
+            .vulkan => try infoVulkan(out),
+        }
+        if (model) |m| {
+            try out.print("Model family: {s}\n", .{@tagName(m.family)});
+            if (m.family == .deepseek_v4) try out.print("DeepSeek layout: {s} (text inference unavailable)\n", .{@tagName(m.profile)});
+        }
+        return;
+    }
+    if (model) |m| {
+        try @import("deepseek_config.zig").checkForwardProfile(m.profile);
+        if (m.family == .deepseek_v4) return error.DeepSeekTextInferenceUnavailable;
+    }
+    switch (backend) {
+        .metal => if (has_metal) return runMetal(init, out, mode, opt) else unreachable,
+        .vulkan => if (vulkan.enabled) return runVulkan(init, out, mode, opt) else return error.VulkanDisabledAtBuildTime,
+    }
+}
+
+fn identifyModel(a: Allocator, dir: []const u8) !model_family.Info {
+    const path = try std.Io.Dir.path.join(a, &.{ dir, "config.json" });
+    defer a.free(path);
+    const RegularFile = @import("safetensors.zig").RegularFile;
+    const file = try RegularFile.open(a, path);
+    defer file.close();
+    if (file.size > config.max_config_len) return error.ConfigTooLarge;
+    const json = try file.map();
+    defer RegularFile.unmap(json);
+    return model_family.identify(a, json);
+}
+
+fn runMetal(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !void {
+    const a = init.gpa;
     const before = Clock.now(init.io, .awake);
     const pool = metal.Pool.init();
     defer pool.deinit();
@@ -78,24 +129,23 @@ fn mainInner(init: std.process.Init, out: *Writer) !void {
     try engine_mod.validateConfig(&cfg);
     var quant = try config.QuantizationConfig.load(a, opt.model.?);
     defer quant.deinit();
-    var hple = try Hple.openWithIo(a, init.io, opt.hple.?);
+    var hple = try Hple.openWithIo(a, init.io, opt.hple orelse return error.InvalidArguments);
     defer hple.deinit();
 
-    var maybe_tokenizer: ?Tokenizer = null;
-    defer if (maybe_tokenizer) |*t| t.deinit();
-    if (mode == .run and (opt.tokenizer != null or opt.prompt != null))
-        maybe_tokenizer = try openTokenizer(init.io, a, opt.tokenizer orelse opt.model.?);
     var prng = std.Random.DefaultPrng.init(opt.seed);
-    const ids = if (opt.prompt_ids) |csv| try parseIds(a, csv) else if (opt.prompt) |prompt|
-        try maybe_tokenizer.?.encode(a, prompt)
-    else
-        try syntheticIds(a, cfg.vocab_size, cfg.eos_token_id, opt.prompt_tokens, prng.random());
-    defer a.free(ids);
-    if (ids.len == 0) return error.EmptyPrompt;
-    for (ids) |id| if (id >= cfg.vocab_size) return error.TokenOutOfRange;
+    var prompt = try Prompt.init(init, opt, &cfg, prng.random());
+    defer prompt.deinit(a);
     const count = if (mode == .run) opt.max_tokens else opt.decode_tokens;
+    const max_context = @min(cfg.max_position_embeddings, 262144);
+    if (count >= max_context) return error.InvalidContextLength;
+    var visual: ?vision_cli.Prepared = if (opt.attachment) |attachment|
+        try vision_cli.prepare(a, opt.model.?, &cfg, attachment, prompt.ids, max_context - count)
+    else
+        null;
+    defer if (visual) |*p| p.deinit(a);
+    const ids = if (visual) |p| p.tokens else prompt.ids;
     const capacity = try std.math.add(usize, ids.len, count);
-    if (capacity > cfg.max_position_embeddings or capacity > 262144) return error.InvalidContextLength;
+    if (capacity > max_context) return error.InvalidContextLength;
     const quant_library = if (opt.bits == 16) null else try device.loadLibrary(@embedFile("zord_qwen4.metallib"));
     defer if (quant_library) |library| library.deinit();
     var model = try checkpoint.Model.openWithOptions(a, device, opt.model.?, .{
@@ -112,30 +162,126 @@ fn mainInner(init: std.process.Init, out: *Writer) !void {
     engine.matrix_prefill = opt.matrix_prefill;
     if ((opt.fused_router or opt.verify_router) and !engine.supportsFusedRouter()) return error.UnsupportedFusedRouter;
     engine.fused_router = opt.fused_router;
+    if (opt.speculative_mode != null and !engine.supportsSpeculative()) return error.UnsupportedSpeculativeBackend;
     const ready_s = elapsed(init.io, before);
 
     switch (mode) {
-        .run => try run(out, a, opt, ids, &cfg, if (maybe_tokenizer) |*t| t else null, &engine, &hple, prng.random()),
+        .run => {
+            if (opt.speculative_mode) |draft| {
+                try runSpeculative(out, a, opt, ids, &cfg, prompt.tokenizerPtr(), &engine, &hple, draft);
+            } else {
+                const output = if (opt.temperature == 0) engine_mod.Output.greedy else engine_mod.Output.logits;
+                if (visual) |p| {
+                    _ = try engine.prefillVision(&hple, ids, p.prompt(), output);
+                } else {
+                    _ = try engine.prefill(&hple, ids, output);
+                }
+                try generate(out, a, opt, &cfg, prompt.tokenizerPtr(), &engine, &hple, prng.random());
+            }
+        },
         .bench => {
             try out.print("zord-engine {s}; {s}; lm_head={d} bits; batch={d}; lookahead={any}; concurrent={any}\nmodel load {d:.4} s; total ready {d:.4} s\n", .{ version, device.name(), opt.bits, opt.batch_size, engine.lookahead, engine.concurrent, load_s, ready_s });
-            if (opt.batch_size == 1) {
+            if (opt.speculative_mode) |draft| {
+                try benchSpeculative(out, init.io, a, opt, ids, &engine, &hple, draft);
+            } else if (opt.batch_size == 1) {
                 try bench(out, init.io, opt, ids, &engine, &hple);
             } else {
                 try benchBatch(out, init.io, a, opt, ids, cfg.vocab_size, &engine, &hple);
             }
             try reportRss(out);
         },
-        .tokenize => unreachable,
+        .tokenize, .info, .vision => unreachable,
     }
 }
+
+fn runVulkan(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !void {
+    if (opt.batch_size != 1 or opt.metal_tuning or opt.speculative_mode != null or opt.attachment != null)
+        return error.UnsupportedVulkanOption;
+    if (opt.bits != 16) return error.VulkanUnsupportedHeadBits;
+    const a = init.gpa;
+    const before = Clock.now(init.io, .awake);
+    var cfg = try config.Config.load(a, opt.model.?);
+    defer cfg.deinit();
+    try vk_engine.validateConfig(&cfg);
+    var hple = try Hple.openWithIo(a, init.io, opt.hple orelse return error.InvalidArguments);
+    defer hple.deinit();
+    var prng = std.Random.DefaultPrng.init(opt.seed);
+    var prompt = try Prompt.init(init, opt, &cfg, prng.random());
+    defer prompt.deinit(a);
+    const count = if (mode == .run) opt.max_tokens else opt.decode_tokens;
+    const capacity = try std.math.add(usize, prompt.ids.len, count);
+    if (capacity > cfg.max_position_embeddings or capacity > 262144) return error.InvalidContextLength;
+
+    var device = try vulkan.Device.init();
+    defer device.deinit();
+    var engine = try vk_engine.Engine.init(a, &device, opt.model.?, &cfg, capacity, opt.bits);
+    defer engine.deinit();
+    if (mode == .run) {
+        _ = try engine.prefill(&hple, prompt.ids, if (opt.temperature == 0) .greedy else .logits);
+        try generate(out, a, opt, &cfg, prompt.tokenizerPtr(), &engine, &hple, prng.random());
+    } else {
+        try out.print("zord-engine {s}; Vulkan {s}; lm_head=16 bits; batch=1\ntotal ready {d:.4} s\n", .{ version, device.name(), elapsed(init.io, before) });
+        try benchVulkan(out, init.io, opt, prompt.ids, &engine, &hple);
+        try reportRss(out);
+    }
+}
+
+const Prompt = struct {
+    ids: []u32,
+    tokenizer: ?Tokenizer,
+
+    fn init(proc: std.process.Init, opt: Options, cfg: *const config.Config, random: std.Random) !Prompt {
+        const a = proc.gpa;
+        var tokenizer = if (opt.tokenizer != null or opt.prompt != null)
+            try openTokenizer(proc.io, a, opt.tokenizer orelse opt.model.?)
+        else
+            null;
+        errdefer if (tokenizer) |*tok| tok.deinit();
+        const ids = if (opt.prompt_ids) |csv| try parseIds(a, csv) else if (opt.prompt) |text|
+            try tokenizer.?.encode(a, text)
+        else
+            try syntheticIds(a, cfg.vocab_size, cfg.eos_token_id, opt.prompt_tokens, random);
+        errdefer a.free(ids);
+        if (ids.len == 0) return error.EmptyPrompt;
+        for (ids) |id| if (id >= cfg.vocab_size) return error.TokenOutOfRange;
+        return .{ .ids = ids, .tokenizer = tokenizer };
+    }
+
+    fn tokenizerPtr(self: *const Prompt) ?*const Tokenizer {
+        return if (self.tokenizer) |*tok| tok else null;
+    }
+
+    fn deinit(self: *Prompt, a: Allocator) void {
+        a.free(self.ids);
+        if (self.tokenizer) |*tok| tok.deinit();
+        self.* = undefined;
+    }
+};
 
 fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-const Mode = enum { run, bench, tokenize };
+const Mode = enum { info, run, bench, tokenize, vision };
+const Backend = enum {
+    auto,
+    metal,
+    vulkan,
+
+    const Resolved = enum { metal, vulkan };
+
+    fn resolve(self: Backend, os: std.Target.Os.Tag) Resolved {
+        return switch (self) {
+            .auto => if (os == .macos) .metal else .vulkan,
+            .metal => .metal,
+            .vulkan => .vulkan,
+        };
+    }
+};
 const Flag = enum {
+    backend,
     model,
+    output,
     hple,
     tokenizer,
     prompt,
@@ -161,9 +307,15 @@ const Flag = enum {
     temperature,
     @"top-p",
     seed,
+    image,
+    video,
+    speculative,
+    @"draft-tokens",
 };
 const Options = struct {
+    backend: Backend = .auto,
     model: ?[]const u8 = null,
+    output: ?[]const u8 = null,
     hple: ?[]const u8 = null,
     tokenizer: ?[]const u8 = null,
     prompt: ?[]const u8 = null,
@@ -178,7 +330,7 @@ const Options = struct {
     ignore_eos: bool = false,
     lookahead: bool = true,
     concurrent: bool = true,
-    prefill_chunk: usize = engine_mod.default_prefill_chunk,
+    prefill_chunk: usize = shape.default_prefill_chunk,
     matrix_prefill: bool = true,
     fused_router: bool = false,
     verify_router: bool = false,
@@ -187,6 +339,10 @@ const Options = struct {
     temperature: f32 = 0,
     top_p: f32 = 1,
     seed: u64 = 42,
+    attachment: ?vision_cli.Attachment = null,
+    speculative_mode: ?spec_cli.DraftMode = null,
+    draft_tokens: usize = spec_cli.default_k,
+    metal_tuning: bool = false,
 
     fn parse(mode: Mode, args: []const [:0]const u8) !Options {
         var self: Options = .{};
@@ -214,20 +370,24 @@ const Options = struct {
                     if (i == args.len) return error.InvalidArguments;
                     const v = args[i];
                     switch (f) {
+                        .backend => self.backend = std.meta.stringToEnum(Backend, v) orelse return error.InvalidArguments,
                         .model => self.model = v,
+                        .output => if (v.len == 0) return error.InvalidArguments else {
+                            self.output = v;
+                        },
                         .hple => self.hple = v,
                         .tokenizer => self.tokenizer = v,
                         .prompt => self.prompt = v,
                         .@"prompt-ids" => self.prompt_ids = v,
                         .@"max-tokens" => self.max_tokens = try int(usize, v, 1, 262143),
                         .@"prompt-tokens" => self.prompt_tokens = try int(usize, v, 1, 262143),
-                        .@"prefill-chunk" => self.prefill_chunk = try int(usize, v, 1, engine_mod.max_prefill_chunk),
+                        .@"prefill-chunk" => self.prefill_chunk = try int(usize, v, 1, shape.max_prefill_chunk),
                         .@"decode-tokens" => self.decode_tokens = try int(usize, v, 1, 262143),
                         .warmup => self.warmup = try int(usize, v, 0, 1000),
                         .runs => self.runs = try int(usize, v, 1, 1000),
                         .@"batch-size" => {
-                            self.batch_size = try int(usize, v, 1, engine_mod.batch_width);
-                            if (self.batch_size != 1 and self.batch_size != engine_mod.batch_width) return error.InvalidArguments;
+                            self.batch_size = try int(usize, v, 1, shape.batch_width);
+                            if (self.batch_size != 1 and self.batch_size != shape.batch_width) return error.InvalidArguments;
                         },
                         .@"lm-head-bits" => {
                             self.bits = try int(u8, v, 6, 16);
@@ -239,6 +399,12 @@ const Options = struct {
                             if (self.top_p == 0) return error.InvalidArguments;
                         },
                         .seed => self.seed = try int(u64, v, 0, std.math.maxInt(u64)),
+                        .image, .video => {
+                            if (self.attachment != null or v.len == 0) return error.InvalidArguments;
+                            self.attachment = if (f == .image) .{ .image = v } else .{ .video = v };
+                        },
+                        .speculative => self.speculative_mode = std.meta.stringToEnum(spec_cli.DraftMode, v) orelse return error.InvalidArguments,
+                        .@"draft-tokens" => self.draft_tokens = try int(usize, v, 1, spec_cli.max_draft),
                         else => unreachable,
                     }
                 },
@@ -248,21 +414,43 @@ const Options = struct {
         if (used.contains(.concurrent) and used.contains(.serial)) return error.InvalidArguments;
         if (self.batch_size != 1 and (self.profile or used.contains(.concurrent) or self.fused_router)) return error.InvalidArguments;
         if (self.verify_router and !self.profile) return error.InvalidArguments;
+        if (self.speculative_mode != null) {
+            if (self.attachment != null or self.temperature != 0 or self.profile or self.fused_router or self.batch_size != 1 or self.bits == 6)
+                return error.InvalidArguments;
+        } else if (used.contains(.@"draft-tokens")) return error.InvalidArguments;
+        self.metal_tuning = used.intersectWith(std.EnumSet(Flag).initMany(&.{
+            .lookahead, .@"no-lookahead", .concurrent, .serial, .@"fused-router", .@"vector-prefill", .@"prefill-chunk", .profile, .@"verify-router",
+        })).count() != 0;
         switch (mode) {
+            .info => {},
+            .vision => if (self.model == null or self.attachment == null or self.output == null) return error.InvalidArguments,
             .tokenize => if (self.tokenizer == null or self.prompt == null) return error.InvalidArguments,
-            .run => if (self.model == null or self.hple == null or (self.prompt == null) == (self.prompt_ids == null)) return error.InvalidArguments,
-            .bench => if (self.model == null or self.hple == null or (self.prompt_ids != null and used.contains(.@"prompt-tokens"))) return error.InvalidArguments,
+            .run => if (self.model == null or (self.prompt == null) == (self.prompt_ids == null)) return error.InvalidArguments,
+            .bench => {
+                const provided = @as(u8, @intFromBool(self.prompt != null)) +
+                    @as(u8, @intFromBool(self.prompt_ids != null)) +
+                    @as(u8, @intFromBool(used.contains(.@"prompt-tokens")));
+                if (self.model == null or provided > 1 or (self.tokenizer != null and self.prompt == null)) return error.InvalidArguments;
+            },
         }
         return self;
     }
 };
 
 fn supports(mode: Mode, flag: Flag) bool {
+    if (mode == .info) return flag == .backend or flag == .model;
+    if (mode == .vision) return switch (flag) {
+        .model, .output, .image, .video => true,
+        else => false,
+    };
     return switch (flag) {
+        .output => false,
+        .backend => mode != .tokenize,
         .model, .hple, .@"lm-head-bits", .@"prompt-ids", .seed, .lookahead, .@"no-lookahead", .concurrent, .serial, .@"fused-router", .@"vector-prefill" => mode != .tokenize,
-        .tokenizer, .prompt => mode != .bench,
+        .tokenizer, .prompt => true,
         .@"prompt-tokens", .@"decode-tokens", .warmup, .runs, .profile, .@"batch-size", .@"verify-router", .@"prefill-chunk" => mode == .bench,
-        .@"max-tokens", .@"print-ids", .@"ignore-eos", .temperature, .@"top-p" => mode == .run,
+        .@"max-tokens", .@"print-ids", .@"ignore-eos", .temperature, .@"top-p", .image, .video => mode == .run,
+        .speculative, .@"draft-tokens" => mode != .tokenize,
     };
 }
 
@@ -314,7 +502,7 @@ fn printIds(out: *Writer, ids: []const u32) !void {
     try out.writeAll("]\n");
 }
 
-fn info(out: *Writer) !void {
+fn infoMetal(out: *Writer) !void {
     const pool = metal.Pool.init();
     defer pool.deinit();
     const device = try metal.Device.init();
@@ -324,6 +512,14 @@ fn info(out: *Writer) !void {
     if (std.c.sysctlbyname("hw.memsize", &memory, &len, null, 0) != 0) return error.MemoryInfoUnavailable;
     try out.print("zord-engine {s} (pure-zig)\nZig: {s}\nMetal GPU: {s}\nUnified memory: {d} bytes\nMetal recommended working set: {d} bytes\nMax threadgroup memory: {d} bytes\n", .{
         version, builtin.zig_version_string, device.name(), memory, device.recommendedMaxWorkingSetSize(), device.maxThreadgroupMemory(),
+    });
+}
+
+fn infoVulkan(out: *Writer) !void {
+    var device = try vulkan.Device.init();
+    defer device.deinit();
+    try out.print("zord-engine {s} (pure-zig)\nZig: {s}\nVulkan GPU: {s}\nVulkan device-local memory: {d} bytes\n", .{
+        version, builtin.zig_version_string, device.name(), device.deviceLocalBytes(),
     });
 }
 
@@ -368,27 +564,111 @@ fn sample(choices: []Choice, logits: []const f32, opt: Options, rng: std.Random)
     return last_positive;
 }
 
-fn run(out: *Writer, a: Allocator, opt: Options, ids: []const u32, cfg: *const config.Config, tok: ?*const Tokenizer, engine: *Engine, hple: *Hple, rng: std.Random) !void {
+/// The backend has already prefetched the prompt and produced a winner/logits.
+fn generate(out: *Writer, a: Allocator, opt: Options, cfg: *const config.Config, tok: ?*const Tokenizer, engine: anytype, hple: *Hple, rng: std.Random) !void {
     const result = try a.alloc(u32, opt.max_tokens);
     defer a.free(result);
-    const output: engine_mod.Output = if (opt.temperature == 0) .greedy else .logits;
-    const scratch = try a.alloc(Choice, if (output == .logits) cfg.vocab_size else 0);
+    const greedy = opt.temperature == 0;
+    const scratch = try a.alloc(Choice, if (greedy) 0 else cfg.vocab_size);
     defer a.free(scratch);
-    _ = try engine.prefill(hple, ids, output);
     var n: usize = 0;
     for (result) |*slot| {
-        const id = if (output == .greedy) engine.winner() else try sample(scratch, engine.logits(), opt, rng);
+        const id = if (greedy) engine.winner() else try sample(scratch, engine.logits(), opt, rng);
         slot.* = id;
         n += 1;
         if (n == result.len) break;
         if (!opt.ignore_eos and std.mem.indexOfScalar(usize, cfg.eos_token_ids, id) != null) break;
-        _ = try engine.step(hple, id, output);
+        _ = try engine.step(hple, id, if (greedy) .greedy else .logits);
     }
-    if (opt.print_ids or tok == null) return printIds(out, result[0..n]);
-    const decoded = try tok.?.decode(a, result[0..n]);
+    try printGeneration(out, a, opt, tok, result[0..n]);
+}
+
+fn printGeneration(out: *Writer, a: Allocator, opt: Options, tok: ?*const Tokenizer, tokens: []const u32) !void {
+    if (opt.print_ids or tok == null) return printIds(out, tokens);
+    const decoded = try tok.?.decode(a, tokens);
     defer a.free(decoded);
     try out.writeAll(decoded);
     if (!std.mem.endsWith(u8, decoded, "\n")) try out.writeByte('\n');
+}
+
+fn runSpeculative(out: *Writer, a: Allocator, opt: Options, ids: []const u32, cfg: *const config.Config, tok: ?*const Tokenizer, engine: *Engine, hple: *Hple, mode: spec_cli.DraftMode) !void {
+    const result = try a.alloc(u32, opt.max_tokens);
+    defer a.free(result);
+    var drafter = try spec_cli.Drafter.init(a, @intCast(ids.len + result.len), spec_cli.min_match);
+    defer drafter.deinit();
+    try drafter.start(ids);
+    _ = try engine.prefill(hple, ids, .greedy);
+    const eos = if (opt.ignore_eos) &.{} else cfg.eos_token_ids;
+    const decoded = try spec_cli.decode(&drafter, engine, hple, result, eos, mode, opt.draft_tokens);
+    try printGeneration(out, a, opt, tok, result[0..decoded.count]);
+}
+
+fn benchSpeculative(out: *Writer, io: std.Io, a: Allocator, opt: Options, ids: []const u32, engine: *Engine, hple: *Hple, mode: spec_cli.DraftMode) !void {
+    const result = try a.alloc(u32, opt.decode_tokens);
+    defer a.free(result);
+    var drafter = try spec_cli.Drafter.init(a, @intCast(ids.len + result.len), spec_cli.min_match);
+    defer drafter.deinit();
+    for (0..opt.warmup) |_| {
+        engine.reset();
+        try drafter.start(ids);
+        _ = try engine.prefill(hple, ids, .greedy);
+        _ = try spec_cli.decode(&drafter, engine, hple, result, &.{}, mode, opt.draft_tokens);
+    }
+    var prefill_rates: f64 = 0;
+    var decode_rates: f64 = 0;
+    var decode_host: f64 = 0;
+    var decode_gpu: f64 = 0;
+    var stats: @import("speculative.zig").Metrics = .{};
+    for (0..opt.runs) |i| {
+        engine.reset();
+        const start = Clock.now(io, .awake);
+        try drafter.start(ids);
+        _ = try engine.prefill(hple, ids, .greedy);
+        const prefill_s = elapsed(io, start);
+        const decode_start = Clock.now(io, .awake);
+        const decoded = try spec_cli.decode(&drafter, engine, hple, result, &.{}, mode, opt.draft_tokens);
+        const host = elapsed(io, decode_start);
+        const prefill_rate = @as(f64, @floatFromInt(ids.len)) / prefill_s;
+        const token_rate = @as(f64, @floatFromInt(decoded.count)) / host;
+        prefill_rates += prefill_rate;
+        decode_rates += token_rate;
+        decode_host += host;
+        decode_gpu += decoded.gpu;
+        spec_cli.addMetrics(&stats, decoded.stats);
+        try out.print("run {d}: {d:.2} prefill tok/s; {d:.2} speculative decode tok/s; {d:.3} ms total decode GPU\n", .{ i + 1, prefill_rate, token_rate, decoded.gpu * 1000 });
+        try out.flush();
+    }
+    const runs: f64 = @floatFromInt(opt.runs);
+    const tokens: f64 = @floatFromInt(stats.target_tokens_committed);
+    try out.print("mean ({d} prompt, {d} decode): {d:.2} prefill tok/s; {d:.2} speculative decode tok/s; {d:.3} ms/token host, {d:.3} ms/token GPU\n", .{
+        ids.len, result.len, prefill_rates / runs, decode_rates / runs, decode_host * 1000 / tokens, decode_gpu * 1000 / tokens,
+    });
+    try spec_cli.report(out, mode, opt.draft_tokens, stats);
+}
+
+fn benchVulkan(out: *Writer, io: std.Io, opt: Options, ids: []const u32, engine: *vk_engine.Engine, hple: *Hple) !void {
+    for (0..opt.warmup) |_| {
+        engine.reset();
+        _ = try engine.prefill(hple, ids[0..@min(ids.len, 8)], .greedy);
+        for (0..@min(opt.decode_tokens, 2)) |_| _ = try engine.step(hple, engine.winner(), .greedy);
+    }
+    var prefill_rates: f64 = 0;
+    var decode_rates: f64 = 0;
+    for (0..opt.runs) |i| {
+        engine.reset();
+        const start = Clock.now(io, .awake);
+        _ = try engine.prefill(hple, ids, .greedy);
+        const prefill_rate = @as(f64, @floatFromInt(ids.len)) / elapsed(io, start);
+        const decode_start = Clock.now(io, .awake);
+        for (0..opt.decode_tokens) |_| _ = try engine.step(hple, engine.winner(), .greedy);
+        const decode_rate = @as(f64, @floatFromInt(opt.decode_tokens)) / elapsed(io, decode_start);
+        prefill_rates += prefill_rate;
+        decode_rates += decode_rate;
+        try out.print("run {d}: {d:.2} prefill tok/s; {d:.2} decode tok/s (wall)\n", .{ i + 1, prefill_rate, decode_rate });
+        try out.flush();
+    }
+    const runs: f64 = @floatFromInt(opt.runs);
+    try out.print("mean ({d} prompt, {d} decode): {d:.2} prefill tok/s; {d:.2} decode tok/s (wall)\n", .{ ids.len, opt.decode_tokens, prefill_rates / runs, decode_rates / runs });
 }
 
 fn bench(out: *Writer, io: std.Io, opt: Options, ids: []const u32, engine: *Engine, hple: *Hple) !void {
@@ -433,7 +713,7 @@ fn bench(out: *Writer, io: std.Io, opt: Options, ids: []const u32, engine: *Engi
     if (opt.profile) try profile(out, io, opt, ids, engine, hple);
 }
 
-const BatchTokens = [engine_mod.batch_width]u32;
+const BatchTokens = [shape.batch_width]u32;
 fn batchPrefill(engine: *Engine, hple: *Hple, prompts: []const u32, stride: usize, n: usize) !BatchTokens {
     var tokens: BatchTokens = undefined;
     for (&tokens, 0..) |*token, lane| {
@@ -444,7 +724,7 @@ fn batchPrefill(engine: *Engine, hple: *Hple, prompts: []const u32, stride: usiz
 }
 
 fn benchBatch(out: *Writer, io: std.Io, a: Allocator, opt: Options, ids: []const u32, vocab: usize, engine: *Engine, hple: *Hple) !void {
-    const width = engine_mod.batch_width;
+    const width = shape.batch_width;
     const prompts = try a.alloc(u32, ids.len * width);
     defer a.free(prompts);
     for (0..width) |lane| for (prompts[ids.len * lane ..][0..ids.len], 0..) |*id, i| {
@@ -485,9 +765,12 @@ fn benchBatch(out: *Writer, io: std.Io, a: Allocator, opt: Options, ids: []const
 }
 
 fn reportRss(out: *Writer) !void {
+    if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return;
     var usage_stats: std.c.rusage = undefined;
-    if (std.c.getrusage(0, &usage_stats) == 0)
-        try out.print("peak RSS: {d} bytes ({d:.3} GB)\n", .{ usage_stats.maxrss, @as(f64, @floatFromInt(usage_stats.maxrss)) / 1e9 });
+    if (std.c.getrusage(0, &usage_stats) == 0 and usage_stats.maxrss >= 0) {
+        const bytes = @as(u64, @intCast(usage_stats.maxrss)) * @as(u64, if (builtin.os.tag == .linux) 1024 else 1);
+        try out.print("peak RSS: {d} bytes ({d:.3} GB)\n", .{ bytes, @as(f64, @floatFromInt(bytes)) / 1e9 });
+    }
 }
 
 fn profile(out: *Writer, io: std.Io, opt: Options, ids: []const u32, engine: *Engine, hple: *Hple) !void {
@@ -545,6 +828,9 @@ test "CLI validates command-specific arguments, duplicates, and bounds" {
     try t.expectError(error.InvalidArguments, Options.parse(.run, &.{ "--model", "m", "--hple", "h", "--prompt-ids", "1", "--prompt", "hi" }));
     try t.expectError(error.InvalidArguments, Options.parse(.bench, &.{ "--model", "m", "--hple", "h", "--runs", "0" }));
     try t.expectError(error.InvalidArguments, Options.parse(.bench, &.{ "--model", "m", "--hple", "h", "--print-ids" }));
+    try t.expectEqualStrings("code", (try Options.parse(.bench, &.{ "--model", "m", "--hple", "h", "--prompt", "code", "--tokenizer", "tok" })).prompt.?);
+    try t.expectError(error.InvalidArguments, Options.parse(.bench, &.{ "--model", "m", "--hple", "h", "--prompt", "code", "--prompt-tokens", "8" }));
+    try t.expectError(error.InvalidArguments, Options.parse(.bench, &.{ "--model", "m", "--hple", "h", "--prompt", "code", "--prompt-ids", "1" }));
     try t.expectError(error.InvalidArguments, Options.parse(.tokenize, &.{ "--tokenizer", "t", "--prompt", "text", "--prompt", "other" }));
     try t.expect((try Options.parse(.bench, &.{ "--model", "m", "--hple", "h", "--profile" })).profile);
     const batched = try Options.parse(.bench, &.{ "--model", "m", "--hple", "h", "--batch-size", "4", "--no-lookahead" });
@@ -554,6 +840,29 @@ test "CLI validates command-specific arguments, duplicates, and bounds" {
     try t.expectError(error.InvalidArguments, Options.parse(.bench, &.{ "--model", "m", "--hple", "h", "--verify-router" }));
     try t.expectError(error.InvalidArguments, Options.parse(.run, &.{ "--model", "m", "--hple", "h", "--prompt-ids", "1", "--profile" }));
     try t.expectError(error.InvalidArguments, parseIds(t.allocator, "1,2,"));
+    const spec = try Options.parse(.run, &.{ "--model", "m", "--hple", "h", "--prompt-ids", "1", "--speculative", "tree" });
+    try t.expectEqual(spec_cli.DraftMode.tree, spec.speculative_mode.?);
+    try t.expectEqual(@as(usize, 4), spec.draft_tokens);
+    try t.expectError(error.InvalidArguments, Options.parse(.run, &.{ "--model", "m", "--prompt-ids", "1", "--speculative", "tree", "--image", "x" }));
+    try t.expectError(error.InvalidArguments, Options.parse(.run, &.{ "--model", "m", "--prompt-ids", "1", "--speculative", "sam", "--temperature", "0.1" }));
+    try t.expectError(error.InvalidArguments, Options.parse(.bench, &.{ "--model", "m", "--draft-tokens", "1" }));
+    try t.expectError(error.InvalidArguments, Options.parse(.vision, &.{ "--model", "m", "--image", "x", "--video", "y,z", "--output", "f" }));
+    try t.expectEqualStrings("f", (try Options.parse(.vision, &.{ "--model", "m", "--image", "x", "--output", "f" })).output.?);
+}
+
+test "backend selection has platform defaults and never rewrites explicit requests" {
+    const t = std.testing;
+    try t.expectEqual(Backend.Resolved.metal, Backend.auto.resolve(.macos));
+    try t.expectEqual(Backend.Resolved.vulkan, Backend.auto.resolve(.linux));
+    try t.expectEqual(Backend.Resolved.vulkan, Backend.auto.resolve(.windows));
+    const selected = try Options.parse(.info, &.{ "--backend", "vulkan" });
+    try t.expectEqual(Backend.Resolved.vulkan, selected.backend.resolve(.macos));
+    try t.expectEqual(Backend.Resolved.metal, Backend.metal.resolve(.linux));
+    try t.expectError(error.InvalidArguments, Options.parse(.info, &.{ "--backend", "unknown" }));
+    try t.expectError(error.InvalidArguments, Options.parse(.info, &.{ "--backend", "auto", "--backend", "metal" }));
+    try t.expectEqualStrings("x", (try Options.parse(.info, &.{ "--model", "x" })).model.?);
+    try t.expectError(error.InvalidArguments, Options.parse(.info, &.{ "--hple", "x" }));
+    try t.expectError(error.InvalidArguments, Options.parse(.tokenize, &.{ "--tokenizer", "t", "--prompt", "hi", "--backend", "auto" }));
 }
 
 test "nucleus sampler retains the highest probability tie in token order" {

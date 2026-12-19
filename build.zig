@@ -1,19 +1,65 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const vk_build = @import("zord_engine/vulkan/build.zig");
 
 pub fn build(b: *std.Build) void {
     if (!std.mem.eql(u8, builtin.zig_version_string, "0.17.1")) @panic("zord-engine requires Zig 0.17.1");
     const target = b.standardTargetOptions(.{});
-    if (target.result.os.tag != .macos or target.result.cpu.arch != .aarch64)
-        @panic("the native Metal engine requires Apple Silicon macOS");
     const optimize = b.standardOptimizeOption(.{});
+    const os = target.result.os.tag;
+    if (os != .macos and os != .linux and os != .windows)
+        @panic("the native engine supports macOS, Linux and Windows targets");
+    if (target.result.cpu.arch.endian() != .little)
+        @panic("native checkpoint and device-buffer ingestion requires a little-endian target");
+    const enable_metal = os == .macos and target.result.cpu.arch == .aarch64;
+    const enable_vulkan = b.option(bool, "vulkan", "Build the native Vulkan backend (requires Vulkan headers and glslangValidator)") orelse true;
     const io = b.createModule(.{
         .root_source_file = b.path("zord_engine/zig_io/src/zord_io.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
+    const options = b.addOptions();
+    options.addOption(bool, "vulkan_enabled", enable_vulkan);
+    const runtime: ?*std.Build.Module = if (enable_vulkan) blk: {
+        const vk_options = vk_build.Options.parse(b, target);
+        const path = b.path("zord_engine/vulkan");
+        const shaders = vk_build.compileShaders(b, path, vk_options.glslang);
+        break :blk vk_build.runtimeModule(b, path, "src/native.zig", target, optimize, vk_options, shaders);
+    } else null;
+    const library: ?std.Build.LazyPath = if (enable_metal) metalLibrary(b) else null;
+    const modules: Modules = .{ .target = target, .optimize = optimize, .io = io, .options = options, .vulkan = runtime, .metal = library };
 
+    const root = modules.create(b, "src/main.zig");
+    const exe = b.addExecutable(.{ .name = "zord-engine", .root_module = root, .version = .{ .major = 1, .minor = 22, .patch = 0 } });
+    b.installArtifact(exe);
+
+    const filters = if (b.option([]const u8, "test-filter", "Run native tests whose names contain this text")) |filter|
+        b.dupeStrings(&.{filter})
+    else
+        &.{};
+    const unit = b.addTest(.{ .root_module = modules.create(b, if (enable_metal) "src/tests.zig" else "src/platform_test.zig"), .filters = filters });
+    const compile_tests = b.step("test-compile", "Compile native unit tests without running them");
+    compile_tests.dependOn(&unit.step);
+    b.step("test", "Run native unit tests").dependOn(&b.addRunArtifact(unit).step);
+    if (enable_vulkan) {
+        var gpu_modules = modules;
+        gpu_modules.metal = null;
+        const gpu = b.addTest(.{ .root_module = gpu_modules.create(b, "src/vulkan_test.zig"), .filters = filters });
+        const quant_gpu = b.addTest(.{ .root_module = modules.create(b, "src/quantize_vulkan_test.zig"), .filters = filters });
+        compile_tests.dependOn(&gpu.step);
+        compile_tests.dependOn(&quant_gpu.step);
+        b.step("test-vulkan", "Run native Vulkan tests on an actual GPU/ICD").dependOn(&b.addRunArtifact(gpu).step);
+        b.step("test-vulkan-quantize", "Compare the Vulkan trellis encoder to the Zig reference").dependOn(&b.addRunArtifact(quant_gpu).step);
+        if (enable_metal) {
+            const parity = b.addTest(.{ .root_module = modules.create(b, "src/vulkan_metal_parity_test.zig"), .filters = filters });
+            compile_tests.dependOn(&parity.step);
+            b.step("test-gpu-parity", "Compare Qwen4 synthetic attention on Metal and Vulkan").dependOn(&b.addRunArtifact(parity).step);
+        }
+    }
+}
+
+fn metalLibrary(b: *std.Build) std.Build.LazyPath {
     const stages = compileMetal(b, "src/shaders/zord_qwen4.metal", "qwen4.air");
     const exl3 = compileMetal(b, "src/shaders/exl3.metal", "exl3.air");
     const qsa = compileMetal(b, "src/shaders/qsa_online.metal", "qsa.air");
@@ -24,14 +70,7 @@ pub fn build(b: *std.Build) void {
     link.addFileArg(qsa);
     link.addFileArg(quant);
     link.addArg("-o");
-    const library = link.addOutputFileArg("zord_qwen4.metallib");
-
-    const root = nativeModule(b, "src/main.zig", target, optimize, io, library);
-    const exe = b.addExecutable(.{ .name = "zord-engine", .root_module = root, .version = .{ .major = 1, .minor = 21, .patch = 1 } });
-    b.installArtifact(exe);
-
-    const unit = b.addTest(.{ .root_module = nativeModule(b, "src/tests.zig", target, optimize, io, library) });
-    b.step("test", "Run native Zig and Metal tests").dependOn(&b.addRunArtifact(unit).step);
+    return link.addOutputFileArg("zord_qwen4.metallib");
 }
 
 fn compileMetal(b: *std.Build, path: []const u8, name: []const u8) std.Build.LazyPath {
@@ -41,12 +80,25 @@ fn compileMetal(b: *std.Build, path: []const u8, name: []const u8) std.Build.Laz
     return compile.addOutputFileArg(name);
 }
 
-fn nativeModule(b: *std.Build, source: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, io: *std.Build.Module, library: std.Build.LazyPath) *std.Build.Module {
-    const root = b.createModule(.{ .root_source_file = b.path(source), .target = target, .optimize = optimize, .link_libc = true });
-    root.linkFramework("Metal", .{});
-    root.linkFramework("Foundation", .{});
-    root.linkSystemLibrary("objc", .{});
-    root.addImport("zord_io", io);
-    root.addAnonymousImport("zord_qwen4.metallib", .{ .root_source_file = library });
-    return root;
-}
+const Modules = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    io: *std.Build.Module,
+    options: *std.Build.Step.Options,
+    vulkan: ?*std.Build.Module,
+    metal: ?std.Build.LazyPath,
+
+    fn create(self: Modules, b: *std.Build, source: []const u8) *std.Build.Module {
+        const root = b.createModule(.{ .root_source_file = b.path(source), .target = self.target, .optimize = self.optimize, .link_libc = true });
+        root.addImport("zord_io", self.io);
+        root.addOptions("native_options", self.options);
+        if (self.vulkan) |module| root.addImport("vulkan_runtime", module);
+        if (self.metal) |library| {
+            root.linkFramework("Metal", .{});
+            root.linkFramework("Foundation", .{});
+            root.linkSystemLibrary("objc", .{});
+            root.addAnonymousImport("zord_qwen4.metallib", .{ .root_source_file = library });
+        }
+        return root;
+    }
+};

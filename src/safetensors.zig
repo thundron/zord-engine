@@ -1,9 +1,18 @@
-//! Read-only, zero-copy safetensors on POSIX (`-lc`). The backing file must
+//! Read-only, zero-copy safetensors on macOS, Linux and Windows. The backing file must
 //! not be modified or truncated while mapped. A File has one owner; retain it
 //! until every CPU view and every GPU command using the mapping is finished.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
+const windows = std.os.windows;
+const is_windows = @import("builtin").os.tag == .windows;
+const io = std.Io.Threaded.global_single_threaded.io();
+const win32 = struct {
+    extern "kernel32" fn CreateFileMappingW(windows.HANDLE, ?*anyopaque, u32, u32, u32, ?[*:0]const u16) callconv(.winapi) ?windows.HANDLE;
+    extern "kernel32" fn MapViewOfFile(windows.HANDLE, u32, u32, u32, usize) callconv(.winapi) ?[*]align(page_min) const u8;
+    extern "kernel32" fn UnmapViewOfFile(*const anyopaque) callconv(.winapi) windows.BOOL;
+    extern "kernel32" fn CloseHandle(windows.HANDLE) callconv(.winapi) windows.BOOL;
+};
 
 pub const page_min = std.heap.page_size_min;
 pub const max_header_len = 100_000_000;
@@ -59,14 +68,23 @@ pub const Tensor = struct {
     offset: usize,
 };
 
-/// Shared POSIX helper: own a descriptor and its checked size. NONBLOCK avoids
-/// hanging on a FIFO before it can be rejected by the regular-file check.
+/// Own a file handle and its checked size. On POSIX, NONBLOCK avoids hanging
+/// on a FIFO before it can be rejected by the regular-file check.
 pub const RegularFile = struct {
-    fd: posix.fd_t,
+    file: std.Io.File,
     size: usize,
 
     pub fn open(allocator: Allocator, path: []const u8) !RegularFile {
         if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+        const file = if (is_windows) try std.Io.Dir.cwd().openFile(io, path, .{}) else try openPosix(allocator, path);
+        errdefer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file) return error.NotRegularFile;
+        const size = std.math.cast(usize, stat.size) orelse return error.FileTooLarge;
+        return .{ .file = file, .size = size };
+    }
+
+    fn openPosix(allocator: Allocator, path: []const u8) !std.Io.File {
         const path_z = try allocator.dupeSentinel(u8, path, 0);
         defer allocator.free(path_z);
         const fd = while (true) {
@@ -83,25 +101,32 @@ pub const RegularFile = struct {
                 else => |err| return posix.unexpectedErrno(err),
             }
         };
-        errdefer _ = std.c.close(fd);
-        // Use the stdlib stat adapter (Linux uses statx; Darwin uses fstat).
-        const handle: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-        const stat = try handle.stat(std.Io.Threaded.global_single_threaded.io());
-        if (stat.kind != .file) return error.NotRegularFile;
-        const size = std.math.cast(usize, stat.size) orelse return error.FileTooLarge;
-        return .{ .fd = fd, .size = size };
+        return .{ .handle = fd, .flags = .{ .nonblocking = true } };
     }
 
     pub fn close(self: RegularFile) void {
-        _ = std.c.close(self.fd);
+        self.file.close(io);
     }
 
-    /// Map exactly the logical file bytes. POSIX backs the remainder of the
-    /// last page with zeros. Keep callers out of that padding when parsing.
+    /// Map exactly the logical file bytes, excluding any end-of-page padding.
     pub fn map(self: RegularFile) ![]align(page_min) const u8 {
         if (self.size == 0) return error.EmptyFile;
         if (self.size > std.math.maxInt(isize) - std.heap.pageSize()) return error.FileTooLarge;
-        return posix.mmap(null, self.size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, self.fd, 0);
+        if (is_windows) {
+            const section = win32.CreateFileMappingW(self.file.handle, null, 0x02, 0, 0, null) orelse return error.FileMappingFailed; // PAGE_READONLY
+            defer _ = win32.CloseHandle(section);
+            const view = win32.MapViewOfFile(section, 0x04, 0, 0, self.size) orelse return error.FileMappingFailed; // FILE_MAP_READ
+            return view[0..self.size];
+        }
+        return posix.mmap(null, self.size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, self.file.handle, 0);
+    }
+
+    pub fn unmap(mapping: []align(page_min) const u8) void {
+        if (is_windows) {
+            _ = win32.UnmapViewOfFile(mapping.ptr);
+        } else {
+            posix.munmap(mapping);
+        }
     }
 };
 
@@ -122,13 +147,13 @@ pub const File = struct {
         defer source.close();
         if (source.size < 8) return error.TruncatedHeader;
         const mapping = try source.map();
-        errdefer posix.munmap(mapping);
+        errdefer RegularFile.unmap(mapping);
         return parse(allocator, mapping);
     }
 
     pub fn deinit(self: *File) void {
         self.arena.deinit();
-        posix.munmap(self.mapping);
+        RegularFile.unmap(self.mapping);
         self.* = undefined;
     }
 
