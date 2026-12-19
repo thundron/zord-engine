@@ -1,0 +1,1338 @@
+//! Single-encoder text inference graph for the Nano-EXL3 35B-A3B checkpoint.
+const std = @import("std");
+const metal = @import("metal.zig");
+const exl3 = @import("exl3.zig");
+const checkpoint = @import("qwen4_model.zig");
+const Model = checkpoint.Model;
+const Config = @import("qwen4_config.zig").Config;
+const Hple = @import("hple.zig").Hple;
+const B = metal.Binding;
+
+test {
+    _ = @import("hc_metal_test.zig");
+}
+
+// The first native graph is for the verified Nano export. Validate its config
+// and all actual tensor extents before sending any commands to the GPU.
+const hidden = 2048;
+const streams = 4;
+const hc_width = hidden * streams;
+const hc_rank = 256;
+const layers = 40;
+const key_heads = 16;
+const value_heads = 32;
+const gdn_dim = 128;
+const conv_taps = 4;
+const gdn_out = value_heads * gdn_dim;
+const gdn_qkv = 2 * key_heads * gdn_dim + gdn_out;
+const q_heads = 16;
+const kv_heads = 2;
+const head_dim = 256;
+const q_width = q_heads * head_dim;
+const kv_width = kv_heads * head_dim;
+const rotary = 64;
+const theta: f64 = 10_000_000;
+const eps: f32 = 1e-6;
+const experts = 256;
+const top_k = 8;
+const intermediate = 512;
+const ple_layer = 1;
+const ple_width = 2048;
+const ple_dilation = 3;
+const ple_taps = 4;
+const vocab = 248320;
+const ex_moe: exl3.MoeParams = .{ .k = hidden, .i = intermediate, .expert_count = experts, .flags = exl3.MoeParams.add_shared };
+pub const max_prefill_chunk = 64;
+pub const default_prefill_chunk = 64;
+pub const batch_width = 4;
+
+const Kernel = enum {
+    qwen4_embed_bf16,
+    qwen4_rows_embed,
+    qwen4_rows_gemv,
+    qwen4_rows_gemv_f32,
+    qwen4_hc_down_matrix,
+    qwen4_hc_down_matrix_finish,
+    qwen4_hc_up_matrix_prep,
+    qwen4_hc_up_matrix,
+    qwen4_hc_up_matrix_finish,
+    qwen4_rows_hc_norm,
+    qwen4_rows_hc_residual_norm,
+    qwen4_rows_hc_up,
+    qwen4_rows_residual,
+    qwen4_float_to_bf16,
+    qwen4_gemv_bf16,
+    qwen4_gemv_bf16_f32,
+    qwen4_gemv_bf16_k8192,
+    qwen4_rmsnorm,
+    qwen4_hc_tiled_norm_parallel,
+    qwen4_hc_residual_norm_parallel,
+    qwen4_hc_up_collapse_streams,
+    qwen4_hc_up_collapse_inject_streams,
+    qwen4_hc_residual,
+    qwen4_gdn_ba_vec,
+    qwen4_gdn_conv,
+    qwen4_gdn_step_gate,
+    qwen4_gdn_rows_conv,
+    qwen4_gdn_rows_params,
+    qwen4_gdn_rows_state,
+    qwen4_gdn_rows_post,
+    qwen4_qsa_prepare,
+    qwen4_qsa_scores,
+    qwen4_qsa_attend,
+    qwen4_qsa_online,
+    qwen4_ple_gate,
+    qwen4_ple_conv,
+    qwen4_router_dot_vec,
+    qwen4_router_topk,
+    qwen4_router_fused,
+    exl3_shared_dot,
+    exl3_shared_down,
+    exl3_shared_rows_dot,
+    exl3_shared_rows_down,
+    qwen4_head_bf16,
+    qwen4_head_q6_vec,
+    qwen4_head_q8_vec,
+    qwen4_head_argmax_bf16_vec,
+    qwen4_head_argmax_q6_vec,
+    qwen4_head_argmax_q8_vec,
+    qwen4_head_argmax_bf16_batch4,
+    qwen4_head_argmax_q8_batch4,
+    qwen4_argmax_final,
+    exl3_project,
+    exl3_out_dot,
+    exl3_out_pair_dot,
+    exl3_out_finish,
+    exl3_project_group,
+    exl3_dense_input_had,
+    exl3_dense_input_dot,
+    exl3_moe_gate,
+    exl3_moe_down,
+    exl3_moe_rows_prepare,
+    exl3_moe_rows_gate,
+    exl3_moe_rows_activate,
+    exl3_moe_rows_down,
+    exl3_moe_merge,
+};
+
+const pipelines_len = @typeInfo(Kernel).@"enum".field_names.len;
+const Hc = struct { norm: B, down: B, up: B, inject: bool };
+const Proj = struct { shard: B, params: exl3.ProjectionParams };
+const ProjGroup = struct { shard: B, params: exl3.ProjectionGroup };
+const Gdn = struct {
+    input: ProjGroup,
+    ba: B,
+    conv: B,
+    a_log: B,
+    dt_bias: B,
+    norm: B,
+    out: Proj,
+    tail: [batch_width]B,
+    recurrent: [batch_width]B,
+};
+const Qsa = struct {
+    input: ProjGroup,
+    out: Proj,
+    q_norm: B,
+    k_norm: B,
+    k_cache: [batch_width]B,
+    v_cache: [batch_width]B,
+};
+const Layer = struct {
+    attn_hc: Hc,
+    mlp_hc: Hc,
+    attention: union(enum) { gdn: Gdn, qsa: Qsa },
+    router: B,
+    shared_params: exl3.SharedParams,
+    shared_shard: B,
+    shared_scalar: B,
+    expert_shard: B,
+    expert_desc: B,
+};
+const Ple = struct { key: B, value: B, norm_key: B, norm_query: B, norm_conv: B, conv: B, tail: [batch_width]B };
+const Head = struct { bits: u8, weight: B, scales: ?B = null, biases: ?B = null };
+
+// Scratch allocations never outlive their Engine. Compartments can alias
+// between layers but not between arguments with simultaneous lifetime.
+const Scratch = struct {
+    embed_token: B,
+    ple_in: B,
+    h: [2]B,
+    normed: B,
+    hc_low: B,
+    x: B,
+    inject: B,
+    attn_gate: B,
+    attn_in: B,
+    attn_raw: B,
+    attn_delta: B,
+    b: B,
+    conv: B,
+    gdn_y: B,
+    q_norm: B,
+    scores: B,
+    ple_emb: B,
+    ple_k: B,
+    ple_q: B,
+    ple_v: B,
+    ple_gv: B,
+    ple_gv_norm: B,
+    route_logits: B,
+    route_ids: B,
+    route_weights: B,
+    expert_dots: B,
+    expert_rows: B,
+    sh_out: B,
+    candidates: B,
+    winner: B,
+    logits: B,
+
+    fn init(engine: *Engine) !Scratch {
+        var self: Scratch = undefined;
+        self.embed_token = try engine.alloc(u32, 1);
+        self.ple_in = try engine.alloc(f32, ple_width);
+        for (&self.h) |*h| h.* = try engine.alloc(u16, hc_width);
+        self.normed = try engine.alloc(u16, hc_width);
+        self.hc_low = try engine.alloc(u16, hc_rank + streams);
+        self.x = try engine.alloc(u16, hidden);
+        self.inject = try engine.alloc(f32, streams);
+        self.attn_gate = try engine.alloc(f32, streams);
+        self.attn_in = try engine.alloc(u16, hidden);
+        self.attn_raw = try engine.alloc(u16, @max(gdn_qkv + gdn_out, 2 * q_width + 2 * kv_width));
+        self.attn_delta = try engine.alloc(u16, hidden);
+        self.b = try engine.alloc(u16, 2 * value_heads);
+        self.conv = try engine.alloc(u16, gdn_qkv);
+        self.gdn_y = try engine.alloc(u16, gdn_out);
+        self.q_norm = try engine.alloc(u16, q_width);
+        self.scores = try engine.alloc(f32, q_heads * engine.capacity);
+        self.ple_emb = try engine.alloc(u16, ple_width);
+        self.ple_k = try engine.alloc(u16, hc_width);
+        self.ple_q = try engine.alloc(u16, hc_width);
+        self.ple_v = try engine.alloc(u16, hidden);
+        self.ple_gv = try engine.alloc(u16, hc_width);
+        self.ple_gv_norm = try engine.alloc(u16, hc_width);
+        self.route_logits = try engine.alloc(f32, experts);
+        self.route_ids = try engine.alloc(u32, top_k);
+        self.route_weights = try engine.alloc(f32, top_k);
+        self.expert_dots = try engine.alloc(f32, top_k * ex_moe.parts() * 2 * intermediate);
+        self.expert_rows = try engine.alloc(f32, top_k * hidden);
+        self.sh_out = try engine.alloc(f32, hidden);
+        self.candidates = try engine.alloc(u32, div(vocab, 128) * 2 * engine.lane_count);
+        self.winner = try engine.alloc(u32, engine.lane_count);
+        self.logits = try engine.alloc(f32, vocab);
+        return self;
+    }
+};
+
+// Multi-row stage boundaries. A row is either the next causal position of
+// the same stream (prefill), or an independent stream at its current position.
+// A single projection can consume all the packed rows regardless of mode.
+const Rows = struct {
+    tokens: B,
+    ple_in: B,
+    h: [2]B,
+    normed: B,
+    low: B,
+    x: B,
+    gate: B,
+    inject: B,
+    raw: B,
+    ba: B,
+    gdn_activated: B,
+    gdn_gates: B,
+    gdn_y: B,
+    ctx: B,
+    delta: B,
+    route_logits: B,
+    route_ids: B,
+    route_weights: B,
+    expert_dots: B,
+    expert_rows: B,
+    shared_out: B,
+
+    fn init(engine: *Engine) !Rows {
+        const slots = @max(engine.lane_count, @min(engine.capacity, max_prefill_chunk));
+        return .{
+            .tokens = try engine.alloc(u32, slots),
+            .ple_in = try engine.alloc(f32, slots * ple_width),
+            .h = .{ try engine.alloc(u16, slots * hc_width), try engine.alloc(u16, slots * hc_width) },
+            .normed = try engine.alloc(u16, slots * hc_width),
+            .low = try engine.alloc(u16, slots * (hc_rank + streams)),
+            .x = try engine.alloc(u16, slots * hidden),
+            .gate = try engine.alloc(f32, slots * streams),
+            .inject = try engine.alloc(f32, slots * streams),
+            .raw = try engine.alloc(u16, slots * @max(gdn_qkv + gdn_out, 2 * q_width + 2 * kv_width)),
+            .ba = try engine.alloc(u16, slots * 2 * value_heads),
+            .gdn_activated = try engine.alloc(u16, slots * gdn_qkv),
+            .gdn_gates = try engine.alloc(f32, slots * 2 * value_heads),
+            .gdn_y = try engine.alloc(u16, slots * gdn_out),
+            .ctx = try engine.alloc(u16, slots * @max(gdn_out, q_width)),
+            .delta = try engine.alloc(u16, slots * hidden),
+            .route_logits = try engine.alloc(f32, slots * experts),
+            .route_ids = try engine.alloc(u32, slots * top_k),
+            .route_weights = try engine.alloc(f32, slots * top_k),
+            .expert_dots = try engine.alloc(f32, slots * top_k * ex_moe.parts() * 2 * intermediate),
+            .expert_rows = try engine.alloc(f32, slots * top_k * hidden),
+            .shared_out = try engine.alloc(f32, slots * hidden),
+        };
+    }
+};
+
+const State = struct { history: []u32 = &.{}, position: usize = 0, valid: bool = true };
+
+pub const Output = enum { none, greedy, logits };
+
+pub const Stage = enum {
+    embed,
+    hc_residual_norm,
+    hc_down_inject,
+    hc_up_collapse,
+    hc_post_moe_residual,
+    gdn_exl3_qkvz,
+    gdn_w_ba,
+    gdn_conv,
+    gdn_step_gate,
+    gdn_exl3_w_out,
+    qsa_exl3_qkv,
+    qsa_prepare,
+    qsa_scores_attend,
+    qsa_exl3_w_o,
+    router_dot_topk,
+    shared_exl3,
+    routed_exl3,
+    ple,
+    final_hc,
+    lm_head_argmax,
+};
+
+pub const Profile = struct {
+    pub const Sample = struct { seconds: f64 = 0, bytes: usize = 0, calls: usize = 0 };
+    stages: std.EnumArray(Stage, Sample) = .initFill(.{}),
+    hple_seconds: f64 = 0,
+    verify_router: bool = false,
+    router_matches: usize = 0,
+};
+
+const SerialGraph = struct {
+    enc: metal.Encoder,
+    const profiling = false;
+
+    inline fn stage(self: SerialGraph, name: Stage, _: usize) error{}!metal.Encoder {
+        // Independent producer pairs share an epoch in the concurrent A/B.
+        if (name != .embed and name != .gdn_w_ba and name != .shared_exl3) self.enc.synchronize();
+        return self.enc;
+    }
+};
+
+// Keep the same dispatches, bindings, and causal ordering as the production
+// graph. A stage boundary submits and waits before its successor is encoded.
+const ProfileGraph = struct {
+    queue: metal.Queue,
+    report: *Profile,
+    active: ?struct { pool: metal.Pool, cmd: metal.CommandBuffer, enc: metal.Encoder, name: Stage } = null,
+    const profiling = true;
+
+    fn stage(self: *ProfileGraph, name: Stage, bytes: usize) !metal.Encoder {
+        try self.flush();
+        const pool = metal.Pool.init();
+        errdefer pool.deinit();
+        const cmd = try self.queue.commandBuffer();
+        const enc = try cmd.encoder();
+        self.active = .{ .pool = pool, .cmd = cmd, .enc = enc, .name = name };
+        self.report.stages.getPtr(name).bytes += bytes;
+        return enc;
+    }
+
+    fn flush(self: *ProfileGraph) !void {
+        const active = self.active orelse return;
+        self.active = null;
+        defer active.pool.deinit();
+        active.enc.end();
+        const sample = self.report.stages.getPtr(active.name);
+        sample.seconds += try active.cmd.submitAndWait();
+        sample.calls += 1;
+    }
+};
+pub const Engine = struct {
+    allocator: std.mem.Allocator,
+    device: metal.Device,
+    queue: metal.Queue,
+    owned: std.ArrayList(metal.Buffer) = .empty,
+    pipeline: [pipelines_len]metal.Pipeline = undefined,
+    pipelines_ready: usize = 0,
+    capacity: usize,
+    lane_count: usize,
+    state: [batch_width]State = @splat(.{}),
+    lookahead: bool = true,
+    concurrent: bool = true,
+    prefill_chunk: usize = default_prefill_chunk,
+    matrix_prefill: bool = true,
+    fused_router: bool = false,
+    pending: ?Pending = null,
+    batch_pending: ?BatchPending = null,
+    weights: [layers]Layer = undefined,
+    scratch: Scratch = undefined,
+    rows: Rows = undefined,
+    embed: B = undefined,
+    ple: Ple = undefined,
+    rope_freq: B = undefined,
+    final_hc: Hc = undefined,
+    head: Head = undefined,
+
+    const Pending = struct { cmd: metal.CommandBuffer, position: usize, output: Output };
+    const BatchPending = struct { cmd: metal.CommandBuffer, positions: [batch_width]usize };
+
+    /// Model mappings, including their buffers, must outlive the Engine.
+    pub fn init(allocator: std.mem.Allocator, device: metal.Device, model: *Model, capacity: usize, bits: u8) !Engine {
+        return initBatch(allocator, device, model, capacity, bits, 1);
+    }
+
+    pub fn initBatch(allocator: std.mem.Allocator, device: metal.Device, model: *Model, capacity: usize, bits: u8, lane_count: usize) !Engine {
+        if (capacity == 0 or capacity > 262144) return error.InvalidContextLength;
+        if (lane_count != 1 and lane_count != batch_width) return error.UnsupportedBatchSize;
+        const queue = try device.newQueue();
+        var self: Engine = .{ .allocator = allocator, .device = device, .queue = queue, .capacity = capacity, .lane_count = lane_count, .concurrent = lane_count == 1 };
+        errdefer self.deinit();
+        for (self.state[0..lane_count]) |*state| state.history = try allocator.alloc(u32, capacity);
+        const pool = metal.Pool.init();
+        defer pool.deinit();
+        const library = try device.loadLibrary(@embedFile("zord_qwen4.metallib"));
+        defer library.deinit();
+        for (@typeInfo(Kernel).@"enum".field_names, 0..) |name, i| {
+            self.pipeline[i] = try library.pipeline(device, name);
+            self.pipelines_ready += 1;
+        }
+        self.scratch = try Scratch.init(&self);
+        self.rows = try Rows.init(&self);
+        self.rope_freq = try self.alloc(f32, rotary / 2);
+        for (asSlice(f32, self.rope_freq), 0..) |*f, i| f.* = @floatCast(1.0 / std.math.pow(f64, theta, @as(f64, @floatFromInt(2 * i)) / rotary));
+        try self.loadWeights(model, bits);
+        self.reset();
+        return self;
+    }
+
+    pub fn deinit(self: *Engine) void {
+        self.discardPending();
+        for (self.pipeline[0..self.pipelines_ready]) |p| p.deinit();
+        for (self.owned.items) |b| b.deinit();
+        self.owned.deinit(self.allocator);
+        self.queue.deinit();
+        for (self.state[0..self.lane_count]) |state| self.allocator.free(state.history);
+    }
+
+    pub fn reset(self: *Engine) void {
+        for (0..self.lane_count) |lane| self.clearLane(lane);
+    }
+
+    /// Replace a completed request without invalidating the other streams.
+    pub fn resetLane(self: *Engine, lane: usize) !void {
+        if (lane >= self.lane_count) return error.InvalidLane;
+        self.clearLane(lane);
+    }
+
+    fn clearLane(self: *Engine, lane: usize) void {
+        self.discardPending();
+        self.state[lane].position = 0;
+        self.state[lane].valid = true;
+        @memset(self.ple.tail[lane].buffer.contents(), 0);
+        for (self.weights) |l| switch (l.attention) {
+            .gdn => |g| {
+                @memset(g.tail[lane].buffer.contents(), 0);
+                @memset(g.recurrent[lane].buffer.contents(), 0);
+            },
+            // Every KV position is overwritten before being attended to.
+            .qsa => {},
+        };
+    }
+
+    fn alloc(self: *Engine, comptime T: type, count: usize) !B {
+        const b = try self.device.newBuffer(try std.math.mul(usize, count, @sizeOf(T)));
+        errdefer b.deinit();
+        try self.owned.append(self.allocator, b);
+        return b.binding();
+    }
+
+    fn allocLaneBuffers(self: *Engine, comptime T: type, count: usize) ![batch_width]B {
+        var bindings: [batch_width]B = @splat(.{ .buffer = undefined });
+        for (bindings[0..self.lane_count]) |*binding| binding.* = try self.alloc(T, count);
+        return bindings;
+    }
+
+    pub fn prefill(self: *Engine, hple: *Hple, ids: []const u32, output: Output) !f64 {
+        return self.prefillLane(hple, 0, ids, output);
+    }
+
+    /// Prefill an individual stream, leaving the last result in winner()/logits().
+    pub fn prefillLane(self: *Engine, hple: *Hple, lane: usize, ids: []const u32, output: Output) !f64 {
+        if (lane >= self.lane_count) return error.InvalidLane;
+        if (ids.len == 0) return error.EmptyPrompt;
+        try self.checkTokens(lane, ids);
+        var i: usize = 0;
+        var gpu: f64 = 0;
+        while (i < ids.len) {
+            const end = @min(i + std.math.clamp(self.prefill_chunk, 1, max_prefill_chunk), ids.len);
+            gpu += try self.advance(hple, lane, ids[i..end], if (end == ids.len) output else .none);
+            i = end;
+        }
+        return gpu;
+    }
+
+    pub fn step(self: *Engine, hple: *Hple, token: u32, output: Output) !f64 {
+        return self.advance(hple, 0, (&token)[0..1], output);
+    }
+
+    pub fn supportsFusedRouter(self: *const Engine) bool {
+        return self.pipeline[@backingInt(Kernel.qwen4_router_fused)].maxThreads() >= 1024;
+    }
+
+    pub fn winner(self: *const Engine) u32 {
+        return asSlice(u32, self.scratch.winner)[0];
+    }
+
+    pub fn logits(self: *const Engine) []const f32 {
+        return asSlice(f32, self.scratch.logits);
+    }
+
+    fn discardPending(self: *Engine) void {
+        if (self.pending) |pending| pending.cmd.releaseRetained();
+        self.pending = null;
+        self.discardBatchPending();
+    }
+
+    fn discardBatchPending(self: *Engine) void {
+        if (self.batch_pending) |pending| pending.cmd.releaseRetained();
+        self.batch_pending = null;
+    }
+
+    /// Benchmark-only full head + final argmax replay from the existing x.
+    pub fn replayHead(self: *const Engine, count: usize) !f64 {
+        const pool = metal.Pool.init();
+        defer pool.deinit();
+        const cmd = try self.queue.commandBuffer();
+        const enc = try cmd.encoder();
+        for (0..count) |_| self.encodeHead(enc, .greedy);
+        enc.end();
+        return cmd.submitAndWait();
+    }
+
+    /// Destructive just like step: caller must restore the prefix before
+    /// comparing to a single-command-buffer step at the same position.
+    pub fn profileStep(self: *Engine, io: std.Io, hple: *Hple, token: u32, report: *Profile) !void {
+        const state = &self.state[0];
+        try self.checkTokens(0, (&token)[0..1]);
+        try prepareRow(state, hple, token, state.position, self.scratch.embed_token, self.scratch.ple_in, .{ .io = io, .report = report });
+        self.discardPending();
+        var graph: ProfileGraph = .{ .queue = self.queue, .report = report };
+        errdefer {
+            if (graph.active) |active| {
+                active.enc.end();
+                active.pool.deinit();
+            }
+            state.valid = false;
+        }
+        try self.encodeSingle(&graph, 0, state.position, .greedy);
+        try graph.flush();
+        state.position += 1;
+    }
+
+    const HostProfile = struct { io: std.Io, report: *Profile };
+    fn checkTokens(self: *const Engine, lane: usize, ids: []const u32) !void {
+        const state = &self.state[lane];
+        if (!state.valid) return error.ResetRequired;
+        if (ids.len > self.capacity - state.position) return error.ContextFull;
+        for (ids) |id| if (id >= vocab) return error.TokenOutOfRange;
+    }
+
+    fn prepareRow(state: *State, hple: *Hple, token: u32, position: usize, token_binding: B, ple_binding: B, profiling: ?HostProfile) !void {
+        state.history[position] = token;
+        asSlice(u32, token_binding)[0] = token;
+        const out = asSlice(f32, ple_binding)[0..ple_width];
+        const before = if (profiling) |p| std.Io.Clock.Timestamp.now(p.io, .awake) else undefined;
+        try hple.lookup(state.history[0 .. position + 1], out);
+        if (profiling) |p| {
+            const ns = before.durationTo(std.Io.Clock.Timestamp.now(p.io, .awake)).raw.toNanoseconds();
+            p.report.hple_seconds += @as(f64, @floatFromInt(ns)) / 1e9;
+        }
+    }
+
+    const RowPlan = struct {
+        count: usize,
+        stream: usize,
+        start: usize,
+        batch_positions: ?[batch_width]usize = null,
+
+        fn at(self: RowPlan, slot: usize) struct { lane: usize, position: usize } {
+            if (self.batch_positions) |positions| return .{ .lane = slot, .position = positions[slot] };
+            return .{ .lane = self.stream, .position = self.start + slot };
+        }
+    };
+
+    fn advance(self: *Engine, hple: *Hple, lane: usize, ids: []const u32, output: Output) !f64 {
+        try self.checkTokens(lane, ids);
+        const state = &self.state[lane];
+        const open = state.position;
+        const end = open + ids.len;
+        const plan: RowPlan = .{ .count = ids.len, .stream = lane, .start = open };
+        for (ids, 0..) |id, slot| {
+            const token = if (ids.len == 1) self.scratch.embed_token else sub(self.rows.tokens, u32, slot);
+            const raw = if (ids.len == 1) self.scratch.ple_in else sub(self.rows.ple_in, f32, slot * ple_width);
+            try prepareRow(state, hple, id, open + slot, token, raw, null);
+        }
+        const pool = metal.Pool.init();
+        defer pool.deinit();
+        self.discardBatchPending();
+        const prior = self.pending;
+        self.pending = null;
+        defer if (prior) |prepared| prepared.cmd.releaseRetained();
+        const cmd = if (prior != null and lane == 0 and ids.len == 1 and prior.?.position == open and prior.?.output == output)
+            prior.?.cmd
+        else
+            try self.encodeBuffer(plan, output);
+        cmd.commit();
+        if (self.lookahead and self.lane_count == 1 and output != .none and end < self.capacity) {
+            // Resources are only *bound* while the current token is in flight.
+            // The future HPLE/input-ID writes happen after wait, before commit.
+            if (self.encodeBuffer(.{ .count = 1, .stream = lane, .start = end }, output)) |next| {
+                next.retain();
+                self.pending = .{ .cmd = next, .position = end, .output = output };
+            } else |_| {} // Optional optimization; the committed step still owns the state.
+        }
+        const gpu = cmd.wait() catch |err| {
+            self.discardPending();
+            state.valid = false;
+            return err;
+        };
+        state.position = end;
+        return gpu;
+    }
+
+    pub const BatchResult = struct { tokens: [batch_width]u32, gpu: f64 };
+
+    /// Advance four independent requests with one submission. Independent
+    /// positions permit a finished lane to be reset and prefetched in place.
+    pub fn stepBatch(self: *Engine, hple: *Hple, tokens: [batch_width]u32) !BatchResult {
+        if (self.lane_count != batch_width) return error.UnsupportedBatchSize;
+        var positions: [batch_width]usize = undefined;
+        for (tokens, 0..) |id, lane| {
+            try self.checkTokens(lane, (&id)[0..1]);
+            positions[lane] = self.state[lane].position;
+        }
+        for (tokens, positions, 0..) |id, pos, lane| try prepareRow(&self.state[lane], hple, id, pos, sub(self.rows.tokens, u32, lane), sub(self.rows.ple_in, f32, lane * ple_width), null);
+        const pool = metal.Pool.init();
+        defer pool.deinit();
+        const prior = self.batch_pending;
+        self.batch_pending = null;
+        defer if (prior) |prepared| prepared.cmd.releaseRetained();
+        const cmd = if (prior != null and std.mem.eql(usize, &prior.?.positions, &positions))
+            prior.?.cmd
+        else
+            try self.encodeBatchBuffer(positions);
+        cmd.commit();
+        if (self.lookahead) {
+            var next_positions = positions;
+            for (&next_positions) |*p| {
+                p.* += 1;
+                if (p.* == self.capacity) break;
+            } else if (self.encodeBatchBuffer(next_positions)) |next| {
+                next.retain();
+                self.batch_pending = .{ .cmd = next, .positions = next_positions };
+            } else |_| {} // As for B=1, a preparatory failure is non-fatal.
+        }
+        const gpu = cmd.wait() catch |err| {
+            self.discardBatchPending();
+            for (&self.state) |*state| state.valid = false;
+            return err;
+        };
+        for (&self.state) |*state| state.position += 1;
+        return .{ .tokens = asSlice(u32, self.scratch.winner)[0..batch_width].*, .gpu = gpu };
+    }
+
+    fn encodeBatchBuffer(self: *Engine, positions: [batch_width]usize) !metal.CommandBuffer {
+        return self.encodeBuffer(.{ .count = batch_width, .stream = 0, .start = 0, .batch_positions = positions }, .greedy);
+    }
+
+    fn encodeBuffer(self: *Engine, plan: RowPlan, output: Output) !metal.CommandBuffer {
+        const cmd = try self.queue.commandBuffer();
+        var enc = if (plan.count == 1 and self.concurrent) try cmd.concurrentEncoder() else try cmd.encoder();
+        var cache: metal.BindingCache = .{};
+        enc.cache = &cache;
+        if (plan.count == 1) {
+            try self.encodeSingle(SerialGraph{ .enc = enc }, plan.stream, plan.start, output);
+        } else {
+            self.encodeRows(enc, plan, output);
+        }
+        enc.end();
+        return cmd;
+    }
+
+    fn loadWeights(self: *Engine, model: *const Model, bits: u8) !void {
+        self.embed = (try model.resolveDense(checkpoint.embedding_key)).binding;
+        self.final_hc = .{
+            .norm = (try model.resolveDense(checkpoint.final_hc_prefix ++ ".hc_norm.weight")).binding,
+            .down = (try model.resolveDense(checkpoint.final_hc_prefix ++ ".input_mix_weight_down.weight")).binding,
+            .up = (try model.resolveDense(checkpoint.final_hc_prefix ++ ".input_mix_weight_up.weight")).binding,
+            .inject = false,
+        };
+        self.head = if (bits == 16)
+            .{ .bits = 16, .weight = (try model.resolveDense(checkpoint.head_key)).binding }
+        else head: {
+            const h = model.affineHead() orelse return error.MissingAffineHead;
+            if (h.bits != bits or h.group_size != 64) return error.InvalidAffineHead;
+            break :head .{ .bits = h.bits, .weight = h.weights.binding, .scales = h.scales.binding, .biases = h.biases.binding };
+        };
+        self.ple = .{
+            .key = try layerWeight(model, ple_layer, "ple.key_proj.weight"),
+            .value = try layerWeight(model, ple_layer, "ple.value_proj.weight"),
+            .norm_key = try layerWeight(model, ple_layer, "ple.norm_key.weight"),
+            .norm_query = try layerWeight(model, ple_layer, "ple.norm_query.weight"),
+            .norm_conv = try layerWeight(model, ple_layer, "ple.norm_conv.weight"),
+            .conv = try layerWeight(model, ple_layer, "ple.conv1d.weight"),
+            .tail = try self.allocLaneBuffers(u16, hc_width * (ple_taps - 1) * ple_dilation),
+        };
+        for (&self.weights, 0..) |*l, idx| {
+            l.attn_hc = try layerHc(model, idx, .attention);
+            l.mlp_hc = try layerHc(model, idx, .mlp);
+            l.attention = switch (try checkpoint.attention(idx)) {
+                .gdn => .{ .gdn = .{
+                    .input = try groupProjections(&.{
+                        try layerProj(model, idx, "linear_attn.in_proj_qkv", hidden, gdn_qkv),
+                        try layerProj(model, idx, "linear_attn.in_proj_z", hidden, gdn_out),
+                    }),
+                    .ba = (try model.gdnBA(idx)).binding,
+                    .conv = try layerWeight(model, idx, "linear_attn.conv1d.weight"),
+                    .a_log = try layerWeight(model, idx, "linear_attn.A_log"),
+                    .dt_bias = try layerWeight(model, idx, "linear_attn.dt_bias"),
+                    .norm = try layerWeight(model, idx, "linear_attn.norm.weight"),
+                    .out = try layerProj(model, idx, "linear_attn.out_proj", gdn_out, hidden),
+                    .tail = try self.allocLaneBuffers(u16, gdn_qkv * (conv_taps - 1)),
+                    .recurrent = try self.allocLaneBuffers(f32, gdn_out * gdn_dim),
+                } },
+                .qsa => .{ .qsa = .{
+                    .input = try groupProjections(&.{
+                        try layerProj(model, idx, "self_attn.q_proj", hidden, 2 * q_width),
+                        try layerProj(model, idx, "self_attn.k_proj", hidden, kv_width),
+                        try layerProj(model, idx, "self_attn.v_proj", hidden, kv_width),
+                    }),
+                    .out = try layerProj(model, idx, "self_attn.o_proj", q_width, hidden),
+                    .q_norm = try layerWeight(model, idx, "self_attn.q_norm.weight"),
+                    .k_norm = try layerWeight(model, idx, "self_attn.k_norm.weight"),
+                    .k_cache = try self.allocLaneBuffers(u16, self.capacity * kv_width),
+                    .v_cache = try self.allocLaneBuffers(u16, self.capacity * kv_width),
+                } },
+            };
+            l.router = try layerWeight(model, idx, "mlp.gate.weight");
+            const sh_gate = try layerProj(model, idx, "mlp.shared_expert.gate_proj", hidden, intermediate);
+            const sh_up = try layerProj(model, idx, "mlp.shared_expert.up_proj", hidden, intermediate);
+            const sh_down = try layerProj(model, idx, "mlp.shared_expert.down_proj", intermediate, hidden);
+            l.shared_params = .{ .gate = sh_gate.params.matrix, .up = sh_up.params.matrix, .down = sh_down.params.matrix };
+            if (!l.shared_params.gate.sharedFastLayout() or !l.shared_params.up.sharedFastLayout() or !l.shared_params.down.sharedFastLayout())
+                return error.UnsupportedSharedExpertLayout;
+            l.shared_shard = sh_gate.shard;
+            l.shared_scalar = try layerWeight(model, idx, "mlp.shared_expert_gate.weight");
+            l.expert_desc = try self.alloc(exl3.Expert, experts);
+            for (asSlice(exl3.Expert, l.expert_desc), 0..) |*expert, e| {
+                expert.* = .{
+                    .gate_up = (try loadMatrix(model, idx, e, "gate_up", hidden, 2 * intermediate)).params.matrix,
+                    .down = (try loadMatrix(model, idx, e, "down", intermediate, hidden)).params.matrix,
+                };
+            }
+            l.expert_shard = model.routed[idx].buffer.binding();
+        }
+    }
+
+    fn encodeSingle(self: *Engine, graph: anytype, lane: usize, position: usize, output: Output) !void {
+        const s = &self.scratch;
+        self.launch(try graph.stage(.embed, 0), .qwen4_embed_bf16, &.{ self.embed, s.embed_token, s.h[0] }, words(.{ hidden, streams, vocab }), 128, .{ .width = div(hc_width, 128) });
+        for (&self.weights, 0..) |*layer, idx| {
+            const h = s.h[idx % 2];
+            const h_next = s.h[1 - idx % 2];
+            if (idx == ple_layer) self.encodePle(try graph.stage(.ple, 0), lane, @intCast(position), s.ple_in, h);
+            try self.encodeHc(graph, false, layer.attn_hc, h, s.attn_in, s.attn_gate, null);
+            const group = switch (layer.attention) {
+                .gdn => |g| g.input,
+                .qsa => |q| q.input,
+            };
+            const input_stage: Stage = switch (layer.attention) {
+                .gdn => .gdn_exl3_qkvz,
+                .qsa => .qsa_exl3_qkv,
+            };
+            var bytes: usize = 0;
+            if (isProfiling(@TypeOf(graph))) for (group.params.projections[0..group.params.count]) |p| {
+                bytes += matrixBytes(p.matrix, p.k, p.n);
+            };
+            self.projectGroup(try graph.stage(input_stage, bytes), group, s.attn_in, s.attn_raw, 1);
+            switch (layer.attention) {
+                .gdn => |g| try self.encodeGdn(graph, g, lane, s.attn_in, s.attn_raw),
+                .qsa => |q| {
+                    try self.encodeQsa(graph, q, lane, @intCast(position), s.attn_raw, s.gdn_y);
+                    self.project(try graph.stage(.qsa_exl3_w_o, if (isProfiling(@TypeOf(graph))) projectionBytes(q.out.params) else 0), q.out, s.gdn_y, s.attn_delta);
+                },
+            }
+            try self.encodeHc(graph, false, layer.mlp_hc, h, s.x, s.inject, .{ .h_next = h_next, .gate = s.attn_gate });
+            try self.encodeMoe(graph, layer, s.x, s.attn_delta);
+            self.residual(try graph.stage(.hc_post_moe_residual, 0), h_next);
+        }
+        if (output != .none) {
+            try self.encodeHc(graph, true, self.final_hc, s.h[layers % 2], s.x, s.inject, null);
+            const bits: usize = self.head.bits;
+            self.encodeHead(try graph.stage(.lm_head_argmax, vocab * hidden * bits / 8 + @as(usize, if (bits == 16) 0 else vocab * hidden / 64 * 4)), output);
+        }
+    }
+
+    fn encodeRows(self: *Engine, enc: metal.Encoder, plan: RowPlan, output: Output) void {
+        const r = &self.rows;
+        const s = &self.scratch;
+        const m: u32 = @intCast(plan.count);
+        const graph: SerialGraph = .{ .enc = enc };
+        self.launch(enc, .qwen4_rows_embed, &.{ self.embed, r.tokens, r.h[0] }, words(.{ hidden, streams, vocab }), 128, .{ .width = div(hc_width, 128), .height = m });
+        for (&self.weights, 0..) |*layer, idx| {
+            const h = r.h[idx % 2];
+            const h_next = r.h[1 - idx % 2];
+            if (idx == ple_layer) {
+                // Project the whole PLE slab before advancing the convolution
+                // tail for each position. The attention buffers are dead here.
+                self.launch(enc, .qwen4_float_to_bf16, &.{ r.ple_in, r.x }, words(.{m * ple_width}), 128, .{ .width = div(m * ple_width, 128) });
+                self.rowsGemv(enc, r.x, self.ple.key, r.normed, ple_width, hc_width, m);
+                self.rowsGemv(enc, r.x, self.ple.value, r.ctx, ple_width, hidden, m);
+                for (0..m) |i| {
+                    const at = plan.at(i);
+                    self.encodePleTail(enc, at.lane, @intCast(at.position), sub(h, u16, i * hc_width), sub(r.normed, u16, i * hc_width), sub(r.ctx, u16, i * hidden));
+                }
+            }
+            self.encodeRowsHc(enc, m, layer.attn_hc, h, r.gate, null);
+            const group, const project_out, const attn_width = switch (layer.attention) {
+                .gdn => |g| .{ g.input, g.out, @as(usize, gdn_out) },
+                .qsa => |q| .{ q.input, q.out, @as(usize, q_width) },
+            };
+            self.projectGroup(enc, group, r.x, r.raw, m);
+            if (layer.attention == .gdn)
+                self.rowsGemv(enc, r.x, layer.attention.gdn.ba, r.ba, hidden, 2 * value_heads, m);
+            // Independent streams have independent state bindings. For a
+            // causal slab, stream state stays in registers across positions.
+            if (plan.batch_positions == null and layer.attention == .gdn) {
+                self.encodeGdnRows(enc, layer.attention.gdn, plan.stream, m);
+            } else if (plan.batch_positions == null and layer.attention == .qsa and plan.start < 512) {
+                const q = layer.attention.qsa;
+                const position: u32 = @intCast(plan.start);
+                const rows = @min(m, 512 - position);
+                const params = words(.{ q_heads, kv_heads, head_dim, rotary, position, @as(u32, @bitCast(@as(f32, @floatFromInt(position)))), @as(u32, @bitCast(eps)) });
+                const k_cache, const v_cache = .{ q.k_cache[plan.stream], q.v_cache[plan.stream] };
+                const k = sub(r.raw, u16, 2 * q_width);
+                const v = sub(k, u16, kv_width);
+                // The HC-normalized rows are dead. Use this slab for normalized Q.
+                comptime std.debug.assert(q_width <= hc_width);
+                std.debug.assert(group.params.output_width == 2 * (q_width + kv_width));
+                self.launch(enc, .qwen4_qsa_prepare, &.{ r.raw, k, v, q.q_norm, q.k_norm, self.rope_freq, r.normed, k_cache, v_cache }, params, 32, .{ .width = q_heads + kv_heads, .height = rows });
+                self.launch(enc, .qwen4_qsa_online, &.{ r.raw, r.normed, k_cache, v_cache, r.ctx }, params, 128, .{ .width = q_heads, .height = rows });
+                // Leave rows on the long-prefix side of the switch on scores + attend.
+                for (rows..m) |i| {
+                    const raw = sub(r.raw, u16, i * group.params.output_width);
+                    const ctx = sub(r.ctx, u16, i * attn_width);
+                    self.encodeQsa(graph, q, plan.stream, position + @as(u32, @intCast(i)), raw, ctx) catch unreachable;
+                }
+            } else for (0..m) |i| {
+                const at = plan.at(i);
+                const raw = sub(r.raw, u16, i * group.params.output_width);
+                const ctx = sub(r.ctx, u16, i * attn_width);
+                switch (layer.attention) {
+                    .gdn => |g| self.encodeGdnState(graph, g, at.lane, raw, sub(r.ba, u16, i * 2 * value_heads), ctx) catch unreachable,
+                    .qsa => |q| self.encodeQsa(graph, q, at.lane, @intCast(at.position), raw, ctx) catch unreachable,
+                }
+            }
+            if (canSplitOutput(project_out)) {
+                // The routed dots slab is dead until the MoE gates below.
+                const params: extern struct { proj: exl3.ProjectionParams, rows: u32 } = .{ .proj = project_out.params, .rows = m };
+                self.launch(enc, .exl3_out_pair_dot, &.{ r.ctx, project_out.shard, r.expert_dots }, params, 256, .{ .width = hidden / 128, .height = 4, .depth = div(m, 2) });
+                self.launch(enc, .exl3_out_finish, &.{ r.expert_dots, project_out.shard, r.delta }, project_out.params, 32, .{ .width = hidden / 128, .height = m });
+            } else {
+                self.projectGroup(enc, groupProjections(&.{project_out}) catch unreachable, r.ctx, r.delta, m);
+            }
+            self.encodeRowsHc(enc, m, layer.mlp_hc, h, r.inject, h_next);
+            self.encodeRowsMoe(enc, layer, m);
+            self.launch(enc, .qwen4_rows_residual, &.{ h_next, r.delta, r.inject }, words(.{ hidden, streams }), 128, .{ .width = div(hc_width, 128), .height = m });
+        }
+        if (output == .none) return;
+        const h = r.h[layers % 2];
+        if (plan.batch_positions != null) {
+            self.encodeRowsHc(enc, m, self.final_hc, h, r.inject, null);
+            self.encodeBatchHead(enc);
+        } else {
+            self.encodeHc(graph, true, self.final_hc, sub(h, u16, (plan.count - 1) * hc_width), s.x, s.inject, null) catch unreachable;
+            self.encodeHead(enc, output);
+        }
+    }
+
+    fn encodeGdnRows(self: *const Engine, enc: metal.Encoder, g: Gdn, lane: usize, m: u32) void {
+        comptime std.debug.assert(gdn_qkv == 8192 and gdn_out == 4096 and value_heads == 32 and gdn_dim == 128);
+        const r = &self.rows;
+        const params = words(.{ m, @as(u32, @bitCast(eps)) });
+        const grid: metal.Size = .{ .width = value_heads, .height = m };
+        // HC normalization is no longer live; the similarly sized slab
+        // holds Q/K for all value heads until the recurrence completes.
+        self.launch(enc, .qwen4_gdn_rows_conv, &.{ r.raw, g.conv, g.tail[lane], r.gdn_activated }, params, 128, .{ .width = gdn_qkv / 128 });
+        self.launch(enc, .qwen4_gdn_rows_params, &.{ r.gdn_activated, r.ba, g.a_log, g.dt_bias, r.normed, r.gdn_gates }, [0]u32{}, 32, grid);
+        self.launch(enc, .qwen4_gdn_rows_state, &.{ r.gdn_activated, r.normed, r.gdn_gates, g.recurrent[lane], r.gdn_y }, params, 128, .{ .width = gdn_dim / 4, .height = value_heads });
+        self.launch(enc, .qwen4_gdn_rows_post, &.{ r.gdn_y, r.raw, g.norm, r.ctx }, params, 32, grid);
+    }
+
+    fn encodeRowsMoe(self: *const Engine, enc: metal.Encoder, l: *const Layer, m: u32) void {
+        const r = &self.rows;
+        self.launch(enc, .qwen4_rows_gemv_f32, &.{ r.x, l.router, r.route_logits }, words(.{ hidden, experts, m }), 64, .{ .width = div(experts, 2), .height = div(m, 4) });
+        self.launch(enc, .qwen4_router_topk, &.{ r.route_logits, r.route_ids, r.route_weights }, words(.{ experts, top_k, 1 }), 32 * div(experts, 128), .{ .width = m });
+
+        // Shared weights are identical across prompt rows and batch lanes.
+        const shared_height = div(m, 4);
+        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_rows_dot)]);
+        enc.setBuffer(0, r.x);
+        enc.setBuffer(1, l.shared_shard);
+        enc.setBytes(2, std.mem.asBytes(&l.shared_params));
+        enc.setBuffer(3, l.shared_scalar);
+        enc.setBuffer(4, r.expert_dots);
+        enc.setBytes(5, std.mem.asBytes(&m));
+        enc.dispatchGroups(.{ .width = exl3.SharedParams.dot_groups, .height = shared_height }, .{ .width = 128 });
+        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_rows_down)]);
+        enc.setBuffer(0, r.expert_dots);
+        enc.setBuffer(1, l.shared_shard);
+        enc.setBytes(2, std.mem.asBytes(&l.shared_params));
+        enc.setBuffer(3, r.shared_out);
+        enc.setBytes(4, std.mem.asBytes(&m));
+        enc.dispatchGroups(.{ .width = exl3.SharedParams.down_groups, .height = shared_height }, .{ .width = 512 });
+
+        comptime std.debug.assert(hidden == 2048 and intermediate == 512 and top_k == 8 and experts == 256 and ex_moe.parts() == 4);
+        comptime std.debug.assert(top_k * 4 <= experts); // one uint4 per route in the logits slab
+        // The serial encoder orders the scratch reuse: logits are dead
+        // after top-k, and down can overwrite the rotated gate inputs.
+        const route_groups = r.route_logits;
+        const inputs = r.expert_rows;
+        self.launch(enc, .exl3_moe_rows_prepare, &.{ r.x, r.route_ids, l.expert_shard, l.expert_desc, inputs, route_groups }, m * top_k, 512, .{ .width = m * top_k });
+        self.launch(enc, .exl3_moe_rows_gate, &.{ inputs, r.route_ids, l.expert_shard, l.expert_desc, route_groups, r.expert_dots }, [0]u32{}, 256, .{ .width = intermediate / 64, .height = top_k, .depth = ex_moe.parts() * m });
+        self.launch(enc, .exl3_moe_rows_activate, &.{ r.expert_dots, r.route_ids, l.expert_shard, l.expert_desc }, [0]u32{}, 128, .{ .width = top_k, .height = m });
+        self.launch(enc, .exl3_moe_rows_down, &.{ r.expert_dots, r.route_ids, l.expert_shard, l.expert_desc, r.route_weights, r.expert_rows, route_groups }, [0]u32{}, 256, .{ .width = hidden / 128, .height = top_k, .depth = m });
+        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_moe_merge)]);
+        enc.setBuffer(0, r.expert_rows);
+        enc.setBuffer(1, r.shared_out);
+        enc.setBytes(2, std.mem.asBytes(&ex_moe));
+        enc.setBuffer(3, r.delta);
+        enc.dispatchGroups(.{ .width = hidden / 128, .height = m }, .{ .width = 128 });
+    }
+
+    fn rowsGemv(self: *const Engine, enc: metal.Encoder, x: B, w: B, y: B, k: u32, n: u32, m: u32) void {
+        self.launch(enc, .qwen4_rows_gemv, &.{ x, w, y }, words(.{ k, n, m }), 64, .{ .width = div(n, 2), .height = div(m, 4) });
+    }
+
+    fn encodeRowsHc(self: *const Engine, enc: metal.Encoder, m: u32, hc: Hc, h: B, inject: B, h_next: ?B) void {
+        const r = &self.rows;
+        const params = words(.{ hidden, hidden, @as(u32, @bitCast(eps)) });
+        const grid: metal.Size = .{ .width = 1, .height = streams, .depth = m };
+        if (h_next) |next| {
+            self.launch(enc, .qwen4_rows_hc_residual_norm, &.{ h, hc.norm, r.delta, r.gate, r.normed, next }, params, 32, grid);
+        } else {
+            self.launch(enc, .qwen4_rows_hc_norm, &.{ h, hc.norm, r.normed }, params, 32, grid);
+        }
+        const n: u32 = if (hc.inject) hc_rank + streams else hc_rank;
+        const hc_params = words(.{ hidden, streams, hc_rank, m, n });
+        if (self.matrix_prefill and m >= 8 and m % 8 == 0) {
+            const dims = words(.{ hc_width, n, m });
+            self.launch(enc, .qwen4_hc_down_matrix, &.{ r.normed, hc.down, r.expert_dots }, dims, 128, .{ .width = div(n, 32), .height = div(m, 8), .depth = 8 });
+            self.launch(enc, .qwen4_hc_down_matrix_finish, &.{ r.expert_dots, r.low }, dims, 128, .{ .width = div(n, 128), .height = m });
+            // GDN intermediates and expert-dot storage are dead at this point.
+            self.launch(enc, .qwen4_hc_up_matrix_prep, &.{ r.low, r.gdn_activated, inject }, hc_params, 128, .{ .width = hc_rank / 128, .height = m });
+            self.launch(enc, .qwen4_hc_up_matrix, &.{ r.gdn_activated, hc.up, r.expert_dots }, hc_params, 128, .{ .width = hc_width / 32, .height = m / 8 });
+            self.launch(enc, .qwen4_hc_up_matrix_finish, &.{ r.expert_dots, r.normed, r.x }, hc_params, 128, .{ .width = hidden / 128, .height = m });
+        } else {
+            self.rowsGemv(enc, r.normed, hc.down, r.low, hc_width, n, m);
+            self.launch(enc, .qwen4_rows_hc_up, &.{ r.normed, r.low, hc.up, r.x, inject }, hc_params, 128, .{ .width = div(hidden, 4), .height = div(m, 4) });
+        }
+    }
+
+    fn launch(self: *const Engine, enc: metal.Encoder, kernel: Kernel, bindings: []const B, params: anytype, width: usize, grid: metal.Size) void {
+        enc.setPipeline(self.pipeline[@backingInt(kernel)]);
+        for (bindings, 0..) |b, i| enc.setBuffer(i, b);
+        if (@sizeOf(@TypeOf(params)) != 0) enc.setBytes(bindings.len, std.mem.asBytes(&params));
+        // Serial MTLComputeCommandEncoder; dispatches are ordered, with all
+        // resources hazard-tracked and intermediate writes visible to successors.
+        enc.dispatchGroups(grid, .{ .width = width });
+    }
+
+    fn gemv(self: *const Engine, enc: metal.Encoder, x: B, w: B, y: B, k: u32, n: u32, fp32_out: bool) void {
+        self.launch(enc, if (fp32_out) .qwen4_gemv_bf16_f32 else .qwen4_gemv_bf16, &.{ x, w, y }, words(.{ k, n }), 128, .{ .width = div(n, 4) });
+    }
+
+    fn norm(self: *const Engine, enc: metal.Encoder, kernel: Kernel, bindings: []const B, width: u32, weight_stride: u32, rows: u32) void {
+        self.launch(enc, kernel, bindings, words(.{ width, weight_stride, @as(u32, @bitCast(eps)) }), 32, .{ .width = rows });
+    }
+
+    fn canSplitOutput(p: Proj) bool {
+        return p.params.k == 4096 and p.params.n == hidden and p.params.matrix.sharedFastLayout();
+    }
+
+    fn project(self: *const Engine, enc: metal.Encoder, p: Proj, x: B, out: B) void {
+        if (canSplitOutput(p)) {
+            // No expert data is live during the attention output projection.
+            const dots = self.scratch.expert_dots;
+            self.launch(enc, .exl3_out_dot, &.{ x, p.shard, dots }, p.params, 256, .{ .width = hidden / 128, .height = 4 });
+            enc.synchronize();
+            self.launch(enc, .exl3_out_finish, &.{ dots, p.shard, out }, p.params, 32, .{ .width = hidden / 128 });
+            return;
+        }
+        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_project)]);
+        enc.setBuffer(0, x);
+        enc.setBuffer(1, p.shard);
+        enc.setBytes(2, std.mem.asBytes(&p.params));
+        enc.setBuffer(3, out);
+        enc.dispatchGroups(.{ .width = p.params.n / 128 }, .{ .width = if (p.params.k >= 512) 512 else 256 });
+    }
+
+    fn projectGroup(self: *const Engine, enc: metal.Encoder, group: ProjGroup, x: B, out: B, rows: u32) void {
+        var params = group.params;
+        params.rows = rows;
+        const dense = rows >= 4 and group.params.input_width == hidden and for (params.projections[0..params.count]) |p| {
+            if (!(p.n == 512 or p.n == 4096 or p.n == 8192) or !p.matrix.sharedFastLayout()) break false;
+        } else true;
+        if (dense) {
+            const rotated = self.rows.expert_dots;
+            self.launch(enc, .exl3_dense_input_had, &.{ x, group.shard, rotated }, params, 32, .{ .width = hidden / 128, .height = rows, .depth = params.count });
+            enc.synchronize();
+            self.launch(enc, .exl3_dense_input_dot, &.{ rotated, group.shard, out }, params, 512, .{ .width = params.output_width / 128, .height = div(rows, 4) });
+            return;
+        }
+        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_project_group)]);
+        enc.setBuffer(0, x);
+        enc.setBuffer(1, group.shard);
+        enc.setBytes(2, std.mem.asBytes(&params));
+        enc.setBuffer(3, out);
+        enc.dispatchGroups(.{ .width = params.output_width / 128, .height = div(rows, 2) }, .{ .width = 512 });
+    }
+
+    const Prior = struct { h_next: B, gate: B };
+    fn encodeHc(self: *const Engine, graph: anytype, comptime final: bool, hc: Hc, h: B, mix_out: B, inject_out: B, prior: ?Prior) !void {
+        const s = &self.scratch;
+        const n: u32 = if (hc.inject) hc_rank + streams else hc_rank;
+        var enc = try graph.stage(if (final) .final_hc else .hc_residual_norm, 0);
+        const norm_params = words(.{ hidden, hidden, @as(u32, @bitCast(eps)) });
+        const tile_grid: metal.Size = .{ .width = div(hidden, 256), .height = streams };
+        if (prior) |prev| {
+            self.launch(enc, .qwen4_hc_residual_norm_parallel, &.{ h, hc.norm, s.attn_delta, prev.gate, s.normed, prev.h_next }, norm_params, 256, tile_grid);
+        } else {
+            self.launch(enc, .qwen4_hc_tiled_norm_parallel, &.{ h, hc.norm, s.normed }, norm_params, 256, tile_grid);
+        }
+        if (!final) enc = try graph.stage(.hc_down_inject, @as(usize, n) * hc_width * 2) else enc.synchronize();
+        self.launch(enc, .qwen4_gemv_bf16_k8192, &.{ s.normed, hc.down, s.hc_low }, words(.{ hc_width, n }), 32, .{ .width = n });
+        if (!final) enc = try graph.stage(.hc_up_collapse, 0) else enc.synchronize();
+        const up_params = words(.{ hidden, streams, hc_rank });
+        const up_grid: metal.Size = .{ .width = hidden / 4 };
+        if (hc.inject) {
+            self.launch(enc, .qwen4_hc_up_collapse_inject_streams, &.{ s.normed, s.hc_low, hc.up, mix_out, inject_out }, up_params, 128, up_grid);
+        } else {
+            self.launch(enc, .qwen4_hc_up_collapse_streams, &.{ s.normed, s.hc_low, hc.up, mix_out }, up_params, 128, up_grid);
+        }
+    }
+
+    fn residual(self: *const Engine, enc: metal.Encoder, h: B) void {
+        const s = &self.scratch;
+        self.launch(enc, .qwen4_hc_residual, &.{ h, s.attn_delta, s.inject }, words(.{ hidden, streams }), 128, .{ .width = div(hc_width, 128) });
+    }
+
+    fn encodeGdn(self: *const Engine, graph: anytype, l: Gdn, lane: usize, x: B, qkv: B) !void {
+        const s = &self.scratch;
+        self.launch(try graph.stage(.gdn_w_ba, hidden * 2 * value_heads * 2), .qwen4_gdn_ba_vec, &.{ x, l.ba, s.b }, [0]u32{}, 32, .{ .width = 2 * value_heads });
+        try self.encodeGdnState(graph, l, lane, qkv, s.b, s.gdn_y);
+        self.project(try graph.stage(.gdn_exl3_w_out, if (isProfiling(@TypeOf(graph))) projectionBytes(l.out.params) else 0), l.out, s.gdn_y, s.attn_delta);
+    }
+
+    fn encodeGdnState(self: *const Engine, graph: anytype, l: Gdn, lane: usize, qkv: B, ba: B, out: B) !void {
+        const s = &self.scratch;
+        self.launch(try graph.stage(.gdn_conv, 0), .qwen4_gdn_conv, &.{ qkv, l.conv, l.tail[lane], s.conv }, words(.{ gdn_qkv, conv_taps }), 128, .{ .width = div(gdn_qkv, 128) });
+        self.launch(try graph.stage(.gdn_step_gate, 0), .qwen4_gdn_step_gate, &.{ s.conv, sub(ba, u16, value_heads), ba, l.a_log, l.dt_bias, l.recurrent[lane], sub(qkv, u16, gdn_qkv), l.norm, out }, words(.{ key_heads, value_heads, gdn_dim, gdn_dim, @as(u32, @bitCast(eps)) }), 512, .{ .width = value_heads });
+    }
+
+    fn encodeQsa(self: *const Engine, graph: anytype, l: Qsa, lane: usize, position: u32, q: B, out: B) !void {
+        const s = &self.scratch;
+        const k = sub(q, u16, 2 * q_width);
+        const v = sub(k, u16, kv_width);
+        const params = words(.{ q_heads, kv_heads, head_dim, rotary, position, @as(u32, @bitCast(@as(f32, @floatFromInt(position)))), @as(u32, @bitCast(eps)) });
+        const k_cache, const v_cache = .{ l.k_cache[lane], l.v_cache[lane] };
+        self.launch(try graph.stage(.qsa_prepare, 0), .qwen4_qsa_prepare, &.{ q, k, v, l.q_norm, l.k_norm, self.rope_freq, s.q_norm, k_cache, v_cache }, params, 32, .{ .width = q_heads + kv_heads });
+        const enc = try graph.stage(.qsa_scores_attend, 0);
+        if (position < 512) {
+            self.launch(enc, .qwen4_qsa_online, &.{ q, s.q_norm, k_cache, v_cache, out }, params, 128, .{ .width = q_heads });
+        } else {
+            // Expose more parallelism than one tiled group per head on long prefixes.
+            self.launch(enc, .qwen4_qsa_scores, &.{ s.q_norm, k_cache, s.scores }, params, 128, .{ .width = div(position + 1, 4), .height = q_heads });
+            enc.synchronize();
+            self.launch(enc, .qwen4_qsa_attend, &.{ q, s.scores, v_cache, out }, params, 128, .{ .width = q_heads });
+        }
+    }
+
+    fn encodePle(self: *const Engine, enc: metal.Encoder, lane: usize, position: u32, raw: B, h: B) void {
+        const s = self.scratch;
+        const w = self.ple;
+        self.launch(enc, .qwen4_float_to_bf16, &.{ raw, s.ple_emb }, words(.{ple_width}), 128, .{ .width = div(ple_width, 128) });
+        enc.synchronize();
+        self.gemv(enc, s.ple_emb, w.key, s.ple_k, ple_width, hc_width, false);
+        self.gemv(enc, s.ple_emb, w.value, s.ple_v, ple_width, hidden, false);
+        enc.synchronize();
+        self.encodePleTail(enc, lane, position, h, s.ple_k, s.ple_v);
+    }
+
+    fn encodePleTail(self: *const Engine, enc: metal.Encoder, lane: usize, position: u32, h: B, k: B, v: B) void {
+        const s = &self.scratch;
+        const w = self.ple;
+        self.norm(enc, .qwen4_rmsnorm, &.{ h, w.norm_query, s.ple_q }, hidden, hidden, streams);
+        self.norm(enc, .qwen4_rmsnorm, &.{ k, w.norm_key, k }, hidden, hidden, streams);
+        enc.synchronize();
+        self.launch(enc, .qwen4_ple_gate, &.{ k, s.ple_q, v, s.ple_gv }, words(.{ hidden, streams }), 32, .{ .width = streams });
+        enc.synchronize();
+        self.norm(enc, .qwen4_rmsnorm, &.{ s.ple_gv, w.norm_conv, s.ple_gv_norm }, hidden, hidden, streams);
+        enc.synchronize();
+        self.launch(enc, .qwen4_ple_conv, &.{ h, s.ple_gv, s.ple_gv_norm, w.conv, w.tail[lane] }, words(.{ hc_width, ple_taps, ple_dilation, position }), 128, .{ .width = div(hc_width, 128) });
+    }
+
+    fn encodeMoe(self: *const Engine, graph: anytype, l: *const Layer, x: B, delta: B) !void {
+        const s = self.scratch;
+        var enc = try graph.stage(.router_dot_topk, hidden * experts * 2);
+        if (self.fused_router) {
+            self.routerFused(enc, x, l.router, s.route_ids, s.route_weights);
+        } else {
+            self.launch(enc, .qwen4_router_dot_vec, &.{ x, l.router, s.route_logits }, [0]u32{}, 64, .{ .width = experts / 2 });
+            if (!enc.concurrent) self.routerTopk(enc, s.route_ids, s.route_weights);
+        }
+        if (comptime isProfiling(@TypeOf(graph))) {
+            if (graph.report.verify_router) {
+                try graph.flush();
+                // Compare on the same live activation in an untimed buffer.
+                try self.verifyRouter(l.router, x);
+                graph.report.router_matches += 1;
+            }
+        }
+        const shared_bytes = if (isProfiling(@TypeOf(graph))) matrixBytes(l.shared_params.gate, hidden, intermediate) +
+            matrixBytes(l.shared_params.up, hidden, intermediate) + matrixBytes(l.shared_params.down, intermediate, hidden) + hidden * 2 else 0;
+        enc = try graph.stage(.shared_exl3, shared_bytes);
+        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_dot)]);
+        enc.setBuffer(0, x);
+        enc.setBuffer(1, l.shared_shard);
+        enc.setBytes(2, std.mem.asBytes(&l.shared_params));
+        enc.setBuffer(3, l.shared_scalar);
+        enc.setBuffer(4, s.expert_dots);
+        enc.dispatchGroups(.{ .width = exl3.SharedParams.dot_groups }, .{ .width = 128 });
+        if (enc.concurrent) {
+            enc.barrier();
+            if (!self.fused_router) self.routerTopk(enc, s.route_ids, s.route_weights);
+        }
+        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_down)]);
+        enc.setBuffer(0, s.expert_dots);
+        enc.setBuffer(1, l.shared_shard);
+        enc.setBytes(2, std.mem.asBytes(&l.shared_params));
+        enc.setBuffer(3, s.sh_out);
+        enc.dispatchGroups(.{ .width = exl3.SharedParams.down_groups }, .{ .width = 512 });
+
+        enc = try graph.stage(.routed_exl3, 0);
+        if (comptime isProfiling(@TypeOf(graph))) {
+            // stage() waited for the router; descriptors identify the actual
+            // quantization rates of the experts selected for this input row.
+            const desc = asSlice(exl3.Expert, l.expert_desc);
+            for (asSlice(u32, s.route_ids)[0..top_k]) |id| if (id < desc.len) {
+                graph.report.stages.getPtr(.routed_exl3).bytes += matrixBytes(desc[id].gate_up, hidden, 2 * intermediate) +
+                    matrixBytes(desc[id].down, intermediate, hidden);
+            };
+        }
+        // Routed stage constants precede an output binding (unlike Qwen4 stages).
+        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_moe_gate)]);
+        for ([_]B{ x, s.route_ids, l.expert_shard, l.expert_desc }, 0..) |b, i| enc.setBuffer(i, b);
+        enc.setBytes(4, std.mem.asBytes(&ex_moe));
+        enc.setBuffer(5, s.expert_dots);
+        enc.dispatchGroups(.{ .width = intermediate / 32, .height = top_k, .depth = ex_moe.parts() }, .{ .width = 128 });
+        enc.synchronize();
+        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_moe_down)]);
+        for ([_]B{ s.expert_dots, s.route_ids, l.expert_shard, l.expert_desc }, 0..) |b, i| enc.setBuffer(i, b);
+        enc.setBytes(4, std.mem.asBytes(&ex_moe));
+        enc.setBuffer(5, s.route_weights);
+        enc.setBuffer(6, s.expert_rows);
+        enc.dispatchGroups(.{ .width = hidden / 128, .height = top_k }, .{ .width = 256 });
+        enc.synchronize();
+        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_moe_merge)]);
+        enc.setBuffer(0, s.expert_rows);
+        enc.setBuffer(1, s.sh_out);
+        enc.setBytes(2, std.mem.asBytes(&ex_moe));
+        enc.setBuffer(3, delta);
+        enc.dispatchGroups(.{ .width = hidden / 128 }, .{ .width = 128 });
+    }
+
+    fn routerTopk(self: *const Engine, enc: metal.Encoder, ids: B, weights: B) void {
+        self.launch(enc, .qwen4_router_topk, &.{ self.scratch.route_logits, ids, weights }, words(.{ experts, top_k, 1 }), 32 * div(experts, 128), .{ .width = 1 });
+    }
+
+    fn routerFused(self: *const Engine, enc: metal.Encoder, x: B, router: B, ids: B, weights: B) void {
+        self.launch(enc, .qwen4_router_fused, &.{ x, router, ids, weights }, words(.{ experts, top_k, 1 }), 1024, .{ .width = 1 });
+    }
+
+    fn verifyRouter(self: *const Engine, router: B, x: B) !void {
+        const s = &self.scratch;
+        const r = &self.rows;
+        const pool = metal.Pool.init();
+        defer pool.deinit();
+        const cmd = try self.queue.commandBuffer();
+        const enc = try cmd.encoder();
+        if (self.fused_router) {
+            self.gemv(enc, x, router, s.route_logits, hidden, experts, true);
+            self.routerTopk(enc, r.route_ids, r.route_weights);
+        } else self.routerFused(enc, x, router, r.route_ids, r.route_weights);
+        enc.end();
+        _ = try cmd.submitAndWait();
+        if (!std.mem.eql(u32, asSlice(u32, s.route_ids)[0..top_k], asSlice(u32, r.route_ids)[0..top_k]) or
+            !std.mem.eql(u32, asSlice(u32, s.route_weights)[0..top_k], asSlice(u32, r.route_weights)[0..top_k]))
+            return error.RouterReplayMismatch;
+    }
+
+    fn encodeBatchHead(self: *const Engine, enc: metal.Encoder) void {
+        const h = self.head;
+        const s = &self.scratch;
+        const x = self.rows.x;
+        const groups = div(vocab, 128);
+        const grid: metal.Size = .{ .width = groups };
+        const params = words(.{ hidden, vocab, 64, 1 });
+        switch (h.bits) {
+            16 => self.launch(enc, .qwen4_head_argmax_bf16_batch4, &.{ x, h.weight, s.candidates }, params, 128, grid),
+            8 => self.launch(enc, .qwen4_head_argmax_q8_batch4, &.{ x, h.weight, h.scales.?, h.biases.?, s.candidates }, params, 128, grid),
+            6 => {
+                for (0..batch_width) |i| self.encodeHeadFrom(enc, sub(x, u16, i * hidden), sub(s.winner, u32, i), .greedy);
+                return;
+            },
+            else => unreachable,
+        }
+        for (0..batch_width) |i| self.launch(enc, .qwen4_argmax_final, &.{ sub(s.candidates, u32, i * groups * 2), sub(s.winner, u32, i) }, words(.{groups}), 128, .{ .width = 1 });
+    }
+
+    fn encodeHead(self: *const Engine, enc: metal.Encoder, output: Output) void {
+        self.encodeHeadFrom(enc, self.scratch.x, self.scratch.winner, output);
+    }
+
+    fn encodeHeadFrom(self: *const Engine, enc: metal.Encoder, x: B, winner_out: B, output: Output) void {
+        const s = self.scratch;
+        const h = self.head;
+        const greedy = output == .greedy;
+        const dst = if (greedy) s.candidates else s.logits;
+        const grid: metal.Size = .{ .width = div(vocab, if (greedy) 128 else 4) };
+        const params = words(.{ hidden, vocab, 64, 1 });
+        switch (h.bits) {
+            16 => self.launch(enc, if (greedy) .qwen4_head_argmax_bf16_vec else .qwen4_head_bf16, &.{ x, h.weight, dst }, params, 128, grid),
+            8, 6 => self.launch(enc, if (h.bits == 8) (if (greedy) .qwen4_head_argmax_q8_vec else .qwen4_head_q8_vec) else (if (greedy) .qwen4_head_argmax_q6_vec else .qwen4_head_q6_vec), &.{ x, h.weight, h.scales.?, h.biases.?, dst }, params, 128, grid),
+            else => unreachable,
+        }
+        if (greedy) {
+            enc.synchronize();
+            self.launch(enc, .qwen4_argmax_final, &.{ s.candidates, winner_out }, words(.{div(vocab, 128)}), 128, .{ .width = 1 });
+        }
+    }
+};
+
+fn isProfiling(comptime T: type) bool {
+    return (if (@typeInfo(T) == .pointer) @typeInfo(T).pointer.child else T).profiling;
+}
+
+fn projectionBytes(p: exl3.ProjectionParams) usize {
+    return matrixBytes(p.matrix, p.k, p.n);
+}
+
+fn matrixBytes(m: exl3.Matrix, k: usize, n: usize) usize {
+    const offsets = [_]u32{ m.suh, m.svh, m.scale, m.bias };
+    var bytes = k * n * m.rate_x2 / 16;
+    for (offsets, 0..) |offset, i| {
+        if (offset == exl3.missing_offset) continue;
+        const format = (m.formats >> @as(u5, @intCast(i * 2))) & 3;
+        bytes += (if (i == 0) k else n) * @as(usize, if (format == 2) 4 else 2);
+    }
+    return bytes;
+}
+
+pub fn validateConfig(c: *const Config) !void {
+    if (c.hidden_size != hidden or c.vocab_size != vocab or c.num_hidden_layers != layers or c.hc_count != streams or
+        c.hc_lowrank != hc_rank or @as(f32, @floatCast(c.rms_norm_eps)) != eps or c.attention_bias or c.tie_word_embeddings or
+        c.linear_num_key_heads != key_heads or c.linear_num_value_heads != value_heads or
+        c.linear_key_head_dim != gdn_dim or c.linear_value_head_dim != gdn_dim or c.linear_conv_kernel_dim != conv_taps or
+        c.num_attention_heads != q_heads or c.num_key_value_heads != kv_heads or c.head_dim != head_dim or
+        c.partial_rotary_factor != 0.25 or c.rope_theta != theta or c.num_experts != experts or
+        c.num_experts_per_tok != top_k or c.moe_intermediate_size != intermediate or c.shared_expert_intermediate_size != intermediate or
+        !c.norm_topk_prob or c.ple_layer_index != ple_layer or c.ple_embed_dim != ple_width or
+        c.ple_conv_kernel_size != ple_taps or c.ngram_size != ple_dilation) return error.UnsupportedCheckpoint;
+    for (c.layer_types, 0..) |kind, i| {
+        if ((kind == .full_attention) != ((try checkpoint.attention(i)) == .qsa)) return error.UnsupportedCheckpoint;
+    }
+}
+
+fn layerWeight(model: *const Model, layer: usize, name: []const u8) !B {
+    return (try model.resolveLayer(layer, name)).binding;
+}
+
+fn layerHc(model: *const Model, layer: usize, comptime block: checkpoint.HyperConnection) !Hc {
+    const stem = comptime if (block == .attention) "attn_hyper_connection" else "mlp_hyper_connection";
+    return .{
+        .norm = try layerWeight(model, layer, stem ++ ".hc_norm.weight"),
+        .down = (try model.hcDownInject(layer, block)).binding,
+        .up = try layerWeight(model, layer, stem ++ ".input_mix_weight_up.weight"),
+        .inject = true,
+    };
+}
+
+fn layerProj(model: *const Model, layer: usize, comptime stem: []const u8, k: u32, n: u32) !Proj {
+    return loadMatrix(model, layer, null, stem, k, n);
+}
+
+fn loadMatrix(model: *const Model, layer: usize, expert: ?usize, comptime stem: []const u8, k: u32, n: u32) !Proj {
+    const parse = if (expert) |e| .{
+        try model.resolveExpert(layer, e, stem ++ ".trellis"),
+        try model.resolveExpert(layer, e, stem ++ ".suh"),
+        try model.resolveExpert(layer, e, stem ++ ".svh"),
+        try model.resolveExpert(layer, e, stem ++ ".out_scales"),
+    } else .{
+        try model.resolveLayer(layer, stem ++ ".trellis"),
+        try model.resolveLayer(layer, stem ++ ".suh"),
+        try model.resolveLayer(layer, stem ++ ".svh"),
+        try model.resolveLayer(layer, stem ++ ".out_scales"),
+    };
+    return .{
+        .shard = parse[0].binding.buffer.binding(),
+        .params = .{ .k = k, .n = n, .matrix = .{
+            .trellis = @intCast(parse[0].binding.offset),
+            .suh = @intCast(parse[1].binding.offset),
+            .svh = @intCast(parse[2].binding.offset),
+            .scale = @intCast(parse[3].binding.offset),
+            .rate_x2 = @intCast(parse[0].tensor.shape[2] / 8),
+        } },
+    };
+}
+
+fn groupProjections(projections: []const Proj) !ProjGroup {
+    const first = projections[0];
+    var params: exl3.ProjectionGroup = .{
+        .rows = 0,
+        .count = @intCast(projections.len),
+        .input_width = first.params.k,
+        .output_width = 0,
+        .projections = std.mem.zeroes([3]exl3.ProjectionParams),
+    };
+    for (projections, 0..) |p, i| {
+        if (p.shard.buffer.raw != first.shard.buffer.raw or p.params.k != params.input_width) return error.IncompatibleProjectionGroup;
+        params.projections[i] = p.params;
+        params.output_width += p.params.n;
+    }
+    return .{ .shard = first.shard, .params = params };
+}
+
+fn sub(binding: B, comptime T: type, elements: usize) B {
+    return .{ .buffer = binding.buffer, .offset = binding.offset + elements * @sizeOf(T) };
+}
+
+fn asSlice(comptime T: type, binding: B) []T {
+    return std.mem.bytesAsSlice(T, @as([]align(@alignOf(T)) u8, @alignCast(binding.buffer.contents()[binding.offset..])));
+}
+
+fn div(n: usize, d: usize) u32 {
+    return @intCast((n + d - 1) / d);
+}
+
+fn words(items: anytype) [items.len]u32 {
+    var result: [items.len]u32 = undefined;
+    inline for (items, 0..) |v, i| result[i] = @intCast(v);
+    return result;
+}

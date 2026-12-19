@@ -1,6 +1,29 @@
-# zord-engine 1.20.0
+# zord-engine 1.21.1
 
-A hybrid MoE inference engine with native Zig/Vulkan and optional MLX/Metal for **Qwen4-35B-A3B** (`qwen4_moe`) and **DeepSeek-V4.1-Flash-1214** (`deepseek_v4`). Qwen4 combines gated delta networks (GDN), QSA, per-layer embeddings (PLE) and routed experts. DeepSeek combines compressed latent attention (MLA), Engram embeddings and routed experts. Both use multi-stream hyper-connections and expose Anthropic Messages, OpenAI Responses, chat completions, and embeddings.
+## Native Metal (Apple Silicon)
+
+The repository-root build produces a standalone Zig 0.17.1 binary for text inference on `Qwen4-35B-A3B-Megazord-Nano-EXL3`. Build with Xcode's Metal toolchain available; the result embeds its shaders and does not require Python, MLX, or Xcode at runtime.
+
+```sh
+zig build -Doptimize=ReleaseFast
+zig build test
+./zig-out/bin/zord-engine --version
+./zig-out/bin/zord-engine info
+./zig-out/bin/zord-engine run --model "$MODEL" --hple "$MODEL/layer_1_ple_3.0bpw.hple" \
+  --tokenizer "$TOKENIZER" --prompt 'Write a Fibonacci function in Zig.' --max-tokens 64
+./zig-out/bin/zord-engine bench --model "$MODEL" --hple "$MODEL/layer_1_ple_3.0bpw.hple" \
+  --prompt-tokens 64 --decode-tokens 64 --warmup 1 --runs 3 --lm-head-bits 16 --profile
+./zig-out/bin/zord-engine bench --model "$MODEL" --hple "$MODEL/layer_1_ple_3.0bpw.hple" \
+  --prompt-tokens 64 --decode-tokens 64 --batch-size 4 --lm-head-bits 8
+```
+
+The native binary supports greedy generation, temperature/top-p sampling, and BF16, Q8 and Q6 heads. B=1 decode defaults to concurrent Metal dispatch and lookahead; `--serial` and `--no-lookahead` disable them. `--profile` reports real command-buffer GPU timestamps for each B=1 stage and a paired unsplit decode. B=4 greedy decode shares weights in one submission per step, with independent stream state and lane replacement in the Zig engine API. The benchmark uses a fixed four-lane workload, not an HTTP batching server.
+
+See [the native benchmark](V121_PURE_ZIG_BENCHMARK.md) for the real-checkpoint results, exact oracle parity, and reproduction commands.
+
+## Existing Python package (1.20.0)
+
+The existing Python package and its APIs remain unchanged. It is a hybrid MoE inference engine with native Zig/Vulkan and optional MLX/Metal for **Qwen4-35B-A3B** (`qwen4_moe`) and **DeepSeek-V4.1-Flash-1214** (`deepseek_v4`). Qwen4 combines gated delta networks (GDN), QSA, per-layer embeddings (PLE) and routed experts. DeepSeek combines compressed latent attention (MLA), Engram embeddings and routed experts. Both use multi-stream hyper-connections and expose Anthropic Messages, OpenAI Responses, chat completions, and embeddings.
 
 ## 1.20.0 feature matrix
 

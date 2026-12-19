@@ -1,0 +1,1317 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Host/dispatch ABI: src/exl3.zig. This port uses the v120 Metal tile
+// decoder, dot and Had128, with byte-addressed checkpoint descriptors.
+#pragma clang fp contract(off)
+
+struct Exl3Matrix {
+    uint trellis, suh, svh, scale, bias, rate_x2, formats;
+};
+struct Exl3ProjectionParams {
+    uint k, n;
+    Exl3Matrix matrix;
+};
+struct Exl3Expert {
+    Exl3Matrix gate_up, down;
+};
+struct Exl3ProjectionGroup {
+    uint rows, count, input_width, output_width;
+    Exl3ProjectionParams projections[3];
+};
+static_assert(sizeof(Exl3ProjectionGroup) == 124, "EXL3 group ABI");
+struct Exl3SharedParams {
+    Exl3Matrix gate, up, down;
+};
+struct Exl3MoeParams {
+    uint k, i, expert_count, flags;
+};
+static_assert(sizeof(Exl3Matrix) == 28, "EXL3 matrix ABI");
+static_assert(sizeof(Exl3ProjectionParams) == 36, "EXL3 projection ABI");
+static_assert(sizeof(Exl3Expert) == 56, "EXL3 expert ABI");
+static_assert(sizeof(Exl3SharedParams) == 84, "EXL3 shared expert ABI");
+static_assert(sizeof(Exl3MoeParams) == 16, "EXL3 MoE ABI");
+
+inline float exl3_from_bf16(ushort x) {
+    return as_type<float>(uint(x) << 16u);
+}
+
+inline ushort exl3_to_bf16(float x) {
+    const uint bits = as_type<uint>(x);
+    // Round to nearest, ties to even. Never round a NaN payload to infinity.
+    if ((bits & 0x7fffffffu) > 0x7f800000u) return ushort((bits >> 16u) | 0x0040u);
+    return ushort((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+}
+
+inline float exl3_round(float x) {
+    return exl3_from_bf16(exl3_to_bf16(x));
+}
+
+inline uint exl3_u32(device const uchar* p, bool aligned) {
+    if (aligned) return *reinterpret_cast<device const uint*>(p);
+    return uint(p[0]) | (uint(p[1]) << 8u) | (uint(p[2]) << 16u) | (uint(p[3]) << 24u);
+}
+
+inline float exl3_meta(device const uchar* weights, uint offset, uint format, uint i) {
+    if (format == 2u) return as_type<float>(exl3_u32(weights + offset + i * 4u, (offset & 3u) == 0u));
+    device const uchar* p = weights + offset + i * 2u;
+    const ushort bits = (offset & 1u) == 0u ? *reinterpret_cast<device const ushort*>(p)
+        : ushort(uint(p[0]) | (uint(p[1]) << 8u));
+    return format == 1u ? exl3_from_bf16(bits) : float(as_type<half>(bits));
+}
+
+inline float exl3_epilogue(float y, device const uchar* weights, Exl3Matrix m, uint col) {
+    y *= exl3_meta(weights, m.svh, (m.formats >> 2u) & 3u, col);
+    if (m.scale != 0xffffffffu) y *= exl3_meta(weights, m.scale, (m.formats >> 4u) & 3u, col);
+    // MLX applies projection bias after casting both sides to the activation type.
+    y = exl3_round(y);
+    if (m.bias != 0xffffffffu) y = exl3_round(y + exl3_round(exl3_meta(weights, m.bias, (m.formats >> 6u) & 3u, col)));
+    return y;
+}
+
+// Exact EXL3 mul1 map from exl3_mlx/decode.metal (MIT): round FMA once to half.
+inline half exl3_mul1(uint x) {
+    x *= 0x83dcd12du;
+    const uint pairs = (x & 0x00ff00ffu) + ((x >> 8u) & 0x00ff00ffu);
+    const uint b = (pairs & 65535u) + (pairs >> 16u);
+    const half a = as_type<half>(ushort(0x6400u + b)); // exactly 1024 + b
+    return metal::fma(a, as_type<half>(ushort(0x1eee)), as_type<half>(ushort(0xc931)));
+}
+
+// Eight consecutive circular windows map to four K coordinates
+// (r,r+1,r+8,r+9) and the two columns c,c+8 for one lane of a 16x16 tile.
+inline half2x4 exl3_tile(device const uchar* ring, uint lane, uint rate, bool aligned) {
+    if (rate == 8u) {
+        // 4 bpw advances one word per lane. Exchange the history, including wrap.
+        const uint b = exl3_u32(ring + lane * 4u, aligned);
+        const uint a = simd_shuffle(b, (lane + 31u) & 31u);
+        return half2x4(half4(exl3_mul1(((a << 4u) | (b >> 28u)) & 65535u),
+                             exl3_mul1(((a << 8u) | (b >> 24u)) & 65535u),
+                             exl3_mul1(((a << 12u) | (b >> 20u)) & 65535u),
+                             exl3_mul1(b >> 16u)),
+                        half4(exl3_mul1((b >> 12u) & 65535u), exl3_mul1((b >> 8u) & 65535u),
+                             exl3_mul1((b >> 4u) & 65535u), exl3_mul1(b & 65535u)));
+    }
+    const uint words = 4u * rate;
+    const int first = int(lane * words) - 16;
+    const uint offset = uint(first) & 31u;
+    const uint at = first < 0 ? words - 1u : uint(first) >> 5u;
+    const uint next = at + 1u == words ? 0u : at + 1u;
+    const uint third = next + 1u == words ? 0u : next + 1u;
+    const uint a = exl3_u32(ring + at * 4u, aligned);
+    const uint b = exl3_u32(ring + next * 4u, aligned);
+    const uint c = offset + 16u + words > 64u ? exl3_u32(ring + third * 4u, aligned) : 0u;
+    const uint hi = offset ? (a << offset) | (b >> (32u - offset)) : a;
+    const uint lo = offset ? (b << offset) | (c >> (32u - offset)) : b;
+    const uint extra = c << offset;
+    half2x4 w;
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint shift = ((j + 1u) * rate) >> 1u;
+        const uint bits = shift <= 16u ? hi >> (16u - shift)
+            : shift < 48u ? (hi << (shift - 16u)) | (lo >> (48u - shift))
+            : shift == 48u ? lo
+            : shift < 64u ? (lo << (shift - 48u)) | (extra >> (80u - shift)) : extra >> 16u;
+        w[j >> 2u][j & 3u] = exl3_mul1(bits & 65535u);
+    }
+    return w;
+}
+
+// Compile out both the alignment check and state-window shifts. For a
+// halfword-aligned shard, rebuild a word from two native ushort loads;
+// packed byte loads do not read before/after an odd-offset tensor.
+template <uint Alignment>
+inline uint exl3_load_word(device const uchar* p) {
+    if (Alignment == 4u) return *reinterpret_cast<device const uint*>(p);
+    if (Alignment == 2u) {
+        device const ushort* h = reinterpret_cast<device const ushort*>(p);
+        return uint(h[0]) | (uint(h[1]) << 16u);
+    }
+    const uchar4 b = *reinterpret_cast<device const packed_uchar4*>(p);
+    return uint(b.x) | (uint(b.y) << 8u) | (uint(b.z) << 16u) | (uint(b.w) << 24u);
+}
+
+template <uint Rate, uint J>
+inline half exl3_state(uint hi, uint lo, uint extra) {
+    constexpr uint shift = ((J + 1u) * Rate) >> 1u;
+    uint bits;
+    if (shift <= 16u) bits = hi >> (16u - shift);
+    else if (shift < 48u) bits = (hi << (shift - 16u)) | (lo >> (48u - shift));
+    else if (shift == 48u) bits = lo;
+    else if (shift < 64u) bits = (lo << (shift - 48u)) | (extra >> (80u - shift));
+    else bits = extra >> 16u;
+    return exl3_mul1(bits & 65535u);
+}
+
+template <uint Rate, uint Alignment>
+inline half2x4 exl3_tile_specialized(device const uchar* ring, uint lane) {
+    if (Rate == 8u) {
+        const uint b = exl3_load_word<Alignment>(ring + lane * 4u);
+        const uint a = simd_shuffle(b, (lane + 31u) & 31u);
+        const uint ab = (a << 16u) | (b >> 16u);
+        return half2x4(half4(exl3_mul1((ab >> 12u) & 65535u),
+                             exl3_mul1((ab >> 8u) & 65535u),
+                             exl3_mul1((ab >> 4u) & 65535u),
+                             exl3_mul1(b >> 16u)),
+                        half4(exl3_mul1((b >> 12u) & 65535u), exl3_mul1((b >> 8u) & 65535u),
+                             exl3_mul1((b >> 4u) & 65535u), exl3_mul1(b & 65535u)));
+    }
+    if (Rate == 4u && Alignment >= 2u) {
+        // The serialized ring starts at the most significant halfword of
+        // each little-endian word. One halfword per lane plus its history
+        // is the complete state window for this rate.
+        const uint b = reinterpret_cast<device const ushort*>(ring)[lane ^ 1u];
+        const uint a = simd_shuffle(b, (lane + 31u) & 31u);
+        const uint ab = (a << 16u) | b;
+        return half2x4(half4(exl3_mul1((ab >> 14u) & 65535u), exl3_mul1((ab >> 12u) & 65535u),
+                             exl3_mul1((ab >> 10u) & 65535u), exl3_mul1((ab >> 8u) & 65535u)),
+                        half4(exl3_mul1((ab >> 6u) & 65535u), exl3_mul1((ab >> 4u) & 65535u),
+                             exl3_mul1((ab >> 2u) & 65535u), exl3_mul1(b)));
+    }
+    constexpr uint words = 4u * Rate;
+    const int first = int(lane * words) - 16;
+    const uint offset = uint(first) & 31u;
+    const uint at = first < 0 ? words - 1u : uint(first) >> 5u;
+    const uint next = at + 1u == words ? 0u : at + 1u;
+    const uint a = exl3_load_word<Alignment>(ring + at * 4u);
+    const uint b = exl3_load_word<Alignment>(ring + next * 4u);
+    const uint c = offset + 16u + words > 64u
+        ? exl3_load_word<Alignment>(ring + (next + 1u == words ? 0u : next + 1u) * 4u) : 0u;
+    // Split the right shift so offset zero inserts no history bits without
+    // a select or a shift by 32 (undefined in MSL).
+    const uint hi = (a << offset) | ((b >> 1u) >> (31u - offset));
+    const uint lo = (b << offset) | ((c >> 1u) >> (31u - offset));
+    const uint extra = c << offset;
+    return half2x4(half4(exl3_state<Rate, 0>(hi, lo, extra), exl3_state<Rate, 1>(hi, lo, extra),
+                         exl3_state<Rate, 2>(hi, lo, extra), exl3_state<Rate, 3>(hi, lo, extra)),
+                    half4(exl3_state<Rate, 4>(hi, lo, extra), exl3_state<Rate, 5>(hi, lo, extra),
+                         exl3_state<Rate, 6>(hi, lo, extra), exl3_state<Rate, 7>(hi, lo, extra)));
+}
+
+inline float2 exl3_dot_value(half2x4 w, float4 v, float2 acc) {
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j)
+        acc = metal::fma(float2(v[j]), float2(w[0][j], w[1][j]), acc);
+    return acc;
+}
+
+inline float4 exl3_dot_input(threadgroup const float* x) {
+    return float4(x[0], x[1], x[8], x[9]);
+}
+
+inline float2 exl3_dot(half2x4 w, threadgroup const float* x, float2 acc) {
+    return exl3_dot_value(w, exl3_dot_input(x), acc);
+}
+
+inline void exl3_publish(float2 v, threadgroup float* out, uint lane) {
+    v += simd_shuffle_xor(v, 1u);
+    v += simd_shuffle_xor(v, 2u);
+    if ((lane & 3u) == 0u) {
+        out[lane >> 2u] = v.x;
+        out[(lane >> 2u) + 8u] = v.y;
+    }
+}
+
+inline float4 exl3_had128(float4 x, uint lane) {
+    for (uint step = 1u; step < 32u; step <<= 1u) {
+        const float4 peer = simd_shuffle_xor(x, step);
+        x = (lane & step) == 0u ? x + peer : peer - x;
+    }
+    const float4 a(x.x + x.y, x.x - x.y, x.z + x.w, x.z - x.w);
+    return float4(a.xy + a.zw, a.xy - a.zw) * 0.08838834764831844f;
+}
+
+template <typename P>
+inline float4 exl3_load128(P x, uint lane) {
+    return float4(x[lane], x[lane + 32u], x[lane + 64u], x[lane + 96u]);
+}
+
+inline void exl3_input_rotate(device const ushort* x, device const uchar* weights, Exl3Matrix m,
+                              threadgroup float* dst, uint block, uint lane) {
+    float4 v;
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint c = block + lane + j * 32u;
+        v[j] = exl3_from_bf16(x[c]) * exl3_meta(weights, m.suh, m.formats & 3u, c);
+    }
+    v = exl3_had128(v, lane);
+    for (uint j = 0u; j < 4u; ++j) dst[lane + j * 32u] = v[j];
+}
+
+// Fast path for the dense checkpoint layout: aligned FP16 scales and a
+// 4 bpw ring. Optional scale/bias semantics outside this layout stay generic.
+inline bool exl3_dense_f16(Exl3Matrix m) {
+    return m.rate_x2 == 8u && m.formats == 0u && m.bias == 0xffffffffu &&
+        (m.trellis & 3u) == 0u && ((m.suh | m.svh | m.scale) & 1u) == 0u;
+}
+
+inline device const half* exl3_half_at(device const uchar* weights, uint offset) {
+    return reinterpret_cast<device const half*>(weights + offset);
+}
+
+inline void exl3_rotate_f16(device const ushort* x, device const half* suh,
+                             threadgroup float* dst, uint block, uint lane) {
+    const float4 v = exl3_had128(float4(exl3_from_bf16(x[block + lane]),
+        exl3_from_bf16(x[block + lane + 32u]), exl3_from_bf16(x[block + lane + 64u]),
+        exl3_from_bf16(x[block + lane + 96u])) * float4(exl3_load128(suh + block, lane)), lane);
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) dst[lane + j * 32u] = v[j];
+}
+
+template <uint K, uint N, uint Parts>
+inline void exl3_project_f16(device const ushort* x, device const uchar* weights, Exl3Matrix m,
+                             device ushort* y, threadgroup float* scratch, uint group, uint sg, uint lane) {
+    constexpr uint groups = 16u, tile_groups = groups / Parts, strips = 8u / tile_groups;
+    constexpr uint blocks = K / 128u, chunk = K / Parts;
+    constexpr uint bytes = 128u, stride = N / 16u * bytes;
+    const uint part = sg / tile_groups, tile = sg % tile_groups;
+    const uint base = group * 128u;
+    device const half* suh = exl3_half_at(weights, m.suh);
+    for (uint b = sg; b < blocks; b += groups) exl3_rotate_f16(x, suh, scratch + b * 128u, b * 128u, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const uchar* ring = weights + m.trellis + (part * (chunk / 16u)) * stride + (base / 16u + tile) * bytes;
+    threadgroup const float* xp = scratch + part * chunk + 2u * (lane & 3u);
+    float2 acc[strips];
+    #pragma unroll
+    for (uint s = 0u; s < strips; ++s) acc[s] = float2(0.0f);
+    for (uint k = 0u; k < chunk / 16u; ++k, ring += stride, xp += 16u) {
+        const float4 v = exl3_dot_input(xp);
+        #pragma unroll
+        for (uint s = 0u; s < strips; ++s)
+            acc[s] = exl3_dot_value(exl3_tile_specialized<8, 4>(ring + s * tile_groups * bytes, lane), v, acc[s]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint s = 0u; s < strips; ++s)
+        exl3_publish(acc[s], scratch + part * 128u + (tile + s * tile_groups) * 16u, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float4 v(0.0f);
+        #pragma unroll
+        for (uint pi = 0u; pi < Parts; ++pi) v += exl3_load128(scratch + pi * 128u, lane);
+        v = exl3_had128(v, lane);
+        device const half* svh = exl3_half_at(weights, m.svh);
+        device const half* scale = exl3_half_at(weights, m.scale);
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint c = base + lane + j * 32u;
+            y[c] = exl3_to_bf16((v[j] * float(svh[c])) * float(scale[c]));
+        }
+    }
+}
+
+inline void exl3_project_row(device const ushort* x, device const uchar* weights,
+                             Exl3ProjectionParams p, device ushort* y, threadgroup float* scratch,
+                             uint group, uint sg, uint lane) {
+    const Exl3Matrix m = p.matrix;
+    if (exl3_dense_f16(m)) {
+        if (p.k == 2048u) {
+            switch (p.n) {
+                case 512u: return exl3_project_f16<2048, 512, 8>(x, weights, m, y, scratch, group, sg, lane);
+                case 4096u: return exl3_project_f16<2048, 4096, 8>(x, weights, m, y, scratch, group, sg, lane);
+                case 8192u: return exl3_project_f16<2048, 8192, 8>(x, weights, m, y, scratch, group, sg, lane);
+            }
+        } else if (p.n == 2048u) {
+            if (p.k == 512u) return exl3_project_f16<512, 2048, 4>(x, weights, m, y, scratch, group, sg, lane);
+            if (p.k == 4096u) return exl3_project_f16<4096, 2048, 4>(x, weights, m, y, scratch, group, sg, lane);
+        }
+    }
+    const uint base = group * 128u;
+    const uint groups = p.k >= 512u ? 16u : 8u;
+    // Use the reference M=1 K-partition order, including its 4-way split for
+    // medium rectangular shapes, but finish the reduction in this group.
+    const bool reference_split = p.k >= 1024u && p.k <= 4096u && p.n >= 1024u && p.n < 4096u;
+    const uint parts = p.k >= 1024u && !reference_split ? 8u : p.k >= 512u ? 4u : 1u;
+    const uint tile_groups = groups / parts;
+    const uint strips = 8u / tile_groups;
+    const uint part = sg / tile_groups, tile = sg % tile_groups;
+    const uint blocks = p.k / 128u;
+    const uint part_blocks = (blocks + parts - 1u) / parts;
+    const uint chunk_blocks = min(part_blocks, 32u / parts);
+    const uint chunk = chunk_blocks * 128u;
+    const uint begin = blocks * part / parts, end = blocks * (part + 1u) / parts;
+    const uint bytes = m.rate_x2 * 16u;
+    const uint stride = (p.n / 16u) * bytes;
+    const bool aligned = (m.trellis & 3u) == 0u;
+    device const uchar* packed = weights + m.trellis;
+    float2 acc[4] = { float2(0), float2(0), float2(0), float2(0) };
+    for (uint start = 0u; start < part_blocks; start += chunk_blocks) {
+        for (uint i = sg; i < parts * chunk_blocks; i += groups) {
+            const uint pi = i / chunk_blocks;
+            const uint block = blocks * pi / parts + start + i % chunk_blocks;
+            if (block < blocks * (pi + 1u) / parts)
+                exl3_input_rotate(x, weights, m, scratch + i * 128u, block * 128u, lane);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint k0 = (begin + start) * 8u;
+        const uint k1 = min(end, begin + start + chunk_blocks) * 8u;
+        for (uint k = k0; k < k1; ++k) {
+            const uint r = part * chunk + (k - k0) * 16u + 2u * (lane & 3u);
+            for (uint s = 0u; s < strips; ++s) {
+                const uint t = base / 16u + tile + s * tile_groups;
+                acc[s] = exl3_dot(exl3_tile(packed + k * stride + t * bytes, lane, m.rate_x2, aligned),
+                                  scratch + r, acc[s]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint s = 0u; s < strips; ++s)
+        exl3_publish(acc[s], scratch + part * 128u + (tile + s * tile_groups) * 16u, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float4 v(0.0f);
+        for (uint pi = 0u; pi < parts; ++pi) v += exl3_load128(scratch + pi * 128u, lane);
+        v = exl3_had128(v, lane);
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint c = base + lane + j * 32u;
+            y[c] = exl3_to_bf16(exl3_epilogue(v[j], weights, m, c));
+        }
+    }
+}
+
+kernel void exl3_project(
+    device const ushort* x [[buffer(0)]], device const uchar* weights [[buffer(1)]],
+    constant Exl3ProjectionParams& p [[buffer(2)]], device ushort* y [[buffer(3)]],
+    uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[4096];
+    exl3_project_row(x, weights, p, y, scratch, group, sg, lane);
+}
+
+// Two independently rotated prompt rows share the ring decode and weight
+// traffic. Carry the original M=1 partials and epilogue order for each row.
+template <uint N>
+inline void exl3_project_pair(device const ushort* x, device const uchar* weights,
+                              Exl3Matrix m, device ushort* y, uint row_stride,
+                              threadgroup float* scratch, uint group, uint sg, uint lane) {
+    constexpr uint K = 2048u, Parts = 8u, Strips = 4u, Stride = N * 8u;
+    const uint part = sg / 2u, tile = sg % 2u;
+    const uint base = group * 128u;
+    device const half* suh = exl3_half_at(weights, m.suh);
+    exl3_rotate_f16(x, suh, scratch + sg * 128u, sg * 128u, lane);
+    exl3_rotate_f16(x + K, suh, scratch + K + sg * 128u, sg * 128u, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const uchar* ring = weights + m.trellis + part * 16u * Stride + (base / 16u + tile) * 128u;
+    threadgroup const float* xp = scratch + part * 256u + 2u * (lane & 3u);
+    float2 a[Strips], b[Strips];
+    #pragma unroll
+    for (uint s = 0u; s < Strips; ++s) { a[s] = float2(0); b[s] = float2(0); }
+    for (uint k = 0u; k < 16u; ++k, ring += Stride, xp += 16u) {
+        const float4 v0 = exl3_dot_input(xp), v1 = exl3_dot_input(xp + K);
+        #pragma unroll
+        for (uint s = 0u; s < Strips; ++s) {
+            const half2x4 w = exl3_tile_specialized<8, 4>(ring + s * 256u, lane);
+            a[s] = exl3_dot_value(w, v0, a[s]);
+            b[s] = exl3_dot_value(w, v1, b[s]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint s = 0u; s < Strips; ++s) {
+        const uint col = part * 128u + (tile + s * 2u) * 16u;
+        exl3_publish(a[s], scratch + col, lane);
+        exl3_publish(b[s], scratch + K + col, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < 2u) {
+        float4 v(0.0f);
+        #pragma unroll
+        for (uint p = 0u; p < Parts; ++p) v += exl3_load128(scratch + sg * K + p * 128u, lane);
+        v = exl3_had128(v, lane);
+        device const half* svh = exl3_half_at(weights, m.svh);
+        device const half* scale = exl3_half_at(weights, m.scale);
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint c = base + lane + j * 32u;
+            y[sg * row_stride + c] = exl3_to_bf16((v[j] * float(svh[c])) * float(scale[c]));
+        }
+    }
+}
+
+kernel void exl3_project_group(
+    device const ushort* x [[buffer(0)]], device const uchar* weights [[buffer(1)]],
+    constant Exl3ProjectionGroup& g [[buffer(2)]], device ushort* y [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = group.y * 2u;
+    const bool paired = row + 1u < g.rows;
+    const uint col = group.x * 128u;
+    uint i = 0, start = 0;
+    while (i + 1u < g.count && col >= start + g.projections[i].n) start += g.projections[i++].n;
+    const Exl3ProjectionParams p = g.projections[i];
+    const uint tile = (col - start) / 128u;
+    x += row * g.input_width;
+    y += row * g.output_width + start;
+    threadgroup float scratch[4096];
+    if (paired && p.k == 2048u && exl3_dense_f16(p.matrix)) {
+        switch (p.n) {
+            case 512u: return exl3_project_pair<512>(x, weights, p.matrix, y, g.output_width, scratch, tile, sg, lane);
+            case 4096u: return exl3_project_pair<4096>(x, weights, p.matrix, y, g.output_width, scratch, tile, sg, lane);
+            case 8192u: return exl3_project_pair<8192>(x, weights, p.matrix, y, g.output_width, scratch, tile, sg, lane);
+        }
+    }
+    exl3_project_row(x, weights, p, y, scratch, tile, sg, lane);
+    if (paired) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        exl3_project_row(x + g.input_width, weights, p, y + g.output_width, scratch, tile, sg, lane);
+    }
+}
+
+// Rotate each common dense attention input once, rather than once per
+// 128-column output tile. Matrix-specific signs keep the original EXL3 math.
+kernel void exl3_dense_input_had(
+    device const ushort* x [[buffer(0)]], device const uchar* weights [[buffer(1)]],
+    device float* rotated [[buffer(2)]], constant Exl3ProjectionGroup& g [[buffer(3)]],
+    uint3 at [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint block = at.x * 128u, row = at.y, proj = at.z;
+    x += row * 2048u + block;
+    device const half* suh = exl3_half_at(weights, g.projections[proj].matrix.suh) + block;
+    const float4 v = exl3_had128(float4(exl3_from_bf16(x[lane]), exl3_from_bf16(x[lane + 32u]),
+        exl3_from_bf16(x[lane + 64u]), exl3_from_bf16(x[lane + 96u])) * float4(exl3_load128(suh, lane)), lane);
+    rotated += (proj * g.rows + row) * 2048u + block;
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) rotated[lane + j * 32u] = v[j];
+}
+
+template <uint N>
+inline void exl3_dense_from_had(device const float* rotated, device const uchar* weights,
+                                Exl3Matrix m, device ushort* y, uint stride_y, uint active,
+                                threadgroup float* scratch, uint block, uint sg, uint lane) {
+    constexpr uint k = 2048u, stride = N * 8u, parts = 8u, M = 4u;
+    const uint part = sg / 2u, tile = sg % 2u, base = block * 128u;
+    device const uchar* ring = weights + m.trellis + part * 16u * stride + (base / 16u + tile) * 128u;
+    device const float* at = rotated + part * 256u + 2u * (lane & 3u);
+    float2 acc[M][4] = {};
+    for (uint j = 0u; j < 16u; ++j, ring += stride, at += 16u) {
+        float4 v[M];
+        #pragma unroll
+        for (uint r = 0u; r < M; ++r) if (r < active) {
+            device const float* xp = at + r * k;
+            v[r] = float4(xp[0], xp[1], xp[8], xp[9]);
+        }
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) {
+            const half2x4 w = exl3_tile_specialized<8, 4>(ring + s * 256u, lane);
+            #pragma unroll
+            for (uint r = 0u; r < M; ++r) if (r < active) acc[r][s] = exl3_dot_value(w, v[r], acc[r][s]);
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < M; ++r) if (r < active) {
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) exl3_publish(acc[r][s], scratch + r * 1024u + part * 128u + (tile + s * 2u) * 16u, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < active) {
+        float4 v(0.0f);
+        #pragma unroll
+        for (uint p = 0u; p < parts; ++p) v += exl3_load128(scratch + sg * 1024u + p * 128u, lane);
+        v = exl3_had128(v, lane);
+        device const half* svh = exl3_half_at(weights, m.svh);
+        device const half* scale = exl3_half_at(weights, m.scale);
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint i = base + lane + j * 32u;
+            y[sg * stride_y + i] = exl3_to_bf16((v[j] * float(svh[i])) * float(scale[i]));
+        }
+    }
+}
+
+kernel void exl3_dense_input_dot(
+    device const float* rotated [[buffer(0)]], device const uchar* weights [[buffer(1)]],
+    device ushort* y [[buffer(2)]], constant Exl3ProjectionGroup& g [[buffer(3)]],
+    uint2 at [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint col = at.x * 128u, row = at.y * 4u;
+    uint i = 0u, start = 0u;
+    while (i + 1u < g.count && col >= start + g.projections[i].n) start += g.projections[i++].n;
+    const Exl3ProjectionParams p = g.projections[i];
+    const uint block = (col - start) / 128u;
+    rotated += (i * g.rows + row) * 2048u;
+    y += row * g.output_width + start;
+    threadgroup float scratch[4096];
+    const uint active = min(4u, g.rows - row);
+    switch (p.n) {
+        case 512u: return exl3_dense_from_had<512>(rotated, weights, p.matrix, y, g.output_width, active, scratch, block, sg, lane);
+        case 4096u: return exl3_dense_from_had<4096>(rotated, weights, p.matrix, y, g.output_width, active, scratch, block, sg, lane);
+        case 8192u: return exl3_dense_from_had<8192>(rotated, weights, p.matrix, y, g.output_width, active, scratch, block, sg, lane);
+    }
+}
+
+inline uint exl3_moe_parts(uint k) { return min(k / 128u, 4u); }
+
+template <uint Rate, uint Alignment>
+inline float2 exl3_dot_range(device const uchar* packed, threadgroup const float* x,
+                              uint t, uint n, uint k0, uint count, uint lane, uint rate, float2 acc) {
+    const uint bytes = (Rate ? Rate : rate) * 16u;
+    const uint stride = n / 16u * bytes;
+    device const uchar* ring = packed + k0 * stride + t * bytes;
+    x += 2u * (lane & 3u);
+    #pragma clang loop unroll_count(2)
+    for (uint k = 0u; k < count; ++k, ring += stride, x += 16u) {
+        const half2x4 w = Rate ? exl3_tile_specialized<(Rate ? Rate : 2), Alignment>(ring, lane)
+                              : exl3_tile(ring, lane, rate, Alignment == 4u);
+        acc = exl3_dot(w, x, acc);
+    }
+    return acc;
+}
+
+// Give each K slice its own threadgroup for the narrow 2048-column outputs.
+// This keeps the original four K slices and FMA order but allows 64
+// threadgroups (rather than 16) to execute the trellis dots concurrently.
+kernel void exl3_out_dot(
+    device const ushort* x [[buffer(0)]], device const uchar* weights [[buffer(1)]],
+    device float* dots [[buffer(2)]], constant Exl3ProjectionParams& p [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint chunk = 1024u;
+    const uint start = group.y * chunk, block = sg * 128u;
+    threadgroup float rotated[chunk];
+    exl3_rotate_f16(x, exl3_half_at(weights, p.matrix.suh), rotated + block, start + block, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint t = group.x * 8u + sg;
+    float2 v = exl3_dot_range<8, 4>(weights + p.matrix.trellis, rotated, t, 2048u,
+                                    start / 16u, chunk / 16u, lane, 8u, float2(0.0f));
+    v += simd_shuffle_xor(v, 1u);
+    v += simd_shuffle_xor(v, 2u);
+    if ((lane & 3u) == 0u) {
+        device float* dst = dots + group.y * 2048u + t * 16u + (lane >> 2u);
+        dst[0] = v.x;
+        dst[8] = v.y;
+    }
+}
+
+// Same slice layout as exl3_out_dot, but share the trellis load and decode
+// across two rows. All reductions remain independent and in M=1 order.
+struct Exl3OutRows { Exl3ProjectionParams proj; uint rows; };
+
+kernel void exl3_out_pair_dot(
+    device const ushort* x [[buffer(0)]], device const uchar* weights [[buffer(1)]],
+    device float* dots [[buffer(2)]], constant Exl3OutRows& cfg [[buffer(3)]],
+    uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint chunk = 1024u, k = 4096u, n = 2048u, stride = n * 8u;
+    const uint row = group.z * 2u, part = group.y, start = part * chunk, block = sg * 128u;
+    const bool paired = row + 1u < cfg.rows;
+    const Exl3ProjectionParams p = cfg.proj;
+    threadgroup float rotated[2][chunk];
+    device const half* suh = exl3_half_at(weights, p.matrix.suh);
+    exl3_rotate_f16(x + row * k, suh, rotated[0] + block, start + block, lane);
+    if (paired) exl3_rotate_f16(x + (row + 1u) * k, suh, rotated[1] + block, start + block, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint t = group.x * 8u + sg;
+    device const uchar* ring = weights + p.matrix.trellis + start / 16u * stride + t * 128u;
+    float2 a(0.0f), b(0.0f);
+    #pragma clang loop unroll_count(2)
+    for (uint j = 0u; j < chunk / 16u; ++j, ring += stride) {
+        const uint col = j * 16u + 2u * (lane & 3u);
+        const half2x4 w = exl3_tile_specialized<8, 4>(ring, lane);
+        a = exl3_dot(w, rotated[0] + col, a);
+        if (paired) b = exl3_dot(w, rotated[1] + col, b);
+    }
+    a += simd_shuffle_xor(a, 1u);
+    a += simd_shuffle_xor(a, 2u);
+    if (paired) {
+        b += simd_shuffle_xor(b, 1u);
+        b += simd_shuffle_xor(b, 2u);
+    }
+    if ((lane & 3u) == 0u) {
+        device float* dst = dots + (row * 4u + part) * n + t * 16u + (lane >> 2u);
+        dst[0] = a.x;
+        dst[8] = a.y;
+        if (paired) { dst[4u * n] = b.x; dst[4u * n + 8u] = b.y; }
+    }
+}
+
+kernel void exl3_out_finish(
+    device const float* dots [[buffer(0)]], device const uchar* weights [[buffer(1)]],
+    device ushort* y [[buffer(2)]], constant Exl3ProjectionParams& p [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint base = group.x * 128u;
+    dots += group.y * 4u * 2048u;
+    y += group.y * 2048u;
+    float4 v(0.0f);
+    #pragma unroll
+    for (uint part = 0u; part < 4u; ++part)
+        v += exl3_load128(dots + part * 2048u + base, lane);
+    v = exl3_had128(v, lane);
+    device const half* svh = exl3_half_at(weights, p.matrix.svh);
+    device const half* scale = exl3_half_at(weights, p.matrix.scale);
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint col = base + lane + j * 32u;
+        y[col] = exl3_to_bf16((v[j] * float(svh[col])) * float(scale[col]));
+    }
+}
+
+template <uint Alignment>
+inline float2 exl3_routed_rate(device const uchar* packed, threadgroup const float* x,
+                               uint t, uint n, uint k0, uint count, uint lane, uint rate, float2 acc) {
+    // Real expert rates vary by GPU-selected ID, but never within a group.
+    switch (rate) {
+        case 3u: return exl3_dot_range<3, Alignment>(packed, x, t, n, k0, count, lane, rate, acc);
+        case 4u: return exl3_dot_range<4, Alignment>(packed, x, t, n, k0, count, lane, rate, acc);
+        case 5u: return exl3_dot_range<5, Alignment>(packed, x, t, n, k0, count, lane, rate, acc);
+        case 6u: return exl3_dot_range<6, Alignment>(packed, x, t, n, k0, count, lane, rate, acc);
+        case 7u: return exl3_dot_range<7, Alignment>(packed, x, t, n, k0, count, lane, rate, acc);
+        case 8u: return exl3_dot_range<8, Alignment>(packed, x, t, n, k0, count, lane, rate, acc);
+        case 10u: return exl3_dot_range<10, Alignment>(packed, x, t, n, k0, count, lane, rate, acc);
+        case 12u: return exl3_dot_range<12, Alignment>(packed, x, t, n, k0, count, lane, rate, acc);
+        default: return exl3_dot_range<0, Alignment>(packed, x, t, n, k0, count, lane, rate, acc);
+    }
+}
+
+inline float2 exl3_routed_dot(device const uchar* weights, Exl3Matrix m, threadgroup const float* x,
+                              uint t, uint n, uint k0, uint count, uint lane, float2 acc) {
+    device const uchar* packed = weights + m.trellis;
+    switch (m.trellis & 3u) {
+        case 0u: return exl3_routed_rate<4>(packed, x, t, n, k0, count, lane, m.rate_x2, acc);
+        case 2u: return exl3_routed_rate<2>(packed, x, t, n, k0, count, lane, m.rate_x2, acc);
+        default: return exl3_routed_rate<1>(packed, x, t, n, k0, count, lane, m.rate_x2, acc);
+    }
+}
+
+// Fixed-shape two-pass Qwen4 shared expert; see SharedParams in exl3.zig.
+// This sigmoid intentionally rounds *each operator*, as in the unfused
+// native qwen4_swiglu(round_silu=1) and qwen4_shared_gate kernels.
+inline float exl3_shared_sigmoid(float x) {
+    const float e = exl3_round(precise::exp(abs(x)));
+    const float n = exl3_round(1.0f / exl3_round(1.0f + e));
+    return x < 0.0f ? n : exl3_round(1.0f - n);
+}
+
+kernel void exl3_shared_dot(
+    device const ushort* x [[buffer(0)]],
+    device const uchar* weights [[buffer(1)]],
+    constant Exl3SharedParams& p [[buffer(2)]],
+    device const ushort* logit_weight [[buffer(3)]],
+    device float* dots [[buffer(4)]],
+    uint2 at [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint k = 2048u, i = 512u, parts = 8u, groups = 4u;
+    constexpr uint per_part = 2u * i / (groups * 16u), scalar_at = parts * 2u * i;
+    const uint group = at.x;
+    x += at.y * k;
+    dots += at.y * (scalar_at + 1u);
+    if (group == parts * per_part) {
+        if (sg != 0u) return;
+        float dot = 0.0f;
+        for (uint j = 4u * lane; j < k; j += 128u) {
+            #pragma unroll
+            for (uint z = 0u; z < 4u; ++z)
+                dot = metal::fma(exl3_from_bf16(x[j + z]), exl3_from_bf16(logit_weight[j + z]), dot);
+        }
+        #pragma unroll
+        for (ushort hop = 16u; hop; hop >>= 1u) dot += simd_shuffle_down(dot, hop);
+        if (lane == 0u) dots[scalar_at] = exl3_shared_sigmoid(exl3_round(dot));
+        return;
+    }
+    const uint part = group / per_part;
+    const uint t = group % per_part * groups + sg;
+    const Exl3Matrix m = t < i / 16u ? p.gate : p.up;
+    constexpr uint blocks = k / (128u * parts);
+    const uint first = part * blocks;
+    threadgroup float rotated[blocks * 128u];
+    if (sg < blocks)
+        exl3_rotate_f16(x, exl3_half_at(weights, m.suh), rotated + sg * 128u, (first + sg) * 128u, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float2 v = exl3_dot_range<8, 4>(weights + m.trellis, rotated, t % (i / 16u), i,
+                                    first * 8u, blocks * 8u, lane, 8u, float2(0.0f));
+    v += simd_shuffle_xor(v, 1u);
+    v += simd_shuffle_xor(v, 2u);
+    if ((lane & 3u) == 0u) {
+        device float* dst = dots + part * 2u * i + t * 16u + (lane >> 2u);
+        dst[0] = v.x;
+        dst[8] = v.y;
+    }
+}
+
+kernel void exl3_shared_down(
+    device const float* dots [[buffer(0)]],
+    device const uchar* weights [[buffer(1)]],
+    constant Exl3SharedParams& p [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint k = 2048u, i = 512u, gate_parts = 8u, parts = 4u, tile_groups = 4u;
+    const uint base = group.x * 128u;
+    dots += group.y * (gate_parts * 2u * i + 1u);
+    y += group.y * k;
+    const Exl3Matrix down = p.down;
+    threadgroup float scratch[i];
+    if (sg < i / 128u) {
+        const uint block = sg * 128u;
+        float4 a(0.0f), b(0.0f);
+        #pragma unroll
+        for (uint part = 0u; part < gate_parts; ++part) {
+            a += exl3_load128(dots + part * 2u * i + block, lane);
+            b += exl3_load128(dots + part * 2u * i + i + block, lane);
+        }
+        a = exl3_had128(a, lane);
+        b = exl3_had128(b, lane);
+        const float4 gs = exl3_load128(exl3_half_at(weights, p.gate.svh) + block, lane);
+        const float4 us = exl3_load128(exl3_half_at(weights, p.up.svh) + block, lane);
+        const float4 gm = exl3_load128(exl3_half_at(weights, p.gate.scale) + block, lane);
+        const float4 um = exl3_load128(exl3_half_at(weights, p.up.scale) + block, lane);
+        const float4 signs = exl3_load128(exl3_half_at(weights, down.suh) + block, lane);
+        float4 v;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const float g = exl3_round((a[j] * gs[j]) * gm[j]);
+            const float u = exl3_round((b[j] * us[j]) * um[j]);
+            const float silu = exl3_round(g * exl3_shared_sigmoid(g));
+            v[j] = exl3_round(silu * u) * signs[j];
+        }
+        v = exl3_had128(v, lane);
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) scratch[block + lane + j * 32u] = v[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint part = sg / tile_groups, t = sg % tile_groups;
+    constexpr uint bytes = 128u, stride = k / 16u * bytes;
+    constexpr uint chunk = i / parts;
+    const uint first = part * chunk / 16u;
+    device const uchar* ring = weights + down.trellis + first * stride + (base / 16u + t) * bytes;
+    threadgroup const float* x = scratch + part * chunk + 2u * (lane & 3u);
+    float2 low(0.0f), high(0.0f);
+    #pragma unroll
+    for (uint j = 0u; j < chunk / 16u; ++j, ring += stride, x += 16u) {
+        const float4 v = exl3_dot_input(x);
+        low = exl3_dot_value(exl3_tile_specialized<8, 4>(ring, lane), v, low);
+        high = exl3_dot_value(exl3_tile_specialized<8, 4>(ring + tile_groups * bytes, lane), v, high);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    exl3_publish(low, scratch + part * 128u + t * 16u, lane);
+    exl3_publish(high, scratch + part * 128u + (t + tile_groups) * 16u, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float4 v(0.0f);
+        #pragma unroll
+        for (uint j = 0u; j < parts; ++j) v += exl3_load128(scratch + j * 128u, lane);
+        v = exl3_had128(v, lane);
+        const float4 vs = exl3_load128(exl3_half_at(weights, down.svh) + base, lane);
+        const float4 vm = exl3_load128(exl3_half_at(weights, down.scale) + base, lane);
+        const float w = dots[gate_parts * 2u * i];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j)
+            y[base + lane + j * 32u] = exl3_round((v[j] * vs[j]) * vm[j]) * w;
+    }
+}
+
+// Batched shared expert. Each SIMD group advances independent per-row dot
+// chains with the same decoded trellis tile, keeping the K slices, FMA order,
+// reductions and BF16 round points of the single-row kernels above.
+// Matches shared_rows_per_group in encodeRowsMoe; the dot/output layout is
+// still row-major, including the scalar sigmoid at the end of each dot row.
+constant constexpr uint exl3_shared_rows = 4u;
+
+kernel void exl3_shared_rows_dot(
+    device const ushort* x [[buffer(0)]],
+    device const uchar* weights [[buffer(1)]],
+    constant Exl3SharedParams& p [[buffer(2)]],
+    device const ushort* logit_weight [[buffer(3)]],
+    device float* dots [[buffer(4)]],
+    constant uint& rows [[buffer(5)]],
+    uint2 at [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint k = 2048u, i = 512u, parts = 8u, groups = 4u;
+    constexpr uint per_part = 2u * i / (groups * 16u), scalar_at = parts * 2u * i;
+    constexpr uint blocks = k / (128u * parts), chunk = blocks * 128u;
+    constexpr uint bytes = 128u, stride = i / 16u * bytes;
+    const uint row = at.y * exl3_shared_rows;
+    const uint live = min(rows - row, exl3_shared_rows);
+    x += row * k;
+    dots += row * (scalar_at + 1u);
+    if (at.x == parts * per_part) {
+        if (sg >= live) return;
+        x += sg * k;
+        float dot = 0.0f;
+        for (uint j = 4u * lane; j < k; j += 128u) {
+            #pragma unroll
+            for (uint z = 0u; z < 4u; ++z)
+                dot = metal::fma(exl3_from_bf16(x[j + z]), exl3_from_bf16(logit_weight[j + z]), dot);
+        }
+        #pragma unroll
+        for (ushort hop = 16u; hop; hop >>= 1u) dot += simd_shuffle_down(dot, hop);
+        if (lane == 0u) dots[sg * (scalar_at + 1u) + scalar_at] = exl3_shared_sigmoid(exl3_round(dot));
+        return;
+    }
+    const uint part = at.x / per_part;
+    const uint t = at.x % per_part * groups + sg;
+    const Exl3Matrix m = t < i / 16u ? p.gate : p.up;
+    const uint first = part * blocks;
+    threadgroup float rotated[exl3_shared_rows][chunk];
+    // Cooperate on row/block rotations before the weight-major dot loop.
+    #pragma unroll
+    for (uint s = sg; s < blocks * exl3_shared_rows; s += groups) {
+        const uint r = s / blocks, b = s % blocks;
+        if (r < live) {
+            exl3_rotate_f16(x + r * k, exl3_half_at(weights, m.suh), rotated[r] + b * 128u, (first + b) * 128u, lane);
+        } else {
+            // Pad a short final group without reading rows outside the slab.
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) rotated[r][b * 128u + lane + j * 32u] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const uchar* ring = weights + m.trellis + first * 8u * stride + (t % (i / 16u)) * bytes;
+    float2 v[exl3_shared_rows] = {};
+    #pragma clang loop unroll_count(2)
+    for (uint j = 0u; j < chunk / 16u; ++j, ring += stride) {
+        const half2x4 w = exl3_tile_specialized<8, 4>(ring, lane);
+        const uint col = j * 16u + 2u * (lane & 3u);
+        #pragma unroll
+        for (uint r = 0u; r < exl3_shared_rows; ++r) v[r] = exl3_dot(w, rotated[r] + col, v[r]);
+    }
+    #pragma unroll
+    for (uint r = 0u; r < exl3_shared_rows; ++r) {
+        if (r >= live) break;
+        v[r] += simd_shuffle_xor(v[r], 1u);
+        v[r] += simd_shuffle_xor(v[r], 2u);
+        if ((lane & 3u) == 0u) {
+            device float* dst = dots + r * (scalar_at + 1u) + part * 2u * i + t * 16u + (lane >> 2u);
+            dst[0] = v[r].x;
+            dst[8] = v[r].y;
+        }
+    }
+}
+
+kernel void exl3_shared_rows_down(
+    device const float* dots [[buffer(0)]],
+    device const uchar* weights [[buffer(1)]],
+    constant Exl3SharedParams& p [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant uint& rows [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint k = 2048u, i = 512u, gate_parts = 8u, parts = 4u, tile_groups = 4u;
+    constexpr uint scalar_at = gate_parts * 2u * i, blocks = i / 128u;
+    const uint row = group.y * exl3_shared_rows;
+    const uint live = min(rows - row, exl3_shared_rows);
+    const uint base = group.x * 128u;
+    dots += row * (scalar_at + 1u);
+    y += row * k;
+    const Exl3Matrix down = p.down;
+    threadgroup float scratch[exl3_shared_rows][i];
+    if (sg < blocks * exl3_shared_rows) {
+        const uint r = sg / blocks, block = (sg % blocks) * 128u;
+        float4 v(0.0f);
+        if (r < live) {
+            device const float* row_dots = dots + r * (scalar_at + 1u);
+            float4 a(0.0f), b(0.0f);
+            #pragma unroll
+            for (uint part = 0u; part < gate_parts; ++part) {
+                a += exl3_load128(row_dots + part * 2u * i + block, lane);
+                b += exl3_load128(row_dots + part * 2u * i + i + block, lane);
+            }
+            a = exl3_had128(a, lane);
+            b = exl3_had128(b, lane);
+            const float4 gs = exl3_load128(exl3_half_at(weights, p.gate.svh) + block, lane);
+            const float4 us = exl3_load128(exl3_half_at(weights, p.up.svh) + block, lane);
+            const float4 gm = exl3_load128(exl3_half_at(weights, p.gate.scale) + block, lane);
+            const float4 um = exl3_load128(exl3_half_at(weights, p.up.scale) + block, lane);
+            const float4 signs = exl3_load128(exl3_half_at(weights, down.suh) + block, lane);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                const float g = exl3_round((a[j] * gs[j]) * gm[j]);
+                const float u = exl3_round((b[j] * us[j]) * um[j]);
+                const float silu = exl3_round(g * exl3_shared_sigmoid(g));
+                v[j] = exl3_round(silu * u) * signs[j];
+            }
+            v = exl3_had128(v, lane);
+        }
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) scratch[r][block + lane + j * 32u] = v[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint part = sg / tile_groups, t = sg % tile_groups;
+    constexpr uint bytes = 128u, stride = k / 16u * bytes, chunk = i / parts;
+    const uint first = part * chunk / 16u;
+    device const uchar* ring = weights + down.trellis + first * stride + (base / 16u + t) * bytes;
+    float2 low[exl3_shared_rows] = {}, high[exl3_shared_rows] = {};
+    #pragma unroll
+    for (uint j = 0u; j < chunk / 16u; ++j, ring += stride) {
+        const uint col = part * chunk + j * 16u + 2u * (lane & 3u);
+        const half2x4 wl = exl3_tile_specialized<8, 4>(ring, lane);
+        const half2x4 wh = exl3_tile_specialized<8, 4>(ring + tile_groups * bytes, lane);
+        #pragma unroll
+        for (uint r = 0u; r < exl3_shared_rows; ++r) {
+            const float4 v = exl3_dot_input(scratch[r] + col);
+            low[r] = exl3_dot_value(wl, v, low[r]);
+            high[r] = exl3_dot_value(wh, v, high[r]);
+        }
+    }
+    // Reuse each row's input scratch for that row's four K-slice sums.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint r = 0u; r < exl3_shared_rows; ++r) {
+        exl3_publish(low[r], scratch[r] + part * 128u + t * 16u, lane);
+        exl3_publish(high[r], scratch[r] + part * 128u + (t + tile_groups) * 16u, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < live) {
+        float4 v(0.0f);
+        #pragma unroll
+        for (uint j = 0u; j < parts; ++j) v += exl3_load128(scratch[sg] + j * 128u, lane);
+        v = exl3_had128(v, lane);
+        const float4 vs = exl3_load128(exl3_half_at(weights, down.svh) + base, lane);
+        const float4 vm = exl3_load128(exl3_half_at(weights, down.scale) + base, lane);
+        const float w = dots[sg * (scalar_at + 1u) + scalar_at];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j)
+            y[sg * k + base + lane + j * 32u] = exl3_round((v[j] * vs[j]) * vm[j]) * w;
+    }
+}
+
+kernel void exl3_moe_gate(
+    device const ushort* x [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device const uchar* weights [[buffer(2)]],
+    device const Exl3Expert* experts [[buffer(3)]],
+    constant Exl3MoeParams& p [[buffer(4)]],
+    device float* dots [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint route = group.y, parts = exl3_moe_parts(p.k);
+    const uint part = group.z % parts, row = group.z / parts;
+    x += row * p.k;
+    ids += row * 8u;
+    dots += row * 8u * parts * 2u * p.i;
+    const uint id = ids[route];
+    if (id >= p.expert_count) return; // down skips these scratch rows
+    const Exl3Matrix m = experts[id].gate_up;
+    const uint width = p.i * 2u;
+    const uint blocks = p.k / 128u;
+    const uint first = blocks * part / parts, last = blocks * (part + 1u) / parts;
+    const uint t = group.x * 4u + sg;
+    // Share an input K partition's rotations between four 16-column SIMDgroups.
+    constexpr uint chunk_blocks = 8u;
+    threadgroup float rotated[chunk_blocks * 128u];
+    float2 acc(0.0f);
+    for (uint start = first; start < last; start += chunk_blocks) {
+        const uint chunk = min(last - start, chunk_blocks);
+        for (uint b = sg; b < chunk; b += 4u)
+            exl3_input_rotate(x, weights, m, rotated + b * 128u, (start + b) * 128u, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        acc = exl3_routed_dot(weights, m, rotated, t, width, start * 8u, chunk * 8u, lane, acc);
+        if (start + chunk_blocks < last) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    acc += simd_shuffle_xor(acc, 1u);
+    acc += simd_shuffle_xor(acc, 2u);
+    if ((lane & 3u) == 0u) {
+        device float* dst = dots + (route * parts + part) * width + t * 16u + (lane >> 2u);
+        dst[0] = acc.x;
+        dst[8] = acc.y;
+    }
+}
+
+kernel void exl3_moe_down(
+    device const float* dots [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device const uchar* weights [[buffer(2)]],
+    device const Exl3Expert* experts [[buffer(3)]],
+    constant Exl3MoeParams& p [[buffer(4)]],
+    device const float* router_weights [[buffer(5)]],
+    device float* rows [[buffer(6)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint route = group.y, base = group.x * 128u, row = group.z;
+    const uint parts = exl3_moe_parts(p.k);
+    ids += row * 8u;
+    router_weights += row * 8u;
+    rows += row * 8u * p.k;
+    dots += row * 8u * parts * 2u * p.i;
+    const uint id = ids[route];
+    device float* out = rows + route * p.k + base;
+    if (id >= p.expert_count) {
+        if (sg == 0u) for (uint j = 0u; j < 4u; ++j) out[lane + j * 32u] = 0.0f;
+        return;
+    }
+    const Exl3Expert e = experts[id];
+    device const float* raw = dots + route * parts * 2u * p.i;
+    threadgroup float mid[2048];
+    threadgroup float scratch[128];
+    // Reduce gate/up K slices, then Had128, SwiGLU (round), and the input
+    // Had128 for down. Every output block reuses these intermediates in SRAM.
+    for (uint block = sg * 128u; block < p.i; block += 8u * 128u) {
+        float4 gate = exl3_load128(raw + block, lane);
+        float4 up = exl3_load128(raw + p.i + block, lane);
+        for (uint part = 1u; part < parts; ++part) {
+            gate += exl3_load128(raw + part * 2u * p.i + block, lane);
+            up += exl3_load128(raw + (part * 2u + 1u) * p.i + block, lane);
+        }
+        gate = exl3_had128(gate, lane);
+        up = exl3_had128(up, lane);
+        float4 v;
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint c = block + lane + j * 32u;
+            const float a = exl3_epilogue(gate[j], weights, e.gate_up, c);
+            const float b = exl3_epilogue(up[j], weights, e.gate_up, p.i + c);
+            const float silu = a / (1.0f + metal::exp(-a));
+            v[j] = exl3_round(silu * b) * exl3_meta(weights, e.down.suh, e.down.formats & 3u, c);
+        }
+        v = exl3_had128(v, lane);
+        for (uint j = 0u; j < 4u; ++j) mid[block + lane + j * 32u] = v[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float2 acc = exl3_routed_dot(weights, e.down, mid, base / 16u + sg, p.k, 0u, p.i / 16u, lane, float2(0.0f));
+    exl3_publish(acc, scratch + sg * 16u, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float4 v = exl3_had128(exl3_load128(scratch, lane), lane);
+        const float weight = router_weights[route];
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint col = lane + j * 32u;
+            out[col] = exl3_epilogue(v[j], weights, e.down, base + col) * weight;
+        }
+    }
+}
+
+// Group successive occurrences of each GPU-selected ID. Each result still
+// lands in its original route slot: only the trellis load/decode is shared.
+// A record holds the member count (zero for a follower) and up to three
+// following slots. For a leader, its own slot is implicit.
+constant uint exl3_group_limit = 4u;
+
+kernel void exl3_moe_rows_prepare(
+    device const ushort* x [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device const uchar* weights [[buffer(2)]],
+    device const Exl3Expert* experts [[buffer(3)]],
+    device float* inputs [[buffer(4)]],
+    device uint4* route_groups [[buffer(5)]],
+    constant uint& slots [[buffer(6)]],
+    uint slot [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint k = 2048u;
+    const uint id = ids[slot];
+    if (id >= 256u) return;
+    if (sg == 0u) {
+        uint earlier = 0u, count = 1u;
+        uint4 record(0u);
+        for (uint first = 0u; first < slots; first += 32u) {
+            const uint s = first + lane;
+            const bool match = s < slots && ids[s] == id;
+            uint next = simd_or(match && s > slot ? (1u << lane) : 0u);
+            earlier += simd_sum(uint(match && s < slot));
+            if (lane == 0u) while (next != 0u && count < exl3_group_limit) {
+                record[count++] = first + ctz(next);
+                next &= next - 1u;
+            }
+        }
+        if (lane == 0u) {
+            record.x = earlier % exl3_group_limit == 0u ? count : 0u;
+            route_groups[slot] = record;
+        }
+    }
+    const uint block = sg * 128u;
+    const Exl3Matrix m = experts[id].gate_up;
+    x += slot / 8u * k + block;
+    float4 v;
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint col = lane + j * 32u;
+        v[j] = exl3_from_bf16(x[col]) * exl3_meta(weights, m.suh, m.formats & 3u, block + col);
+    }
+    v = exl3_had128(v, lane);
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) inputs[slot * k + block + lane + j * 32u] = v[j];
+}
+
+template <uint Rate, uint Alignment, uint N, uint Count>
+inline void exl3_moe_group_range(device const uchar* packed, threadgroup const float* x,
+    uint t, uint k0, uint lane, uint rate, uint count, thread float2 (&acc)[4]) {
+    const uint bytes = (Rate ? Rate : rate) * 16u;
+    constexpr uint tiles = N / 16u;
+    const uint stride = tiles * bytes;
+    device const uchar* ring = packed + k0 * stride + t * bytes;
+    x += 2u * (lane & 3u);
+    #pragma clang loop unroll_count(2)
+    for (uint k = 0u; k < Count; ++k, ring += stride, x += 16u) {
+        const half2x4 w = Rate ? exl3_tile_specialized<(Rate ? Rate : 2), Alignment>(ring, lane)
+                              : exl3_tile(ring, lane, rate, Alignment == 4u);
+        acc[0] = exl3_dot(w, x, acc[0]);
+        if (count > 1u) acc[1] = exl3_dot(w, x + Count * 16u, acc[1]);
+        if (count > 2u) acc[2] = exl3_dot(w, x + Count * 32u, acc[2]);
+        if (count > 3u) acc[3] = exl3_dot(w, x + Count * 48u, acc[3]);
+    }
+}
+
+template <uint Alignment, uint N, uint Count>
+inline void exl3_moe_group_rate(device const uchar* packed, threadgroup const float* x,
+    uint t, uint k0, uint lane, uint rate, uint count, thread float2 (&acc)[4]) {
+    switch (rate) {
+        case 3u: return exl3_moe_group_range<3, Alignment, N, Count>(packed, x, t, k0, lane, rate, count, acc);
+        case 4u: return exl3_moe_group_range<4, Alignment, N, Count>(packed, x, t, k0, lane, rate, count, acc);
+        case 5u: return exl3_moe_group_range<5, Alignment, N, Count>(packed, x, t, k0, lane, rate, count, acc);
+        case 6u: return exl3_moe_group_range<6, Alignment, N, Count>(packed, x, t, k0, lane, rate, count, acc);
+        default: return exl3_moe_group_range<0, Alignment, N, Count>(packed, x, t, k0, lane, rate, count, acc);
+    }
+}
+
+template <uint N, uint Count>
+inline void exl3_moe_group_dot(device const uchar* weights, Exl3Matrix m,
+    threadgroup const float* x, uint t, uint k0, uint lane, uint count, thread float2 (&acc)[4]) {
+    device const uchar* packed = weights + m.trellis;
+    switch (m.trellis & 3u) {
+        case 0u: return exl3_moe_group_rate<4, N, Count>(packed, x, t, k0, lane, m.rate_x2, count, acc);
+        case 2u: return exl3_moe_group_rate<2, N, Count>(packed, x, t, k0, lane, m.rate_x2, count, acc);
+        default: return exl3_moe_group_rate<1, N, Count>(packed, x, t, k0, lane, m.rate_x2, count, acc);
+    }
+}
+
+kernel void exl3_moe_rows_gate(
+    device const float* inputs [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device const uchar* weights [[buffer(2)]],
+    device const Exl3Expert* experts [[buffer(3)]],
+    device const uint4* route_groups [[buffer(4)]],
+    device float* dots [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint k = 2048u, width = 1024u, parts = 4u, chunk = k / parts;
+    const uint slot = group.z / parts * 8u + group.y, part = group.z % parts;
+    const uint id = ids[slot];
+    if (id >= 256u) return;
+    const uint4 record = route_groups[slot];
+    const uint count = record.x;
+    if (count == 0u) return;
+    const uint4 members(slot, record.yzw);
+    threadgroup float rotated[4][chunk];
+    #pragma unroll
+    for (uint j = 0u; j < exl3_group_limit; ++j) if (j < count) {
+        device const float* src = inputs + members[j] * k + part * chunk;
+        rotated[j][tid] = src[tid];
+        rotated[j][tid + 256u] = src[tid + 256u];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint t = group.x * 8u + sg;
+    float2 acc[4] = { float2(0.0f), float2(0.0f), float2(0.0f), float2(0.0f) };
+    exl3_moe_group_dot<width, chunk / 16u>(weights, experts[id].gate_up, rotated[0],
+        t, part * (chunk / 16u), lane, count, acc);
+    #pragma unroll
+    for (uint j = 0u; j < exl3_group_limit; ++j) if (j < count) {
+        float2 v = acc[j];
+        v += simd_shuffle_xor(v, 1u);
+        v += simd_shuffle_xor(v, 2u);
+        if ((lane & 3u) == 0u) {
+            const uint col = members[j] * parts * width + part * width + t * 16u + (lane >> 2u);
+            dots[col] = v.x;
+            dots[col + 8u] = v.y;
+        }
+    }
+}
+
+// Batched Qwen4: write the rotated SwiGLU activation once per route,
+// in place over its dead first gate slice. Each SIMDgroup owns 128 columns.
+kernel void exl3_moe_rows_activate(
+    device float* dots [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device const uchar* weights [[buffer(2)]],
+    device const Exl3Expert* experts [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint i = 512u, parts = 4u;
+    const uint slot = group.y * 8u + group.x;
+    const uint id = ids[slot];
+    if (id >= 256u) return;
+    const Exl3Expert e = experts[id];
+    device float* raw = dots + slot * parts * 2u * i;
+    const uint block = sg * 128u;
+    float4 gate = exl3_load128(raw + block, lane);
+    float4 up = exl3_load128(raw + i + block, lane);
+    #pragma unroll
+    for (uint part = 1u; part < parts; ++part) {
+        gate += exl3_load128(raw + part * 2u * i + block, lane);
+        up += exl3_load128(raw + (part * 2u + 1u) * i + block, lane);
+    }
+    gate = exl3_had128(gate, lane);
+    up = exl3_had128(up, lane);
+    float4 v;
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint c = block + lane + j * 32u;
+        const float a = exl3_epilogue(gate[j], weights, e.gate_up, c);
+        const float b = exl3_epilogue(up[j], weights, e.gate_up, i + c);
+        const float silu = a / (1.0f + metal::exp(-a));
+        v[j] = exl3_round(silu * b) * exl3_meta(weights, e.down.suh, e.down.formats & 3u, c);
+    }
+    v = exl3_had128(v, lane);
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) raw[block + lane + j * 32u] = v[j];
+}
+
+kernel void exl3_moe_rows_down(
+    device const float* dots [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device const uchar* weights [[buffer(2)]],
+    device const Exl3Expert* experts [[buffer(3)]],
+    device const float* router_weights [[buffer(4)]],
+    device float* rows [[buffer(5)]],
+    device const uint4* route_groups [[buffer(6)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint k = 2048u, i = 512u, parts = 4u;
+    const uint slot = group.z * 8u + group.y;
+    const uint base = group.x * 128u;
+    const uint id = ids[slot];
+    device float* out = rows + slot * k + base;
+    if (id >= 256u) {
+        if (tid < 128u) out[tid] = 0.0f;
+        return;
+    }
+    const uint4 record = route_groups[slot];
+    const uint count = record.x;
+    if (count == 0u) return;
+    const uint4 members(slot, record.yzw);
+    const Exl3Matrix down = experts[id].down;
+    threadgroup float mid[4][i], scratch[4][128];
+    #pragma unroll
+    for (uint j = 0u; j < exl3_group_limit; ++j) if (j < count) {
+        device const float* raw = dots + members[j] * parts * 2u * i;
+        mid[j][tid] = raw[tid];
+        mid[j][tid + 256u] = raw[tid + 256u];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float2 acc[4] = { float2(0.0f), float2(0.0f), float2(0.0f), float2(0.0f) };
+    exl3_moe_group_dot<k, i / 16u>(weights, down, mid[0], base / 16u + sg, 0u, lane, count, acc);
+    #pragma unroll
+    for (uint j = 0u; j < exl3_group_limit; ++j) if (j < count) exl3_publish(acc[j], scratch[j] + sg * 16u, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < count) {
+        const float4 v = exl3_had128(exl3_load128(scratch[sg], lane), lane);
+        const uint dst = members[sg];
+        out = rows + dst * k + base;
+        const float weight = router_weights[dst];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint col = lane + j * 32u;
+            out[col] = exl3_epilogue(v[j], weights, down, base + col) * weight;
+        }
+    }
+}
+
+kernel void exl3_moe_merge(
+    device const float* rows [[buffer(0)]],
+    device const float* shared [[buffer(1)]],
+    constant Exl3MoeParams& p [[buffer(2)]],
+    device ushort* y [[buffer(3)]],
+    uint2 at [[thread_position_in_grid]]) {
+    const uint col = at.x;
+    rows += at.y * 8u * p.k;
+    shared += at.y * p.k;
+    float sum = 0.0f;
+    for (uint slot = 0u; slot < 8u; ++slot) sum += rows[slot * p.k + col];
+    if ((p.flags & 1u) != 0u) sum += shared[col];
+    y[at.y * p.k + col] = exl3_to_bf16(sum);
+}
