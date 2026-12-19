@@ -276,9 +276,7 @@ fn runMetal(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !voi
 }
 
 fn runVulkan(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !void {
-    if (opt.batch_size != 1 or opt.metal_tuning or opt.speculative_mode != null or opt.attachment != null)
-        return error.UnsupportedVulkanOption;
-    if (opt.bits != 16) return error.VulkanUnsupportedHeadBits;
+    if (opt.metal_tuning or opt.attachment != null) return error.UnsupportedVulkanOption;
     const a = init.gpa;
     const before = Clock.now(init.io, .awake);
     var cfg = try config.Config.load(a, opt.model.?);
@@ -295,14 +293,26 @@ fn runVulkan(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !vo
 
     var device = try vulkan.Device.init();
     defer device.deinit();
-    var engine = try vk_engine.Engine.init(a, &device, opt.model.?, &cfg, capacity, opt.bits);
+    const model_start = Clock.now(init.io, .awake);
+    var engine = try vk_engine.Engine.initBatch(a, &device, opt.model.?, &cfg, capacity, opt.bits, opt.batch_size);
     defer engine.deinit();
+    if (opt.speculative_mode != null) try engine.prepareSpeculation();
     if (mode == .run) {
-        _ = try engine.prefill(&hple, prompt.ids, if (opt.temperature == 0) .greedy else .logits);
-        try generate(out, a, opt, &cfg, prompt.tokenizerPtr(), &engine, &hple, prng.random());
+        if (opt.speculative_mode) |draft| {
+            try runSpeculative(out, a, opt, prompt.ids, &cfg, prompt.tokenizerPtr(), &engine, &hple, draft);
+        } else {
+            try engine.prefill(&hple, prompt.ids, if (opt.temperature == 0) .greedy else .logits);
+            try generate(out, a, opt, &cfg, prompt.tokenizerPtr(), &engine, &hple, prng.random());
+        }
     } else {
-        try out.print("zord-engine {s}; Vulkan {s}; lm_head=16 bits; batch=1\ntotal ready {d:.4} s\n", .{ version, device.name(), elapsed(init.io, before) });
-        try benchVulkan(out, init.io, opt, prompt.ids, &engine, &hple);
+        try out.print("zord-engine {s}; Vulkan {s}; lm_head={d} bits; batch={d}\nmodel and graph load {d:.4} s; total ready {d:.4} s\n", .{ version, device.name(), opt.bits, opt.batch_size, elapsed(init.io, model_start), elapsed(init.io, before) });
+        if (opt.speculative_mode) |draft| {
+            try benchSpeculative(out, init.io, a, opt, prompt.ids, &engine, &hple, draft);
+        } else if (opt.batch_size == 1) {
+            try benchVulkan(out, init.io, opt, prompt.ids, &engine, &hple);
+        } else {
+            try benchVulkanBatch(out, init.io, a, opt, prompt.ids, cfg.vocab_size, &engine, &hple);
+        }
         try reportRss(out);
     }
 }
@@ -500,7 +510,7 @@ const Options = struct {
                 return error.InvalidArguments;
         } else if (used.contains(.@"draft-tokens")) return error.InvalidArguments;
         self.metal_tuning = used.intersectWith(std.EnumSet(Flag).initMany(&.{
-            .lookahead, .@"no-lookahead", .concurrent, .serial, .@"fused-router", .@"vector-prefill", .@"prefill-chunk", .profile, .@"verify-router",
+            .lookahead, .@"no-lookahead", .concurrent, .serial, .@"fused-router", .@"vector-prefill", .@"prefill-chunk", .@"verify-router",
         })).count() != 0;
         switch (mode) {
             .info => {},
@@ -672,7 +682,7 @@ fn printGeneration(out: *Writer, a: Allocator, opt: Options, tok: ?*const Tokeni
     if (!std.mem.endsWith(u8, decoded, "\n")) try out.writeByte('\n');
 }
 
-fn runSpeculative(out: *Writer, a: Allocator, opt: Options, ids: []const u32, cfg: *const config.Config, tok: ?*const Tokenizer, engine: *Engine, hple: *Hple, mode: spec_cli.DraftMode) !void {
+fn runSpeculative(out: *Writer, a: Allocator, opt: Options, ids: []const u32, cfg: *const config.Config, tok: ?*const Tokenizer, engine: anytype, hple: *Hple, mode: spec_cli.DraftMode) !void {
     const result = try a.alloc(u32, opt.max_tokens);
     defer a.free(result);
     var drafter = try spec_cli.Drafter.init(a, @intCast(ids.len + result.len), spec_cli.min_match);
@@ -684,7 +694,8 @@ fn runSpeculative(out: *Writer, a: Allocator, opt: Options, ids: []const u32, cf
     try printGeneration(out, a, opt, tok, result[0..decoded.count]);
 }
 
-fn benchSpeculative(out: *Writer, io: std.Io, a: Allocator, opt: Options, ids: []const u32, engine: *Engine, hple: *Hple, mode: spec_cli.DraftMode) !void {
+fn benchSpeculative(out: *Writer, io: std.Io, a: Allocator, opt: Options, ids: []const u32, engine: anytype, hple: *Hple, mode: spec_cli.DraftMode) !void {
+    const target = @TypeOf(engine.*);
     const result = try a.alloc(u32, opt.decode_tokens);
     defer a.free(result);
     var drafter = try spec_cli.Drafter.init(a, @intCast(ids.len + result.len), spec_cli.min_match);
@@ -716,14 +727,18 @@ fn benchSpeculative(out: *Writer, io: std.Io, a: Allocator, opt: Options, ids: [
         decode_host += host;
         decode_gpu += decoded.gpu;
         spec_cli.addMetrics(&stats, decoded.stats);
-        try out.print("run {d}: {d:.2} prefill tok/s; {d:.2} speculative decode tok/s; {d:.3} ms total decode GPU\n", .{ i + 1, prefill_rate, token_rate, decoded.gpu * 1000 });
+        try out.print("run {d}: {d:.2} prefill tok/s; {d:.2} speculative decode tok/s", .{ i + 1, prefill_rate, token_rate });
+        if (target.reports_gpu_seconds) try out.print("; {d:.3} ms total decode GPU", .{decoded.gpu * 1000});
+        try out.writeByte('\n');
         try out.flush();
     }
     const runs: f64 = @floatFromInt(opt.runs);
     const tokens: f64 = @floatFromInt(stats.target_tokens_committed);
-    try out.print("mean ({d} prompt, {d} decode): {d:.2} prefill tok/s; {d:.2} speculative decode tok/s; {d:.3} ms/token host, {d:.3} ms/token GPU\n", .{
-        ids.len, result.len, prefill_rates / runs, decode_rates / runs, decode_host * 1000 / tokens, decode_gpu * 1000 / tokens,
+    try out.print("mean ({d} prompt, {d} decode): {d:.2} prefill tok/s; {d:.2} speculative decode tok/s; {d:.3} ms/token wall", .{
+        ids.len, result.len, prefill_rates / runs, decode_rates / runs, decode_host * 1000 / tokens,
     });
+    if (target.reports_gpu_seconds) try out.print(", {d:.3} ms/token GPU", .{decode_gpu * 1000 / tokens});
+    try out.writeByte('\n');
     try spec_cli.report(out, mode, opt.draft_tokens, stats);
 }
 
@@ -735,13 +750,20 @@ fn benchVulkan(out: *Writer, io: std.Io, opt: Options, ids: []const u32, engine:
     }
     var prefill_rates: f64 = 0;
     var decode_rates: f64 = 0;
+    var expected: [3]u32 = undefined;
+    const profile_steps = if (opt.profile) @min(opt.decode_tokens, expected.len) else 0;
+    var seed: u32 = undefined;
     for (0..opt.runs) |i| {
         engine.reset();
         const start = Clock.now(io, .awake);
         _ = try engine.prefill(hple, ids, .greedy);
         const prefill_rate = @as(f64, @floatFromInt(ids.len)) / elapsed(io, start);
         const decode_start = Clock.now(io, .awake);
-        for (0..opt.decode_tokens) |_| _ = try engine.step(hple, engine.winner(), .greedy);
+        if (i == 0) seed = engine.winner();
+        for (0..opt.decode_tokens) |j| {
+            try engine.step(hple, engine.winner(), .greedy);
+            if (i == 0 and j < profile_steps) expected[j] = engine.winner();
+        }
         const decode_rate = @as(f64, @floatFromInt(opt.decode_tokens)) / elapsed(io, decode_start);
         prefill_rates += prefill_rate;
         decode_rates += decode_rate;
@@ -750,6 +772,46 @@ fn benchVulkan(out: *Writer, io: std.Io, opt: Options, ids: []const u32, engine:
     }
     const runs: f64 = @floatFromInt(opt.runs);
     try out.print("mean ({d} prompt, {d} decode): {d:.2} prefill tok/s; {d:.2} decode tok/s (wall)\n", .{ ids.len, opt.decode_tokens, prefill_rates / runs, decode_rates / runs });
+    if (profile_steps != 0) try profileVulkan(out, io, ids, seed, expected[0..profile_steps], engine, hple);
+}
+
+fn profileVulkan(out: *Writer, io: std.Io, ids: []const u32, seed: u32, expected: []const u32, engine: *vk_engine.Engine, hple: *Hple) !void {
+    engine.reset();
+    try engine.prefill(hple, ids, .greedy);
+    if (engine.winner() != seed) return error.ProfileReplayMismatch;
+    const stages = std.meta.tags(vk_engine.ProfileStage);
+    var stage_ms: [stages.len]f64 = @splat(0);
+    var counts: [stages.len]u32 = @splat(0);
+    var host_ns: [8]i96 = @splat(0);
+    var counters: [4]u64 = @splat(0);
+    var gpu_available = false;
+    for (expected) |id| {
+        const report = try engine.profileStep(io, hple, engine.winner());
+        if (engine.winner() != id) return error.ProfileReplayMismatch;
+        gpu_available = report.gpu_available;
+        for (&stage_ms, &counts, report.gpu_ms, report.occurrences) |*ms, *count, duration, occurrences| {
+            ms.* += duration;
+            count.* += occurrences;
+        }
+        const timing = report.timing;
+        for (&host_ns, [8]i96{ report.wall_ns, report.input_ns, report.encode_ns, timing.descriptor_ns, report.submit_wait_ns, timing.submit_ns, timing.wait_ns, report.readback_ns }) |*sum, ns| sum.* += ns;
+        for (&counters, [4]u64{ report.dispatches, report.submits, timing.descriptor_allocations, timing.descriptor_updates }) |*sum, n| sum.* += n;
+    }
+    const rows = expected.len;
+    const divisor: f64 = @floatFromInt(rows);
+    try out.print("Vulkan profile: {d} paired decode steps at positions {d}..{d} (greedy replay parity {d}/{d})\n", .{ rows, ids.len, ids.len + rows - 1, rows, rows });
+    if (gpu_available) {
+        var gpu_ms: f64 = 0;
+        try out.writeAll("stage                        calls/step     GPU ms/step\n");
+        for (stages, stage_ms, counts) |stage, ms, count| {
+            gpu_ms += ms;
+            try out.print("{s:<28} {d:>10} {d:>15.3}\n", .{ @tagName(stage), count / rows, ms / divisor });
+        }
+        try out.print("GPU timestamp span: {d:.3} ms/step (includes stage synchronization; timestamps can perturb scheduling)\n", .{gpu_ms / divisor});
+    } else try out.writeAll("GPU timestamps unavailable for this device/queue; reporting host timings only.\n");
+    const labels = [_][]const u8{ "wall", "host input (embedding, HPLE, phase, writes)", "encode", "  descriptor allocation/update API (within encode)", "submit + wait", "  vkQueueSubmit API (within submit + wait)", "  fence wait API (within submit + wait)", "readback" };
+    for (labels, host_ns) |label, ns| try out.print("{s}: {d:.3} ms/step\n", .{ label, @as(f64, @floatFromInt(ns)) / (1e6 * divisor) });
+    try out.print("{d} dispatches, {d} queue submits, {d} descriptor allocations, {d} descriptor updates across profiled steps\n", .{ counters[0], counters[1], counters[2], counters[3] });
 }
 
 fn bench(out: *Writer, io: std.Io, opt: Options, ids: []const u32, engine: *Engine, hple: *Hple) !void {
@@ -804,14 +866,54 @@ fn batchPrefill(engine: *Engine, hple: *Hple, prompts: []const u32, stride: usiz
     return tokens;
 }
 
-fn benchBatch(out: *Writer, io: std.Io, a: Allocator, opt: Options, ids: []const u32, vocab: usize, engine: *Engine, hple: *Hple) !void {
-    const width = shape.batch_width;
-    const prompts = try a.alloc(u32, ids.len * width);
-    defer a.free(prompts);
-    for (0..width) |lane| for (prompts[ids.len * lane ..][0..ids.len], 0..) |*id, i| {
+fn batchPrompts(a: Allocator, ids: []const u32, vocab: usize) ![]u32 {
+    const prompts = try a.alloc(u32, ids.len * shape.batch_width);
+    for (0..shape.batch_width) |lane| for (prompts[ids.len * lane ..][0..ids.len], 0..) |*id, i| {
         // Equal lengths, distinct prompts, deterministic given the input IDs.
         id.* = if (lane != 0 and i == 0) @intCast((ids[(i + lane) % ids.len] + lane) % vocab) else ids[(i + lane) % ids.len];
     };
+    return prompts;
+}
+
+fn vulkanBatchPrefill(engine: *vk_engine.Engine, hple: *Hple, rows: []vk_engine.Engine.Advance, prompts: []const u32, stride: usize, n: usize) !void {
+    engine.reset();
+    for (rows, 0..) |*row, lane| {
+        try engine.prefillLane(hple, lane, prompts[stride * lane ..][0..n], .greedy);
+        row.* = .{ .lane = lane, .token = (try engine.sequence(lane)).winner() };
+    }
+}
+
+fn vulkanBatchStep(engine: *vk_engine.Engine, hple: *Hple, rows: []vk_engine.Engine.Advance) !void {
+    try engine.stepActive(hple, rows);
+    for (rows) |*row| row.token = (try engine.sequence(row.lane)).winner();
+}
+
+fn benchVulkanBatch(out: *Writer, io: std.Io, a: Allocator, opt: Options, ids: []const u32, vocab: usize, engine: *vk_engine.Engine, hple: *Hple) !void {
+    const prompts = try batchPrompts(a, ids, vocab);
+    defer a.free(prompts);
+    var rows: [shape.batch_width]vk_engine.Engine.Advance = undefined;
+    for (0..opt.warmup) |_| {
+        try vulkanBatchPrefill(engine, hple, &rows, prompts, ids.len, @min(ids.len, 8));
+        for (0..@min(opt.decode_tokens, 2)) |_| try vulkanBatchStep(engine, hple, &rows);
+    }
+    const emitted: f64 = @floatFromInt(opt.decode_tokens * rows.len);
+    var rates: f64 = 0;
+    for (0..opt.runs) |i| {
+        try vulkanBatchPrefill(engine, hple, &rows, prompts, ids.len, ids.len);
+        const start = Clock.now(io, .awake);
+        for (0..opt.decode_tokens) |_| try vulkanBatchStep(engine, hple, &rows);
+        const rate = emitted / elapsed(io, start);
+        rates += rate;
+        try out.print("run {d}: {d:.2} aggregate decode tok/s (wall)\n", .{ i + 1, rate });
+        try out.flush();
+    }
+    try out.print("mean (B={d}, {d} prompt, {d} decode per lane): {d:.2} aggregate decode tok/s (wall)\n", .{ rows.len, ids.len, opt.decode_tokens, rates / @as(f64, @floatFromInt(opt.runs)) });
+}
+
+fn benchBatch(out: *Writer, io: std.Io, a: Allocator, opt: Options, ids: []const u32, vocab: usize, engine: *Engine, hple: *Hple) !void {
+    const width = shape.batch_width;
+    const prompts = try batchPrompts(a, ids, vocab);
+    defer a.free(prompts);
     for (0..opt.warmup) |_| {
         engine.reset();
         var tokens = try batchPrefill(engine, hple, prompts, ids.len, @min(ids.len, 8));

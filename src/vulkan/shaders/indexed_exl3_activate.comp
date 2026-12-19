@@ -1,0 +1,25 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "indexed_exl3.glsl"
+
+void main() {
+    Projection g, d, u;
+    if (!route_projections(g, d, u)) return;
+    uint width = subgroup_width(), lane = logical_lane(width);
+    uint col = gl_WorkGroupID.x * 128u + lane;
+    uint at = (gl_WorkGroupID.y * pc.parts) * (2u * pc.I) + col;
+    // Finish both split-K dots before the inverse Hadamard, metadata,
+    // and typed activation operations. No partial dot is rounded.
+    precise vec2 v = vec2(x[at], x[at + pc.I]);
+    for (uint part = 1u; part < pc.parts; ++part) {
+        at += 2u * pc.I;
+        v += vec2(x[at], x[at + pc.I]);
+    }
+    v = had128(v, lane, width);
+    bool split = split_up();
+    float gv = finish_projection(0u, g, v.x, col, pc.modes & 3u);
+    float uv = finish_projection(split ? 2u : 0u, u, v.y, split ? col : col + pc.I, (pc.modes >> 10u) & 3u);
+    float act = rounded((gv / (1.0 + exp(-gv))) * uv, (pc.modes >> 2u) & 3u);
+    float signed_act = rounded(act, (pc.modes >> 4u) & 3u) * uintBitsToFloat(down[d.a + col]);
+    y[gl_WorkGroupID.y * pc.I + col] = had128(vec2(signed_act, 0.0), lane, width).x;
+}

@@ -1,0 +1,49 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "qwen_hc.glsl"
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Input { float h[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Weight { uint w[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Normed { uint normed[]; };
+
+shared float sums[64];
+
+void main() {
+    uint local = gl_LocalInvocationIndex;
+    bool fast = gl_SubgroupSize == 32u && gl_NumSubgroups == 2u;
+    uint lane = fast ? gl_SubgroupID * 32u + gl_SubgroupInvocationID : local;
+    uint base = gl_WorkGroupID.y * H;
+    float squares = 0.0;
+    // Keep the original 64 lane-strided FMA chains and halving tree.
+    for (uint j = lane; j < H; j += 64u) {
+        float x = h[base + j];
+        squares = fma(x, x, squares);
+    }
+    sums[lane] = squares;
+    barrier();
+    if (fast) {
+        uint slot = gl_SubgroupInvocationID;
+        float sum = sums[slot] + sums[slot + 32u];
+        for (uint stride = 16u; stride > 0u; stride >>= 1u)
+            sum += subgroupShuffleXor(sum, stride);
+        squares = subgroupShuffle(sum, 0u);
+    } else {
+        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) sums[lane] += sums[lane + stride];
+            barrier();
+        }
+        squares = sums[0];
+    }
+    float inv = inversesqrt(squares * (1.0 / float(H)) + 1e-6);
+    // Tile the output (two words per lane) to run more than four groups.
+    uint first = base / 2u + gl_WorkGroupID.x * 128u;
+    for (uint i = first + lane; i < first + 128u; i += 64u) {
+        uint weight = w[i];
+        uint lo = bf16Bits((h[2u * i] * inv) * (1.0 + uintBitsToFloat(weight << 16u)));
+        uint hi = bf16Bits((h[2u * i + 1u] * inv) * (1.0 + uintBitsToFloat(weight & 0xffff0000u)));
+        normed[i] = lo | (hi << 16u);
+    }
+}

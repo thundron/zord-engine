@@ -4,15 +4,24 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
 
+#ifdef HEAD_BITS
+layout(local_size_x = 128) in;
+const uint tile = 16u;
+#else
 layout(local_size_x = 64) in;
+const uint tile = 128u;
+#endif
 struct Result { float value; uint token; };
-shared Result candidates[64];
+#ifndef HEAD_LOGITS
+shared Result candidates[gl_WorkGroupSize.x];
+#endif
 const uint invalid = 0xffffffffu;
 
 Result empty_result() { return Result(uintBitsToFloat(0xff800000u), invalid); }
+bool is_nan(float value) { return (floatBitsToUint(value) & 0x7fffffffu) > 0x7f800000u; }
 bool better(Result a, Result b) {
-    if (isnan(a.value)) return !isnan(b.value) || a.token < b.token;
-    if (isnan(b.value)) return false;
+    if (is_nan(a.value)) return !is_nan(b.value) || a.token < b.token;
+    if (is_nan(b.value)) return false;
     return a.value > b.value || (a.value == b.value && a.token < b.token);
 }
 
@@ -36,16 +45,66 @@ void main() {
     if (lane == 0u) token[0] = int(candidates[0].token);
 }
 #else
+#ifdef HEAD_BITS
+layout(std430, binding = 0) readonly buffer Input4 { vec4 x4[]; };
+#else
 layout(std430, binding = 0) readonly buffer Input { float x[]; };
+#endif
+#if defined(HEAD_BITS) && HEAD_BITS == 0
+layout(std430, binding = 1) readonly buffer Weight4 { uvec4 w4[]; };
+#else
 layout(std430, binding = 1) readonly buffer Weight { uint w[]; };
 layout(std430, binding = 2) readonly buffer Scale { uint scales[]; };
 layout(std430, binding = 3) readonly buffer Bias { uint biases[]; };
+#endif
+#ifdef HEAD_LOGITS
+layout(std430, binding = 4) writeonly buffer Logits { float logits[]; };
+#else
 layout(std430, binding = 4) writeonly buffer Pairs { Result pairs[]; };
+#endif
 layout(push_constant) uniform Params {
     uint N; uint K; uint bits; uint group_size; uint scale_mode; uint bias_mode;
     uint rounding; uint token_offset; uint pair_offset;
 } pc;
 
+#ifdef HEAD_BITS
+// One lane computes eight consecutive columns. In BF16 every lane performs
+// one 16-byte load; in Q8 it loads two 32-bit words. In Q6 adjacent lanes
+// cover consecutive 48-bit chunks of the same stream (one shared word).
+float vector_dot(uint row) {
+    uint chunks = pc.K >> 3u;
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+    for (uint j = gl_SubgroupInvocationID; j < chunks; j += gl_SubgroupSize) {
+        vec4 a = x4[2u*j], b = x4[2u*j + 1u];
+#if HEAD_BITS == 0
+        uvec4 packed = w4[row * chunks + j];
+        acc0 = fma(vec4(a.xz, b.xz), uintBitsToFloat(packed << 16u), acc0);
+        acc1 = fma(vec4(a.yw, b.yw), uintBitsToFloat(packed & 0xffff0000u), acc1);
+#else
+        uint g = row * (pc.K >> 6u) + (j >> 3u);
+        uint shift = (g & 1u) * 16u;
+        float scale = uintBitsToFloat((scales[g >> 1u] >> shift) << 16u);
+        float bias = uintBitsToFloat((biases[g >> 1u] >> shift) << 16u);
+#if HEAD_BITS == 8
+        uint word = 2u * (row * chunks + j);
+        uint q0 = w[word], q1 = w[word + 1u];
+#else
+        uint word = row * (chunks * 3u / 2u) + (j * 3u >> 1u);
+        uint lo = w[word], hi = w[word + 1u];
+        uint q0 = (j & 1u) == 0u ? lo : (lo >> 16u) | (hi << 16u);
+        uint q1 = (j & 1u) == 0u ? (lo >> 24u) | (hi << 8u) : hi >> 8u;
+#endif
+        const uvec4 shifts = uvec4(0u, HEAD_BITS, 2u * HEAD_BITS, 3u * HEAD_BITS);
+        const uint mask = (1u << HEAD_BITS) - 1u;
+        vec4 wa = fma(vec4((uvec4(q0) >> shifts) & mask), vec4(scale), vec4(bias));
+        vec4 wb = fma(vec4((uvec4(q1) >> shifts) & mask), vec4(scale), vec4(bias));
+        acc0 = fma(a, wa, acc0);
+        acc1 = fma(b, wb, acc1);
+#endif
+    }
+    return subgroupAdd(dot(acc0 + acc1, vec4(1.0)));
+}
+#else
 float meta(uint packed, uint idx, uint mode) {
     if (mode == 2u) return uintBitsToFloat(packed);
     if (mode == 1u) return uintBitsToFloat((packed >> ((idx & 1u) * 16u)) << 16u);
@@ -76,8 +135,9 @@ float dot_affine(uint row, uint lane) {
     }
     return acc;
 }
+#endif
 float rounded(float v) {
-    if (pc.rounding == 1u && !isnan(v)) {
+    if (pc.rounding == 1u && !is_nan(v)) {
         uint b = floatBitsToUint(v);
         return uintBitsToFloat((b + 0x7fffu + ((b >> 16u) & 1u)) & 0xffff0000u);
     }
@@ -87,26 +147,37 @@ float rounded(float v) {
 
 void main() {
     uint block = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
-    uint blocks = (pc.N - 1u) / 128u + 1u;
+    uint blocks = (pc.N - 1u) / tile + 1u;
     if (block >= blocks) return;
-    uint begin = block * 128u;
-    uint count = min(pc.N - begin, 128u);
+    uint begin = block * tile;
+    uint count = min(pc.N - begin, tile);
+#ifndef HEAD_LOGITS
     Result best = empty_result();
+#endif
     for (uint j = gl_SubgroupID; j < count; j += gl_NumSubgroups) {
         uint row = begin + j;
-        // Recreate the 64 logical GEMV lanes and sum the hardware subgroup
-        // totals in their original order, without global writes for each row.
+#ifdef HEAD_BITS
+        float dot = vector_dot(row);
+#else
+        // Preserve the generic path for odd BF16 widths, unaligned views,
+        // and affine layouts other than the Nano head's group-64 BF16.
         float dot = 0.0;
         for (uint base = 0u; base < 64u; base += gl_SubgroupSize) {
             uint lane = base + gl_SubgroupInvocationID;
-            float v = pc.bits == 0u ? dot_bf16(row, lane) : dot_affine(row, lane);
+            float v = lane >= 64u ? 0.0 : (pc.bits == 0u ? dot_bf16(row, lane) : dot_affine(row, lane));
             dot += subgroupAdd(v);
         }
+#endif
         if (subgroupElect()) {
+#ifdef HEAD_LOGITS
+            logits[row] = rounded(dot);
+#else
             Result r = Result(rounded(dot), pc.token_offset + row);
             if (better(r, best)) best = r;
+#endif
         }
     }
+#ifndef HEAD_LOGITS
     if (subgroupElect()) candidates[gl_SubgroupID] = best;
     barrier();
     if (gl_LocalInvocationIndex == 0u) {
@@ -115,5 +186,6 @@ void main() {
             if (better(candidates[s], best)) best = candidates[s];
         pairs[pc.pair_offset + block] = best;
     }
+#endif
 }
 #endif

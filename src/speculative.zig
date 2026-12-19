@@ -276,6 +276,22 @@ fn addLookups(tree: *CandidateTree, history: []const u32, max_path: usize, eos: 
 /// Count successful decode work only (not prefill, planning, or discarded
 /// submissions). Target calls are submissions, not shader dispatches. A head
 /// tile may use padding lanes, but only real model rows count as processed.
+pub const Verification = struct {
+    tokens: [max_nodes]u32 = undefined,
+    retained: usize,
+    processed: usize,
+    next: u32,
+    gpu: f64 = 0,
+
+    pub fn committed(self: *const Verification) []const u32 {
+        return self.tokens[0..self.retained];
+    }
+
+    pub fn record(self: Verification, metrics: *Metrics) void {
+        metrics.recordVerification(self.processed, self.retained);
+    }
+};
+
 pub const Metrics = struct {
     drafted: usize = 0,
     accepted: usize = 0,

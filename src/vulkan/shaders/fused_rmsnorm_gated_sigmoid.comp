@@ -1,6 +1,10 @@
 #version 450
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef QWEN_NANO_GDN_RMS
+#extension GL_GOOGLE_include_directive : require
+#include "qwen_nano.glsl"
+#endif
 
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) readonly buffer Input { float x[]; };
@@ -44,6 +48,10 @@ void main() {
     for (uint col = lane; col < pc.D; col += 64u) {
         uint idx = base + col;
         float sigmoid = 1.0 / (1.0 + exp(-gate[idx]));
-        y[idx] = (x[idx] * invRms) * w[col] * sigmoid;
+        float result = (x[idx] * invRms) * w[col] * sigmoid;
+#ifdef QWEN_NANO_GDN_RMS
+        result = bf16_round(result);
+#endif
+        y[idx] = result;
     }
 }

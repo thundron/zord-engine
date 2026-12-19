@@ -1,35 +1,19 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "indexed_moe.glsl"
-
-layout(local_size_x = 64) in;
-layout(std430, binding = 0) readonly buffer Input { float x[]; };
-layout(std430, binding = 6) writeonly buffer Rotated { float xh[]; };
-shared float values[128];
-const float norm = 0.08838834764831844;
+#include "indexed_exl3.glsl"
 
 void main() {
     uint expert = expert_id();
     if (expert >= pc.experts) return;
-    bool is_up = gl_WorkGroupID.y != 0u;
+    bool is_up = gl_WorkGroupID.z != 0u;
     uint slot = is_up ? 2u : 0u;
     Projection p = lut[expert * 3u + slot];
-    if (!valid_exl3(p, pc.K, split_up() ? pc.I : 2u * pc.I, slab_size(slot))) return;
-    uint lane = gl_LocalInvocationID.x;
+    bool split = split_up();
+    if (!valid_exl3(p, pc.K, split ? pc.I : 2u * pc.I, slab_size(slot))) return;
+    uint width = subgroup_width(), lane = logical_lane(width);
     uint i = gl_WorkGroupID.x * 128u + lane;
     uint mode = (pc.modes >> (is_up ? 14u : 12u)) & 3u;
-    float a = rounded(x[i], mode) * uintBitsToFloat(slab_word(slot, p.a + i));
-    float b = rounded(x[i + 64u], mode) * uintBitsToFloat(slab_word(slot, p.a + i + 64u));
-    for (uint stride = 1u; stride < 64u; stride <<= 1u) {
-        values[lane] = a; values[lane + 64u] = b;
-        barrier();
-        uint peer = lane ^ stride;
-        float c = values[peer], d = values[peer + 64u];
-        a = (lane & stride) == 0u ? a + c : c - a;
-        b = (lane & stride) == 0u ? b + d : d - b;
-        barrier();
-    }
-    uint dst = (is_up ? pc.K : 0u) + i;
-    xh[dst] = (a + b) * norm;
-    xh[dst + 64u] = (a - b) * norm;
+    float v = rounded(x[i], mode) * uintBitsToFloat(slab_word(slot, p.a + i));
+    uint row = gl_WorkGroupID.y * (split ? 2u : 1u) + gl_WorkGroupID.z;
+    y[row * pc.K + i] = had128(vec2(v, 0.0), lane, width).x;
 }

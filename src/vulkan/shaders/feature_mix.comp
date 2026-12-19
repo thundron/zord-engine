@@ -1,11 +1,13 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_round.glsl"
 
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) readonly buffer Key { float k[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Query { float q[]; };
 layout(std430, set = 0, binding = 2) readonly buffer Value { float v[]; };
 layout(std430, set = 0, binding = 3) writeonly buffer Output { float y[]; };
-layout(push_constant, std430) uniform Params { uint width; uint signed_sqrt; } pc;
+layout(push_constant, std430) uniform Params { uint width; uint signed_sqrt; uint round_bf16; } pc;
 
 shared float sum[64];
 
@@ -24,5 +26,5 @@ void main() {
     if (pc.signed_sqrt != 0u) score = sign(score) * sqrt(max(abs(score), 1e-6));
     float z = exp(-abs(score));
     float gate = (score < 0.0 ? z : 1.0) / (1.0 + z);
-    for (uint j = lane; j < pc.width; j += 64u) y[base + j] = v[j] * gate;
+    for (uint j = lane; j < pc.width; j += 64u) y[base + j] = round_bf16_activation(v[j] * gate, pc.round_bf16);
 }

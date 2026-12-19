@@ -3,6 +3,9 @@ const std = @import("std");
 pub const enabled = @import("native_options").vulkan_enabled;
 const native = if (enabled) @import("vulkan_runtime") else struct {};
 pub const common = if (enabled) native.common else struct {};
+pub const BatchTiming = if (enabled) native.runtime.BatchTiming else struct {};
+pub const BatchBindings = if (enabled) native.runtime.BatchBindings else struct {};
+pub const RecordedBatch = if (enabled) native.runtime.RecordedBatch else struct {};
 
 pub const Device = if (enabled) struct {
     state: *native.runtime.State,
@@ -57,6 +60,12 @@ pub const Device = if (enabled) struct {
     pub fn allocateUninitialized(self: *Device, bytes: usize) !u64 {
         const id = try self.next();
         try self.state.createResident(id, bytes, null, .uninitialized);
+        return id;
+    }
+
+    pub fn allocateMapped(self: *Device, bytes: usize) !u64 {
+        const id = try self.next();
+        try self.state.createResident(id, bytes, null, .mapped);
         return id;
     }
 

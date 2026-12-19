@@ -1,0 +1,50 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "qwen_hc.glsl"
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Normed { uvec4 normed[]; };
+// The optional four inject rows are appended to the rank rows at load time.
+layout(std430, set = 0, binding = 1) readonly buffer Weight { uvec4 w[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Mid { float mid[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Inject { float inject[]; };
+
+shared float partial[64];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint local = gl_LocalInvocationIndex;
+    uint lane = gl_NumSubgroups * gl_SubgroupSize == 64u
+        ? gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID : local;
+    const uint stride = W / 8u;
+    uint base = row * stride;
+    vec4 even = vec4(0.0), odd = vec4(0.0);
+    for (uint j = lane; j < stride; j += 64u) {
+        uvec4 x = normed[j];
+        uvec4 a = w[base + j];
+        even = fma(bf16Even(x), bf16Even(a), even);
+        odd = fma(bf16Odd(x), bf16Odd(a), odd);
+    }
+    float sum = subgroupAdd(dotPart(even, odd));
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) partial[gl_SubgroupID] = sum;
+        barrier();
+        if (local == 0u) {
+            sum = partial[0];
+            for (uint j = 1u; j < gl_NumSubgroups; ++j) sum += partial[j];
+        }
+    }
+    if (local == 0u) {
+        float scaled = roundBf16(sum) * (1.0 / float(S));
+        // Preserve the separate FP32 SiLU multiply from vec_ops. On
+        // MoltenVK this also prevents reassociation with sigmoid's divide.
+        if (row < R) {
+            precise float activated = scaled * sigmoid(scaled);
+            mid[row] = activated;
+        } else {
+            inject[row - R] = 2.0 * sigmoid(scaled);
+        }
+    }
+}

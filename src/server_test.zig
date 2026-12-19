@@ -1,4 +1,5 @@
 const std = @import("std");
+const version = @import("version.zig");
 const server = @import("server.zig");
 const Message = @import("chat_prompt.zig").Message;
 const Allocator = std.mem.Allocator;
@@ -99,7 +100,7 @@ const Exchange = struct {
 
     fn status(e: Exchange, code: []const u8) !void {
         try testing.expectEqualStrings(code, e.headers()[9..12]);
-        try contains(e.headers(), "X-Powered-By: zord-engine/1.23.0");
+        try contains(e.headers(), "X-Powered-By: " ++ version.powered_by);
     }
 
     fn decode(e: Exchange, a: Allocator) ![]const u8 {
@@ -179,7 +180,7 @@ test "models, health, and Prometheus histograms" {
     defer health.deinit();
     try health.status("200");
     try contains(health.wire, "\"backend\":\"test-backend\"");
-    try contains(health.wire, "\"version\":\"1.23.0\"");
+    try contains(health.wire, "\"version\":\"" ++ version.number ++ "\"");
     try contains(health.wire, "\"active_requests\":1");
     try contains(health.wire, "\"queued_requests\":2");
     const metrics = try get("/metrics");
@@ -351,7 +352,7 @@ test "typed HTTP framing, validation, and unsupported media errors" {
         .{ .request = "POST /v1/embeddings HTTP/1.1\r\nContent-Length: 2\r\nExpect: something-else\r\n\r\n{}", .status = "417", .evidence = "unsupported_expectation" },
         .{ .request = "POST /v1/embeddings HTTP/1.1\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}", .status = "415", .evidence = "unsupported_encoding" },
         .{ .request = "POST /v1/embeddings HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nF\r\n{\"input\":\"abc\"}\r\n0\r\n\r\n", .status = "200", .evidence = "embedding" },
-        .{ .request = "POST /v1/embeddings HTTP/1.1\r\nContent-Length: 15\r\nExpect: 100-continue\r\n\r\n{\"input\":\"abc\"}", .status = "200", .evidence = "100 Continue\r\nX-Powered-By: zord-engine/1.23.0" },
+        .{ .request = "POST /v1/embeddings HTTP/1.1\r\nContent-Length: 15\r\nExpect: 100-continue\r\n\r\n{\"input\":\"abc\"}", .status = "200", .evidence = "100 Continue\r\nX-Powered-By: " ++ version.powered_by },
     };
     for (cases) |c| {
         const e = try raw(c.request);

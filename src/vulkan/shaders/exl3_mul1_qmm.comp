@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "exl3_mul1_decode.glsl"
 
-#ifdef EXL3_FUSED_ROWS
+#if defined(EXL3_FUSED_ROWS) || defined(EXL3_DENSE_DOT) || defined(EXL3_DENSE_FINISH)
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
@@ -26,7 +26,11 @@ layout(push_constant) uniform Shape {
     uint width_in;
     uint rate_x2;
     uint use_out_scales;
+#if defined(EXL3_DENSE_DOT) || defined(EXL3_DENSE_FINISH)
+    uint parts;
+#else
     uint rows;
+#endif
     uint rounding;
 } shape;
 
@@ -41,7 +45,153 @@ float exl3_epilogue(float value, float offset) {
 #endif
 }
 
-#ifdef EXL3_FUSED_ROWS
+#if defined(EXL3_DENSE_DOT) || defined(EXL3_DENSE_FINISH)
+// Selected only on Apple SIMD32. One subgroup rotates an entire aligned
+// Had128 block; the final two steps combine four registers per lane.
+vec4 dense_had(vec4 v, uint lane) {
+    [[unroll]] for (uint step = 1u; step < 32u; step <<= 1u) {
+        vec4 peer = subgroupShuffleXor(v, step);
+        v = (lane & step) == 0u ? v + peer : peer - v;
+    }
+    vec4 a = vec4(v.xy + v.zw, v.xy - v.zw);
+    return vec4(a.x + a.y, a.x - a.y, a.z + a.w, a.z - a.w) * 0.08838834764831844;
+}
+#endif
+
+#if defined(EXL3_DENSE_DOT)
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) readonly buffer Trellis { uint rings[]; };
+layout(std430, binding = 2) writeonly buffer Partials { float dots[]; };
+layout(std430, binding = 3) readonly buffer InputSigns { float suh[]; };
+
+// Four subgroups consume 64 columns; one workgroup owns a K slice of
+// 16 trellis tiles (256 inputs). Rotate its two Had blocks in parallel,
+// then reuse that input across all tiles, without staging trellis words.
+shared float rotated[256];
+
+// A SIMD32 group consumes one contiguous 16x16 trellis tile. Each lane
+// decodes its eight consecutive states and reuses the four x values for
+// both columns. The lane mapping comes from subgroup IDs, not local IDs.
+const uint words = 4u * EXL3_RATE_X2;
+vec4 decode_codes(uvec4 code) {
+    uvec4 hash = (code & 65535u) * 0x83DCD12Du;
+    uvec4 pairs = (hash & 0x00ff00ffu) + ((hash >> 8u) & 0x00ff00ffu);
+    vec4 sum = vec4((pairs & 65535u) + (pairs >> 16u));
+    // The FMA numerator fits in the FP32 mantissa. Round to half exactly
+    // once (as in exl3_decode) before returning to FP32 for the dot.
+    vec4 v = fma(sum + 1024.0, vec4(1774.0 / 262144.0), vec4(-1329.0 / 128.0));
+    return vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
+}
+
+uint align_window(uint a, uint b, uint shift) {
+    return (a << shift) | ((b >> 1u) >> (31u - shift));
+}
+
+uint state_code(uint a, uint b, uint end) {
+    if (end <= 16u) return a >> (16u - end);
+    // The fixed-rate variants end at or before bit 40.
+    return (a << (end - 16u)) | (b >> (48u - end));
+}
+
+vec2 dot_fragment(uint base, uint lane, uint word, uint next, uint third, uint shift, vec4 v, vec2 acc) {
+#if EXL3_RATE_X2 == 8
+    uint b = rings[base + lane];
+    uint a = subgroupShuffle(b, (lane + 31u) & 31u);
+    a = (a << 16u) | (b >> 16u);
+    b <<= 16u;
+#else
+    uint hi = rings[base + word], lo = rings[base + next];
+    // A window can straddle a third word at 3.5 or 5 bpw.
+    uint c = 0u;
+#if EXL3_RATE_X2 == 7 || EXL3_RATE_X2 == 10
+    if (shift + words > 48u) c = rings[base + third];
+#endif
+    uint a = align_window(hi, lo, shift), b = align_window(lo, c, shift);
+#endif
+#define CODE(i) state_code(a, b, (i) * EXL3_RATE_X2 / 2u)
+    vec4 lo_weights = decode_codes(uvec4(CODE(1u), CODE(2u), CODE(3u), CODE(4u)));
+    vec4 hi_weights = decode_codes(uvec4(CODE(5u), CODE(6u), CODE(7u), CODE(8u)));
+#undef CODE
+    acc = fma(vec2(v.x), vec2(lo_weights.x, hi_weights.x), acc);
+    acc = fma(vec2(v.y), vec2(lo_weights.y, hi_weights.y), acc);
+    acc = fma(vec2(v.z), vec2(lo_weights.z, hi_weights.z), acc);
+    return fma(vec2(v.w), vec2(lo_weights.w, hi_weights.w), acc);
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint tile = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint k0 = gl_WorkGroupID.y * 16u;
+    uint k1 = min(k0 + 16u, shape.width_in / 16u);
+    uint local_block = gl_SubgroupID * 128u;
+    uint block = k0 * 16u + local_block;
+    uint row = gl_WorkGroupID.z;
+    if (gl_SubgroupID < 2u && block < shape.width_in) {
+        uvec4 p = block + lane + uvec4(0u, 32u, 64u, 96u);
+        uvec4 input_at = p + row * shape.width_in;
+        vec4 v = vec4(x[input_at.x], x[input_at.y], x[input_at.z], x[input_at.w]) * vec4(suh[p.x], suh[p.y], suh[p.z], suh[p.w]);
+        v = dense_had(v, lane);
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) rotated[local_block + lane + 32u * j] = v[j];
+    }
+    barrier();
+    uint base = (k0 * (shape.width_out / 16u) + tile) * words;
+    uint stride = shape.width_out / 16u * words;
+    uint first = lane * words;
+    uint bit = first + (first < 16u ? words * 32u : 0u) - 16u;
+    uint word = bit / 32u, shift = bit % 32u;
+    uint next = word + 1u == words ? 0u : word + 1u;
+    uint third = next + 1u == words ? 0u : next + 1u;
+    uint at = 2u * (lane & 3u);
+    vec2 acc = vec2(0.0);
+    for (uint kt = k0; kt < k1; ++kt, base += stride, at += 16u) {
+        vec4 v = vec4(rotated[at], rotated[at + 1u], rotated[at + 8u], rotated[at + 9u]);
+        acc = dot_fragment(base, lane, word, next, third, shift, v, acc);
+    }
+    acc += subgroupShuffleXor(acc, 1u);
+    acc += subgroupShuffleXor(acc, 2u);
+    if ((lane & 3u) == 0u) {
+        uint col = (row * shape.parts + gl_WorkGroupID.y) * shape.width_out + tile * 16u + lane / 4u;
+        dots[col] = acc.x;
+        dots[col + 8u] = acc.y;
+    }
+}
+
+#elif defined(EXL3_DENSE_FINISH)
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer Partials { float dots[]; };
+layout(std430, binding = 1) readonly buffer OutputSigns { float svh[]; };
+layout(std430, binding = 2) readonly buffer OutScales { float scales[]; };
+layout(std430, binding = 3) writeonly buffer Output { float y[]; };
+#ifdef EXL3_BIAS
+layout(std430, binding = 4) readonly buffer Bias { float bias[]; };
+#endif
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uvec4 col = gl_WorkGroupID.x * 128u + lane + uvec4(0u, 32u, 64u, 96u);
+    uint row = gl_WorkGroupID.z;
+    uvec4 at = col + row * shape.parts * shape.width_out;
+    precise vec4 v = vec4(dots[at.x], dots[at.y], dots[at.z], dots[at.w]);
+    for (uint p = 1u; p < shape.parts; ++p) {
+        at += shape.width_out;
+        v += vec4(dots[at.x], dots[at.y], dots[at.z], dots[at.w]);
+    }
+    // Merge unrounded FP32 dots before the output transform and epilogue.
+    v = dense_had(v, lane);
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        uint c = col[j];
+        float value = v[j] * svh[c];
+        if (shape.use_out_scales != 0u) value *= scales[c];
+        float offset = 0.0;
+#ifdef EXL3_BIAS
+        offset = exl3_rounded(bias[c], shape.rounding);
+#endif
+        y[row * shape.width_out + c] = exl3_epilogue(value, offset);
+    }
+}
+
+#elif defined(EXL3_FUSED_ROWS)
 layout(local_size_x = 128) in;
 layout(std430, binding = 0) readonly buffer Input { float x[]; };
 layout(std430, binding = 1) readonly buffer Trellis { uvec4 rings[]; };

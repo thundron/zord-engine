@@ -1,0 +1,22 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define INDEXED_EXL3
+#define INDEXED_EXL3_REDUCE
+#include "indexed_moe.glsl"
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Routes { float rows[]; };
+layout(std430, binding = 1) writeonly buffer Output { float y[]; };
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint valid = pc.top_k * pc.N;
+    // Do not seed a valid rank 0 with +0 or add to the sum for an
+    // invalid rank: the serial recorder assigned rank 0 and skipped
+    // all subsequent invalid ranks. Products have already landed in FP32.
+    precise float sum = rows[valid] != 0.0 ? rows[col] : 0.0;
+    for (uint rank = 1u; rank < pc.top_k; ++rank) {
+        if (rows[valid + rank] != 0.0) sum += rows[rank * pc.N + col];
+    }
+    y[col] = sum;
+}

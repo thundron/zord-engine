@@ -11,7 +11,7 @@ const accel = @import("deepseek_v41_accel.zig");
 const CandidateTree = @import("speculative.zig").CandidateTree;
 const Allocator = std.mem.Allocator;
 
-pub const Output = enum { none, greedy, logits, hidden };
+pub const Output = @import("inference_types.zig").Output;
 pub const Lane = struct {
     state: forward.State,
     logits: []f32,

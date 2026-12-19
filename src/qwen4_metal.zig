@@ -408,14 +408,8 @@ const SpecWorkspace = struct {
     }
 };
 
-pub const Output = enum {
-    none, // Causal state only; no final HC or head.
-    hidden, // Final HC without the head.
-    greedy,
-    logits,
-};
-
-pub const LaneToken = struct { lane: usize, token: u32, output: Output = .greedy };
+pub const Output = @import("inference_types.zig").Output;
+pub const LaneToken = @import("inference_types.zig").Advance;
 
 pub const ActiveResult = struct {
     /// Packed in input order. Non-greedy entries are null, not token IDs.
@@ -1059,21 +1053,8 @@ pub const Engine = struct {
         return gpu;
     }
 
-    pub const SpeculativeResult = struct {
-        tokens: [speculative.max_nodes]u32 = undefined,
-        retained: usize,
-        processed: usize,
-        next: u32,
-        gpu: f64,
-
-        pub fn committed(self: *const SpeculativeResult) []const u32 {
-            return self.tokens[0..self.retained];
-        }
-
-        pub fn record(self: SpeculativeResult, metrics: *speculative.Metrics) void {
-            metrics.recordVerification(self.processed, self.retained);
-        }
-    };
+    pub const SpeculativeResult = speculative.Verification;
+    pub const reports_gpu_seconds = true;
 
     pub fn supportsSpeculative(self: *const Engine) bool {
         return self.lane_count == 1 and (self.head.bits == 16 or self.head.bits == 8);

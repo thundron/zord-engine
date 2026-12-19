@@ -9,6 +9,9 @@ pub const Engine = struct {
     device: vulkan.Device,
     capacity: gpu.Params,
     routes: []u8,
+    sizes: [6]usize,
+    buffers: [6]u64,
+    bindings: vulkan.BatchBindings,
 
     pub fn init(head_dim: usize, heads: usize, max_raw_rows: usize, max_selected: usize) !Engine {
         if (!vulkan.enabled) return error.VulkanDisabledAtBuildTime;
@@ -30,12 +33,24 @@ pub const Engine = struct {
             if (@sizeOf(gpu.Params) != Runtime.deepseek_v41_push_bytes)
                 @compileError("DeepSeek V4.1 Vulkan push constant size mismatch");
         }
-        try device.state.prepareDeepseekV41Attention(capacity.heads, sizes);
+        const state = device.state;
+        try state.prepareDeepseekV41Attention(capacity.heads, sizes);
         const routes = try allocator.alloc(u8, sizes[3]);
-        return .{ .device = device, .capacity = capacity, .routes = routes };
+        errdefer allocator.free(routes);
+        var buffers: [6]u64 = undefined;
+        for (&buffers, sizes) |*id, bytes| id.* = try device.allocateMapped(bytes);
+        var bindings: vulkan.BatchBindings = .{};
+        errdefer bindings.deinit(state);
+        try state.batchBeginBound(&bindings);
+        errdefer state.batchAbort() catch {};
+        try state.batchDeepseekV41Attention(buffers, sizes, capacity.heads, &capacity);
+        try state.batchAbort();
+        bindings.sealed = true;
+        return .{ .device = device, .capacity = capacity, .routes = routes, .sizes = sizes, .buffers = buffers, .bindings = bindings };
     }
 
     pub fn deinit(self: *Engine) void {
+        self.bindings.deinit(self.device.state);
         self.device.deinit();
         allocator.free(self.routes);
         self.* = undefined;
@@ -64,14 +79,21 @@ pub const Engine = struct {
         const routes = self.routes[0..sizes[3]];
         @memcpy(routes[0..@sizeOf(gpu.Route)], std.mem.asBytes(&route));
         @memcpy(routes[@sizeOf(gpu.Route)..], std.mem.sliceAsBytes(selected[0..params.selected_len]));
-        const dummy: [1]f32 = .{0}; // Vulkan storage descriptors cannot be empty.
-        try self.device.state.dispatch(.deepseek_v41_attention, &.{
-            .{ .ptr = @ptrCast(query.ptr), .bytes = sizes[0] },
-            .{ .ptr = if (raw_words == 0) @ptrCast(&dummy) else @ptrCast(raw.ptr), .bytes = sizes[1] },
-            .{ .ptr = if (compressed_words == 0) @ptrCast(&dummy) else @ptrCast(compressed.ptr), .bytes = sizes[2] },
-            .{ .ptr = routes.ptr, .bytes = sizes[3] },
-            .{ .ptr = @ptrCast(sink.ptr), .bytes = sizes[4] },
-        }, @ptrCast(out.ptr), sizes[5], params.heads, 1, &params);
+        const state = self.device.state;
+        const inputs = [_][]const u8{
+            std.mem.sliceAsBytes(query[0..q_words]),
+            std.mem.sliceAsBytes(raw[0..raw_words]),
+            std.mem.sliceAsBytes(compressed[0..compressed_words]),
+            routes,
+            std.mem.sliceAsBytes(sink[0..params.heads]),
+        };
+        for (self.buffers[0..inputs.len], inputs) |id, bytes|
+            if (bytes.len != 0) try state.writeResident(id, bytes.ptr, bytes.len, 0);
+        try state.batchBeginBound(&self.bindings);
+        errdefer state.batchAbort() catch {};
+        try state.batchDeepseekV41Attention(self.buffers, self.sizes, params.heads, &params);
+        try state.batchSubmit();
+        try state.download(self.buffers[5], @ptrCast(out.ptr), sizes[5]);
     }
 };
 
@@ -107,7 +129,15 @@ test "DeepSeek V4.1 native Vulkan: wrapped raw ring, packed rows and repeated di
         .scale = 0.125,
     };
     var out: [heads * dim + 1]f32 = @splat(-999);
+    const state = engine.device.state;
+    const before = state.total_submits;
+    var timing: vulkan.BatchTiming = .{ .io = t.io };
+    state.batch_timing = &timing;
+    defer state.batch_timing = null;
     try engine.run(params, route, &query, &raw, &compressed, &selected, &sink, &out);
+    try t.expectEqual(before + 1, state.total_submits);
+    try t.expectEqual(@as(u32, 0), timing.descriptor_allocations);
+    try t.expectEqual(@as(u32, 0), timing.descriptor_updates);
     const visible = [_][]const f32{ raw[3 * dim ..], raw[0..dim], raw[dim .. 2 * dim], compressed[0..dim], compressed[dim..] };
     for (0..heads) |head| {
         // Independent, dense f64 softmax with the implicit sink value of zero.

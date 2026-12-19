@@ -1,0 +1,145 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "indexed_exl3.glsl"
+
+#ifdef INDEXED_EXL3_DOWN
+layout(std430, binding = 7) readonly buffer Router { float mixture[]; };
+shared float dots[128];
+#endif
+
+// A thread decodes one eight-state fragment: two columns sharing the same
+// four input indices. All eight states are extracted from two or three
+// loaded words, including fragments whose history wraps around the tile.
+struct Fragment {
+    uint word;
+    uint next;
+    uint last;
+    uvec4 left_lo;
+    uvec4 left_hi;
+};
+
+Fragment fragment_at(uint lane, uint rate) {
+    uint words = 4u * rate;
+    uint start = lane * words;
+    uint bit = start + (start < 16u ? words * 32u : 0u) - 16u;
+    uint word = bit / 32u, shift = bit % 32u;
+    uint next = word + 1u == words ? 0u : word + 1u;
+    // All supported rates have shift + 4*rate <= 80 (and hence their
+    // final 16-bit window never requires a fourth source word).
+    uint last = next + 1u == words ? 0u : next + 1u;
+    return Fragment(word, next, shift + words > 48u ? last : 0xffffffffu,
+                    shift + ((uvec4(1u, 2u, 3u, 4u) * rate) >> 1u),
+                    shift + ((uvec4(5u, 6u, 7u, 8u) * rate) >> 1u));
+}
+
+vec4 decode_states(uvec4 offsets, uint a, uint b, uint c) {
+    uvec4 high = mix(mix(uvec4(a), uvec4(b), greaterThanEqual(offsets, uvec4(32u))),
+                     uvec4(c), greaterThanEqual(offsets, uvec4(64u)));
+    uvec4 low = mix(uvec4(b), uvec4(c), greaterThanEqual(offsets, uvec4(32u)));
+    uvec4 sh = offsets & 31u;
+    // For offsets >= 64 the state fits entirely in c; low is unused.
+    uvec4 code = ((high << sh) >> 16u) | ((low >> 1u) >> (31u - sh) >> 16u);
+    uvec4 hash = code * 0x83DCD12Du;
+    uvec4 pairs = (hash & 0x00ff00ffu) + ((hash >> 8u) & 0x00ff00ffu);
+    vec4 sum = vec4((pairs & 65535u) + (pairs >> 16u));
+    // Same exact half-rounded mul1 as exl3_decode: before the half
+    // conversion the entire integer numerator fits in the FP32 mantissa.
+    vec4 v = fma(sum + 1024.0, vec4(1774.0 / 262144.0), vec4(-1329.0 / 128.0));
+    return vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
+}
+
+vec2 dot_fragment(uint slot, uint base, Fragment f, vec4 input_values, vec2 acc) {
+    uint a = slab_word(slot, base + f.word);
+    uint b = slab_word(slot, base + f.next);
+    uint c = f.last == 0xffffffffu ? 0u : slab_word(slot, base + f.last);
+    vec4 lo = decode_states(f.left_lo, a, b, c);
+    vec4 hi = decode_states(f.left_hi, a, b, c);
+    acc = fma(vec2(input_values.x), vec2(lo.x, hi.x), acc);
+    acc = fma(vec2(input_values.y), vec2(lo.y, hi.y), acc);
+    acc = fma(vec2(input_values.z), vec2(lo.z, hi.z), acc);
+    return fma(vec2(input_values.w), vec2(lo.w, hi.w), acc);
+}
+
+vec4 tile_dots(uint slot, Projection p, uint n, uint tile, uint row, uint k0, uint k1, uint lane) {
+    uint nt = lane / 32u, fragment = lane % 32u;
+    uint words = 4u * p.p, stride = n / 16u * words;
+    uint ring = p.w + k0 * stride + (tile / 16u + nt) * words;
+    uint input_at = row + k0 * 16u + 2u * (lane & 3u);
+    Fragment f = fragment_at(fragment, p.p);
+    vec4 acc = vec4(0.0);
+    for (uint kt = k0; kt < k1; ++kt, ring += stride, input_at += 16u) {
+        vec4 v = vec4(x[input_at], x[input_at + 1u], x[input_at + 8u], x[input_at + 9u]);
+        acc.xy = dot_fragment(slot, ring, f, v, acc.xy);
+#ifdef INDEXED_EXL3_DOWN
+        acc.zw = dot_fragment(slot, ring + 4u * words, f, v, acc.zw);
+#endif
+    }
+    return acc;
+}
+
+vec4 reduce_quads(vec4 v, uint lane, uint width) {
+    if (width > 1u) {
+        v += subgroupShuffleXor(v, 1u);
+        v += subgroupShuffleXor(v, 2u);
+        return v;
+    }
+    // Fallback when no full subgroup layout can be assumed.
+    exchange[lane] = v.xy;
+    barrier();
+    vec2 a = (exchange[lane & ~3u] + exchange[(lane & ~3u) + 1u]) +
+             (exchange[(lane & ~3u) + 2u] + exchange[(lane & ~3u) + 3u]);
+    barrier();
+#ifdef INDEXED_EXL3_DOWN
+    exchange[lane] = v.zw;
+    barrier();
+    vec2 b = (exchange[lane & ~3u] + exchange[(lane & ~3u) + 1u]) +
+             (exchange[(lane & ~3u) + 2u] + exchange[(lane & ~3u) + 3u]);
+    barrier();
+    return vec4(a, b);
+#else
+    return vec4(a, 0.0, 0.0);
+#endif
+}
+
+void main() {
+    uint width = subgroup_width(), lane = logical_lane(width);
+    uint route = gl_WorkGroupID.y;
+    uint block = gl_WorkGroupID.x;
+    uint col = (lane / 32u) * 16u + (lane % 32u) / 4u;
+#ifdef INDEXED_EXL3_DOWN
+    uint dst = route * pc.N;
+    Projection g, d, u;
+    bool good = route_projections(g, d, u);
+    if (block == 0u && lane == 0u) y[pc.top_k * pc.N + route] = good ? 1.0 : 0.0;
+    if (!good) return;
+    vec4 v = reduce_quads(tile_dots(1u, d, pc.N, block * 128u, route * pc.I, 0u, pc.I / 16u, lane), lane, width);
+    if ((lane & 3u) == 0u) {
+        dots[col] = v.x; dots[col + 8u] = v.y;
+        dots[col + 64u] = v.z; dots[col + 72u] = v.w;
+    }
+    barrier();
+    col = block * 128u + lane;
+    float val = had128(vec2(dots[lane], 0.0), lane, width).x;
+    precise float weighted = finish_projection(1u, d, val, col, (pc.modes >> 6u) & 3u) * mixture[route];
+    y[dst + col] = weighted;
+#else
+    uint expert = expert_id();
+    if (expert >= pc.experts) return;
+    bool split = split_up(), is_up = split && block * 64u >= pc.I;
+    uint slot = is_up ? 2u : 0u;
+    uint n = split ? pc.I : 2u * pc.I;
+    Projection p = lut[expert * 3u + slot];
+    if (!valid_exl3(p, pc.K, n, slab_size(slot))) return;
+    uint part = gl_WorkGroupID.z, tiles = pc.K / 16u;
+    uint k0 = tiles * part / pc.parts, k1 = tiles * (part + 1u) / pc.parts;
+    vec4 v;
+    // Select the slab before the K loop, not at every trellis word load.
+    if (is_up) v = tile_dots(2u, p, n, block * 64u - pc.I, (2u * route + 1u) * pc.K, k0, k1, lane);
+    else v = tile_dots(0u, p, n, block * 64u, route * (split ? 2u : 1u) * pc.K, k0, k1, lane);
+    v = reduce_quads(v, lane, width);
+    if ((lane & 3u) == 0u) {
+        uint dst = (route * pc.parts + part) * (2u * pc.I) + block * 64u + col;
+        y[dst] = v.x; y[dst + 8u] = v.y;
+    }
+#endif
+}

@@ -29,6 +29,15 @@ pub const Kernel = enum {
     exl3_fused1_bias,
     exl3_fused4_bias,
     exl3_fused8_bias,
+    exl3_dense_dot_r3,
+    exl3_dense_dot_r4,
+    exl3_dense_dot_r5,
+    exl3_dense_dot_r6,
+    exl3_dense_dot_r7,
+    exl3_dense_dot_r8,
+    exl3_dense_dot_r10,
+    exl3_dense_finish,
+    exl3_dense_finish_bias,
     rmsnorm,
     rope_mrope,
     sdpa_decode,
@@ -54,11 +63,23 @@ pub const Kernel = enum {
     fused_moe_in_sram_affine,
     lm_head_argmax,
     lm_head_argmax_final,
+    lm_head_argmax_bf16,
+    lm_head_argmax_q6,
+    lm_head_argmax_q8,
+    lm_head_logits,
+    lm_head_logits_bf16,
+    lm_head_logits_q6,
+    lm_head_logits_q8,
+    lm_head_quantize_q6,
+    lm_head_quantize_q8,
     fused_moe_in_sram_exl3,
     fused_moe_in_sram_exl3_split,
     fused_moe_indexed_affine,
-    fused_moe_indexed_exl3,
     indexed_exl3_had,
+    indexed_exl3_dot,
+    indexed_exl3_activate,
+    indexed_exl3_down,
+    indexed_exl3_reduce,
     exl3_fused1_r3,
     exl3_fused1_r4,
     exl3_fused1_r5,
@@ -102,6 +123,15 @@ pub const Kernel = enum {
     exl3_fused8_bias_r8,
     exl3_fused8_bias_r10,
     deepseek_v41_attention,
+    qwen_hc_norm,
+    qwen_hc_down,
+    qwen_hc_up,
+    qwen_hc_residual,
+    qwen_nano_qsa_prepare,
+    qwen_nano_qsa_decode,
+    qwen_nano_gdn_prepare,
+    qwen_nano_gdn_recur,
+    qwen_nano_gdn_rms,
 };
 pub const deepseek_v41_push_bytes = 8 * @sizeOf(u32);
 const deepseek_v41_lanes = 32;
@@ -110,14 +140,37 @@ const VecPush = extern struct { count: u32, width: u32, streams: u32, op: u32, m
 const RouterPush = extern struct { experts: u32, top_k: u32, mode: u32, normalize: u32 };
 const CopyPush = extern struct { count: u32, width: u32, src_stride: u32, dst_stride: u32, src_start: u32, dst_start: u32, clear: u32 };
 const ConvPush = extern struct { width: u32, taps: u32, has_history: u32, mode: u32, dilation: u32 };
-const FeaturePush = extern struct { width: u32, signed_sqrt: u32 };
+const FeaturePush = extern struct { width: u32, signed_sqrt: u32, round_bf16: u32 };
 const MlaPush = extern struct { count: u32, heads: u32, nope: u32, rope: u32, value: u32 };
 const PointwisePush = extern struct { count: u32, width: u32, stride: u32, start: u32, modes: u32, op: u32 };
 const Exl3BatchPush = extern struct { qmm: common.Exl3Push, rows: u32, rounding: u32 = 0 };
+const IndexedExl3Push = extern struct { moe: common.IndexedMoePush, parts: u32 };
 const GdnPush = extern struct { dk: u32, dv: u32, hv: u32, repeat_factor: u32, precision: u32 };
+// Fixed resident layout shared with qwen_nano.glsl and qwen4_vulkan.zig.
+const Nano = struct {
+    const q_heads = 16;
+    const kv_heads = 2;
+    const qsa_dim = 256;
+    const rotary = 64;
+    const q_width = q_heads * qsa_dim;
+    const kv_width = kv_heads * qsa_dim;
+    const gdn_dim = 128;
+    const gdn_heads = 32;
+    const gdn_y = gdn_heads * gdn_dim;
+    const gdn_qkv = 2 * 16 * gdn_dim + gdn_y;
+    const gdn_packed = gdn_qkv + 2 * gdn_heads;
+};
 const SpecTable = std.enums.EnumArray(Kernel, Spec);
 const fixed_exl3_rates = @import("build_options").exl3_fixed_rates;
 const fused_exl3_kernels = [_]Kernel{ .exl3_fused1, .exl3_fused4, .exl3_fused8, .exl3_fused1_bias, .exl3_fused4_bias, .exl3_fused8_bias };
+const DenseExl3Push = extern struct { qmm: common.Exl3Push, parts: u32, rounding: u32 };
+const dense_exl3_kernels: [fixed_exl3_rates.len]Kernel = blk: {
+    var result: [fixed_exl3_rates.len]Kernel = undefined;
+    for (fixed_exl3_rates, &result) |rate, *kernel| {
+        kernel.* = @field(Kernel, "exl3_dense_dot" ++ exl3RateSuffix(rate));
+    }
+    break :blk result;
+};
 const fixed_exl3_kernels = blk: {
     var result: [fused_exl3_kernels.len][fixed_exl3_rates.len]Kernel = undefined;
     for (fused_exl3_kernels, &result) |base, *variants| {
@@ -147,6 +200,8 @@ const specs = addFixedExl3Specs(SpecTable.initDefault(.{ .filename = "", .bindin
     .exl3_fused1_bias = .{ .filename = "exl3_mul1_qmm_fused1_bias.spv", .bindings = 7, .push_bytes = @sizeOf(Exl3BatchPush) },
     .exl3_fused4_bias = .{ .filename = "exl3_mul1_qmm_fused4_bias.spv", .bindings = 7, .push_bytes = @sizeOf(Exl3BatchPush) },
     .exl3_fused8_bias = .{ .filename = "exl3_mul1_qmm_fused8_bias.spv", .bindings = 7, .push_bytes = @sizeOf(Exl3BatchPush) },
+    .exl3_dense_finish = .{ .filename = "exl3_mul1_qmm_dense_finish.spv", .bindings = 4, .push_bytes = @sizeOf(DenseExl3Push) },
+    .exl3_dense_finish_bias = .{ .filename = "exl3_mul1_qmm_dense_finish_bias.spv", .bindings = 5, .push_bytes = @sizeOf(DenseExl3Push) },
     .rmsnorm = .{ .filename = "rmsnorm.spv", .bindings = 3, .push_bytes = @sizeOf(common.RmsNormPush) },
     .rope_mrope = .{ .filename = "rope_mrope.spv", .bindings = 4, .push_bytes = @sizeOf(common.RopePush) },
     .sdpa_decode = .{ .filename = "sdpa_decode.spv", .bindings = 4, .push_bytes = @sizeOf(common.SdpaPush) },
@@ -172,12 +227,33 @@ const specs = addFixedExl3Specs(SpecTable.initDefault(.{ .filename = "", .bindin
     .fused_moe_in_sram_affine = .{ .filename = "fused_moe_in_sram_affine.spv", .bindings = 10, .push_bytes = @sizeOf(common.ExpertPush) },
     .lm_head_argmax = .{ .filename = "lm_head_argmax.spv", .bindings = 5, .push_bytes = @sizeOf(common.ArgmaxPush) },
     .lm_head_argmax_final = .{ .filename = "lm_head_argmax_final.spv", .bindings = 2, .push_bytes = @sizeOf(u32) },
+    .lm_head_argmax_bf16 = .{ .filename = "lm_head_argmax_bf16.spv", .bindings = 5, .push_bytes = @sizeOf(common.ArgmaxPush) },
+    .lm_head_argmax_q6 = .{ .filename = "lm_head_argmax_q6.spv", .bindings = 5, .push_bytes = @sizeOf(common.ArgmaxPush) },
+    .lm_head_argmax_q8 = .{ .filename = "lm_head_argmax_q8.spv", .bindings = 5, .push_bytes = @sizeOf(common.ArgmaxPush) },
+    .lm_head_logits = .{ .filename = "lm_head_logits.spv", .bindings = 5, .push_bytes = @sizeOf(common.ArgmaxPush) },
+    .lm_head_logits_bf16 = .{ .filename = "lm_head_logits_bf16.spv", .bindings = 5, .push_bytes = @sizeOf(common.ArgmaxPush) },
+    .lm_head_logits_q6 = .{ .filename = "lm_head_logits_q6.spv", .bindings = 5, .push_bytes = @sizeOf(common.ArgmaxPush) },
+    .lm_head_logits_q8 = .{ .filename = "lm_head_logits_q8.spv", .bindings = 5, .push_bytes = @sizeOf(common.ArgmaxPush) },
+    .lm_head_quantize_q6 = .{ .filename = "lm_head_quantize_q6.spv", .bindings = 5, .push_bytes = @sizeOf(u32) },
+    .lm_head_quantize_q8 = .{ .filename = "lm_head_quantize_q8.spv", .bindings = 5, .push_bytes = @sizeOf(u32) },
     .fused_moe_in_sram_exl3 = .{ .filename = "fused_moe_in_sram_exl3.spv", .bindings = 10, .push_bytes = @sizeOf(common.Exl3ExpertPush) },
     .fused_moe_in_sram_exl3_split = .{ .filename = "fused_moe_in_sram_exl3_split.spv", .bindings = 14, .push_bytes = @sizeOf(common.Exl3ExpertPush) },
     .fused_moe_indexed_affine = .{ .filename = "fused_moe_indexed_affine.spv", .bindings = 9, .push_bytes = @sizeOf(common.IndexedMoePush) },
-    .fused_moe_indexed_exl3 = .{ .filename = "fused_moe_indexed_exl3.spv", .bindings = 8, .push_bytes = @sizeOf(common.IndexedMoePush) },
-    .indexed_exl3_had = .{ .filename = "indexed_exl3_had.spv", .bindings = 7, .push_bytes = @sizeOf(common.IndexedMoePush) },
+    .indexed_exl3_had = .{ .filename = "indexed_exl3_had.spv", .bindings = 7, .push_bytes = @sizeOf(IndexedExl3Push) },
+    .indexed_exl3_dot = .{ .filename = "indexed_exl3_dot.spv", .bindings = 7, .push_bytes = @sizeOf(IndexedExl3Push) },
+    .indexed_exl3_activate = .{ .filename = "indexed_exl3_activate.spv", .bindings = 7, .push_bytes = @sizeOf(IndexedExl3Push) },
+    .indexed_exl3_down = .{ .filename = "indexed_exl3_down.spv", .bindings = 8, .push_bytes = @sizeOf(IndexedExl3Push) },
+    .indexed_exl3_reduce = .{ .filename = "indexed_exl3_reduce.spv", .bindings = 2, .push_bytes = @sizeOf(IndexedExl3Push) },
     .deepseek_v41_attention = .{ .filename = "deepseek_v41_attention.spv", .bindings = 6, .push_bytes = deepseek_v41_push_bytes },
+    .qwen_hc_norm = .{ .filename = "qwen_hc_norm.spv", .bindings = 3, .push_bytes = 0 },
+    .qwen_hc_down = .{ .filename = "qwen_hc_down.spv", .bindings = 4, .push_bytes = 0 },
+    .qwen_hc_up = .{ .filename = "qwen_hc_up.spv", .bindings = 4, .push_bytes = 0 },
+    .qwen_hc_residual = .{ .filename = "qwen_hc_residual.spv", .bindings = 3, .push_bytes = 0 },
+    .qwen_nano_qsa_prepare = .{ .filename = "qwen_nano_qsa_prepare.spv", .bindings = 8, .push_bytes = 0 },
+    .qwen_nano_qsa_decode = .{ .filename = "qwen_nano_qsa_decode.spv", .bindings = 6, .push_bytes = 0 },
+    .qwen_nano_gdn_prepare = .{ .filename = "qwen_nano_gdn_prepare.spv", .bindings = 8, .push_bytes = @sizeOf(u32) },
+    .qwen_nano_gdn_recur = .{ .filename = "qwen_nano_gdn_recur.spv", .bindings = 3, .push_bytes = @sizeOf(u32) },
+    .qwen_nano_gdn_rms = .{ .filename = "qwen_nano_gdn_rms.spv", .bindings = 4, .push_bytes = @sizeOf(common.RmsPush) },
 }));
 const Spec = struct { filename: []const u8, bindings: u32, push_bytes: u32 };
 
@@ -196,6 +272,13 @@ fn addFixedExl3Specs(base_specs: SpecTable) SpecTable {
             table.set(kernel, spec);
         }
     }
+    for (dense_exl3_kernels, fixed_exl3_rates) |kernel, rate| {
+        table.set(kernel, .{
+            .filename = "exl3_mul1_qmm_dense_dot" ++ exl3RateSuffix(rate) ++ ".spv",
+            .bindings = 4,
+            .push_bytes = @sizeOf(DenseExl3Push),
+        });
+    }
     for (table.values) |spec| if (spec.filename.len == 0) @compileError("Missing Vulkan shader spec");
     return table;
 }
@@ -212,7 +295,7 @@ const quant_chunk_tiles = 127;
 const signs_bytes = lanes * @sizeOf(f32);
 // Per-recording cap bounds descriptor/command metadata even if a caller
 // forgets to end a batch. No descriptor sets are updated after recording.
-const batch_max_dispatches = 8192;
+const batch_max_dispatches = 65536;
 const batch_sets_per_pool = 256;
 const storage_usage = vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 const transfer_usage = vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -266,6 +349,7 @@ const Candidate = struct {
     memory: vk.VkPhysicalDeviceMemoryProperties,
     subgroup_size: u32,
     family: u32,
+    timestamp_bits: u32,
     score: u8,
 
     fn better(_: void, a: Candidate, b: Candidate) bool {
@@ -308,12 +392,14 @@ const Candidate = struct {
             if (family == null or dedicated) family = @intCast(i);
             if (dedicated) break;
         }
+        const selected = family orelse return null;
         return .{
             .device = device,
             .properties = props.properties,
             .memory = memory,
             .subgroup_size = subgroup.subgroupSize,
-            .family = family orelse return null,
+            .family = selected,
+            .timestamp_bits = families[selected].timestampValidBits,
             .score = switch (props.properties.deviceType) {
                 vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 4,
                 vk.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 3,
@@ -365,7 +451,7 @@ fn usableMemory(flags: vk.VkMemoryPropertyFlags) bool {
     return flags & special == 0;
 }
 
-const Placement = enum { host, local, resident };
+const Placement = enum { host, local, resident, mapped_resident };
 const resident_block_bytes = 64 * 1024 * 1024;
 const resident_pool_max = resident_block_bytes / 2;
 const resident_retry_min = 1024 * 1024;
@@ -640,6 +726,103 @@ fn openSource(directory: ?[]const u8, require_gpu: bool) !*State {
     };
 }
 
+const DescriptorKey = struct {
+    kernel: Kernel,
+    bindings: [max_bindings]vk.VkDescriptorBufferInfo,
+
+    const Context = struct {
+        pub fn hash(_: Context, key: DescriptorKey) u64 {
+            var h = std.hash.Wyhash.init(@backingInt(key.kernel));
+            for (key.bindings[0..specs.get(key.kernel).bindings]) |b| {
+                h.update(std.mem.asBytes(&b.buffer));
+                h.update(std.mem.asBytes(&b.offset));
+                h.update(std.mem.asBytes(&b.range));
+            }
+            return h.final();
+        }
+
+        pub fn eql(_: Context, a: DescriptorKey, b: DescriptorKey) bool {
+            if (a.kernel != b.kernel) return false;
+            const n = specs.get(a.kernel).bindings;
+            for (a.bindings[0..n], b.bindings[0..n]) |l, r|
+                if (l.buffer != r.buffer or l.offset != r.offset or l.range != r.range) return false;
+            return true;
+        }
+    };
+};
+
+/// Static graph bindings. Build before decoding and destroy before releasing
+/// any referenced buffer. Push constants and dispatch geometry are not cached.
+pub const BatchBindings = struct {
+    pools: std.ArrayList(vk.VkDescriptorPool) = .empty,
+    sets: std.HashMapUnmanaged(DescriptorKey, vk.VkDescriptorSet, DescriptorKey.Context, 80) = .empty,
+    used: u32 = batch_sets_per_pool,
+    sealed: bool = false,
+
+    pub fn deinit(self: *BatchBindings, state: *State) void {
+        // State retains ownership of in-flight pools until it can wait idle.
+        if (!state.pending) for (self.pools.items) |pool| {
+            const index = std.mem.indexOfScalar(vk.VkDescriptorPool, state.binding_pools.items, pool).?;
+            _ = state.binding_pools.swapRemove(index);
+            state.device_api.vkDestroyDescriptorPool(state.device, pool, null);
+        };
+        self.pools.deinit(alloc);
+        self.sets.deinit(alloc);
+        self.* = .{};
+    }
+
+    fn get(self: *BatchBindings, state: *State, kernel: Kernel, buffers: []const vk.VkDescriptorBufferInfo) !vk.VkDescriptorSet {
+        var key: DescriptorKey = .{ .kernel = kernel, .bindings = @splat(nil(vk.VkDescriptorBufferInfo)) };
+        @memcpy(key.bindings[0..buffers.len], buffers);
+        if (self.sets.get(key)) |set| return set;
+        if (self.sealed) return report("Missing pre-bound Vulkan descriptor set for {s}", .{specs.get(kernel).filename});
+        try self.sets.ensureUnusedCapacity(alloc, 1);
+        if (self.used == batch_sets_per_pool) {
+            try self.pools.ensureUnusedCapacity(alloc, 1);
+            try state.binding_pools.ensureUnusedCapacity(alloc, 1);
+            const pool = try state.createBatchPool();
+            state.binding_pools.appendAssumeCapacity(pool);
+            self.pools.appendAssumeCapacity(pool);
+            self.used = 0;
+        }
+        var request = info(vk.VkDescriptorSetAllocateInfo, vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+        request.descriptorPool = self.pools.items[self.pools.items.len - 1];
+        request.descriptorSetCount = 1;
+        request.pSetLayouts = &state.pipelines[@backingInt(kernel)].set_layout;
+        var set: vk.VkDescriptorSet = undefined;
+        try state.checkRun(state.device_api.vkAllocateDescriptorSets(state.device, &request, &set), "vkAllocateDescriptorSets (static batch)");
+        self.used += 1;
+        state.updateSet(set, buffers);
+        self.sets.putAssumeCapacityNoClobber(key, set);
+        return set;
+    }
+};
+
+pub const RecordedBatch = struct {
+    command: vk.VkCommandBuffer = null,
+    dispatches: u32 = 0,
+
+    pub fn deinit(self: *RecordedBatch, state: *State) void {
+        // If a wait failed, the command pool owns this buffer until teardown.
+        if (self.command != null and !state.pending)
+            state.device_api.vkFreeCommandBuffers(state.device, state.command_pool, 1, &self.command);
+        self.* = .{};
+    }
+};
+
+pub const BatchTiming = struct {
+    io: std.Io,
+    descriptor_ns: i96 = 0,
+    submit_ns: i96 = 0,
+    wait_ns: i96 = 0,
+    descriptor_allocations: u32 = 0,
+    descriptor_updates: u32 = 0,
+};
+
+fn measuredNs(clock_io: std.Io, start: std.Io.Clock.Timestamp) i96 {
+    return start.untilNow(clock_io).raw.toNanoseconds();
+}
+
 pub const State = struct {
     directory: ?[]u8,
     loader: ?dispatch_api.Loader = null,
@@ -649,6 +832,14 @@ pub const State = struct {
     device: vk.VkDevice = null,
     queue: vk.VkQueue = null,
     queue_family: u32 = 0,
+    timestamp_bits: u32 = 0,
+    timestamp_pool: vk.VkQueryPool = nil(vk.VkQueryPool),
+    timestamp_capacity: u32 = 0,
+    timestamp_count: u32 = 0,
+    batch_timing: ?*BatchTiming = null,
+    batch_bindings: ?*BatchBindings = null,
+    batch_probe: bool = false,
+    binding_pools: std.ArrayList(vk.VkDescriptorPool) = .empty,
     properties: vk.VkPhysicalDeviceProperties = undefined,
     memory: vk.VkPhysicalDeviceMemoryProperties = undefined,
     caps: u32 = 0,
@@ -786,6 +977,7 @@ pub const State = struct {
             self.properties = candidate.properties;
             self.memory = candidate.memory;
             self.queue_family = candidate.family;
+            self.timestamp_bits = candidate.timestamp_bits;
             self.device_api.vkGetDeviceQueue(self.device, self.queue_family, 0, &self.queue);
             return;
         }
@@ -887,9 +1079,12 @@ pub const State = struct {
         if (self.device != null) {
             if (self.fence != nil(vk.VkFence)) self.device_api.vkDestroyFence(self.device, self.fence, null);
             if (self.command_pool != nil(vk.VkCommandPool)) self.device_api.vkDestroyCommandPool(self.device, self.command_pool, null);
+            if (self.timestamp_pool != nil(vk.VkQueryPool)) self.device_api.vkDestroyQueryPool(self.device, self.timestamp_pool, null);
             if (self.descriptor_pool != nil(vk.VkDescriptorPool)) self.device_api.vkDestroyDescriptorPool(self.device, self.descriptor_pool, null);
             for (self.batch_pools.items) |pool| self.device_api.vkDestroyDescriptorPool(self.device, pool, null);
             self.batch_pools.deinit(alloc);
+            for (self.binding_pools.items) |pool| self.device_api.vkDestroyDescriptorPool(self.device, pool, null);
+            self.binding_pools.deinit(alloc);
             self.destroyBuffer(&self.batch_rotated);
             self.clearOldBatchScratch();
             for (self.pipelines) |pipeline| pipeline.destroy(&self.device_api, self.device);
@@ -1043,7 +1238,7 @@ pub const State = struct {
             const local = flags & vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0;
             const coherent = flags & vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT != 0;
             const cached = flags & vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT != 0;
-            if (placement == .host and !visible) continue;
+            if ((placement == .host or placement == .mapped_resident) and !visible) continue;
             const score: u8 = (if (placement != .host and local) @as(u8, 8) else 0) +
                 (if (placement == .resident and visible) @as(u8, 4) else 0) +
                 (if (placement != .local and coherent) @as(u8, 2) else 0) + @intFromBool(placement != .local and cached);
@@ -1080,7 +1275,7 @@ pub const State = struct {
         if (result == vk.VK_ERROR_TOO_MANY_OBJECTS) return report("Vulkan memory allocation limit reached", .{});
         try self.checkRun(result, "vkAllocateMemory");
         try self.checkRun(self.device_api.vkBindBufferMemory(self.device, b.buffer, b.memory, b.offset), "vkBindBufferMemory");
-        if (placement == .host) try self.map(&b);
+        if (placement == .host or placement == .mapped_resident) try self.map(&b);
         return b;
     }
 
@@ -1159,8 +1354,12 @@ pub const State = struct {
     }
 
     fn begin(self: *State) !void {
+        return self.beginCommand(false);
+    }
+
+    fn beginCommand(self: *State, reusable: bool) !void {
         var start = info(vk.VkCommandBufferBeginInfo, vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
-        start.flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (!reusable) start.flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         try self.checkRun(self.device_api.vkBeginCommandBuffer(self.command, &start), "vkBeginCommandBuffer");
     }
 
@@ -1173,17 +1372,26 @@ pub const State = struct {
 
     fn submit(self: *State) !void {
         try self.checkRun(self.device_api.vkEndCommandBuffer(self.command), "vkEndCommandBuffer");
+        return self.queueAndWait(self.command, if (self.batch_recording) self.batch_dispatches else 0);
+    }
+
+    fn queueAndWait(self: *State, command: vk.VkCommandBuffer, dispatches: u32) !void {
         try self.checkRun(self.device_api.vkResetFences(self.device, 1, &self.fence), "vkResetFences");
         var submission = info(vk.VkSubmitInfo, vk.VK_STRUCTURE_TYPE_SUBMIT_INFO);
         submission.commandBufferCount = 1;
-        submission.pCommandBuffers = &self.command;
+        submission.pCommandBuffers = &command;
+        const timing = if (self.batch_recording) self.batch_timing else null;
+        const submit_start = if (timing) |t| std.Io.Clock.Timestamp.now(t.io, .awake) else undefined;
         const submitted = self.device_api.vkQueueSubmit(self.queue, 1, &submission, self.fence);
+        if (timing) |t| t.submit_ns += measuredNs(t.io, submit_start);
         if (submitted != vk.VK_SUCCESS) self.broken = true;
         try check(submitted, "vkQueueSubmit");
         self.total_submits +|= 1;
-        if (self.batch_recording) self.total_batched_dispatches +|= self.batch_dispatches;
+        self.total_batched_dispatches +|= dispatches;
         self.pending = true;
+        const wait_start = if (timing) |t| std.Io.Clock.Timestamp.now(t.io, .awake) else undefined;
         const waited = self.device_api.vkWaitForFences(self.device, 1, &self.fence, vk.VK_TRUE, std.math.maxInt(u64));
+        if (timing) |t| t.wait_ns += measuredNs(t.io, wait_start);
         self.pending = waited != vk.VK_SUCCESS and waited != vk.VK_ERROR_DEVICE_LOST;
         if (waited != vk.VK_SUCCESS) self.broken = true;
         try check(waited, "vkWaitForFences");
@@ -1194,9 +1402,12 @@ pub const State = struct {
     }
 
     fn recordGrid(self: *State, kernel: Kernel, set: vk.VkDescriptorSet, buffers: []const vk.VkDescriptorBufferInfo, x: u32, y: u32, z: u32, push: ?*const anyopaque) void {
-        const pipeline = self.pipelines[@backingInt(kernel)];
-        const spec = specs.get(kernel);
-        std.debug.assert(buffers.len == spec.bindings);
+        std.debug.assert(buffers.len == specs.get(kernel).bindings);
+        self.updateSet(set, buffers);
+        self.dispatchBound(kernel, set, x, y, z, push);
+    }
+
+    fn updateSet(self: *State, set: vk.VkDescriptorSet, buffers: []const vk.VkDescriptorBufferInfo) void {
         var writes: [max_bindings]vk.VkWriteDescriptorSet = undefined;
         for (writes[0..buffers.len], buffers, 0..) |*write, *buffer, i| {
             write.* = info(vk.VkWriteDescriptorSet, vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
@@ -1208,7 +1419,18 @@ pub const State = struct {
         }
         // Record each stage with its own set: updating an already-bound set
         // without UPDATE_AFTER_BIND would invalidate this command buffer.
-        self.device_api.vkUpdateDescriptorSets(self.device, spec.bindings, &writes, 0, null);
+        const timing = if (self.batch_recording) self.batch_timing else null;
+        const update_start = if (timing) |t| std.Io.Clock.Timestamp.now(t.io, .awake) else undefined;
+        self.device_api.vkUpdateDescriptorSets(self.device, @intCast(buffers.len), &writes, 0, null);
+        if (timing) |t| {
+            t.descriptor_ns += measuredNs(t.io, update_start);
+            t.descriptor_updates += 1;
+        }
+    }
+
+    fn dispatchBound(self: *State, kernel: Kernel, set: vk.VkDescriptorSet, x: u32, y: u32, z: u32, push: ?*const anyopaque) void {
+        const pipeline = self.pipelines[@backingInt(kernel)];
+        const spec = specs.get(kernel);
         self.device_api.vkCmdBindPipeline(self.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
         self.device_api.vkCmdBindDescriptorSets(self.command, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, null);
         if (spec.push_bytes != 0) self.device_api.vkCmdPushConstants(self.command, pipeline.layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, spec.push_bytes, push);
@@ -1227,9 +1449,7 @@ pub const State = struct {
         pipe.* = try self.createPipeline(spec, code);
     }
 
-    /// Prepare a dedicated host-decode context's mapped scratch once. Later
-    /// single-token dispatches use the exact live descriptor ranges, but do
-    /// not allocate buffers or submit separate upload/readback commands.
+    /// Validate the dedicated DeepSeek attention context's fixed capacities.
     pub fn prepareDeepseekV41Attention(self: *State, heads: u32, capacities: [6]usize) !void {
         try self.requireIdle();
         try self.checkGroups(heads, 1);
@@ -1241,9 +1461,16 @@ pub const State = struct {
             return report("Vulkan device does not support DeepSeek V4.1 attention", .{});
         for (capacities) |bytes| try self.checkRange(bytes);
         try self.ensurePipeline(.deepseek_v41_attention);
-        for (self.solo[0..capacities.len], capacities) |*buffer, bytes| {
-            try self.ensureBuffer(buffer, bytes, storage_usage, .host);
-        }
+    }
+
+    pub fn batchDeepseekV41Attention(self: *State, ids: [6]u64, capacities: [6]usize, heads: u32, push: *const anyopaque) !void {
+        try self.requireBatch();
+        try rejectAlias(ids[5], ids[0..5]);
+        // Push constants describe the live ranges; the descriptors describe
+        // the full mapped slots and remain valid across subsequent tokens.
+        var bindings: [6]vk.VkDescriptorBufferInfo = undefined;
+        for (ids, capacities, &bindings) |id, bytes, *binding| binding.* = try self.bindTensor(id, bytes);
+        try self.batchRecord(.deepseek_v41_attention, &bindings, heads, 1, 1, push);
     }
 
     pub fn dispatch(self: *State, kernel: Kernel, inputs: []const Input, out: ?[*]u8, out_bytes: usize, x: u32, y: u32, push: ?*const anyopaque) !void {
@@ -1300,7 +1527,7 @@ pub const State = struct {
         return padded;
     }
 
-    pub const ResidentInit = enum { upload, zeroed, uninitialized };
+    pub const ResidentInit = enum { upload, zeroed, uninitialized, mapped };
 
     pub fn createResident(self: *State, handle: u64, bytes: usize, source: ?[*]const u8, init: ResidentInit) !void {
         const padded = try self.paddedRange(bytes);
@@ -1308,13 +1535,12 @@ pub const State = struct {
         if (init != .uninitialized) try self.requireIdle();
         const input = if (upload) try common.readSpan(source, bytes) else &.{};
         try self.resident.ensureUnusedCapacity(alloc, 1);
-        var storage = try self.allocateBuffer(padded, storage_usage | transfer_usage, .resident);
+        var storage = try self.allocateBuffer(padded, storage_usage | transfer_usage, if (init == .mapped) .mapped_resident else .resident);
         errdefer {
             if (self.pending) self.orphaned_upload = storage else self.destroyBuffer(&storage);
         }
-        if (init == .uninitialized) {
-            // No transfer or mapping, including on discrete devices. The
-            // caller must write the logical bytes before the first read.
+        if (init == .uninitialized or init == .mapped) {
+            // The caller must write the logical bytes before the first read.
         } else if (storage.hostVisible()) {
             try self.map(&storage);
             defer self.unmap(&storage);
@@ -1445,8 +1671,9 @@ pub const State = struct {
         if (bytes == 0) return;
         const dst = try common.writeSpan(out, bytes);
         if (b.hostVisible()) {
-            try self.map(b);
-            defer self.unmap(b);
+            const temporary = b.mapped == null;
+            if (temporary) try self.map(b);
+            defer if (temporary) self.unmap(b);
             try self.invalidate(b.*);
             @memcpy(dst, b.mapped.?[offset..][0..bytes]);
         } else {
@@ -1463,8 +1690,9 @@ pub const State = struct {
         const b = &entry.storage;
         const input = try common.readSpan(src, bytes);
         if (b.hostVisible()) {
-            try self.map(b);
-            defer self.unmap(b);
+            const temporary = b.mapped == null;
+            if (temporary) try self.map(b);
+            defer if (temporary) self.unmap(b);
             // Preserve any GPU-written neighbors in a noncoherent atom.
             if (offset != 0 or bytes != entry.bytes) try self.invalidate(b.*);
             @memcpy(b.mapped.?[offset..][0..bytes], input);
@@ -1579,7 +1807,7 @@ pub const State = struct {
     pub fn lmHeadArgmax(self: *State, inputs: []const Input, out: ?[*]u8, push: common.ArgmaxPush) !void {
         try self.requireIdle();
         const dst = try common.writeSpan(out, 4);
-        const count = push.groups();
+        const count = push.groups(false);
         const bytes = try common.wordBytes(@as(u64, count) * 2);
         try self.checkRange(bytes);
         const grid = self.batchDenseGrid(count);
@@ -1772,15 +2000,22 @@ pub const State = struct {
             }
         }
 
+        const dense = self.denseExl3Plan(shape, m, false);
         const fused = self.exl3FusedKernel(m, shape.push.rate_x2, if (weights == .host) 0 else w[0].offset, false);
         const fallback = exl3FallbackPlan(m, false);
         const qmm = fused orelse fallback.kernel;
-        try self.checkGroups(out_groups, if (fused != null) 1 else fallback.row_groups);
-        if (fused == null) try self.checkGroups(k / common.exl3_block, m);
-        try self.ensurePipeline(qmm);
-        const pipe = self.pipelines[@backingInt(qmm)];
+        if (dense) |plan| {
+            try self.ensurePipeline(plan.dot);
+            try self.ensurePipeline(plan.finish);
+        } else {
+            try self.checkGroups(out_groups, if (fused != null) 1 else fallback.row_groups);
+            if (fused == null) try self.checkGroups(k / common.exl3_block, m);
+            try self.ensurePipeline(qmm);
+        }
         try self.reset();
-        if (fused == null) try self.ensureBuffer(&self.exl3_rotated, shape.x_bytes, storage_usage, .local);
+        if (dense) |plan| {
+            try self.ensureBuffer(&self.exl3_rotated, plan.dots_bytes, storage_usage, .local);
+        } else if (fused == null) try self.ensureBuffer(&self.exl3_rotated, shape.x_bytes, storage_usage, .local);
         const output = &self.solo[5];
         if (data == .host) {
             x = try self.writeSolo(0, src);
@@ -1794,7 +2029,11 @@ pub const State = struct {
 
         try self.begin();
         const batch_push = Exl3BatchPush{ .qmm = shape.push, .rows = m };
-        if (fused != null) {
+        const pipe = self.pipelines[@backingInt(qmm)];
+        if (dense) |plan| {
+            const sets = [2]vk.VkDescriptorSet{ self.pipelines[@backingInt(plan.dot)].set, self.pipelines[@backingInt(plan.finish)].set };
+            try self.recordDenseExl3(plan, sets, self.exl3_rotated, shape.push, 0, .{ x, w[0], w[1], w[2], w[3], out, w[2] });
+        } else if (fused != null) {
             self.record(qmm, pipe.set, &.{ x, w[0], w[1], w[2], w[3], out }, out_groups, 1, &batch_push);
         } else {
             const xh = self.exl3_rotated.bind(shape.x_bytes);
@@ -1899,17 +2138,139 @@ pub const State = struct {
         self.batch_old_rotated.clearAndFree(alloc);
     }
 
+    /// Returns false if the selected device/queue cannot timestamp compute.
+    pub fn prepareTimestamps(self: *State, capacity: u32) !bool {
+        try self.requireIdle();
+        const limits = self.properties.limits;
+        if (self.timestamp_bits == 0 or limits.timestampComputeAndGraphics == 0 or
+            !std.math.isFinite(limits.timestampPeriod) or limits.timestampPeriod <= 0) return false;
+        if (capacity <= self.timestamp_capacity) return true;
+        var ci = info(vk.VkQueryPoolCreateInfo, vk.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
+        ci.queryType = vk.VK_QUERY_TYPE_TIMESTAMP;
+        ci.queryCount = capacity;
+        var pool = nil(vk.VkQueryPool);
+        try self.checkRun(self.device_api.vkCreateQueryPool(self.device, &ci, null, &pool), "vkCreateQueryPool");
+        if (self.timestamp_pool != nil(vk.VkQueryPool)) self.device_api.vkDestroyQueryPool(self.device, self.timestamp_pool, null);
+        self.timestamp_pool = pool;
+        self.timestamp_capacity = capacity;
+        return true;
+    }
+
+    pub fn beginTimestamps(self: *State) !void {
+        try self.requireBatch();
+        self.timestamp_count = 0;
+        self.device_api.vkCmdResetQueryPool(self.command, self.timestamp_pool, 0, self.timestamp_capacity);
+        try self.writeTimestamp(vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    }
+
+    pub fn markTimestamp(self: *State) !void {
+        try self.writeTimestamp(vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    }
+
+    fn writeTimestamp(self: *State, stage: vk.VkPipelineStageFlagBits) !void {
+        try self.requireBatch();
+        if (self.timestamp_count >= self.timestamp_capacity) return report("Vulkan timestamp pool exhausted", .{});
+        self.device_api.vkCmdWriteTimestamp(self.command, stage, self.timestamp_pool, self.timestamp_count);
+        self.timestamp_count += 1;
+    }
+
+    /// Converts adjacent query pairs into milliseconds, handling counter wrap.
+    pub fn timestampIntervals(self: *State, ticks: []u64, ms: []f64) !void {
+        try self.requireIdle();
+        if (ticks.len != self.timestamp_count or ticks.len != ms.len + 1 or self.timestamp_bits == 0)
+            return report("Invalid Vulkan timestamp interval count", .{});
+        const flags = vk.VK_QUERY_RESULT_64_BIT | vk.VK_QUERY_RESULT_WAIT_BIT;
+        try self.checkRun(self.device_api.vkGetQueryPoolResults(self.device, self.timestamp_pool, 0, self.timestamp_count, ticks.len * @sizeOf(u64), ticks.ptr, @sizeOf(u64), flags), "vkGetQueryPoolResults");
+        const mask = @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - self.timestamp_bits));
+        const ms_per_tick = @as(f64, self.properties.limits.timestampPeriod) / 1e6;
+        for (ticks[0 .. ticks.len - 1], ticks[1..], ms) |left, right, *result|
+            result.* = @as(f64, @floatFromInt((right -% left) & mask)) * ms_per_tick;
+    }
+
     pub fn batchBegin(self: *State) !void {
+        return self.beginBatch(null, false, false);
+    }
+
+    /// Validate the graph and provision internal scratch without allocating
+    /// descriptors. The caller must abort, never submit, this batch.
+    pub fn batchBeginProbe(self: *State) !void {
+        return self.beginBatch(null, true, false);
+    }
+
+    pub fn batchBeginBound(self: *State, bindings: *BatchBindings) !void {
+        return self.beginBatch(bindings, false, false);
+    }
+
+    pub fn recordBound(self: *State, bindings: *BatchBindings, context: anytype, comptime encode: anytype) !RecordedBatch {
+        try self.requireIdle();
+        if (!bindings.sealed) return report("Expected a sealed Vulkan binding cache", .{});
+        var ci = info(vk.VkCommandBufferAllocateInfo, vk.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+        ci.commandPool = self.command_pool;
+        ci.level = vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ci.commandBufferCount = 1;
+        var record_batch: RecordedBatch = .{};
+        try self.checkRun(self.device_api.vkAllocateCommandBuffers(self.device, &ci, &record_batch.command), "vkAllocateCommandBuffers (static batch)");
+        errdefer record_batch.deinit(self);
+        const saved = self.command;
+        self.command = record_batch.command;
+        defer self.command = saved;
+        try self.beginBatch(bindings, false, true);
+        defer self.finishBatch();
+        try encode(context);
+        if (self.batch_dispatches == 0) return report("Cannot record an empty static Vulkan batch", .{});
+        self.afterComputeWrites();
+        try self.checkRun(self.device_api.vkEndCommandBuffer(self.command), "vkEndCommandBuffer (static batch)");
+        record_batch.dispatches = self.batch_dispatches;
+        return record_batch;
+    }
+
+    pub fn submitRecorded(self: *State, batch: RecordedBatch) !void {
+        try self.requireIdle();
+        if (batch.command == null) return report("Missing static Vulkan command buffer", .{});
+        try self.queueAndWait(batch.command, batch.dispatches);
+    }
+
+    pub fn batchUseBindings(self: *State, bindings: *BatchBindings) !void {
+        try self.requireBatch();
+        if (self.batch_bindings == null or !bindings.sealed) return report("Expected a sealed Vulkan binding cache", .{});
+        self.batch_bindings = bindings;
+    }
+
+    pub const ResidentCopy = struct { source: u64, target: u64, source_offset: usize = 0, target_offset: usize = 0, bytes: usize };
+
+    /// Resident-to-resident copies between compute stages. Both execution
+    /// dependencies are required even when a preceding dispatch only read a target.
+    pub fn batchCopyResidents(self: *State, copies: []const ResidentCopy) !void {
+        try self.requireBatch();
+        if (copies.len == 0) return;
+        self.afterComputeWrites();
+        for (copies) |entry| {
+            if (entry.source == entry.target or entry.bytes == 0 or (entry.source_offset | entry.target_offset | entry.bytes) % 4 != 0)
+                return report("Invalid Vulkan batch buffer copy", .{});
+            const src = try self.lookup(entry.source, std.math.add(usize, entry.source_offset, entry.bytes) catch return report("Vulkan batch copy exceeds source", .{}));
+            const dst = try self.lookup(entry.target, std.math.add(usize, entry.target_offset, entry.bytes) catch return report("Vulkan batch copy exceeds destination", .{}));
+            if (src.parent != 0 or dst.parent != 0 or dst.views != 0)
+                return report("Cannot batch copy Vulkan weight views", .{});
+            const region = vk.VkBufferCopy{ .srcOffset = entry.source_offset, .dstOffset = entry.target_offset, .size = entry.bytes };
+            self.device_api.vkCmdCopyBuffer(self.command, src.storage.buffer, dst.storage.buffer, 1, &region);
+        }
+        self.afterTransferWrite();
+        self.batch_barrier_at = self.batch_dispatches;
+    }
+
+    fn beginBatch(self: *State, bindings: ?*BatchBindings, probe_only: bool, reusable: bool) !void {
         try self.reset();
         self.clearOldBatchScratch();
-        for (self.batch_pools.items) |pool| {
+        if (bindings == null and !probe_only) for (self.batch_pools.items) |pool| {
             try self.checkRun(self.device_api.vkResetDescriptorPool(self.device, pool, 0), "vkResetDescriptorPool (batch)");
-        }
-        try self.begin();
+        };
+        try self.beginCommand(reusable);
         self.batch_dispatches = 0;
         self.batch_barrier_at = 0;
         self.batch_pool_index = 0;
         self.batch_pool_used = 0;
+        self.batch_bindings = bindings;
+        self.batch_probe = probe_only;
         self.batch_recording = true;
     }
 
@@ -1926,8 +2287,9 @@ pub const State = struct {
 
     pub fn batchSubmit(self: *State) !void {
         try self.requireBatch();
+        if (self.batch_probe) return report("Cannot submit a Vulkan descriptor probe", .{});
         if (self.batch_dispatches == 0) return self.batchAbort();
-        defer self.batch_recording = false;
+        defer self.finishBatch();
         self.afterComputeWrites();
         // A successful submission is synchronous. On a failed wait we keep
         // the descriptor pool and scratch alive until close waits for idle.
@@ -1937,9 +2299,29 @@ pub const State = struct {
 
     pub fn batchAbort(self: *State) !void {
         if (!self.batch_recording) return;
-        defer self.batch_recording = false;
+        defer self.finishBatch();
         try self.resetCommand();
         self.clearOldBatchScratch();
+    }
+
+    fn finishBatch(self: *State) void {
+        self.batch_recording = false;
+        self.batch_bindings = null;
+        self.batch_probe = false;
+    }
+
+    fn createBatchPool(self: *State) !vk.VkDescriptorPool {
+        const size = vk.VkDescriptorPoolSize{
+            .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = batch_sets_per_pool * max_bindings,
+        };
+        var pool = info(vk.VkDescriptorPoolCreateInfo, vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+        pool.maxSets = batch_sets_per_pool;
+        pool.poolSizeCount = 1;
+        pool.pPoolSizes = &size;
+        var slab = nil(vk.VkDescriptorPool);
+        try self.checkRun(self.device_api.vkCreateDescriptorPool(self.device, &pool, null, &slab), "vkCreateDescriptorPool (batch)");
+        return slab;
     }
 
     fn batchSets(self: *State, kernels: []const Kernel, sets: []vk.VkDescriptorSet) !void {
@@ -1949,8 +2331,16 @@ pub const State = struct {
         if (kernels.len > batch_max_dispatches - self.batch_dispatches)
             return report("Vulkan batch exceeds {d} dispatches", .{batch_max_dispatches});
         for (kernels, layouts[0..kernels.len]) |kernel, *layout| {
+            if (self.batch_bindings) |cache| {
+                if (cache.sealed and self.pipelines[@backingInt(kernel)].pipeline == nil(vk.VkPipeline))
+                    return report("Vulkan static batch uses an unprepared pipeline", .{});
+            }
             try self.ensurePipeline(kernel);
             layout.* = self.pipelines[@backingInt(kernel)].set_layout;
+        }
+        if (self.batch_bindings != null or self.batch_probe) {
+            @memset(sets, nil(vk.VkDescriptorSet));
+            return;
         }
         // Grow in slabs; keep a multi-stage op in one allocation so a
         // descriptor allocation failure cannot leave a partial recording.
@@ -1958,23 +2348,19 @@ pub const State = struct {
         const index = self.batch_pool_index + @intFromBool(next_pool);
         if (index == self.batch_pools.items.len) {
             try self.batch_pools.ensureUnusedCapacity(alloc, 1);
-            const size = vk.VkDescriptorPoolSize{
-                .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                .descriptorCount = batch_sets_per_pool * max_bindings,
-            };
-            var pool = info(vk.VkDescriptorPoolCreateInfo, vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-            pool.maxSets = batch_sets_per_pool;
-            pool.poolSizeCount = 1;
-            pool.pPoolSizes = &size;
-            var slab = nil(vk.VkDescriptorPool);
-            try self.checkRun(self.device_api.vkCreateDescriptorPool(self.device, &pool, null, &slab), "vkCreateDescriptorPool (batch)");
-            self.batch_pools.appendAssumeCapacity(slab);
+            self.batch_pools.appendAssumeCapacity(try self.createBatchPool());
         }
         var request = info(vk.VkDescriptorSetAllocateInfo, vk.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
         request.descriptorPool = self.batch_pools.items[index];
         request.descriptorSetCount = @intCast(kernels.len);
         request.pSetLayouts = &layouts;
+        const timing = self.batch_timing;
+        const allocation_start = if (timing) |t| std.Io.Clock.Timestamp.now(t.io, .awake) else undefined;
         try self.checkRun(self.device_api.vkAllocateDescriptorSets(self.device, &request, sets.ptr), "vkAllocateDescriptorSets (batch)");
+        if (timing) |t| {
+            t.descriptor_ns += measuredNs(t.io, allocation_start);
+            t.descriptor_allocations += 1;
+        }
         self.batch_pool_index = index;
         self.batch_pool_used = (if (next_pool) @as(u32, 0) else self.batch_pool_used) + request.descriptorSetCount;
     }
@@ -1990,8 +2376,16 @@ pub const State = struct {
         if (z > self.properties.limits.maxComputeWorkGroupCount[2]) return report("Dispatch exceeds Vulkan workgroup limits", .{});
         var set: [1]vk.VkDescriptorSet = undefined;
         try self.batchSets(&.{kernel}, &set);
-        self.recordGrid(kernel, set[0], bindings, x, y, z, push);
+        try self.recordBatchGrid(kernel, set[0], bindings, x, y, z, push);
         self.batch_dispatches += 1;
+    }
+
+    fn recordBatchGrid(self: *State, kernel: Kernel, set: vk.VkDescriptorSet, bindings: []const vk.VkDescriptorBufferInfo, x: u32, y: u32, z: u32, push: *const anyopaque) !void {
+        if (self.batch_probe) return;
+        if (self.batch_bindings) |cache| {
+            const bound = try cache.get(self, kernel, bindings);
+            self.dispatchBound(kernel, bound, x, y, z, push);
+        } else self.recordGrid(kernel, set, bindings, x, y, z, push);
     }
 
     fn bindTensor(self: *State, handle: u64, bytes: usize) !vk.VkDescriptorBufferInfo {
@@ -2004,10 +2398,14 @@ pub const State = struct {
     }
 
     pub fn batchGemv(self: *State, x: u64, w: u64, y: u64, b: u32, k: u32, n: u32) !void {
+        return self.batchGemvRound(x, w, y, b, k, n, false);
+    }
+
+    pub fn batchGemvRound(self: *State, x: u64, w: u64, y: u64, b: u32, k: u32, n: u32, round_bf16: bool) !void {
         try self.requireBatch();
         try rejectAlias(y, &.{ x, w });
         const weights = try self.weightBinding(w, try common.tensorBytes(&.{ n, (k + 1) / 2 }));
-        const push = common.GemvPush{ .out = n, .in = k, .scalar_weights = common.scalarWeightLoads(weights.offset) };
+        const push = common.GemvPush{ .out = n, .in = k, .scalar_weights = common.scalarWeightLoads(weights.offset), .round_bf16 = @intFromBool(round_bf16) };
         const grid = self.batchDenseGrid(n);
         try self.batchRecord(.gemv_bf16, &.{
             try self.bindTensor(x, try common.tensorBytes(&.{ b, k })),
@@ -2027,40 +2425,126 @@ pub const State = struct {
         };
     }
 
+    /// Quantize a BF16 shard directly into resident, row-major group-64 affine
+    /// weights. Downloads only a validity flag; the caller owns the buffers.
+    pub fn quantizeLmHead(self: *State, raw: u64, k: u32, shard: common.ArgmaxShard) !void {
+        try self.requireIdle();
+        const kernel: Kernel = switch (shard.bits) {
+            6 => .lm_head_quantize_q6,
+            8 => .lm_head_quantize_q8,
+            else => return report("lm_head quantization requires 6 or 8 bits", .{}),
+        };
+        if (shard.group != common.lm_head_group or shard.scale_mode != 1 or shard.bias_mode != 1)
+            return report("lm_head quantization requires group-64 BF16 metadata", .{});
+        if (shard.out == 0 or k == 0) return report("Invalid lm_head quantization dimensions", .{});
+        const shape = try common.Qmm.shapePacked(1, shard.out, k, shard.group, shard.bits);
+        try rejectAlias(shard.weights, &.{ raw, shard.scales, shard.biases });
+        try rejectAlias(shard.scales, &.{ raw, shard.biases });
+        try rejectAlias(shard.biases, &.{raw});
+        const groups: u32 = @intCast(shape.meta_bytes / 2);
+        const grid = self.batchDenseGrid((groups - 1) / 2 + 1);
+        const bindings = [_]vk.VkDescriptorBufferInfo{
+            try self.weightBinding(raw, try common.tensorBytes(&.{ shard.out, k / 2 })),
+            try self.bindTensor(shard.weights, shape.weights_bytes),
+            try self.residentBinding(shard.scales, shape.meta_bytes, shape.padded_meta_bytes),
+            try self.residentBinding(shard.biases, shape.meta_bytes, shape.padded_meta_bytes),
+            try self.writeSolo(0, &.{ 0, 0, 0, 0 }),
+        };
+        try self.batchBegin();
+        errdefer self.batchAbort() catch {};
+        try self.batchRecord(kernel, &bindings, grid.x, 1, grid.z, &groups);
+        try self.batchSubmit();
+        try self.invalidate(self.solo[0]);
+        if (std.mem.readInt(u32, self.solo[0].mapped.?[0..4], .little) != 0) return error.NonFiniteHeadWeight;
+    }
+
+    const HeadStage = struct {
+        push: common.ArgmaxPush,
+        bindings: [5]vk.VkDescriptorBufferInfo,
+        vectorized: bool,
+
+        fn kernel(stage: HeadStage, logits: bool) Kernel {
+            if (!stage.vectorized) return if (logits) .lm_head_logits else .lm_head_argmax;
+            return switch (stage.push.bits) {
+                0 => if (logits) .lm_head_logits_bf16 else .lm_head_argmax_bf16,
+                6 => if (logits) .lm_head_logits_q6 else .lm_head_argmax_q6,
+                8 => if (logits) .lm_head_logits_q8 else .lm_head_argmax_q8,
+                else => unreachable,
+            };
+        }
+    };
+
+    fn lmHeadStage(self: *State, inp: vk.VkDescriptorBufferInfo, p: common.ArgmaxPush, shard: common.ArgmaxShard) !HeadStage {
+        var stage: HeadStage = .{ .push = p, .bindings = undefined, .vectorized = false };
+        stage.bindings[0] = inp;
+        if (try p.shape()) |shape| {
+            const scale = try self.batchMeta(shard.scales, shape, try explicitMeta(shard.scale_mode));
+            const bias = try self.batchMeta(shard.biases, shape, try explicitMeta(shard.bias_mode));
+            stage.push.scale_mode = scale.mode;
+            stage.push.bias_mode = bias.mode;
+            stage.bindings[1] = try self.weightBinding(shard.weights, shape.weights_bytes);
+            stage.bindings[2] = scale.binding;
+            stage.bindings[3] = bias.binding;
+            stage.vectorized = (p.bits == 6 or p.bits == 8) and p.group == common.lm_head_group and scale.mode == 1 and bias.mode == 1;
+        } else {
+            const weights = try self.weightBinding(shard.weights, try common.tensorBytes(&.{ shard.out, (p.in + 1) / 2 }));
+            stage.bindings[1] = weights;
+            stage.bindings[2] = inp;
+            stage.bindings[3] = inp;
+            stage.vectorized = p.in % 8 == 0 and common.scalarWeightLoads(weights.offset) == 0;
+        }
+        const threads = common.argmax_vector_threads;
+        const limits = self.properties.limits;
+        stage.vectorized = stage.vectorized and inp.offset % 16 == 0 and
+            limits.maxComputeWorkGroupInvocations >= threads and limits.maxComputeWorkGroupSize[0] >= threads and
+            self.subgroup_size != 0 and threads % self.subgroup_size == 0;
+        return stage;
+    }
+
+    pub fn batchLmHeadLogits(self: *State, x: u64, y: u64, k: u32, rounding: u32, shard: common.ArgmaxShard) !void {
+        try self.requireBatch();
+        try rejectAlias(y, &.{ x, shard.weights, shard.scales, shard.biases });
+        var stage = try self.lmHeadStage(try self.bindTensor(x, try common.wordBytes(k)), .{
+            .out = shard.out,
+            .in = k,
+            .bits = shard.bits,
+            .group = shard.group,
+            .rounding = rounding,
+        }, shard);
+        stage.bindings[4] = try self.bindTensor(y, try common.wordBytes(shard.out));
+        const grid = self.batchDenseGrid(stage.push.groups(stage.vectorized));
+        try self.batchRecord(stage.kernel(true), &stage.bindings, grid.x, 1, grid.z, &stage.push);
+    }
+
     pub fn batchLmHeadArgmax(self: *State, x: u64, y: u64, k: u32, rounding: u32, shards: []const common.ArgmaxShard) !void {
         try self.requireBatch();
         if (shards.len == 0 or shards.len >= batch_max_dispatches) return report("Invalid lm_head shard count", .{});
         try rejectAlias(y, &.{x});
         const inp = try self.bindTensor(x, try common.wordBytes(k));
         const out = try self.bindTensor(y, 4);
-        const Stage = struct { push: common.ArgmaxPush, bindings: [5]vk.VkDescriptorBufferInfo };
-        const stages = try alloc.alloc(Stage, shards.len);
-        defer alloc.free(stages);
+        // A fixed stack buffer covers the resident text graph. Preserve the
+        // generic API for callers with a larger number of shards.
+        var stack: [64]HeadStage = undefined;
+        if (shards.len > stack.len and self.batch_bindings != null)
+            return report("Static Vulkan lm_head exceeds stack shard limit", .{});
+        const stages = if (shards.len <= stack.len) stack[0..shards.len] else try alloc.alloc(HeadStage, shards.len);
+        defer if (shards.len > stack.len) alloc.free(stages);
         var tokens: u32 = 0;
         var count: u32 = 0;
         for (shards, stages) |shard, *stage| {
             if (@as(u64, tokens) + shard.out > std.math.maxInt(i32)) return report("lm_head vocabulary exceeds int32", .{});
             try rejectAlias(y, &.{ shard.weights, shard.scales, shard.biases });
-            var p = common.ArgmaxPush{ .out = shard.out, .in = k, .bits = shard.bits, .group = shard.group, .rounding = rounding, .token_offset = tokens, .pair_offset = count };
-            var bindings: [5]vk.VkDescriptorBufferInfo = undefined;
-            bindings[0] = inp;
-            if (try p.shape()) |shape| {
-                const scale = try self.batchMeta(shard.scales, shape, try explicitMeta(shard.scale_mode));
-                const bias = try self.batchMeta(shard.biases, shape, try explicitMeta(shard.bias_mode));
-                p.scale_mode = scale.mode;
-                p.bias_mode = bias.mode;
-                bindings[1] = try self.weightBinding(shard.weights, shape.weights_bytes);
-                bindings[2] = scale.binding;
-                bindings[3] = bias.binding;
-            } else {
-                bindings[1] = try self.weightBinding(shard.weights, try common.tensorBytes(&.{ shard.out, (k + 1) / 2 }));
-                bindings[2] = inp;
-                bindings[3] = inp;
-            }
-            stage.push = p;
-            @memcpy(stage.bindings[0..4], bindings[0..4]);
+            stage.* = try self.lmHeadStage(inp, .{
+                .out = shard.out,
+                .in = k,
+                .bits = shard.bits,
+                .group = shard.group,
+                .rounding = rounding,
+                .token_offset = tokens,
+                .pair_offset = count,
+            }, shard);
             tokens += shard.out;
-            count += p.groups();
+            count += stage.push.groups(stage.vectorized);
         }
         const bytes = try common.wordBytes(@as(u64, count) * 2);
         try self.checkRange(bytes);
@@ -2069,9 +2553,9 @@ pub const State = struct {
         // Shares the internal scratch arena with EXL3 input rotation.
         try self.batchBarrier();
         for (stages) |*stage| {
-            const grid = self.batchDenseGrid(stage.push.groups());
+            const grid = self.batchDenseGrid(stage.push.groups(stage.vectorized));
             stage.bindings[4] = pairs;
-            try self.batchRecord(.lm_head_argmax, &stage.bindings, grid.x, 1, grid.z, &stage.push);
+            try self.batchRecord(stage.kernel(false), &stage.bindings, grid.x, 1, grid.z, &stage.push);
         }
         self.betweenStages();
         try self.batchRecord(.lm_head_argmax_final, &.{ pairs, out }, 1, 1, 1, &count);
@@ -2268,9 +2752,9 @@ pub const State = struct {
 
     pub fn supportsIndexedMoe(self: *const State, exl3: bool) bool {
         const limits = self.properties.limits;
-        const kernel: Kernel = if (exl3) .fused_moe_indexed_exl3 else .fused_moe_indexed_affine;
+        const kernel: Kernel = if (exl3) .indexed_exl3_down else .fused_moe_indexed_affine;
         return @min(limits.maxPerStageDescriptorStorageBuffers, limits.maxDescriptorSetStorageBuffers) >= specs.get(kernel).bindings and
-            limits.maxComputeSharedMemorySize >= (2048 + (if (exl3) @as(u32, 4 * 128) else 0)) * @sizeOf(f32) and
+            limits.maxComputeSharedMemorySize >= (if (exl3) @as(u32, 3 * common.exl3_block) else 2048) * @sizeOf(f32) and
             limits.maxComputeWorkGroupInvocations >= 128 and limits.maxComputeWorkGroupSize[0] >= 128 and
             (exl3 or (self.subgroup_size != 0 and 128 % self.subgroup_size == 0));
     }
@@ -2283,7 +2767,7 @@ pub const State = struct {
 
     // x, gate slab, down slab, optional up slab, LUT, GPU top-k ids/weights,
     // y, optional HERO signs. The LUT is read only by shaders; no host route
-    // readback. Rank-ordered dispatch keeps deterministic weighted summation.
+    // readback. Independent EXL3 route rows are reduced in original rank order.
     pub fn batchIndexedMoe(self: *State, ids: [9]u64, config: common.IndexedMoePush, exl3: bool) !void {
         try self.requireBatch();
         if (!self.supportsIndexedMoe(exl3)) return report("Device does not support indexed MoE", .{});
@@ -2306,37 +2790,62 @@ pub const State = struct {
             try self.bindTensor(ids[7], try common.wordBytes(config.out)),
             if (rotate) try self.weightBinding(ids[8], signs_bytes) else gate,
         };
-        const needed = config.top_k * (if (exl3) @as(u32, 2) else 1);
-        if (needed > batch_max_dispatches - self.batch_dispatches) return report("Too many indexed MoE dispatches in batch", .{});
+        if (exl3) return self.batchIndexedExl3(bindings, config, split);
+        if (config.top_k > batch_max_dispatches - self.batch_dispatches) return report("Too many indexed MoE dispatches in batch", .{});
         var push = config;
-        if (exl3) {
-            const rotated_bytes = x_bytes * (if (split) @as(usize, 2) else 1);
-            try self.checkRange(rotated_bytes);
-            try self.ensureBatchRotated(rotated_bytes);
-            const rotated = self.batch_rotated.bind(rotated_bytes);
-            var expert = bindings[0..8].*;
-            expert[0] = rotated;
-            while (push.rank < push.top_k) : (push.rank += 1) {
-                try self.batchBarrier();
-                try self.batchRecord(.indexed_exl3_had, &(bindings[0..6].* ++ .{rotated}), push.in / common.exl3_block, if (split) 2 else 1, 1, &push);
-                try self.batchBarrier();
-                try self.batchRecord(.fused_moe_indexed_exl3, &expert, 1, 1, 1, &push);
-            }
-        } else {
-            while (push.rank < push.top_k) : (push.rank += 1) {
-                try self.batchBarrier();
-                try self.batchRecord(.fused_moe_indexed_affine, &bindings, 1, 1, 1, &push);
-            }
+        while (push.rank < push.top_k) : (push.rank += 1) {
+            try self.batchBarrier();
+            try self.batchRecord(.fused_moe_indexed_affine, &bindings, 1, 1, 1, &push);
         }
     }
 
+    fn batchIndexedExl3(self: *State, bindings: [9]vk.VkDescriptorBufferInfo, config: common.IndexedMoePush, split: bool) !void {
+        if (5 > batch_max_dispatches - self.batch_dispatches) return report("Too many indexed EXL3 dispatches in batch", .{});
+        const block = common.exl3_block;
+        const planes: u32 = if (split) 2 else 1;
+        // Independent, balanced K slices boost occupancy for narrow gate/up.
+        const parts = @min(4, (config.in + 511) / 512);
+        const push = IndexedExl3Push{ .moe = config, .parts = parts };
+        const rotated_bytes = try common.tensorBytes(&.{ config.top_k, planes, config.in });
+        const mid_bytes = try common.tensorBytes(&.{ config.top_k, config.intermediate });
+        const dots_bytes = try common.tensorBytes(&.{ config.top_k, parts, 2, config.intermediate });
+        const rows_bytes = try common.tensorBytes(&.{ config.top_k, config.out + 1 });
+        // Alternate two non-overlapping scratch spans across stages. The
+        // same batch scratch allocator keeps a grown buffer alive until submit.
+        const offset = std.mem.alignForward(usize, @max(rotated_bytes, mid_bytes), @intCast(self.properties.limits.minStorageBufferOffsetAlignment));
+        const bytes = offset + @max(dots_bytes, rows_bytes);
+        try self.checkRange(bytes);
+        try self.ensureBatchRotated(bytes);
+        const rotated = self.batch_rotated.bind(rotated_bytes);
+        const mid = self.batch_rotated.bind(mid_bytes);
+        var dots = self.batch_rotated.bind(dots_bytes);
+        var rows = self.batch_rotated.bind(rows_bytes);
+        dots.offset = offset;
+        rows.offset = offset;
+        const weights = bindings[1..6].*;
+        try self.batchBarrier();
+        try self.batchRecord(.indexed_exl3_had, &(.{bindings[0]} ++ weights ++ .{rotated}), config.in / block, config.top_k, planes, &push);
+        try self.batchBarrier();
+        try self.batchRecord(.indexed_exl3_dot, &(.{rotated} ++ weights ++ .{dots}), 2 * config.intermediate / 64, config.top_k, parts, &push);
+        try self.batchBarrier();
+        try self.batchRecord(.indexed_exl3_activate, &(.{dots} ++ weights ++ .{mid}), config.intermediate / block, config.top_k, 1, &push);
+        try self.batchBarrier();
+        try self.batchRecord(.indexed_exl3_down, &(.{mid} ++ weights ++ .{ rows, bindings[6] }), config.out / block, config.top_k, 1, &push);
+        try self.batchBarrier();
+        try self.batchRecord(.indexed_exl3_reduce, &.{ rows, bindings[7] }, config.out / block, 1, 1, &push);
+    }
+
     pub fn batchRmsNorm(self: *State, x: u64, w: u64, y: u64, rows: u32, cols: u32, eps: f32, add_one: u32, per_row: bool) !void {
+        return self.batchRmsNormRound(x, w, y, rows, cols, eps, add_one, per_row, false);
+    }
+
+    pub fn batchRmsNormRound(self: *State, x: u64, w: u64, y: u64, rows: u32, cols: u32, eps: f32, add_one: u32, per_row: bool, round_bf16: bool) !void {
         try self.requireBatch();
         // The shader finishes its row reduction before the output loop;
         // each lane then overwrites only the elements it reads itself.
         try rejectAlias(y, &.{w});
         const bytes = try common.tensorBytes(&.{ rows, cols });
-        const push = common.RmsNormPush{ .width = cols, .eps = eps, .add_one = add_one, .weight_stride = if (per_row) cols else 0 };
+        const push = common.RmsNormPush{ .width = cols, .eps = eps, .add_one = add_one, .weight_stride = if (per_row) cols else 0, .round_bf16 = @intFromBool(round_bf16) };
         try self.batchRecord(.rmsnorm, &.{
             try self.bindTensor(x, bytes),
             try self.weightBinding(w, if (per_row) bytes else try common.wordBytes(cols)),
@@ -2395,6 +2904,8 @@ pub const State = struct {
 
     fn ensureBatchRotated(self: *State, bytes: usize) !void {
         if (self.batch_rotated.capacity >= bytes) return;
+        if (self.batch_bindings != null or self.binding_pools.items.len != 0)
+            return report("Cannot resize Vulkan scratch referenced by static bindings", .{});
         if (self.batch_rotated.capacity != 0) try self.batch_old_rotated.ensureUnusedCapacity(alloc, 1);
         // Grow geometrically, keeping older scratch alive until it can no
         // longer be referenced by a recorded command.
@@ -2406,6 +2917,55 @@ pub const State = struct {
         };
         if (self.batch_rotated.capacity != 0) self.batch_old_rotated.appendAssumeCapacity(self.batch_rotated);
         self.batch_rotated = fresh;
+    }
+
+    const DenseExl3 = struct {
+        dot: Kernel,
+        finish: Kernel,
+        parts: u32,
+        dots_bytes: usize,
+        rows: u32 = 1,
+
+        // Workgroup geometry of EXL3_DENSE_DOT in exl3_mul1_qmm.comp.
+        const lanes = 128;
+        const columns = 64;
+        const split_k = 256;
+    };
+
+    fn denseExl3Plan(self: *const State, shape: common.Exl3, rows: u32, bias: bool) ?DenseExl3 {
+        const k = shape.push.in;
+        const n = shape.push.out;
+        // Tuned on Apple SIMD32 for decode and fixed-width prompt slabs.
+        // Small projections and other devices use the existing plans.
+        if (builtin.os.tag != .macos or self.properties.vendorID != 0x106b or self.subgroup_size != 32 or
+            (rows != 1 and rows != 8) or k < 512 or n < 512 or @as(u64, k) * n < 512 * 1024) return null;
+        const rate_index = std.mem.indexOfScalar(u32, fixed_exl3_rates, shape.push.rate_x2) orelse return null;
+        const finish: Kernel = if (bias) .exl3_dense_finish_bias else .exl3_dense_finish;
+        const limits = self.properties.limits;
+        const parts = (k - 1) / DenseExl3.split_k + 1;
+        const bytes = @as(u64, n) * parts * rows * @sizeOf(f32);
+        if (limits.maxComputeWorkGroupInvocations < DenseExl3.lanes or limits.maxComputeWorkGroupSize[0] < DenseExl3.lanes or
+            limits.maxComputeSharedMemorySize < DenseExl3.split_k * @sizeOf(f32) or
+            limits.maxComputeWorkGroupCount[0] < n / DenseExl3.columns or limits.maxComputeWorkGroupCount[1] < parts or
+            limits.maxComputeWorkGroupCount[2] < rows or self.exl3DescriptorLimit() < specs.get(finish).bindings or bytes > limits.maxStorageBufferRange) return null;
+        return .{ .dot = dense_exl3_kernels[rate_index], .finish = finish, .parts = parts, .dots_bytes = @intCast(bytes), .rows = rows };
+    }
+
+    fn recordDenseExl3(self: *State, plan: DenseExl3, sets: [2]vk.VkDescriptorSet, scratch: Buffer, qmm: common.Exl3Push, rounding: u32, bindings: [7]vk.VkDescriptorBufferInfo) !void {
+        const n = qmm.out;
+        const dots = scratch.bind(plan.dots_bytes);
+        const push = DenseExl3Push{ .qmm = qmm, .parts = plan.parts, .rounding = rounding };
+        const input = [_]vk.VkDescriptorBufferInfo{ bindings[0], bindings[1], dots, bindings[2] };
+        const epilogue = [_]vk.VkDescriptorBufferInfo{ dots, bindings[3], bindings[4], bindings[5], bindings[6] };
+        if (self.batch_recording) {
+            try self.recordBatchGrid(plan.dot, sets[0], &input, n / DenseExl3.columns, plan.parts, plan.rows, &push);
+            self.betweenStages();
+            try self.recordBatchGrid(plan.finish, sets[1], epilogue[0..specs.get(plan.finish).bindings], n / common.exl3_block, 1, plan.rows, &push);
+        } else {
+            self.recordGrid(plan.dot, sets[0], &input, n / DenseExl3.columns, plan.parts, plan.rows, &push);
+            self.betweenStages();
+            self.recordGrid(plan.finish, sets[1], epilogue[0..specs.get(plan.finish).bindings], n / common.exl3_block, 1, plan.rows, &push);
+        }
     }
 
     pub fn batchExl3(self: *State, ids: [7]u64, b: u32, k: u32, n: u32, rate: u32, rounding: u32) !void {
@@ -2421,6 +2981,16 @@ pub const State = struct {
         const scales = if (ids[4] == 0) svh else try self.weightBinding(ids[4], shape.weights_bytes[3]);
         const bias = if (ids[5] == 0) null else try self.weightBinding(ids[5], shape.weights_bytes[2]);
         const batch_push = Exl3BatchPush{ .qmm = shape.push, .rows = b, .rounding = rounding };
+        if (self.denseExl3Plan(shape, b, bias != null)) |plan| {
+            try self.ensureBatchRotated(plan.dots_bytes);
+            var sets: [2]vk.VkDescriptorSet = undefined;
+            try self.batchSets(&.{ plan.dot, plan.finish }, &sets);
+            // Scratch is reused even for projections with disjoint I/O.
+            try self.batchBarrier();
+            try self.recordDenseExl3(plan, sets, self.batch_rotated, shape.push, rounding, .{ x, w, suh, svh, scales, out, bias orelse svh });
+            self.batch_dispatches += sets.len;
+            return;
+        }
         if (self.exl3FusedKernel(b, rate, w.offset, bias != null)) |kernel| {
             const bindings = [_]vk.VkDescriptorBufferInfo{ x, w, suh, svh, scales, out, bias orelse svh };
             return self.batchRecord(kernel, bindings[0..specs.get(kernel).bindings], out_groups, 1, 1, &batch_push);
@@ -2445,14 +3015,14 @@ pub const State = struct {
         // Reusing the internal scratch requires an execution dependency even
         // between EXL3 calls whose caller-visible inputs/outputs are disjoint.
         if (self.batch_dispatches != 0) try self.batchBarrier();
-        self.record(.exl3_had, sets[0], &.{ x, suh, xh }, k / common.exl3_block, b, &k);
+        try self.recordBatchGrid(.exl3_had, sets[0], &.{ x, suh, xh }, k / common.exl3_block, b, 1, &k);
         self.betweenStages();
         const bindings = [_]vk.VkDescriptorBufferInfo{ xh, w, svh, scales, out, bias orelse svh };
-        self.record(fallback.kernel, sets[1], bindings[0..specs.get(fallback.kernel).bindings], out_groups, fallback.row_groups, &batch_push);
+        try self.recordBatchGrid(fallback.kernel, sets[1], bindings[0..specs.get(fallback.kernel).bindings], out_groups, fallback.row_groups, 1, &batch_push);
         if (post_bias) {
             self.barrier(compute_stage, compute_stage, vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT);
             const push = PointwisePush{ .count = count, .width = n, .stride = 0, .start = 0, .modes = rounding, .op = 4 };
-            self.record(.pointwise, sets[2], &.{ out, bias.?, out }, grid.x, grid.y, &push);
+            try self.recordBatchGrid(.pointwise, sets[2], &.{ out, bias.?, out }, grid.x, grid.y, 1, &push);
         }
         self.batch_dispatches += @intCast(stages);
     }
@@ -2483,13 +3053,59 @@ pub const State = struct {
         }, dv, @intCast(gates / 4), 1, &push);
     }
 
+    /// Convolution with a three-token tail, Q/K L2 norm and gate transforms.
+    /// ids: raw QKV, taps, previous tail, next tail, packed output, A, B, parameters.
+    pub fn batchQwenNanoGdnPrepare(self: *State, ids: [8]u64, reset_state: bool) !void {
+        try self.requireBatch();
+        try rejectAlias(ids[3], ids[0..3]);
+        try rejectAlias(ids[4], ids[0..4]);
+        try rejectAlias(ids[3], ids[5..]);
+        try rejectAlias(ids[4], ids[5..]);
+        const word = @sizeOf(f32);
+        const raw_bytes = Nano.gdn_qkv * word;
+        const tail_bytes = 3 * raw_bytes;
+        const push: u32 = @intFromBool(reset_state);
+        try self.batchRecord(.qwen_nano_gdn_prepare, &.{
+            try self.bindTensor(ids[0], raw_bytes),
+            try self.weightBinding(ids[1], 4 * raw_bytes),
+            try self.bindTensor(ids[2], tail_bytes),
+            try self.bindTensor(ids[3], tail_bytes),
+            try self.bindTensor(ids[4], Nano.gdn_packed * word),
+            try self.bindTensor(ids[5], Nano.gdn_heads * word),
+            try self.bindTensor(ids[6], Nano.gdn_heads * word),
+            try self.weightBinding(ids[7], 2 * Nano.gdn_heads * word),
+        }, Nano.gdn_qkv / Nano.gdn_dim, 1, 1, &push);
+    }
+
+    /// ids: packed QKV/gates, recurrent state (in/out), BF16-rounded readout.
+    pub fn batchQwenNanoGdnRecur(self: *State, ids: [3]u64, reset_state: bool) !void {
+        try self.requireBatch();
+        try rejectAlias(ids[1], ids[0..1]);
+        try rejectAlias(ids[2], ids[0..2]);
+        const word = @sizeOf(f32);
+        const push: u32 = @intFromBool(reset_state);
+        try self.batchRecord(.qwen_nano_gdn_recur, &.{
+            try self.bindTensor(ids[0], Nano.gdn_packed * word),
+            try self.bindTensor(ids[1], Nano.gdn_y * Nano.gdn_dim * word),
+            try self.bindTensor(ids[2], Nano.gdn_y * word),
+        }, Nano.gdn_dim, Nano.gdn_heads, 1, &push);
+    }
+
+    pub fn batchQwenNanoGdnRms(self: *State, ids: [4]u64) !void {
+        return self.batchGatedRmsKernel(.qwen_nano_gdn_rms, ids, Nano.gdn_heads, Nano.gdn_dim, 1e-6);
+    }
+
     pub fn batchGatedRms(self: *State, ids: [4]u64, rows: u32, width: u32, eps: f32) !void {
+        return self.batchGatedRmsKernel(.rms, ids, rows, width, eps);
+    }
+
+    fn batchGatedRmsKernel(self: *State, kernel: Kernel, ids: [4]u64, rows: u32, width: u32, eps: f32) !void {
         try self.requireBatch();
         if (!std.math.isFinite(eps) or eps < 0) return report("RMS epsilon must be finite and nonnegative", .{});
         try rejectAlias(ids[3], ids[2..3]);
         const bytes = try common.tensorBytes(&.{ rows, width });
         const push = common.RmsPush{ .width = width, .eps = eps };
-        try self.batchRecord(.rms, &.{
+        try self.batchRecord(kernel, &.{
             try self.bindTensor(ids[0], bytes),                       try self.bindTensor(ids[1], bytes),
             try self.bindTensor(ids[2], try common.wordBytes(width)), try self.bindTensor(ids[3], bytes),
         }, rows, 1, 1, &push);
@@ -2510,6 +3126,14 @@ pub const State = struct {
         }, (width - rot / 2 - 1) / lanes + 1, heads * seq, 1, &push);
     }
 
+    fn bindPersistentTensor(self: *State, id: u64, min_bytes: usize) !vk.VkDescriptorBufferInfo {
+        if (self.batch_bindings == null) return self.bindTensor(id, min_bytes);
+        // The shader uses the active length from push constants. Bind the
+        // full cache allocation, so the set is independent of position.
+        const bytes = (try self.lookup(id, min_bytes)).bytes;
+        return self.bindTensor(id, bytes);
+    }
+
     pub fn batchKvAppend(self: *State, ids: [4]u64, heads: u32, dk: u32, dv: u32, pos: u32) !void {
         try self.requireBatch();
         try rejectAlias(ids[2], ids[0..2]);
@@ -2519,9 +3143,47 @@ pub const State = struct {
         const push = KvAppendPush{ .key_words = @intCast(kb / 4), .value_words = @intCast(vb / 4), .pos = pos };
         const grid = self.elementwiseGrid(@max(push.key_words, push.value_words));
         try self.batchRecord(.kv_append, &.{
-            try self.bindTensor(ids[0], kb),                                               try self.bindTensor(ids[1], vb),
-            try self.bindTensor(ids[2], try common.tensorBytes(&.{ pos + 1, heads, dk })), try self.bindTensor(ids[3], try common.tensorBytes(&.{ pos + 1, heads, dv })),
+            try self.bindTensor(ids[0], kb),                                                         try self.bindTensor(ids[1], vb),
+            try self.bindPersistentTensor(ids[2], try common.tensorBytes(&.{ pos + 1, heads, dk })), try self.bindPersistentTensor(ids[3], try common.tensorBytes(&.{ pos + 1, heads, dv })),
         }, grid.x, grid.y, 1, &push);
+    }
+
+    fn bindNanoCache(self: *State, id: u64, pos: u32) !vk.VkDescriptorBufferInfo {
+        const live_bytes = try common.wordBytes((@as(u64, pos) + 1) * Nano.kv_width);
+        // Cache descriptors must stay identical as the causal prefix grows.
+        const entry = try self.lookup(id, live_bytes);
+        return self.residentBinding(id, live_bytes, entry.bytes);
+    }
+
+    /// ids: interleaved Q/gate, K, V, packed Q/K norm weights, phase, rotated Q, K cache, V cache.
+    pub fn batchQwenNanoQsaPrepare(self: *State, ids: [8]u64, pos: u32) !void {
+        try self.requireBatch();
+        for (ids[5..], 5..) |id, i| try rejectAlias(id, ids[0..i]);
+        const word = @sizeOf(f32);
+        try self.batchRecord(.qwen_nano_qsa_prepare, &.{
+            try self.bindTensor(ids[0], 2 * Nano.q_width * word),
+            try self.bindTensor(ids[1], Nano.kv_width * word),
+            try self.bindTensor(ids[2], Nano.kv_width * word),
+            try self.weightBinding(ids[3], 2 * Nano.qsa_dim * word),
+            try self.bindTensor(ids[4], (Nano.rotary / 2 + 1) * word),
+            try self.bindTensor(ids[5], Nano.q_width * word),
+            try self.bindNanoCache(ids[6], pos),
+            try self.bindNanoCache(ids[7], pos),
+        }, Nano.q_heads + Nano.kv_heads, 1, 1, &{});
+    }
+
+    /// ids: rotated Q, K cache, V cache, original interleaved Q/gate, gated context, phase plus position.
+    pub fn batchQwenNanoQsaDecode(self: *State, ids: [6]u64, pos: u32) !void {
+        try self.requireBatch();
+        try rejectAlias(ids[4], ids[0..4]);
+        try rejectAlias(ids[4], ids[5..]);
+        const q_bytes = Nano.q_width * @sizeOf(f32);
+        const keys = try self.bindNanoCache(ids[1], pos);
+        const values = try self.bindNanoCache(ids[2], pos);
+        try self.batchRecord(.qwen_nano_qsa_decode, &.{
+            try self.bindTensor(ids[0], q_bytes),     keys,                                 values,
+            try self.bindTensor(ids[3], 2 * q_bytes), try self.bindTensor(ids[4], q_bytes), try self.bindTensor(ids[5], (Nano.rotary / 2 + 1) * @sizeOf(f32)),
+        }, Nano.q_heads, 1, 1, &{});
     }
 
     fn sdpaBindings(self: *State, ids: [4]u64, b: u32, push: common.SdpaPush) ![4]vk.VkDescriptorBufferInfo {
@@ -2533,8 +3195,8 @@ pub const State = struct {
         try rejectAlias(ids[3], ids[0..3]);
         return .{
             try self.bindTensor(ids[0], try common.tensorBytes(&.{ b, push.heads, push.width })),
-            try self.bindTensor(ids[1], try common.tensorBytes(&.{ b, push.kv_heads, push.seq, push.width })),
-            try self.bindTensor(ids[2], try common.tensorBytes(&.{ b, push.kv_heads, push.seq, push.value_width })),
+            try self.bindPersistentTensor(ids[1], try common.tensorBytes(&.{ b, push.kv_heads, push.seq, push.width })),
+            try self.bindPersistentTensor(ids[2], try common.tensorBytes(&.{ b, push.kv_heads, push.seq, push.value_width })),
             try self.bindTensor(ids[3], try common.tensorBytes(&.{ b, push.heads, push.value_width })),
         };
     }
@@ -2589,6 +3251,60 @@ pub const State = struct {
         try self.batchRecord(.vec_ops, &.{ a, other, gates, try self.bindTensor(ids[3], bytes) }, grid.x, grid.y, 1, &push);
     }
 
+    // Fixed Qwen Nano B=1 HC geometry (also used in qwen_hc.glsl).
+    const hc_hidden = 2048;
+    const hc_streams = 4;
+    const hc_width = hc_hidden * hc_streams;
+    const hc_rank = 256;
+
+    pub fn batchQwenHcNorm(self: *State, h: u64, weight: u64, normed: u64) !void {
+        try self.requireBatch();
+        try rejectAlias(normed, &.{ h, weight });
+        try self.batchRecord(.qwen_hc_norm, &.{
+            try self.bindTensor(h, hc_width * 4),
+            try self.weightBinding(weight, hc_width * 2),
+            try self.bindTensor(normed, hc_width * 2),
+        }, hc_hidden / 256, hc_streams, 1, &{});
+    }
+
+    pub fn batchQwenHcDown(self: *State, normed: u64, weight: u64, mid: u64, inject: u64, has_inject: bool) !void {
+        try self.requireBatch();
+        try rejectAlias(mid, &.{ normed, weight, inject });
+        try rejectAlias(inject, &.{ normed, weight });
+        const rows: u32 = hc_rank + @as(u32, if (has_inject) hc_streams else 0);
+        const w = try self.weightBinding(weight, rows * hc_width * 2);
+        if (w.offset % 16 != 0) return report("Qwen HC matrix binding is misaligned", .{});
+        try self.batchRecord(.qwen_hc_down, &.{
+            try self.bindTensor(normed, hc_width * 2),
+            w,
+            try self.bindTensor(mid, hc_rank * 4),
+            try self.bindTensor(inject, hc_streams * 4),
+        }, rows, 1, 1, &{});
+    }
+
+    pub fn batchQwenHcUp(self: *State, normed: u64, weight: u64, mid: u64, mix: u64) !void {
+        try self.requireBatch();
+        try rejectAlias(mix, &.{ normed, weight, mid });
+        const w = try self.weightBinding(weight, hc_width * hc_rank * 2);
+        if (w.offset % 16 != 0) return report("Qwen HC matrix binding is misaligned", .{});
+        try self.batchRecord(.qwen_hc_up, &.{
+            try self.bindTensor(normed, hc_width * 2),
+            w,
+            try self.bindTensor(mid, hc_rank * 4),
+            try self.bindTensor(mix, hc_hidden * 4),
+        }, hc_hidden / 4, 1, 1, &{});
+    }
+
+    pub fn batchQwenHcResidual(self: *State, h: u64, delta: u64, inject: u64) !void {
+        try self.requireBatch();
+        try rejectAlias(h, &.{ delta, inject });
+        try self.batchRecord(.qwen_hc_residual, &.{
+            try self.bindTensor(h, hc_width * 4),
+            try self.bindTensor(delta, hc_hidden * 4),
+            try self.bindTensor(inject, hc_streams * 4),
+        }, hc_width / (4 * 64), 1, 1, &{});
+    }
+
     pub fn batchRouter(self: *State, ids: [4]u64, rows: u32, experts: u32, top_k: u32, mode: u32, normalize: u32) !void {
         try self.requireBatch();
         if (top_k > experts or mode > 2 or normalize > 2 or (mode == 2) != (ids[1] != 0))
@@ -2634,11 +3350,15 @@ pub const State = struct {
     }
 
     pub fn batchFeatureMix(self: *State, ids: [4]u64, rows: u32, width: u32, signed_sqrt: u32) !void {
+        return self.batchFeatureMixRound(ids, rows, width, signed_sqrt, false);
+    }
+
+    pub fn batchFeatureMixRound(self: *State, ids: [4]u64, rows: u32, width: u32, signed_sqrt: u32, round_bf16: bool) !void {
         try self.requireBatch();
         if (signed_sqrt > 1) return report("Invalid feature gate mode", .{});
         try rejectAlias(ids[3], ids[0..3]);
         const bytes = try common.tensorBytes(&.{ rows, width });
-        const push = FeaturePush{ .width = width, .signed_sqrt = signed_sqrt };
+        const push = FeaturePush{ .width = width, .signed_sqrt = signed_sqrt, .round_bf16 = @intFromBool(round_bf16) };
         try self.batchRecord(.feature_mix, &.{
             try self.bindTensor(ids[0], bytes),                       try self.bindTensor(ids[1], bytes),
             try self.bindTensor(ids[2], try common.wordBytes(width)), try self.bindTensor(ids[3], bytes),
@@ -2721,6 +3441,47 @@ pub const State = struct {
         self.barrier(compute_stage, compute_stage, vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT);
     }
 };
+
+test "EXL3 dense split-K plan checks Apple SIMD32, tail slices and limits" {
+    var state: State = undefined;
+    state.properties = std.mem.zeroes(vk.VkPhysicalDeviceProperties);
+    state.properties.vendorID = 0x106b;
+    state.subgroup_size = 32;
+    const limits = &state.properties.limits;
+    limits.maxComputeWorkGroupInvocations = 128;
+    limits.maxComputeWorkGroupSize[0] = 128;
+    limits.maxComputeWorkGroupCount[0] = 32;
+    limits.maxComputeWorkGroupCount[1] = 3;
+    limits.maxComputeWorkGroupCount[2] = 8;
+    limits.maxComputeSharedMemorySize = 1024;
+    limits.maxPerStageDescriptorStorageBuffers = 5;
+    limits.maxDescriptorSetStorageBuffers = 5;
+    limits.maxStorageBufferRange = 24 * 1024;
+    const shape = try common.Exl3.shape(1, 2048, 640, 8, true);
+    const plan = state.denseExl3Plan(shape, 1, true);
+    if (builtin.os.tag != .macos) return std.testing.expectEqual(null, plan);
+    try std.testing.expectEqual(State.DenseExl3{ .dot = .exl3_dense_dot_r8, .finish = .exl3_dense_finish_bias, .parts = 3, .dots_bytes = 24 * 1024 }, plan.?);
+    try std.testing.expectEqual(null, state.denseExl3Plan(shape, 2, true));
+    const small = try common.Exl3.shape(1, 512, 512, 8, true);
+    try std.testing.expectEqual(null, state.denseExl3Plan(small, 1, true));
+    const dynamic = try common.Exl3.shape(1, 2048, 640, 12, true);
+    try std.testing.expectEqual(null, state.denseExl3Plan(dynamic, 1, true));
+
+    limits.maxPerStageDescriptorStorageBuffers = 4;
+    try std.testing.expectEqual(null, state.denseExl3Plan(shape, 1, true));
+    try std.testing.expectEqual(Kernel.exl3_dense_finish, state.denseExl3Plan(shape, 1, false).?.finish);
+    limits.maxStorageBufferRange -= 1;
+    try std.testing.expectEqual(null, state.denseExl3Plan(shape, 1, false));
+    limits.maxStorageBufferRange += 1;
+    limits.maxComputeWorkGroupCount[1] -= 1;
+    try std.testing.expectEqual(null, state.denseExl3Plan(shape, 1, false));
+    limits.maxComputeWorkGroupCount[1] += 1;
+    state.subgroup_size = 64;
+    try std.testing.expectEqual(null, state.denseExl3Plan(shape, 1, false));
+    state.subgroup_size = 32;
+    state.properties.vendorID = 0;
+    try std.testing.expectEqual(null, state.denseExl3Plan(shape, 1, false));
+}
 
 test "EXL3 fixed-rate plans retain the legacy rate and capability fallbacks" {
     var state: State = undefined;

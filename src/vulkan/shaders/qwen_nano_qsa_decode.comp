@@ -1,0 +1,93 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "qwen_nano.glsl"
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Query { vec4 q[]; };
+layout(std430, set = 0, binding = 1) readonly buffer KeyCache { vec4 k[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ValueCache { vec4 v[]; };
+layout(std430, set = 0, binding = 3) readonly buffer QueryGate { vec4 qg[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Output { vec4 y[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Phase { float phase[]; };
+
+const uint TILE = 64u;
+const uint VECTORS = QSA_WIDTH / 4u;
+shared vec4 query[VECTORS];
+shared float maxima[TILE];
+shared float sums[TILE];
+shared float probabilities[TILE];
+
+uint kv_base(uint token, uint head) {
+    return (token * QSA_KV_HEADS + head) * VECTORS;
+}
+
+float attention_score(uint base) {
+    float dot_product = 0.0;
+    for (uint d = 0u; d < VECTORS; ++d) {
+        vec4 a = query[d], b = k[base + d];
+        // Preserve the scalar SDPA accumulation order within each score.
+        dot_product = fma(a.x, b.x, dot_product);
+        dot_product = fma(a.y, b.y, dot_product);
+        dot_product = fma(a.z, b.z, dot_product);
+        dot_product = fma(a.w, b.w, dot_product);
+    }
+    return dot_product * (1.0 / sqrt(float(QSA_WIDTH)));
+}
+
+float gate_output(float x, float gate) {
+    // Round the attention context before the FP32 sigmoid gate, then round
+    // the product again, as in the unfused graph.
+    float z = exp(-abs(gate));
+    float sigmoid = (gate < 0.0 ? z : 1.0) / (1.0 + z);
+    return bf16_round(bf16_round(x) * sigmoid);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint head = gl_WorkGroupID.x;
+    uint kv_head = head / (QSA_HEADS / QSA_KV_HEADS);
+    uint out_idx = head * VECTORS + lane;
+    query[lane] = q[out_idx];
+    barrier();
+
+    float neg_inf = uintBitsToFloat(0xff800000u);
+    float running_max = neg_inf;
+    float running_sum = 0.0;
+    vec4 acc = vec4(0.0);
+    uint capacity = min(uint(k.length()), uint(v.length())) / (QSA_KV_HEADS * VECTORS);
+    uint seq = min(floatBitsToUint(phase[QSA_ROTARY / 2u]), capacity - 1u) + 1u;
+    for (uint start = 0u; start < seq; start += TILE) {
+        uint count = min(seq - start, TILE);
+        // Skip reduction levels whose upper half would be entirely padding.
+        uint first_stride = count == 1u ? 0u : (1u << findMSB(count - 1u));
+        float score = lane < count ? attention_score(kv_base(start + lane, kv_head)) : neg_inf;
+        maxima[lane] = score;
+        barrier();
+        for (uint stride = first_stride; stride > 0u; stride >>= 1u) {
+            if (lane < stride) maxima[lane] = max(maxima[lane], maxima[lane + stride]);
+            barrier();
+        }
+        float next_max = max(running_max, maxima[0]);
+        float fade = exp(running_max - next_max);
+        float p = exp(score - next_max);
+        sums[lane] = p;
+        probabilities[lane] = p;
+        barrier();
+        for (uint stride = first_stride; stride > 0u; stride >>= 1u) {
+            if (lane < stride) sums[lane] += sums[lane + stride];
+            barrier();
+        }
+        running_sum = fma(running_sum, fade, sums[0]);
+        running_max = next_max;
+        vec4 weighted = vec4(0.0);
+        uint value_idx = kv_base(start, kv_head) + lane;
+        for (uint i = 0u; i < count; ++i)
+            weighted = fma(vec4(probabilities[i]), v[value_idx + i * (QSA_KV_HEADS * VECTORS)], weighted);
+        acc = fma(acc, vec4(fade), weighted);
+        barrier();
+    }
+    vec4 x = acc / running_sum;
+    vec4 gate = qg[(2u * head + 1u) * VECTORS + lane];
+    y[out_idx] = vec4(gate_output(x.x, gate.x), gate_output(x.y, gate.y),
+                      gate_output(x.z, gate.z), gate_output(x.w, gate.w));
+}

@@ -14,6 +14,7 @@ const speculative = @import("speculative.zig");
 const family = @import("model_family.zig");
 const sampling = @import("sampling.zig");
 const flash = @import("deepseek_cpu.zig");
+const inference = @import("inference_types.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Device = enum { auto, metal, vulkan };
@@ -115,10 +116,11 @@ pub const Backend = struct {
             } else self.eos = resources.cfg.eos_token_ids;
         } else {
             if (!vulkan.enabled) return error.VulkanDisabledAtBuildTime;
-            if (n != 1 or opt.vision_enabled or opt.speculation != .off or opt.prefix_cache_size != 0) return error.UnsupportedVulkanOption;
-            if (opt.bits != 16) return error.VulkanUnsupportedHeadBits;
+            if (opt.vision_enabled or opt.prefix_cache_size != 0) return error.UnsupportedVulkanOption;
+            if (opt.speculation == .cascade) return error.MissingNeuralDraftHead;
+            if (n != 1 and opt.speculation != .off) return error.UnsupportedBatchOptions;
             self.name = "vulkan";
-            const resources = try Vulkan.open(io, a, opt);
+            const resources = try Vulkan.open(io, a, opt, n);
             self.data = .{ .vulkan = resources };
             errdefer resources.close(a);
             self.vocab = resources.cfg.vocab_size;
@@ -159,7 +161,7 @@ pub const Backend = struct {
         return speculative.isEos(self.eos, id);
     }
 
-    pub const Output = flash.Output;
+    pub const Output = inference.Output;
 
     pub fn reset(self: *Backend, lane: usize) !void {
         switch (self.data) {
@@ -169,7 +171,7 @@ pub const Backend = struct {
                 const target = resources.lane(lane);
                 try target.engine.resetLane(target.index);
             },
-            .vulkan => |resources| if (comptime vulkan.enabled) resources.engine.reset(),
+            .vulkan => |resources| if (comptime vulkan.enabled) try resources.engine.resetLane(lane),
         }
     }
 
@@ -179,9 +181,9 @@ pub const Backend = struct {
             .flash_cpu => |r| try r.prefill(lane, ids, output),
             .metal => |resources| if (comptime has_metal) {
                 const target = resources.lane(lane);
-                _ = try target.engine.prefillLane(&resources.hple, target.index, ids, metalOutput(output));
+                _ = try target.engine.prefillLane(&resources.hple, target.index, ids, output);
             },
-            .vulkan => |resources| if (comptime vulkan.enabled) try resources.engine.prefill(&resources.hple, ids, vkOutput(output)),
+            .vulkan => |resources| if (comptime vulkan.enabled) try resources.engine.prefillLane(&resources.hple, lane, ids, output),
         }
     }
 
@@ -198,7 +200,7 @@ pub const Backend = struct {
                 var prepared = try vision.prepareSources(a, self.options.root.?, &resources.cfg, attachment, ids, max_prompt);
                 defer prepared.deinit(a);
                 const target = resources.lane(lane);
-                _ = try target.engine.prefillVisionLane(&resources.hple, target.index, prepared.tokens, prepared.prompt(), metalOutput(output));
+                _ = try target.engine.prefillVisionLane(&resources.hple, target.index, prepared.tokens, prepared.prompt(), output);
                 return prepared.tokens.len;
             } else unreachable,
             else => return error.UnsupportedVisionOption,
@@ -211,9 +213,9 @@ pub const Backend = struct {
             .flash_cpu => |r| try r.step(lane, token, output),
             .metal => |resources| if (comptime has_metal) {
                 const target = resources.lane(lane);
-                _ = try target.engine.stepLane(&resources.hple, target.index, token, metalOutput(output));
+                _ = try target.engine.stepLane(&resources.hple, target.index, token, output);
             },
-            .vulkan => |resources| if (comptime vulkan.enabled) try resources.engine.step(&resources.hple, token, vkOutput(output)),
+            .vulkan => |resources| if (comptime vulkan.enabled) try resources.engine.stepLane(&resources.hple, lane, token, output),
         }
     }
 
@@ -224,7 +226,7 @@ pub const Backend = struct {
         if (self.data != .metal) return 0;
         const r = self.data.metal;
         const target = r.lane(lane);
-        return r.prefix.restore(target.engine, target.index, ids, metalOutput(output));
+        return r.prefix.restore(target.engine, target.index, ids, output);
     }
 
     pub fn rememberPrefix(self: *Backend, lane: usize, ids: []const u32, output: Output) void {
@@ -232,23 +234,20 @@ pub const Backend = struct {
         if (self.data != .metal) return;
         const r = self.data.metal;
         const target = r.lane(lane);
-        r.prefix.remember(self.a, target.engine, target.index, ids, metalOutput(output)) catch {}; // caching is optional
+        r.prefix.remember(self.a, target.engine, target.index, ids, output) catch {}; // caching is optional
     }
 
-    pub const Advance = struct { lane: usize, token: u32, output: Output };
+    pub const Advance = inference.Advance;
 
     pub fn advance(self: *Backend, entries: []const Advance) !void {
         if (entries.len == 0) return;
-        if (comptime has_metal) {
-            if (self.data == .metal) {
-                const resources = self.data.metal;
-                var batch: [16]metal_engine.LaneToken = undefined;
-                for (entries, batch[0..entries.len]) |entry, *row| row.* = .{ .lane = entry.lane, .token = entry.token, .output = metalOutput(entry.output) };
-                _ = try resources.engines[0].stepActive(&resources.hple, batch[0..entries.len]);
-                return;
-            }
+        switch (self.data) {
+            .metal => |resources| if (comptime has_metal) {
+                _ = try resources.engines[0].stepActive(&resources.hple, entries);
+            },
+            .vulkan => |resources| if (comptime vulkan.enabled) try resources.engine.stepActive(&resources.hple, entries),
+            else => for (entries) |entry| try self.step(entry.lane, entry.token, entry.output),
         }
-        for (entries) |entry| try self.step(entry.lane, entry.token, entry.output);
     }
 
     pub fn select(self: *Backend, lane: usize, work: []sampling.Candidate, opt: sampling.Options, rng: std.Random) !u32 {
@@ -259,10 +258,10 @@ pub const Backend = struct {
                 const target = r.lane(lane);
                 break :blk if (opt.temperature == 0 or opt.top_k == 1) target.engine.winnerLane(target.index) orelse error.InvalidLogits else sampling.pick(target.engine.logitsLane(target.index) orelse return error.InvalidLogits, work, opt, rng);
             } else unreachable,
-            .vulkan => |r| if (comptime vulkan.enabled)
-                if (opt.temperature == 0 or opt.top_k == 1) r.engine.winner() else sampling.pick(r.engine.logits(), work, opt, rng)
-            else
-                unreachable,
+            .vulkan => |r| if (comptime vulkan.enabled) blk: {
+                const target = try r.engine.sequence(lane);
+                break :blk if (opt.temperature == 0 or opt.top_k == 1) target.winner() else sampling.pick(target.logits(), work, opt, rng);
+            } else unreachable,
         };
     }
 
@@ -274,7 +273,7 @@ pub const Backend = struct {
                 const target = r.lane(lane);
                 break :blk a.dupe(f32, target.engine.hiddenStateLane(target.index) orelse return error.HiddenStateUnavailable);
             } else unreachable,
-            .vulkan => |r| if (comptime vulkan.enabled) a.dupe(f32, r.engine.hiddenState() orelse return error.HiddenStateUnavailable) else unreachable,
+            .vulkan => |r| if (comptime vulkan.enabled) a.dupe(f32, (try r.engine.sequence(lane)).hiddenState() orelse return error.HiddenStateUnavailable) else unreachable,
         };
     }
 
@@ -321,14 +320,20 @@ pub const Backend = struct {
             .metal => |r| if (comptime has_metal) {
                 const target = r.lane(lane);
                 const res = try target.engine.verifyTree(&r.hple, tree, limit, self.eos);
-                var stats: speculative.Metrics = .{};
-                res.record(&stats);
-                var v: Verified = .{ .count = res.committed().len, .accepted = stats.accepted, .proposed = stats.drafted, .winner = target.engine.winner() };
-                @memcpy(v.tokens[0..v.count], res.committed());
-                return v;
+                return summarize(res);
+            } else unreachable,
+            .vulkan => |r| if (comptime vulkan.enabled) {
+                const target = try r.engine.sequence(lane);
+                return summarize(try target.verifyTree(&r.hple, tree, limit, self.eos));
             } else unreachable,
             else => return error.UnsupportedSpeculativeBackend,
         }
+    }
+
+    fn summarize(result: speculative.Verification) Verified {
+        var v: Verified = .{ .count = result.retained, .accepted = result.retained - 1, .proposed = result.processed - 1, .winner = result.next };
+        @memcpy(v.tokens[0..v.count], result.committed());
+        return v;
     }
 };
 
@@ -403,23 +408,6 @@ fn openHple(io: std.Io, a: Allocator, opt: Options) !Hple {
         path = try std.fs.path.join(a, &.{ root, entry.name });
     }
     return Hple.openWithIo(a, io, path orelse return error.MissingHple);
-}
-
-fn metalOutput(o: Backend.Output) metal_engine.Output {
-    return switch (o) {
-        .none => .none,
-        .greedy => .greedy,
-        .logits => .logits,
-        .hidden => .hidden,
-    };
-}
-fn vkOutput(o: Backend.Output) vk_engine.Output {
-    return switch (o) {
-        .none => .none,
-        .greedy => .greedy,
-        .logits => .logits,
-        .hidden => .hidden,
-    };
 }
 
 const PrefixCache = if (has_metal) struct {
@@ -572,7 +560,7 @@ const Vulkan = if (vulkan.enabled) struct {
     device: vulkan.Device,
     engine: vk_engine.Engine,
 
-    fn open(io: std.Io, a: Allocator, opt: Options) !*Vulkan {
+    fn open(io: std.Io, a: Allocator, opt: Options, lanes: usize) !*Vulkan {
         const self = try a.create(Vulkan);
         errdefer a.destroy(self);
         self.cfg = try config.Config.load(a, opt.root.?);
@@ -583,7 +571,9 @@ const Vulkan = if (vulkan.enabled) struct {
         errdefer self.hple.deinit();
         self.device = try vulkan.Device.init();
         errdefer self.device.deinit();
-        self.engine = try vk_engine.Engine.init(a, &self.device, opt.root.?, &self.cfg, opt.context, opt.bits);
+        self.engine = try vk_engine.Engine.initBatch(a, &self.device, opt.root.?, &self.cfg, opt.context, opt.bits, lanes);
+        errdefer self.engine.deinit();
+        if (opt.speculation != .off) try self.engine.prepareSpeculation();
         return self;
     }
     fn close(self: *Vulkan, a: Allocator) void {

@@ -56,7 +56,7 @@ pub fn writeSpan(ptr: ?[*]u8, len: usize) Failure![]u8 {
 }
 
 pub const RmsPush = extern struct { width: u32, eps: f32 };
-pub const RmsNormPush = extern struct { width: u32, eps: f32, add_one: u32, weight_stride: u32 = 0 };
+pub const RmsNormPush = extern struct { width: u32, eps: f32, add_one: u32, weight_stride: u32 = 0, round_bf16: u32 = 0 };
 pub const RopePush = extern struct { seq: u32, width: u32, rot_dim: u32, three_axes: u32, offset: u32 = 0 };
 pub const SdpaPush = extern struct {
     heads: u32,
@@ -79,7 +79,10 @@ pub fn tensorBytes(dims: []const u32) Failure!usize {
     }
     return wordBytes(words);
 }
+pub const lm_head_group = 64;
 pub const argmax_tile = 128;
+pub const argmax_vector_tile = 16;
+pub const argmax_vector_threads = 128;
 pub const ArgmaxPush = extern struct {
     out: u32,
     in: u32,
@@ -100,8 +103,8 @@ pub const ArgmaxPush = extern struct {
         return try Qmm.shapePacked(1, p.out, p.in, p.group, p.bits);
     }
 
-    pub fn groups(p: ArgmaxPush) u32 {
-        return (p.out - 1) / argmax_tile + 1;
+    pub fn groups(p: ArgmaxPush, vectorized: bool) u32 {
+        return (p.out - 1) / (if (vectorized) @as(u32, argmax_vector_tile) else argmax_tile) + 1;
     }
 };
 pub const ArgmaxShard = extern struct {
@@ -115,7 +118,7 @@ pub const ArgmaxShard = extern struct {
     bias_mode: u32,
 };
 
-pub const GemvPush = extern struct { out: u32, in: u32, scalar_weights: u32 = 0 };
+pub const GemvPush = extern struct { out: u32, in: u32, scalar_weights: u32 = 0, round_bf16: u32 = 0 };
 pub const QmmPush = extern struct { out: u32, in: u32, group: u32, bits: u32 };
 pub const DensePush = extern struct { qmm: QmmPush, scale_mode: u32, bias_mode: u32, scalar_weights: u32 = 0 };
 

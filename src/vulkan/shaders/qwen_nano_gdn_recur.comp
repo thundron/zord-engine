@@ -1,0 +1,57 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "qwen_nano.glsl"
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Packed { float packed_qkv[]; };
+layout(std430, set = 0, binding = 1) buffer Recurrent { float state[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant, std430) uniform Push { uint reset; } pc;
+
+shared float partial[64];
+shared float delta;
+
+void reduce_to_zero(uint lane, float x) {
+    partial[lane] = x;
+    barrier();
+    for (uint stride = 32u; stride != 0u; stride >>= 1u) {
+        if (lane < stride) partial[lane] += partial[lane + stride];
+        barrier();
+    }
+}
+
+void main() {
+    // One workgroup per state row, each lane owns two columns.
+    uint lane = gl_LocalInvocationIndex;
+    uint head = gl_WorkGroupID.y;
+    uint out_idx = head * GDN_DIM + gl_WorkGroupID.x;
+    uint si = out_idx * GDN_DIM + lane;
+    uint qi = (head / (GDN_VALUE_HEADS / GDN_KEY_HEADS)) * GDN_DIM + lane;
+    uint ki = GDN_QK + qi;
+    float k0 = packed_qkv[ki], k1 = packed_qkv[ki + 64u];
+
+    float row0 = 0.0, row1 = 0.0;
+    if (pc.reset == 0u) {
+        float decay = packed_qkv[GDN_QKV + head];
+        row0 = state[si] * decay;
+        row1 = state[si + 64u] * decay;
+    }
+    float pred = 0.0;
+    pred += row0 * k0;
+    pred += row1 * k1;
+    reduce_to_zero(lane, pred);
+    if (lane == 0u) {
+        float value = packed_qkv[2u * GDN_QK + out_idx];
+        delta = (value - partial[0]) * packed_qkv[GDN_QKV + GDN_VALUE_HEADS + head];
+    }
+    barrier();
+
+    float next0 = row0 + k0 * delta, next1 = row1 + k1 * delta;
+    state[si] = next0;
+    state[si + 64u] = next1;
+    float readout = 0.0;
+    readout += next0 * packed_qkv[qi];
+    readout += next1 * packed_qkv[qi + 64u];
+    reduce_to_zero(lane, readout);
+    if (lane == 0u) y[out_idx] = bf16_round(partial[0]);
+}

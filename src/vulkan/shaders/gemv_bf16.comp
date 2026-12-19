@@ -1,6 +1,8 @@
 #version 450
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "activation_round.glsl"
 
 layout(local_size_x = 64) in;
 // Scalar and vector views of the same read-only descriptors. Vector loads
@@ -10,7 +12,7 @@ layout(std430, set = 0, binding = 0) readonly buffer Input4 { vec4 x4[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Weight { uint w[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Weight4 { uvec4 w4[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
-layout(push_constant, std430) uniform Params { uint N; uint K; uint scalar_weights; } pc;
+layout(push_constant, std430) uniform Params { uint N; uint K; uint scalar_weights; uint round_bf16; } pc;
 
 shared float partial[64];
 
@@ -78,5 +80,5 @@ void main() {
             for (uint s = 1u; s < gl_NumSubgroups; ++s) sum += partial[s];
         }
     }
-    if (local == 0u) y[row * pc.N + col] = sum;
+    if (local == 0u) y[row * pc.N + col] = round_bf16_activation(sum, pc.round_bf16);
 }

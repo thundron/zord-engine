@@ -1,0 +1,105 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Raw { uint raw[]; };
+layout(std430, binding = 1) writeonly buffer Weight { uint weights[]; };
+layout(std430, binding = 2) writeonly buffer Scale { uint scales[]; };
+layout(std430, binding = 3) writeonly buffer Bias { uint biases[]; };
+layout(std430, binding = 4) buffer Invalid { uint invalid; };
+layout(push_constant) uniform Params { uint groups; } pc;
+
+// A workgroup handles two group-64 blocks. Pairing groups lets one lane
+// store each packed BF16 metadata word without racing another group.
+shared float low[64], high[64];
+shared uint invalid_values[64];
+shared uint codes[64];
+shared uint meta[2];
+
+uint bf16(float v) {
+    uint b = floatBitsToUint(v);
+    return (b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u;
+}
+bool nonfinite(float v) { return (floatBitsToUint(v) & 0x7fffffffu) >= 0x7f800000u; }
+
+float divide(float a, float b) {
+    precise float q = a / b;
+    if (nonfinite(q)) return q;
+    // Vulkan division can be approximate. Refine the quotient with an FMA
+    // residual before roundEven, so exact halfway codes don't round up on
+    // fast-math drivers (e.g. values such as 46.5 at scale 1).
+    precise float r = fma(-q, b, a);
+    precise float corrected = fma(r, 1.0 / b, q);
+    return corrected;
+}
+
+void main() {
+    uint block = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+    if (block >= (pc.groups + 1u) / 2u) return;
+    bool native32 = gl_SubgroupSize == 32u && gl_NumSubgroups == 2u;
+    uint local = native32 ? gl_SubgroupID * 32u + gl_SubgroupInvocationID : gl_LocalInvocationIndex;
+    uint half_index = local >> 5u, lane = local & 31u;
+    uint group = 2u * block + half_index;
+    uint packed = group < pc.groups ? raw[group * 32u + lane] : 0u;
+    float a = uintBitsToFloat(packed << 16u), b = uintBitsToFloat(packed & 0xffff0000u);
+    uint bad = uint(nonfinite(a) || nonfinite(b));
+    float lo = bad == 0u ? min(a, b) : 0.0;
+    float hi = bad == 0u ? max(a, b) : 0.0;
+    if (native32) {
+        lo = subgroupMin(lo);
+        hi = subgroupMax(hi);
+        bad = subgroupMax(bad);
+    } else {
+        low[local] = lo;
+        high[local] = hi;
+        invalid_values[local] = bad;
+        barrier();
+        for (uint step = 16u; step != 0u; step >>= 1u) {
+            if (lane < step) {
+                low[local] = min(low[local], low[local + step]);
+                high[local] = max(high[local], high[local + step]);
+                invalid_values[local] |= invalid_values[local + step];
+            }
+            barrier();
+        }
+        lo = low[half_index * 32u];
+        hi = high[half_index * 32u];
+        bad = invalid_values[half_index * 32u];
+    }
+
+    // Match Metal's zero-anchored affine packing: derive codes using the
+    // unrounded FP32 scale, then round the metadata to BF16, ties to even.
+    const float levels = float((1u << HEAD_BITS) - 1u);
+    bool use_min = abs(lo) > abs(hi);
+    float bias = use_min ? lo : hi;
+    float scale = max(divide(hi - lo, levels), 1.0e-7) * (use_min ? 1.0 : -1.0);
+    float zero = roundEven(divide(bias, scale));
+    if (zero != 0.0) scale = divide(bias, zero);
+    bad |= uint(nonfinite(scale) || scale == 0.0);
+    uint qa = 0u, qb = 0u;
+    if (bad == 0u) {
+        qa = uint(clamp(roundEven(divide(a - bias, scale)), 0.0, levels));
+        qb = uint(clamp(roundEven(divide(b - bias, scale)), 0.0, levels));
+    }
+    codes[local] = qa | (qb << HEAD_BITS);
+    if (lane == 0u) {
+        meta[half_index] = group < pc.groups && bad == 0u ? bf16(scale) | (bf16(bias) << 16u) : 0u;
+        if (group < pc.groups && bad != 0u) atomicOr(invalid, 1u);
+    }
+    barrier();
+
+    if (lane < 2u * HEAD_BITS && group < pc.groups) {
+        const uint pair_bits = 2u * HEAD_BITS;
+        uint bit = lane * 32u, first = bit / pair_bits, skip = bit % pair_bits;
+        uint pair_base = half_index * 32u + first;
+        uint word = codes[pair_base] >> skip;
+        for (uint i = 1u, shift = pair_bits - skip; shift < 32u; ++i, shift += pair_bits)
+            word |= codes[pair_base + i] << shift;
+        weights[group * (2u * HEAD_BITS) + lane] = word;
+    }
+    if (local == 0u) {
+        scales[block] = (meta[0] & 0xffffu) | (meta[1] << 16u);
+        biases[block] = (meta[0] >> 16u) | (meta[1] & 0xffff0000u);
+    }
+}

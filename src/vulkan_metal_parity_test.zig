@@ -47,7 +47,7 @@ test "synthetic Qwen4 QSA including BF16 rounding and causal cache agrees across
     defer prepare.deinit();
     const attend = try lib.pipeline(gpu, "qwen4_qsa_online");
     defer attend.deinit();
-    const dims = [_]usize{ 2 * n_query, n_kv, n_kv, width, n_query, sequence * n_kv, sequence * n_kv, n_query };
+    const dims = [_]usize{ 2 * n_query, n_kv, n_kv, width, width, n_query, sequence * n_kv, sequence * n_kv, n_query };
     var buffers: [dims.len]metal.Buffer = undefined;
     var opened: usize = 0;
     defer for (buffers[0..opened]) |buf| buf.deinit();
@@ -55,7 +55,7 @@ test "synthetic Qwen4 QSA including BF16 rounding and causal cache agrees across
         buf.* = try gpu.newBuffer(size * @sizeOf(u16));
         opened += 1;
     }
-    const qg, const key, const value, const norm, const q, const k_cache, const v_cache, const out = buffers;
+    const qg, const key, const value, const q_norm, const k_norm, const q, const k_cache, const v_cache, const out = buffers;
     const freq = try gpu.newBuffer(rotary / 2 * @sizeOf(f32));
     defer freq.deinit();
     const inv_freq = std.mem.bytesAsSlice(f32, freq.contents());
@@ -63,26 +63,24 @@ test "synthetic Qwen4 QSA including BF16 rounding and causal cache agrees across
 
     var vk = try vulkan.Device.init();
     defer vk.deinit();
-    var norms: [width]f32 = undefined;
+    var norms: [2 * width]f32 = undefined;
     var qg_values: [2 * n_query]f32 = undefined;
     var k_values: [n_kv]f32 = undefined;
     var v_values: [n_kv]f32 = undefined;
-    var phase: [rotary / 2]f32 = undefined;
+    var phase: [rotary / 2 + 1]f32 = undefined;
     var result: [n_query]f32 = undefined;
-    fill(&norms, 0, 7, 512);
-    pack(std.mem.bytesAsSlice(u16, norm.contents()), &norms);
+    fill(norms[0..width], 0, 7, 512);
+    fill(norms[width..], 1, 13, 512);
+    pack(std.mem.bytesAsSlice(u16, q_norm.contents()), norms[0..width]);
+    pack(std.mem.bytesAsSlice(u16, k_norm.contents()), norms[width..]);
     const vk_norm = try vk.upload(std.mem.asBytes(&norms));
     const bindings: qwen.QsaBindings = .{
         .qg = try vk.allocate(@sizeOf(@TypeOf(qg_values))),
         .key = try vk.allocate(@sizeOf(@TypeOf(k_values))),
         .value = try vk.allocate(@sizeOf(@TypeOf(v_values))),
-        .q_norm = vk_norm,
-        .k_norm = vk_norm,
+        .norms = vk_norm,
         .phase = try vk.allocate(@sizeOf(@TypeOf(phase))),
-        .q = try vk.allocate(n_query * 4),
-        .gate = try vk.allocate(n_query * 4),
         .q_rot = try vk.allocate(n_query * 4),
-        .k_rot = try vk.allocate(n_kv * 4),
         .k_cache = try vk.allocate(sequence * n_kv * 4),
         .v_cache = try vk.allocate(sequence * n_kv * 4),
         .out = try vk.allocate(@sizeOf(@TypeOf(result))),
@@ -96,14 +94,15 @@ test "synthetic Qwen4 QSA including BF16 rounding and causal cache agrees across
         fill(&k_values, row * 2, 7, 64);
         fill(&v_values, row * 3, 29, 2048);
         const pos: f32 = @floatFromInt(row);
-        for (&phase, inv_freq) |*f, inv| f.* = pos * inv;
+        for (phase[0 .. rotary / 2], inv_freq) |*f, inv| f.* = pos * inv;
+        phase[rotary / 2] = @bitCast(@as(u32, @intCast(row)));
         pack(std.mem.bytesAsSlice(u16, qg.contents()), &qg_values);
         pack(std.mem.bytesAsSlice(u16, key.contents()), &k_values);
         pack(std.mem.bytesAsSlice(u16, value.contents()), &v_values);
         const cmd = try queue.commandBuffer();
         const enc = try cmd.encoder();
         const params = [7]u32{ heads, kv_heads, width, rotary, @intCast(row), @bitCast(pos), @bitCast(@as(f32, 1e-6)) };
-        metalLaunch(enc, prepare, &.{ qg.binding(), key.binding(), value.binding(), norm.binding(), norm.binding(), freq.binding(), q.binding(), k_cache.binding(), v_cache.binding() }, params, heads + kv_heads, 32);
+        metalLaunch(enc, prepare, &.{ qg.binding(), key.binding(), value.binding(), q_norm.binding(), k_norm.binding(), freq.binding(), q.binding(), k_cache.binding(), v_cache.binding() }, params, heads + kv_heads, 32);
         metalLaunch(enc, attend, &.{ qg.binding(), q.binding(), k_cache.binding(), v_cache.binding(), out.binding() }, params, heads, 128);
         enc.end();
         _ = try cmd.submitAndWait();

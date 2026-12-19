@@ -1,10 +1,12 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_round.glsl"
 
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0, std430) readonly buffer Input { float x[]; };
 layout(set = 0, binding = 1, std430) readonly buffer Weight { float w[]; };
 layout(set = 0, binding = 2, std430) writeonly buffer Output { float y[]; };
-layout(push_constant, std430) uniform Push { uint width; float eps; uint add_one; uint weight_stride; } pc;
+layout(push_constant, std430) uniform Push { uint width; float eps; uint add_one; uint weight_stride; uint round_bf16; } pc;
 
 shared float sums[64];
 
@@ -24,6 +26,7 @@ void main() {
     }
     float inv = inversesqrt(sums[0] / float(pc.width) + pc.eps);
     for (uint j = lane; j < pc.width; j += 64u) {
-        y[base + j] = x[base + j] * inv * (w[gl_WorkGroupID.x * pc.weight_stride + j] + float(pc.add_one));
+        float value = x[base + j] * inv * (w[gl_WorkGroupID.x * pc.weight_stride + j] + float(pc.add_one));
+        y[base + j] = round_bf16_activation(value, pc.round_bf16);
     }
 }

@@ -1,0 +1,48 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "qwen_hc.glsl"
+
+layout(local_size_x = 128) in;
+layout(std430, set = 0, binding = 0) readonly buffer Normed { uint normed[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Weight { uvec4 w[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Mid { vec4 mid[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Mix { float mix_out[]; };
+
+shared vec4 partial[128];
+
+void main() {
+    bool fast = gl_SubgroupSize == 32u && gl_NumSubgroups == 4u;
+    uint local = gl_LocalInvocationIndex;
+    uint lane = fast ? gl_SubgroupInvocationID : (local % 32u);
+    uint col = gl_WorkGroupID.x * 4u + (fast ? gl_SubgroupID : local / 32u);
+    vec4 x0 = mid[lane * 2u], x1 = mid[lane * 2u + 1u];
+    vec4 even = vec4(x0.xz, x1.xz), odd = vec4(x0.yw, x1.yw);
+    vec4 dots;
+    for (uint s = 0u; s < S; ++s) {
+        uvec4 a = w[(s * H + col) * (R / 8u) + lane];
+        dots[s] = dotPart(fma(even, bf16Even(a), vec4(0.0)), fma(odd, bf16Odd(a), vec4(0.0)));
+    }
+    if (fast) {
+        // Rank 256 fills exactly 32 of the old GEMV's vector-load lanes.
+        dots = subgroupAdd(dots);
+    } else {
+        partial[local] = dots;
+        barrier();
+        for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) partial[local] += partial[local + stride];
+            barrier();
+        }
+        dots = partial[local];
+    }
+    if (lane == 0u) {
+        precise float collapsed = 0.0;
+        for (uint s = 0u; s < S; ++s) {
+            uint word = normed[(s * H + col) / 2u];
+            uint bits = (col & 1u) == 0u ? word << 16u : word & 0xffff0000u;
+            collapsed += uintBitsToFloat(bits) * sigmoid(dots[s]);
+        }
+        mix_out[col] = roundBf16(collapsed * (1.0 / float(S)));
+    }
+}

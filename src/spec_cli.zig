@@ -40,7 +40,8 @@ pub fn decode(drafter: *Drafter, engine: anytype, hple: *Hple, result: []u32, eo
         } else {
             result[decoded.count] = anchor;
             decoded.count += 1;
-            decoded.gpu += try engine.step(hple, anchor, .greedy);
+            const duration = try engine.step(hple, anchor, .greedy);
+            if (@TypeOf(duration) != void) decoded.gpu += duration;
             decoded.stats.recordSingle();
             try drafter.commit(&.{anchor});
         }
