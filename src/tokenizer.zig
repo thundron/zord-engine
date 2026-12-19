@@ -1,14 +1,18 @@
-//! Native HF byte-level BPE for the Qwen4 tokenizer-compat pipeline.
-//! Supports Qwen4's Split + ByteLevel and standalone ByteLevel, no normalizer,
-//! and literal added tokens (no single_word, lstrip, or rstrip). Does not apply
-//! chat templating, automatic BOS/EOS, padding, or truncation.
+//! Native HF byte-level BPE for Qwen4 and DeepSeek-V4.1-Flash-1214.
+//! Supports their exact Split + ByteLevel pipelines and standalone ByteLevel,
+//! identity normalization, and literal added tokens. Does not apply chat
+//! templating, automatic BOS/EOS, padding, or truncation.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 
 const qwen_pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
-const Mode = enum { qwen, gpt2, unsplit };
+const deepseek_numbers = "\\p{N}{1,3}";
+const deepseek_cjk = "[一-龥\u{3040}-ゟ゠-ヿ]+";
+const deepseek_words = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
+
+const Mode = enum { qwen, deepseek, gpt2, unsplit };
 const Added = struct { content: []const u8, id: u32, normalized: bool };
 const Pair = struct { left: u32, right: u32 };
 const Merge = struct { rank: u32, id: u32 };
@@ -36,27 +40,34 @@ pub const Tokenizer = struct {
         defer parsed.deinit();
         const root = parsed.value;
         if (root != .object) return error.InvalidTokenizer;
-        if (field(root, "normalizer") != .null or field(root, "truncation") != .null or
-            field(root, "padding") != .null) return error.UnsupportedTokenizer;
+        const normalizer = field(root, "normalizer");
+        const normalizers = field(normalizer, "normalizers");
+        if ((normalizer != .null and !(hasType(normalizer, "Sequence") and
+            normalizers == .array and normalizers.array.items.len == 0)) or
+            field(root, "truncation") != .null or field(root, "padding") != .null)
+            return error.UnsupportedTokenizer;
         const post = field(root, "post_processor");
         if (post != .null and !hasType(post, "ByteLevel")) return error.UnsupportedTokenizer;
         if (!hasType(field(root, "decoder"), "ByteLevel")) return error.UnsupportedTokenizer;
         const pre = field(root, "pre_tokenizer");
-        const sequence = hasType(pre, "Sequence");
-        const byte_level = if (sequence) blk: {
+        var split_mode: ?Mode = null;
+        const byte_level = if (hasType(pre, "Sequence")) blk: {
             const parts = field(pre, "pretokenizers");
-            if (parts != .array or parts.array.items.len != 2) return error.UnsupportedTokenizer;
-            const split = parts.array.items[0];
-            if (!hasType(split, "Split") or !sameString(field(split, "behavior"), "Isolated") or
-                try boolField(split, "invert", false) or
-                !sameString(field(field(split, "pattern"), "Regex"), qwen_pattern))
-                return error.UnsupportedTokenizer;
-            break :blk parts.array.items[1];
+            if (parts != .array) return error.UnsupportedTokenizer;
+            const items = parts.array.items;
+            if (items.len == 2 and try isolatedSplit(items[0], qwen_pattern)) {
+                split_mode = .qwen;
+            } else if (items.len == 4 and try isolatedSplit(items[0], deepseek_numbers) and
+                try isolatedSplit(items[1], deepseek_cjk) and try isolatedSplit(items[2], deepseek_words))
+            {
+                split_mode = .deepseek;
+            } else return error.UnsupportedTokenizer;
+            break :blk items[items.len - 1];
         } else pre;
         if (!hasType(byte_level, "ByteLevel")) return error.UnsupportedTokenizer;
         const prefix = try boolField(byte_level, "add_prefix_space", true);
         const use_regex = try boolField(byte_level, "use_regex", true);
-        if (sequence and (prefix or use_regex)) return error.UnsupportedTokenizer;
+        if (split_mode != null and (prefix or use_regex)) return error.UnsupportedTokenizer;
 
         const model = field(root, "model");
         if (!hasType(model, "BPE") or field(model, "unk_token") != .null or
@@ -78,7 +89,7 @@ pub const Tokenizer = struct {
 
         var self: Tokenizer = .{
             .arena = std.heap.ArenaAllocator.init(allocator),
-            .mode = if (sequence) .qwen else if (use_regex) .gpt2 else .unsplit,
+            .mode = split_mode orelse if (use_regex) .gpt2 else .unsplit,
             .add_prefix_space = prefix,
         };
         errdefer self.arena.deinit();
@@ -159,13 +170,19 @@ pub const Tokenizer = struct {
         return work.ids.toOwnedSlice(allocator);
     }
 
+    /// Borrow the raw decoded bytes until deinit. May be partial UTF-8;
+    /// append adjacent pieces before validating. Unknown IDs return empty.
+    pub fn piece(self: *const Tokenizer, id: u32) []const u8 {
+        return self.bytes_by_id.get(id) orelse "";
+    }
+
     /// Decode like AutoTokenizer with skip_special_tokens=false and no cleanup.
     /// Unknown IDs are ignored; incomplete/malformed UTF-8 is replaced, after
     /// joining the bytes of all tokens. The caller frees the returned slice.
     pub fn decode(self: *const Tokenizer, allocator: Allocator, ids: []const u32) ![]u8 {
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(allocator);
-        for (ids) |id| if (self.bytes_by_id.get(id)) |raw| try bytes.appendSlice(allocator, raw);
+        for (ids) |id| try bytes.appendSlice(allocator, self.piece(id));
         if (std.unicode.utf8ValidateSlice(bytes.items)) return bytes.toOwnedSlice(allocator);
         return lossyUtf8(allocator, bytes.items);
     }
@@ -199,31 +216,37 @@ pub const Tokenizer = struct {
             try work.prefixed.appendSlice(work.allocator, text);
             plain = work.prefixed.items;
         }
+        if (self.mode == .deepseek) {
+            var splitter: DeepseekPieces = .{ .rest = plain };
+            while (splitter.next()) |bytes| try self.encodePiece(work, bytes);
+            return;
+        }
         while (plain.len > 0) {
             const end = switch (self.mode) {
                 .unsplit => plain.len,
                 .qwen => nextPiece(plain, .qwen),
                 .gpt2 => nextPiece(plain, .gpt2),
+                .deepseek => unreachable,
             };
             try self.encodePiece(work, plain[0..end]);
             plain = plain[end..];
         }
     }
 
-    fn encodePiece(self: *const Tokenizer, work: *EncodeWork, piece: []const u8) !void {
+    fn encodePiece(self: *const Tokenizer, work: *EncodeWork, bytes: []const u8) !void {
         const alloc = work.allocator;
         // The GPT-2 byte alphabet is bijective: lookup in raw bytes is equivalent
         // to lookup after mapping each byte to its synthetic Unicode code point.
-        if (piece.len <= self.max_piece_len) {
-            if (self.id_by_piece.get(piece)) |id| return work.ids.append(alloc, id);
+        if (bytes.len <= self.max_piece_len) {
+            if (self.id_by_piece.get(bytes)) |id| return work.ids.append(alloc, id);
         }
-        if (piece.len == 1) {
-            if (self.byte_ids[piece[0]]) |id| try work.ids.append(alloc, id);
+        if (bytes.len == 1) {
+            if (self.byte_ids[bytes[0]]) |id| try work.ids.append(alloc, id);
             return;
         }
         work.nodes.clearRetainingCapacity();
-        try work.nodes.ensureTotalCapacity(alloc, piece.len);
-        for (piece) |b| {
+        try work.nodes.ensureTotalCapacity(alloc, bytes.len);
+        for (bytes) |b| {
             // No unk/fallback: HF drops bytes absent from an incomplete vocab.
             const id = self.byte_ids[b] orelse continue;
             const i = work.nodes.items.len;
@@ -300,6 +323,12 @@ fn sameString(value: Value, expected: []const u8) bool {
 
 fn hasType(value: Value, name: []const u8) bool {
     return sameString(field(value, "type"), name);
+}
+
+fn isolatedSplit(split: Value, pattern: []const u8) !bool {
+    return hasType(split, "Split") and sameString(field(split, "behavior"), "Isolated") and
+        !try boolField(split, "invert", false) and
+        sameString(field(field(split, "pattern"), "Regex"), pattern);
 }
 
 fn nullOrEmpty(value: Value) bool {
@@ -393,13 +422,14 @@ fn lossyUtf8(allocator: Allocator, bytes: []const u8) ![]u8 {
 }
 
 const Kind = enum(u3) { other, letter, mark, number, space, line };
-const Char = struct { kind: Kind, len: usize };
+const Char = struct { kind: Kind, len: usize, cp: u21 };
 
 fn charAt(text: []const u8, i: usize) Char {
-    if (i == text.len) return .{ .kind = .other, .len = 0 };
+    if (i == text.len) return .{ .kind = .other, .len = 0, .cp = 0 };
     const first = text[i];
     if (first < 128) return .{
         .len = 1,
+        .cp = first,
         .kind = switch (first) {
             'a'...'z', 'A'...'Z' => .letter,
             '0'...'9' => .number,
@@ -410,7 +440,7 @@ fn charAt(text: []const u8, i: usize) Char {
     };
     const len = std.unicode.utf8ByteSequenceLength(first) catch unreachable;
     const cp = std.unicode.utf8Decode(text[i..][0..len]) catch unreachable;
-    return .{ .len = len, .kind = unicodeKind(cp) };
+    return .{ .len = len, .kind = unicodeKind(cp), .cp = cp };
 }
 
 fn whitespace(k: Kind) bool {
@@ -483,6 +513,99 @@ fn nextPiece(text: []const u8, comptime mode: Mode) usize {
     if (mode == .qwen and last_line_end != 0) return last_line_end; // \s*[\r\n]+
     // \s+(?!\S) consumes all trailing whitespace, otherwise backs off one
     // character so the next alternative can attach it to the following piece.
+    return if (pos == text.len or last == 0) pos else last;
+}
+
+const DeepseekPieces = struct {
+    rest: []const u8,
+    region_len: usize = 0,
+
+    fn next(self: *DeepseekPieces) ?[]const u8 {
+        if (self.rest.len == 0) return null;
+        if (self.region_len == 0) self.region_len = deepseekRegion(self.rest);
+        const region = self.rest[0..self.region_len];
+        var end = deepseekWordMatch(region);
+        if (end == 0) {
+            // Isolated keeps each maximal gap between regex matches intact.
+            end = charAt(region, 0).len;
+            while (end < region.len and deepseekWordMatch(region[end..]) == 0) {
+                end += charAt(region, end).len;
+            }
+        }
+        const bytes = region[0..end];
+        self.region_len -= end;
+        self.rest = self.rest[end..];
+        return bytes;
+    }
+};
+
+const DeepseekRegion = enum { number, cjk, other };
+
+fn deepseekRegionKind(c: Char) DeepseekRegion {
+    if (c.kind == .number) return .number;
+    return switch (c.cp) {
+        0x4e00...0x9fa5, 0x3040...0x30ff => .cjk,
+        else => .other,
+    };
+}
+
+/// The numeric and literal CJK classes are disjoint, so their two Isolated
+/// splits can be scanned together. The word regex then sees only each region.
+fn deepseekRegion(text: []const u8) usize {
+    const first = charAt(text, 0);
+    const kind = deepseekRegionKind(first);
+    var pos = first.len;
+    var count: usize = 1;
+    while (pos < text.len and (kind != .number or count < 3)) : (count += 1) {
+        const next = charAt(text, pos);
+        if (deepseekRegionKind(next) != kind) break;
+        pos += next.len;
+    }
+    return pos;
+}
+
+fn isLetterOrMark(c: Char) bool {
+    return c.kind == .letter or c.kind == .mark;
+}
+
+/// Length of an anchored match of DeepSeek's third Split, or zero if none.
+fn deepseekWordMatch(text: []const u8) usize {
+    const first = charAt(text, 0);
+    // The first alternative allows exactly one ASCII punctuation/symbol
+    // before an ASCII-letter run (not before arbitrary Unicode letters).
+    if (first.cp < 128 and isPunctOrSymbol(first.cp) and text.len > 1 and std.ascii.isAlphabetic(text[1])) {
+        var pos: usize = 2;
+        while (pos < text.len and std.ascii.isAlphabetic(text[pos])) : (pos += 1) {}
+        return pos;
+    }
+
+    // The optional prefix can itself be a mark. Greedy choice only holds
+    // if a letter/mark follows; otherwise the unprefixed branch can match.
+    var pos: usize = 0;
+    if (first.kind != .letter and first.kind != .line and !isPunctOrSymbol(first.cp) and
+        isLetterOrMark(charAt(text, first.len))) pos = first.len;
+    var cur = charAt(text, pos);
+    while (isLetterOrMark(cur)) : (cur = charAt(text, pos)) pos += cur.len;
+    if (pos != 0) return pos;
+
+    pos = if (first.cp == ' ') 1 else 0;
+    cur = charAt(text, pos);
+    if (isPunctOrSymbol(cur.cp)) {
+        while (isPunctOrSymbol(cur.cp)) : (cur = charAt(text, pos)) pos += cur.len;
+        while (cur.kind == .line) : (cur = charAt(text, pos)) pos += cur.len;
+        return pos;
+    }
+
+    pos = 0;
+    var last: usize = 0;
+    var last_line_end: usize = 0;
+    cur = first;
+    while (whitespace(cur.kind)) : (cur = charAt(text, pos)) {
+        last = pos;
+        pos += cur.len;
+        if (cur.kind == .line) last_line_end = pos;
+    }
+    if (last_line_end != 0) return last_line_end;
     return if (pos == text.len or last == 0) pos else last;
 }
 
@@ -572,6 +695,70 @@ test "Qwen Split alternatives match HF pretoken boundaries" {
     try expectPieces("́!́😀́", &.{ "́", "!́", "😀́" });
 }
 
+test "DeepSeek Isolated splits match HF boundaries including unmatched gaps" {
+    const cases = [_]struct { text: []const u8, pieces: []const []const u8 }{
+        .{ .text = "123456789xyz 一二三四二十五 ①②③④½ 𐧰𐧱𐧲𐧳", .pieces = &.{ "123", "456", "789", "xyz", " ", "一二三四二十五", " ", "①②③", "④½", " ", "𐧰𐧱𐧲", "𐧳" } },
+        .{ .text = "漢字こんにちは゛\u{3040}・漢", .pieces = &.{ "漢字こんにちは", "゛", "\u{3040}", "・", "漢" } },
+        .{ .text = "abc#Foo a#$F! 😃hello\r\n", .pieces = &.{ "abc", "#Foo", " a", "#$", "F", "!", " 😃", "hello", "\r\n" } },
+        .{ .text = "⚙️©a-a_b \x00x a\x00b \u{200d}b", .pieces = &.{ "⚙", "️", "©", "a", "-a", "_b", " ", "\x00x", " a", "\x00b", " ", "\u{200d}b" } },
+        .{ .text = "a  \u{85}\u{1680}\u{2028}\n  b", .pieces = &.{ "a", "  \u{85}\u{1680}\u{2028}\n", " ", " b" } },
+        .{ .text = "\u{0378}\u{200d}\x1c #foó #é 𠀀龦 #foo中文é", .pieces = &.{ "\u{0378}\u{200d}\x1c", " #", "foó", " #", "é", " 𠀀龦", " #", "foo", "中文", "é" } },
+    };
+    for (cases) |case| {
+        var splitter: DeepseekPieces = .{ .rest = case.text };
+        for (case.pieces) |expected| try std.testing.expectEqualStrings(expected, splitter.next() orelse return error.MissingPiece);
+        try std.testing.expectEqual(@as(?[]const u8, null), splitter.next());
+    }
+}
+
+test "DeepSeek tokenizer.json IDs from HF DeepSeek-V4.1-Flash-1214" {
+    // Keep only the real vocab entries and ranked BPE edges used by these
+    // examples. Also put the added tokens in the reduced vocab to preserve
+    // their original IDs if the fixture is loaded with HF Tokenizers.
+    const config =
+        \\{"normalizer":{"type":"Sequence","normalizers":[]},
+        \\ "pre_tokenizer":{"type":"Sequence","pretokenizers":[
+        \\   {"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"},"behavior":"Isolated","invert":false},
+        \\   {"type":"Split","pattern":{"Regex":"[一-龥\u3040-ゟ゠-ヿ]+"},"behavior":"Isolated","invert":false},
+        \\   {"type":"Split","pattern":{"Regex":"[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"},
+        \\    "behavior":"Isolated","invert":false},
+        \\   {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},
+        \\ "post_processor":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":true},
+        \\ "decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},
+        \\ "added_tokens":[
+        \\   {"id":0,"content":"<｜begin▁of▁sentence｜>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+        \\   {"id":128821,"content":"<think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false},
+        \\   {"id":128822,"content":"</think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false},
+        \\   {"id":129264,"content":"<｜deepseek_image｜>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}],
+        \\ "model":{"type":"BPE",
+        \\   "vocab":{"!":3,"#":5,"1":19,"2":20,"3":21,"4":22,"a":67,"c":69,"f":72,"o":81,"x":90,
+        \\            "©":105,"¸":119,"¼":123,"Ã":130,"ä":163,"æ":165,"ï":174,"ð":175,"Ċ":201,"č":204,
+        \\            "Ġ":223,"Ĥ":227,"ĩ":232,"ĳ":242,"Ĵ":243,"ĵ":244,"Ķ":245,"ĸ":247,"Ļ":250,"Ł":256,
+        \\            "Ń":258,"Ġc":274,"ä¸":275,"ï¼":286,"æĸ":417,"ä¸Ń":525,"Ã©":619,"12":736,"æĸĩ":978,
+        \\            "af":2797,"ðŁ":3574,"fo":5175,"123":6895,"ï¼ĳ":14771,"ï¼Ĵ":18237,"ä¸Ńæĸĩ":21134,
+        \\            "ï¼ĵ":25081,"ï¼Ķ":33095,"Ġcaf":34529,"foo":40897,"ĠcafÃ©":57664,"ðŁĻ":80300,
+        \\            "ï¼ĳï¼Ĵ":127167,"<｜begin▁of▁sentence｜>":0,"<think>":128821,"</think>":128822,
+        \\            "<｜deepseek_image｜>":129264},
+        \\   "merges":[["Ġ","c"],["ä","¸"],["ï","¼"],["æ","ĸ"],["ä¸","Ń"],["Ã","©"],["1","2"],
+        \\             ["æĸ","ĩ"],["a","f"],["ð","Ł"],["f","o"],["12","3"],["ï¼","ĳ"],["ï¼","Ĵ"],
+        \\             ["ä¸Ń","æĸĩ"],["ï¼","ĵ"],["ï¼","Ķ"],["Ġc","af"],["fo","o"],["Ġcaf","Ã©"],
+        \\             ["ðŁ","Ļ"],["ï¼ĳ","ï¼Ĵ"]]}}
+    ;
+    const alloc = std.testing.allocator;
+    var t = try Tokenizer.init(alloc, config);
+    defer t.deinit();
+    try expectEncode(&t, alloc, "#fooé1234中文!", &.{ 5, 40897, 619, 6895, 22, 21134, 3 });
+    const special_text = "<｜begin▁of▁sentence｜>🙂<think> １２３４</think>\r\n";
+    const special_ids = &.{ 0, 80300, 227, 128821, 223, 127167, 25081, 33095, 128822, 204, 201 };
+    try expectEncode(&t, alloc, special_text, special_ids);
+    try expectDecode(&t, alloc, special_ids, special_text);
+    try expectEncode(&t, alloc, "x<｜deepseek_image｜> café", &.{ 90, 129264, 57664 });
+    try std.testing.expectEqualSlices(u8, "\xf0\x9f\x99", t.piece(80300));
+    try std.testing.expectEqualSlices(u8, "\x82", t.piece(227));
+    try std.testing.expectEqualStrings("<think>", t.piece(128821));
+    try std.testing.expectEqualStrings("", t.piece(999999));
+}
+
 test "Qwen tokenizer.json Split and legacy merge rows" {
     const config =
         \\{"pre_tokenizer":{"type":"Sequence","pretokenizers":[
@@ -604,6 +791,362 @@ fn unicodeKind(cp: u21) Kind {
         if (cp < range.lo) hi = mid else if (cp > range.hi) lo = mid + 1 else return range.kind;
     }
     return .other;
+}
+
+// Unicode 16.0.0 General_Category P/S, folded into adjacent ranges and
+// checked against HF Tokenizers' Oniguruma regex tables. The Unicode license
+// below also applies to these ranges.
+fn isPunctOrSymbol(cp: u21) bool {
+    if (cp < 128) return std.ascii.isPunctuation(@intCast(cp));
+    return switch (cp) {
+        0xa1...0xa9,
+        0xab...0xac,
+        0xae...0xb1,
+        0xb4,
+        0xb6...0xb8,
+        0xbb,
+        0xbf,
+        0xd7,
+        0xf7,
+        0x2c2...0x2c5,
+        0x2d2...0x2df,
+        0x2e5...0x2eb,
+        0x2ed,
+        0x2ef...0x2ff,
+        0x375,
+        0x37e,
+        0x384...0x385,
+        0x387,
+        0x3f6,
+        0x482,
+        0x55a...0x55f,
+        0x589...0x58a,
+        0x58d...0x58f,
+        0x5be,
+        0x5c0,
+        0x5c3,
+        0x5c6,
+        0x5f3...0x5f4,
+        0x606...0x60f,
+        0x61b,
+        0x61d...0x61f,
+        0x66a...0x66d,
+        0x6d4,
+        0x6de,
+        0x6e9,
+        0x6fd...0x6fe,
+        0x700...0x70d,
+        0x7f6...0x7f9,
+        0x7fe...0x7ff,
+        0x830...0x83e,
+        0x85e,
+        0x888,
+        0x964...0x965,
+        0x970,
+        0x9f2...0x9f3,
+        0x9fa...0x9fb,
+        0x9fd,
+        0xa76,
+        0xaf0...0xaf1,
+        0xb70,
+        0xbf3...0xbfa,
+        0xc77,
+        0xc7f,
+        0xc84,
+        0xd4f,
+        0xd79,
+        0xdf4,
+        0xe3f,
+        0xe4f,
+        0xe5a...0xe5b,
+        0xf01...0xf17,
+        0xf1a...0xf1f,
+        0xf34,
+        0xf36,
+        0xf38,
+        0xf3a...0xf3d,
+        0xf85,
+        0xfbe...0xfc5,
+        0xfc7...0xfcc,
+        0xfce...0xfda,
+        0x104a...0x104f,
+        0x109e...0x109f,
+        0x10fb,
+        0x1360...0x1368,
+        0x1390...0x1399,
+        0x1400,
+        0x166d...0x166e,
+        0x169b...0x169c,
+        0x16eb...0x16ed,
+        0x1735...0x1736,
+        0x17d4...0x17d6,
+        0x17d8...0x17db,
+        0x1800...0x180a,
+        0x1940,
+        0x1944...0x1945,
+        0x19de...0x19ff,
+        0x1a1e...0x1a1f,
+        0x1aa0...0x1aa6,
+        0x1aa8...0x1aad,
+        0x1b4e...0x1b4f,
+        0x1b5a...0x1b6a,
+        0x1b74...0x1b7f,
+        0x1bfc...0x1bff,
+        0x1c3b...0x1c3f,
+        0x1c7e...0x1c7f,
+        0x1cc0...0x1cc7,
+        0x1cd3,
+        0x1fbd,
+        0x1fbf...0x1fc1,
+        0x1fcd...0x1fcf,
+        0x1fdd...0x1fdf,
+        0x1fed...0x1fef,
+        0x1ffd...0x1ffe,
+        0x2010...0x2027,
+        0x2030...0x205e,
+        0x207a...0x207e,
+        0x208a...0x208e,
+        0x20a0...0x20c0,
+        0x2100...0x2101,
+        0x2103...0x2106,
+        0x2108...0x2109,
+        0x2114,
+        0x2116...0x2118,
+        0x211e...0x2123,
+        0x2125,
+        0x2127,
+        0x2129,
+        0x212e,
+        0x213a...0x213b,
+        0x2140...0x2144,
+        0x214a...0x214d,
+        0x214f,
+        0x218a...0x218b,
+        0x2190...0x2429,
+        0x2440...0x244a,
+        0x249c...0x24e9,
+        0x2500...0x2775,
+        0x2794...0x2b73,
+        0x2b76...0x2b95,
+        0x2b97...0x2bff,
+        0x2ce5...0x2cea,
+        0x2cf9...0x2cfc,
+        0x2cfe...0x2cff,
+        0x2d70,
+        0x2e00...0x2e2e,
+        0x2e30...0x2e5d,
+        0x2e80...0x2e99,
+        0x2e9b...0x2ef3,
+        0x2f00...0x2fd5,
+        0x2ff0...0x2fff,
+        0x3001...0x3004,
+        0x3008...0x3020,
+        0x3030,
+        0x3036...0x3037,
+        0x303d...0x303f,
+        0x309b...0x309c,
+        0x30a0,
+        0x30fb,
+        0x3190...0x3191,
+        0x3196...0x319f,
+        0x31c0...0x31e5,
+        0x31ef,
+        0x3200...0x321e,
+        0x322a...0x3247,
+        0x3250,
+        0x3260...0x327f,
+        0x328a...0x32b0,
+        0x32c0...0x33ff,
+        0x4dc0...0x4dff,
+        0xa490...0xa4c6,
+        0xa4fe...0xa4ff,
+        0xa60d...0xa60f,
+        0xa673,
+        0xa67e,
+        0xa6f2...0xa6f7,
+        0xa700...0xa716,
+        0xa720...0xa721,
+        0xa789...0xa78a,
+        0xa828...0xa82b,
+        0xa836...0xa839,
+        0xa874...0xa877,
+        0xa8ce...0xa8cf,
+        0xa8f8...0xa8fa,
+        0xa8fc,
+        0xa92e...0xa92f,
+        0xa95f,
+        0xa9c1...0xa9cd,
+        0xa9de...0xa9df,
+        0xaa5c...0xaa5f,
+        0xaa77...0xaa79,
+        0xaade...0xaadf,
+        0xaaf0...0xaaf1,
+        0xab5b,
+        0xab6a...0xab6b,
+        0xabeb,
+        0xfb29,
+        0xfbb2...0xfbc2,
+        0xfd3e...0xfd4f,
+        0xfdcf,
+        0xfdfc...0xfdff,
+        0xfe10...0xfe19,
+        0xfe30...0xfe52,
+        0xfe54...0xfe66,
+        0xfe68...0xfe6b,
+        0xff01...0xff0f,
+        0xff1a...0xff20,
+        0xff3b...0xff40,
+        0xff5b...0xff65,
+        0xffe0...0xffe6,
+        0xffe8...0xffee,
+        0xfffc...0xfffd,
+        0x10100...0x10102,
+        0x10137...0x1013f,
+        0x10179...0x10189,
+        0x1018c...0x1018e,
+        0x10190...0x1019c,
+        0x101a0,
+        0x101d0...0x101fc,
+        0x1039f,
+        0x103d0,
+        0x1056f,
+        0x10857,
+        0x10877...0x10878,
+        0x1091f,
+        0x1093f,
+        0x10a50...0x10a58,
+        0x10a7f,
+        0x10ac8,
+        0x10af0...0x10af6,
+        0x10b39...0x10b3f,
+        0x10b99...0x10b9c,
+        0x10d6e,
+        0x10d8e...0x10d8f,
+        0x10ead,
+        0x10f55...0x10f59,
+        0x10f86...0x10f89,
+        0x11047...0x1104d,
+        0x110bb...0x110bc,
+        0x110be...0x110c1,
+        0x11140...0x11143,
+        0x11174...0x11175,
+        0x111c5...0x111c8,
+        0x111cd,
+        0x111db,
+        0x111dd...0x111df,
+        0x11238...0x1123d,
+        0x112a9,
+        0x113d4...0x113d5,
+        0x113d7...0x113d8,
+        0x1144b...0x1144f,
+        0x1145a...0x1145b,
+        0x1145d,
+        0x114c6,
+        0x115c1...0x115d7,
+        0x11641...0x11643,
+        0x11660...0x1166c,
+        0x116b9,
+        0x1173c...0x1173f,
+        0x1183b,
+        0x11944...0x11946,
+        0x119e2,
+        0x11a3f...0x11a46,
+        0x11a9a...0x11a9c,
+        0x11a9e...0x11aa2,
+        0x11b00...0x11b09,
+        0x11be1,
+        0x11c41...0x11c45,
+        0x11c70...0x11c71,
+        0x11ef7...0x11ef8,
+        0x11f43...0x11f4f,
+        0x11fd5...0x11ff1,
+        0x11fff,
+        0x12470...0x12474,
+        0x12ff1...0x12ff2,
+        0x16a6e...0x16a6f,
+        0x16af5,
+        0x16b37...0x16b3f,
+        0x16b44...0x16b45,
+        0x16d6d...0x16d6f,
+        0x16e97...0x16e9a,
+        0x16fe2,
+        0x1bc9c,
+        0x1bc9f,
+        0x1cc00...0x1ccef,
+        0x1cd00...0x1ceb3,
+        0x1cf50...0x1cfc3,
+        0x1d000...0x1d0f5,
+        0x1d100...0x1d126,
+        0x1d129...0x1d164,
+        0x1d16a...0x1d16c,
+        0x1d183...0x1d184,
+        0x1d18c...0x1d1a9,
+        0x1d1ae...0x1d1ea,
+        0x1d200...0x1d241,
+        0x1d245,
+        0x1d300...0x1d356,
+        0x1d6c1,
+        0x1d6db,
+        0x1d6fb,
+        0x1d715,
+        0x1d735,
+        0x1d74f,
+        0x1d76f,
+        0x1d789,
+        0x1d7a9,
+        0x1d7c3,
+        0x1d800...0x1d9ff,
+        0x1da37...0x1da3a,
+        0x1da6d...0x1da74,
+        0x1da76...0x1da83,
+        0x1da85...0x1da8b,
+        0x1e14f,
+        0x1e2ff,
+        0x1e5ff,
+        0x1e95e...0x1e95f,
+        0x1ecac,
+        0x1ecb0,
+        0x1ed2e,
+        0x1eef0...0x1eef1,
+        0x1f000...0x1f02b,
+        0x1f030...0x1f093,
+        0x1f0a0...0x1f0ae,
+        0x1f0b1...0x1f0bf,
+        0x1f0c1...0x1f0cf,
+        0x1f0d1...0x1f0f5,
+        0x1f10d...0x1f1ad,
+        0x1f1e6...0x1f202,
+        0x1f210...0x1f23b,
+        0x1f240...0x1f248,
+        0x1f250...0x1f251,
+        0x1f260...0x1f265,
+        0x1f300...0x1f6d7,
+        0x1f6dc...0x1f6ec,
+        0x1f6f0...0x1f6fc,
+        0x1f700...0x1f776,
+        0x1f77b...0x1f7d9,
+        0x1f7e0...0x1f7eb,
+        0x1f7f0,
+        0x1f800...0x1f80b,
+        0x1f810...0x1f847,
+        0x1f850...0x1f859,
+        0x1f860...0x1f887,
+        0x1f890...0x1f8ad,
+        0x1f8b0...0x1f8bb,
+        0x1f8c0...0x1f8c1,
+        0x1f900...0x1fa53,
+        0x1fa60...0x1fa6d,
+        0x1fa70...0x1fa7c,
+        0x1fa80...0x1fa89,
+        0x1fa8f...0x1fac6,
+        0x1face...0x1fadc,
+        0x1fadf...0x1fae9,
+        0x1faf0...0x1faf8,
+        0x1fb00...0x1fb92,
+        0x1fb94...0x1fbef,
+        => true,
+        else => false,
+    };
 }
 
 // Generated from Unicode 16.0.0 UnicodeData.txt (General_Category L/M/N),

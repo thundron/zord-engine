@@ -2,8 +2,8 @@
 //! RMS-normalized c_kv and a *shared*, already rotated k_pe per position.
 //! Attention absorbs dense W_K into Q and applies W_V after the weighted
 //! latent sum. No per-head keys/values are persisted or expanded.
-//! Opaque EXL3 MLA projections, 1214's sparse/shared KV, and GPU execution
-//! are deliberately not handled here.
+//! V41Weights and V41Cache below separately implement the published
+//! V4.1-Flash shared-latent, compressed/indexed attention contract.
 const std = @import("std");
 const math = @import("deepseek_math.zig");
 const config = @import("deepseek_config.zig");
@@ -181,6 +181,364 @@ fn rotate(x: []f32, pos: usize, inv_freq: []const f32) void {
         lo.* = old * c - hi.* * s;
         hi.* = hi.* * c + old * s;
     }
+}
+
+pub const V41Weights = struct {
+    q_a: math.Linear, // wq_a [q_lora_rank, hidden]
+    q_norm: []const f32,
+    q_b: math.Linear, // wq_b [heads * head_dim, q_lora_rank]
+    kv: math.Linear, // wkv [head_dim, hidden]; single latent supplies K and V
+    kv_norm: []const f32,
+    sink: []const f32, // [heads]; softmax denominator only
+    o_a: math.Linear, // wo_a [o_groups * o_lora_rank, heads * head_dim / o_groups]
+    o_b: math.Linear, // wo_b [hidden, o_groups * o_lora_rank]
+    compressor: ?Compressor = null,
+    indexer: ?Indexer = null,
+
+    pub const Compressor = struct {
+        kv: math.Linear, // compressor.wkv [head_dim, hidden]
+        gate: ?math.Linear, // compressor.wgate, ratio 2 only
+        norm: []const f32,
+        index_key: math.Linear, // indexer.wk [index_head_dim, head_dim]
+        index_norm: []const f32, // indexer.k_norm.weight
+    };
+
+    pub const Indexer = struct {
+        q_b: math.Linear, // indexer.wq_b [index_n_heads * index_head_dim, q_lora_rank]
+        weight: math.Linear, // indexer.weights_proj [index_n_heads, hidden]
+    };
+
+    pub fn check(self: V41Weights, c: config.V41Config, layer: usize) !void {
+        const l = c.layerLayout(layer);
+        const hidden = c.hidden_size;
+        const nh = c.num_attention_heads;
+        const hd = c.head_dim;
+        const ih = c.index_n_heads;
+        const id = c.index_head_dim;
+        const full = try math.count(nh, hd);
+        const grouped = try math.count(c.o_groups, c.o_lora_rank);
+        try self.q_a.check(c.q_lora_rank, hidden);
+        try self.q_b.check(full, c.q_lora_rank);
+        try self.kv.check(hd, hidden);
+        try self.o_a.check(grouped, full / c.o_groups);
+        try self.o_b.check(hidden, grouped);
+        if (self.q_norm.len != c.q_lora_rank or self.kv_norm.len != hd or self.sink.len != nh or
+            (self.compressor != null) != (l.kv_source == layer) or
+            (self.indexer != null) != (l.index_source == layer)) return error.InvalidShape;
+        if (self.compressor) |comp| {
+            try comp.kv.check(hd, hidden);
+            try comp.index_key.check(id, hd);
+            if (comp.norm.len != hd or comp.index_norm.len != id or (comp.gate != null) != (l.ratio == 2))
+                return error.InvalidShape;
+            if (comp.gate) |gate| try gate.check(hd, hidden);
+        }
+        if (self.indexer) |idx| {
+            try idx.q_b.check(try math.count(ih, id), c.q_lora_rank);
+            try idx.weight.check(ih, hidden);
+        }
+    }
+};
+
+/// The two V4.1 rotary regimes: ordinary theta for window-only layers;
+/// compressed theta and YaRN when ratio != 0 (including that layer's raw
+/// window). The final `rope_dim` channels use interleaved GPT-J pairs.
+pub const V41Rope = struct {
+    frequency: []const f32,
+
+    pub fn init(a: Allocator, c: config.V41Config, compressed: bool) !V41Rope {
+        const d: f64 = @floatFromInt(c.qk_rope_head_dim);
+        const base: f64 = if (compressed) c.compress_rope_theta else c.rope_theta;
+        const ys = c.rope_scaling;
+        const original: f64 = @floatFromInt(ys.original_max_position_embeddings);
+        const lo = if (compressed) @max(@floor(d * @log(original / (@as(f64, ys.beta_fast) * 2 * std.math.pi)) / (2 * @log(base))), 0) else 0;
+        const hi = if (compressed) @min(@ceil(d * @log(original / (@as(f64, ys.beta_slow) * 2 * std.math.pi)) / (2 * @log(base))), d - 1) else 0;
+        const freq = try a.alloc(f32, c.qk_rope_head_dim / 2);
+        for (freq, 0..) |*v, i| {
+            const ix: f64 = @floatFromInt(i);
+            const standard = std.math.pow(f64, base, -2 * ix / d);
+            const ramp = if (compressed) std.math.clamp((ix - lo) / @max(hi - lo, 1e-3), 0, 1) else 0;
+            v.* = @floatCast(standard * (1 - ramp) + (standard / @as(f64, ys.factor)) * ramp);
+        }
+        return .{ .frequency = freq };
+    }
+
+    pub fn apply(self: V41Rope, x: []f32, pos: usize, inverse: bool, p: math.Precision) void {
+        const tail = x[x.len - self.frequency.len * 2 ..];
+        const position: f32 = @floatFromInt(pos);
+        for (self.frequency, 0..) |freq, i| {
+            const phase = position * freq;
+            const c = @cos(phase);
+            const s = if (inverse) -@sin(phase) else @sin(phase);
+            const re = tail[2 * i];
+            const im = tail[2 * i + 1];
+            tail[2 * i] = re * c - im * s;
+            tail[2 * i + 1] = im * c + re * s;
+        }
+        p.cast(tail);
+    }
+};
+
+/// One layer's raw window and, only at configured source layers, shared
+/// compressed values and index keys. Position belongs to the sequence, not
+/// each cache; stale rows cannot be read after reset. The spare raw slot
+/// allows replay of a failed token without losing any committed window row.
+/// Borrowed arrays cover this token's query/attention sink and cache. The
+/// provider must evaluate only the raw causal ring span and ordered selected
+/// rows, cast the output to the requested precision, and leave RoPE alone.
+pub const V41AttentionInput = struct {
+    query: []const f32,
+    raw_ring: []const f32,
+    raw_start: usize,
+    raw_count: usize,
+    compressed: []const f32,
+    selected: []const usize,
+    sink: []const f32,
+    head_dim: usize,
+    scale: f32,
+    precision: math.Precision,
+};
+pub const V41AttentionExecutor = struct {
+    context: *anyopaque,
+    run: *const fn (*anyopaque, V41AttentionInput, []f32) anyerror!void,
+};
+
+pub const V41Cache = struct {
+    raw: []f32,
+    compressed: []f32 = &.{},
+    index_keys: []f32 = &.{},
+    pending_kv: []f32 = &.{},
+    pending_gate: []f32 = &.{},
+
+    pub fn init(a: Allocator, c: config.V41Config, layer: usize, capacity: usize) !V41Cache {
+        // Allocations are owned by the sequence arena.
+        const l = c.layerLayout(layer);
+        const raw_capacity = if (capacity > c.sliding_window) c.sliding_window + 1 else capacity;
+        var cache: V41Cache = .{ .raw = try a.alloc(f32, try math.count(raw_capacity, c.head_dim)) };
+        if (l.kv_source == layer) {
+            cache.compressed = try a.alloc(f32, try std.math.mul(usize, capacity / l.ratio, c.head_dim));
+            cache.index_keys = try a.alloc(f32, try std.math.mul(usize, capacity / l.ratio, c.index_head_dim));
+            if (l.ratio == 2) {
+                cache.pending_kv = try a.alloc(f32, c.head_dim);
+                cache.pending_gate = try a.alloc(f32, c.head_dim);
+            }
+        }
+        return cache;
+    }
+
+    fn rawRow(self: V41Cache, pos: usize, dim: usize) []f32 {
+        return self.raw[(pos % (self.raw.len / dim)) * dim ..][0..dim];
+    }
+
+    /// Compute one causal attention row. Producer and consumer layers are
+    /// visited in graph order, reusing this token's index routes (not the
+    /// prior token's). Prefix length commits outside this function.
+    pub fn forward(caches: []V41Cache, c: config.V41Config, layout: config.LayerLayout, layer: usize, w: V41Weights, pos: usize, x: []const f32, out: []f32, rope: V41Rope, p: math.Precision, s: *V41Scratch) !void {
+        const cache = caches[layer];
+        const nl = c.rms_norm_eps;
+        const hd = c.head_dim;
+        p.project(w.q_a, x, s.qr);
+        p.norm(s.qr, w.q_norm, s.qr, nl);
+        p.project(w.q_b, s.qr, s.q);
+        for (0..c.num_attention_heads) |h| rope.apply(s.q[h * hd ..][0..hd], pos, false, p);
+        const raw = cache.rawRow(pos, hd);
+        p.project(w.kv, x, raw);
+        p.norm(raw, w.kv_norm, raw, nl);
+        rope.apply(raw, pos, false, p);
+        if (p.quantizesAttention()) math.quantizeActivation(.fp8, raw, p);
+
+        if (w.compressor) |comp| {
+            if (layout.ratio == 1) {
+                p.project(comp.kv, x, s.comp);
+                cache.compress(c, comp, s.comp, pos, pos, rope, p);
+            } else if (pos % 2 == 0) {
+                comp.kv.project(x, cache.pending_kv);
+                comp.gate.?.project(x, cache.pending_gate);
+            } else {
+                comp.kv.project(x, s.comp);
+                comp.gate.?.project(x, s.comp_gate);
+                for (s.comp, s.comp_gate, cache.pending_kv, cache.pending_gate) |*v, g, prev_v, prev_g| {
+                    const max = @max(g, prev_g);
+                    const prev = @exp(prev_g - max);
+                    const current = @exp(g - max);
+                    const denom = prev + current;
+                    v.* = (prev / denom) * prev_v + (current / denom) * v.*;
+                }
+                p.cast(s.comp);
+                cache.compress(c, comp, s.comp, pos / 2, pos - 1, rope, p);
+            }
+        }
+
+        const source = if (layout.kv_source) |src| caches[src] else null;
+        const visible = if (source != null) (pos + 1) / layout.ratio else 0;
+        if (w.indexer) |idx| {
+            s.selected_len = 0;
+            if (visible > 0) select(c, idx, layout, source.?, visible, pos, x, rope, p, s);
+        }
+        const selected = if (source != null) s.selected[0..s.selected_len] else &.{};
+        const comp = if (source) |src| src.compressed else &.{};
+        const start = pos + 1 - @min(pos + 1, c.sliding_window);
+        const scale: f32 = 1 / @sqrt(@as(f32, @floatFromInt(hd)));
+        if (s.executor) |exec| {
+            try exec.run(exec.context, .{
+                .query = s.q,
+                .raw_ring = cache.raw,
+                .raw_start = start % (cache.raw.len / hd),
+                .raw_count = pos + 1 - start,
+                .compressed = comp,
+                .selected = selected,
+                .sink = w.sink,
+                .head_dim = hd,
+                .scale = scale,
+                .precision = p,
+            }, s.attn);
+        } else {
+            for (w.sink, 0..) |sink, h| {
+                const query = s.q[h * hd ..][0..hd];
+                const acc = s.attn[h * hd ..][0..hd];
+                @memset(acc, 0);
+                var softmax: Accumulator = .{ .maximum = sink };
+                for (start..pos + 1) |i| softmax.add(acc, query, cache.rawRow(i, hd), scale);
+                for (selected) |i| softmax.add(acc, query, comp[i * hd ..][0..hd], scale);
+                for (acc) |*v| v.* /= softmax.sum;
+                p.cast(acc);
+            }
+        }
+        for (0..w.sink.len) |h| rope.apply(s.attn[h * hd ..][0..hd], pos, true, p);
+        const group_width = s.attn.len / c.o_groups;
+        if (p.quantizesAttention()) math.quantizeActivation(.fp8, s.attn, p); // groups end on 32-element boundaries
+        for (0..c.o_groups) |group| {
+            const first = group * c.o_lora_rank;
+            w.o_a.projectRows(first, s.attn[group * group_width ..][0..group_width], s.grouped[first..][0..c.o_lora_rank]);
+        }
+        p.cast(s.grouped);
+        p.project(w.o_b, s.grouped, out);
+    }
+
+    fn compress(self: V41Cache, c: config.V41Config, w: V41Weights.Compressor, latent: []f32, row: usize, position: usize, rope: V41Rope, p: math.Precision) void {
+        p.norm(latent, w.norm, latent, c.rms_norm_eps);
+        // The index key is projected from the *unrotated* normalized latent.
+        const key = self.index_keys[row * c.index_head_dim ..][0..c.index_head_dim];
+        p.project(w.index_key, latent, key);
+        p.norm(key, w.index_norm, key, c.rms_norm_eps);
+        rope.apply(key, position, false, p);
+        rope.apply(latent, position, false, p);
+        if (p.quantizesAttention()) {
+            math.quantizeActivation(.fp4_e8m0, key, p);
+            math.quantizeActivation(.fp4, latent, p);
+        }
+        @memcpy(self.compressed[row * c.head_dim ..][0..c.head_dim], latent);
+    }
+};
+
+const Accumulator = struct {
+    maximum: f32,
+    sum: f32 = 1, // virtual zero-value sink row
+
+    fn add(self: *Accumulator, acc: []f32, query: []const f32, key_value: []const f32, scale: f32) void {
+        const score = math.dot(query, key_value) * scale;
+        const maximum = @max(score, self.maximum);
+        const prev = @exp(self.maximum - maximum);
+        const w = @exp(score - maximum);
+        self.sum = self.sum * prev + w;
+        for (acc, key_value) |*v, x| v.* = v.* * prev + w * x;
+        self.maximum = maximum;
+    }
+};
+
+const Rank = struct {
+    id: usize,
+    score: f32,
+
+    fn higher(_: void, a: Rank, b: Rank) bool {
+        return if (a.score == b.score) a.id < b.id else a.score > b.score;
+    }
+};
+
+/// Per-sequence reusable scratch. Only one token's candidate blocks and
+/// top-k index IDs are live; non-source layers reuse the preceding IDs.
+pub const V41Scratch = struct {
+    qr: []f32,
+    q: []f32,
+    attn: []f32,
+    grouped: []f32,
+    comp: []f32,
+    comp_gate: []f32,
+    iq: []f32,
+    iw: []f32,
+    ranked: []Rank,
+    block_ranked: []Rank,
+    candidate: []bool,
+    selected: []usize,
+    selected_len: usize = 0,
+    executor: ?V41AttentionExecutor = null,
+
+    pub fn init(a: Allocator, c: config.V41Config, capacity: usize) !V41Scratch {
+        // Allocations are owned by the sequence arena.
+        var entries: usize = 0;
+        for (c.kv_source_layer_ids) |i| entries = @max(entries, capacity / c.compress_ratios[i]);
+        const blocks = if (c.candidate_source_layer_id) |src|
+            try std.math.divCeil(usize, capacity / c.compress_ratios[src], c.candidate_block_size)
+        else
+            0;
+        return .{
+            .qr = try a.alloc(f32, c.q_lora_rank),
+            .q = try a.alloc(f32, c.num_attention_heads * c.head_dim),
+            .attn = try a.alloc(f32, c.num_attention_heads * c.head_dim),
+            .grouped = try a.alloc(f32, c.o_groups * c.o_lora_rank),
+            .comp = try a.alloc(f32, c.head_dim),
+            .comp_gate = try a.alloc(f32, c.head_dim),
+            .iq = try a.alloc(f32, c.index_n_heads * c.index_head_dim),
+            .iw = try a.alloc(f32, c.index_n_heads),
+            .ranked = try a.alloc(Rank, entries),
+            .block_ranked = try a.alloc(Rank, blocks),
+            .candidate = try a.alloc(bool, blocks),
+            .selected = try a.alloc(usize, @min(entries, c.index_topk)),
+        };
+    }
+};
+
+fn select(c: config.V41Config, idx: V41Weights.Indexer, l: config.LayerLayout, source: V41Cache, visible: usize, pos: usize, x: []const f32, rope: V41Rope, p: math.Precision, s: *V41Scratch) void {
+    const dim = c.index_head_dim;
+    const heads = c.index_n_heads;
+    p.project(idx.q_b, s.qr, s.iq);
+    p.project(idx.weight, x, s.iw);
+    for (0..heads) |h| rope.apply(s.iq[h * dim ..][0..dim], pos, false, p);
+    if (p.quantizesAttention()) math.quantizeActivation(.fp4_e8m0, s.iq, p);
+    const dim_scale: f32 = 1 / @sqrt(@as(f32, @floatFromInt(dim)));
+    const head_scale: f32 = 1 / @sqrt(@as(f32, @floatFromInt(heads)));
+    var count: usize = 0;
+    for (0..visible) |i| {
+        if (l.reads_candidates and !s.candidate[i / c.candidate_block_size]) continue;
+        const key = source.index_keys[i * dim ..][0..dim];
+        var score: f32 = 0;
+        for (s.iw, 0..) |w, h| {
+            const sim = @max(@as(f32, 0), math.dot(key, s.iq[h * dim ..][0..dim]));
+            score += (sim * dim_scale) * (w * head_scale);
+        }
+        s.ranked[count] = .{ .id = i, .score = score };
+        count += 1;
+    }
+    if (l.emits_candidates) {
+        const last = (visible - 1) / c.candidate_block_size;
+        for (s.block_ranked[0 .. last + 1], 0..) |*r, i| r.* = .{ .id = i, .score = -std.math.inf(f32) };
+        for (s.ranked[0..count]) |r| {
+            const block = &s.block_ranked[r.id / c.candidate_block_size];
+            block.score = @max(block.score, r.score);
+        }
+        // Pin the newest visible block even if it is only partially filled.
+        s.block_ranked[last].score = std.math.inf(f32);
+        const blocks = s.block_ranked[0 .. last + 1];
+        std.mem.sort(Rank, blocks, {}, Rank.higher);
+        @memset(s.candidate[0 .. last + 1], false);
+        for (blocks[0..@min(blocks.len, c.candidate_topk_blocks)]) |r| s.candidate[r.id] = true;
+    }
+    // The candidate producer's own attention ranks *all* its visible rows.
+    const rows = s.ranked[0..count];
+    std.mem.sort(Rank, rows, {}, Rank.higher);
+    s.selected_len = @min(count, c.index_topk);
+    const selected = s.selected[0..s.selected_len];
+    for (selected, rows[0..selected.len]) |*id, r| id.* = r.id;
+    std.mem.sort(usize, selected, {}, std.sort.asc(usize));
 }
 
 const t = std.testing;

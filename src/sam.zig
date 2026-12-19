@@ -1,4 +1,4 @@
-//! Native token suffix automaton, ported from zord_engine/zig_io/src/zord_io.zig.
+//! Native token suffix automaton for draft matching.
 const std = @import("std");
 
 // A fresh SAM terminal is unique; its suffix link is the longest suffix

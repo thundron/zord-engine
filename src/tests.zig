@@ -3,6 +3,14 @@ const metal = @import("metal.zig");
 
 test {
     _ = @import("main.zig");
+    _ = @import("service.zig");
+    _ = @import("service_cli.zig");
+    _ = @import("server_test.zig");
+    _ = @import("chat.zig");
+    _ = @import("chat_prompt.zig");
+    _ = @import("scheduler.zig");
+    _ = @import("sampling.zig");
+    _ = @import("text_stream.zig");
     _ = @import("model_family.zig");
     _ = @import("quantize_cli.zig");
     _ = @import("quantize.zig");
@@ -10,6 +18,7 @@ test {
     _ = @import("vision_cli.zig");
     _ = @import("deepseek.zig");
     _ = @import("deepseek_metal.zig");
+    _ = @import("deepseek_v41_gpu_test.zig");
     _ = @import("metal.zig");
     _ = @import("safetensors.zig");
     _ = @import("qwen4_config.zig");
@@ -18,6 +27,18 @@ test {
     _ = @import("qwen4_model.zig");
     _ = @import("qwen4_metal.zig");
     _ = @import("qsa_metal_test.zig");
+}
+
+test "Flash-1214 native target logits match when offloading attention to Metal" {
+    try @import("deepseek_cpu_test.zig").parity(.metal);
+}
+
+test "Flash-1214 native target logits match when offloading attention to Vulkan" {
+    if (!@import("vulkan.zig").enabled) return error.SkipZigTest;
+    @import("deepseek_cpu_test.zig").parity(.vulkan) catch |err| switch (err) {
+        error.VulkanUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
 }
 
 test "build-time metallib is embedded and loadable" {
@@ -143,8 +164,8 @@ test "batch4 BF16 and Q8 greedy heads match four vector dispatches bit for bit" 
     }
 }
 
-// v1.20.0 tests/live_v120_nano.py --only oracle --oracle-tokens 64,
-// including the terminal newline and no chat template.
+// Reference greedy coding prompt (upstream EXL3 oracle, 64 tokens,
+// including the terminal newline and no chat template).
 const coding_prompt = "Refactor this Python function to add type hints and preserve exact behavior:\n" ++
     "def fibonacci_cache(n):\n" ++
     "    memo = {0: 0, 1: 1}\n" ++
@@ -181,7 +202,7 @@ test "live tokenizer reproduces the complete Hugging Face coding prompt" {
     try std.testing.expectEqualSlices(u32, &prompt_ids, actual);
 }
 
-test "live Nano greedy decode matches every v1.20 oracle token" {
+test "live Nano greedy decode matches every reference oracle token" {
     const root = std.mem.span(std.c.getenv("ZORD_QWEN4_CHECKPOINT") orelse return error.SkipZigTest);
     const hple_path = std.mem.span(std.c.getenv("ZORD_NANO_HPLE") orelse return error.SkipZigTest);
     const a = std.testing.allocator;

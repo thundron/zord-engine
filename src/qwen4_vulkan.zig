@@ -11,8 +11,9 @@ const File = safetensors.File;
 const DType = safetensors.DType;
 const Id = u64;
 
-pub const Output = enum { none, greedy, logits };
+pub const Output = enum { none, hidden, greedy, logits };
 const hidden = 2048;
+pub const hidden_size = hidden;
 const vocab = 248_320;
 const streams = 4;
 const hc_width = streams * hidden;
@@ -193,6 +194,7 @@ pub const Engine = struct {
     position: u32 = 0,
     selected: u32 = 0,
     current_output: Output = .none,
+    hidden_state: [hidden]f32 = undefined,
     needs_reset: bool = false,
 
     /// The Vulkan serial graph currently supports the on-disk BF16 head only.
@@ -293,8 +295,13 @@ pub const Engine = struct {
         self.needs_reset = false;
     }
 
+    pub fn resetLane(self: *Engine, lane: usize) !void {
+        if (lane != 0) return error.InvalidLane;
+        self.reset();
+    }
+
     pub fn winner(self: *const Engine) u32 {
-        std.debug.assert(self.current_output != .none);
+        std.debug.assert(self.current_output == .greedy or self.current_output == .logits);
         return self.selected;
     }
 
@@ -303,11 +310,29 @@ pub const Engine = struct {
         return self.results;
     }
 
+    /// Completed LM-head input (after final HC RMSNorm and stream collapse),
+    /// with the resident BF16-rounded FP32 values copied back to the host.
+    /// Null after reset or a .none step; use .hidden to omit the head.
+    /// Borrowed until the next advance/reset or engine deinit.
+    pub fn hiddenState(self: *const Engine) ?[]const f32 {
+        return if (!self.needs_reset and self.current_output != .none) &self.hidden_state else null;
+    }
+
+    pub fn prefillLane(self: *Engine, hple: *Hple, lane: usize, ids: []const u32, output: Output) !void {
+        if (lane != 0) return error.InvalidLane;
+        return self.prefill(hple, ids, output);
+    }
+
     pub fn prefill(self: *Engine, hple: *Hple, ids: []const u32, output: Output) !void {
         if (ids.len == 0) return error.EmptyPrompt;
         if (ids.len > self.capacity - self.position) return error.InvalidContextLength;
         for (ids) |id| if (id >= vocab) return error.TokenOutOfRange;
         for (ids, 0..) |id, i| try self.step(hple, id, if (i + 1 == ids.len) output else .none);
+    }
+
+    pub fn stepLane(self: *Engine, hple: *Hple, lane: usize, token: u32, output: Output) !void {
+        if (lane != 0) return error.InvalidLane;
+        return self.step(hple, token, output);
     }
 
     pub fn step(self: *Engine, hple: *Hple, token: u32, output: Output) !void {
@@ -358,15 +383,19 @@ pub const Engine = struct {
             try self.encodeHc(self.final_mix);
             if (output == .greedy) {
                 try state.batchLmHeadArgmax(s.mix, s.winner, hidden, bf16, self.heads);
-            } else {
+            } else if (output == .logits) {
                 for (self.heads, self.score_buffers) |part, scores| {
                     try self.gemv(s.mix, part.weights, scores, hidden, part.out, true);
                 }
             }
         }
         try state.batchSubmit();
+        if (output != .none) {
+            const bytes = std.mem.asBytes(&self.hidden_state);
+            try state.download(s.mix, bytes.ptr, bytes.len);
+        }
         switch (output) {
-            .none => {},
+            .none, .hidden => {},
             .greedy => {
                 try state.download(s.winner, std.mem.asBytes(&self.selected).ptr, @sizeOf(u32));
                 if (self.selected >= vocab) return error.InvalidLogits;

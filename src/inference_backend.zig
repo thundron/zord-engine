@@ -1,0 +1,624 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const has_metal = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
+const metal = if (has_metal) @import("metal.zig") else struct {};
+const metal_engine = if (has_metal) @import("qwen4_metal.zig") else struct {};
+const metal_model = if (has_metal) @import("qwen4_model.zig") else struct {};
+const vulkan = @import("vulkan.zig");
+const vk_engine = @import("qwen4_vulkan.zig");
+const config = @import("qwen4_config.zig");
+const Hple = @import("hple.zig").Hple;
+const tokenizer = @import("tokenizer.zig");
+const vision = @import("vision_cli.zig");
+const speculative = @import("speculative.zig");
+const family = @import("model_family.zig");
+const sampling = @import("sampling.zig");
+const flash = @import("deepseek_cpu.zig");
+const Allocator = std.mem.Allocator;
+
+pub const Device = enum { auto, metal, vulkan };
+pub const Speculation = enum { off, sam, tree, cascade };
+pub const Options = struct {
+    root: ?[]const u8 = null,
+    hple: ?[]const u8 = null,
+    tokenizer: ?[]const u8 = null,
+    backend: Device = .auto,
+    synthetic: bool = false,
+    synthetic_deepseek: bool = false,
+    bits: u8 = 16,
+    speculation: Speculation = .off,
+    vision_enabled: bool = false,
+    slots: ?usize = null,
+    context: usize = 4096,
+    prefix_cache_size: usize = 0,
+};
+
+pub const Backend = struct {
+    a: Allocator,
+    options: Options,
+    model_id: []const u8,
+    model_family: family.Family,
+    name: []const u8,
+    slots: usize,
+    eos: []const usize,
+    eos_allocated: bool = false,
+    vocab: usize,
+    tok: ?tokenizer.Tokenizer = null,
+    data: union(enum) {
+        synthetic: Synthetic,
+        flash_cpu: *flash.Engine,
+        metal: if (has_metal) *Metal else noreturn,
+        vulkan: if (vulkan.enabled) *Vulkan else noreturn,
+    },
+
+    pub fn init(io: std.Io, a: Allocator, opt: Options) !Backend {
+        if (opt.context < 2 or opt.context > 262144) return error.InvalidContextLength;
+        if (opt.slots) |n| if (n == 0 or n > 16) return error.InvalidBatchSize;
+        if (opt.synthetic_deepseek) {
+            if (opt.root != null or opt.hple != null or opt.tokenizer != null or opt.vision_enabled or
+                opt.synthetic or opt.bits != 16 or opt.prefix_cache_size != 0) return error.InvalidSyntheticOptions;
+            const n = opt.slots orelse 16;
+            const instance = try flash.Engine.fromFixture(a, n, opt.context, opt.speculation == .cascade);
+            errdefer instance.deinit(a);
+            const name = try flashBackend(instance, a, opt.backend);
+            return .{ .a = a, .options = opt, .model_id = "synthetic-deepseek", .model_family = .deepseek_v4, .name = name, .slots = n, .vocab = instance.graph.config.vocab_size, .eos = &.{}, .data = .{ .flash_cpu = instance } };
+        }
+        if (opt.synthetic) {
+            if (opt.root != null or opt.hple != null or opt.tokenizer != null or opt.backend != .auto or opt.vision_enabled or
+                opt.speculation != .off or opt.bits != 16 or opt.prefix_cache_size != 0) return error.InvalidSyntheticOptions;
+            return .{ .a = a, .options = opt, .model_id = "synthetic", .model_family = .qwen4_moe, .name = "cpu", .slots = opt.slots orelse 16, .vocab = 256, .eos = &.{}, .data = .{ .synthetic = .{} } };
+        }
+        const root = opt.root orelse return error.InvalidArguments;
+        const info = try identify(io, a, root);
+        if (info.family == .deepseek_v4) {
+            if (info.profile != .published_v41) return error.UnsupportedDeepSeekLayout;
+            if (opt.prefix_cache_size != 0 or opt.bits == 8) return error.UnsupportedDeepSeekBackendOption;
+            const n = opt.slots orelse 1;
+            var tok = try openTokenizer(io, a, opt.tokenizer orelse root);
+            errdefer tok.deinit();
+            const instance = try flash.Engine.open(io, a, root, opt.hple, n, opt.context, opt.speculation == .cascade);
+            errdefer instance.deinit(a);
+            const vocab = instance.graph.config.vocab_size;
+            const name = try flashBackend(instance, a, opt.backend);
+            const eos = try generationEos(io, a, root, vocab);
+            return .{
+                .a = a,
+                .options = opt,
+                .model_id = std.fs.path.basename(root),
+                .model_family = .deepseek_v4,
+                .name = name,
+                .slots = n,
+                .eos = eos orelse &.{1},
+                .eos_allocated = eos != null,
+                .vocab = vocab,
+                .tok = tok,
+                .data = .{ .flash_cpu = instance },
+            };
+        }
+        const n: usize = opt.slots orelse (if (opt.speculation != .off or opt.vision_enabled or opt.backend == .vulkan or !has_metal) @as(usize, 1) else 4);
+        var self: Backend = .{ .a = a, .options = opt, .model_id = std.fs.path.basename(root), .model_family = info.family, .name = undefined, .slots = n, .vocab = undefined, .eos = undefined, .data = undefined };
+        self.tok = try openTokenizer(io, a, opt.tokenizer orelse root);
+        errdefer self.tok.?.deinit();
+        const use_metal = opt.backend == .metal or (opt.backend == .auto and has_metal);
+        if (use_metal) {
+            if (comptime !has_metal) return error.MetalBackendUnavailable;
+            if (opt.speculation == .cascade) return error.MissingNeuralDraftHead;
+            if (n != 1 and opt.speculation != .off) return error.UnsupportedBatchOptions;
+            self.name = "metal";
+            const resources = try Metal.open(io, a, opt, n);
+            self.data = .{ .metal = resources };
+            errdefer resources.close(a);
+            self.vocab = resources.cfg.vocab_size;
+            if (try generationEos(io, a, root, self.vocab)) |ids| {
+                self.eos = ids;
+                self.eos_allocated = true;
+            } else self.eos = resources.cfg.eos_token_ids;
+        } else {
+            if (!vulkan.enabled) return error.VulkanDisabledAtBuildTime;
+            if (n != 1 or opt.vision_enabled or opt.speculation != .off or opt.prefix_cache_size != 0) return error.UnsupportedVulkanOption;
+            if (opt.bits != 16) return error.VulkanUnsupportedHeadBits;
+            self.name = "vulkan";
+            const resources = try Vulkan.open(io, a, opt);
+            self.data = .{ .vulkan = resources };
+            errdefer resources.close(a);
+            self.vocab = resources.cfg.vocab_size;
+            if (try generationEos(io, a, root, self.vocab)) |ids| {
+                self.eos = ids;
+                self.eos_allocated = true;
+            } else self.eos = resources.cfg.eos_token_ids;
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Backend) void {
+        switch (self.data) {
+            .synthetic => {},
+            .flash_cpu => |r| r.deinit(self.a),
+            .metal => |resources| if (comptime has_metal) resources.close(self.a),
+            .vulkan => |resources| if (comptime vulkan.enabled) resources.close(self.a),
+        }
+        if (self.tok) |*tok| tok.deinit();
+        if (self.eos_allocated) self.a.free(self.eos);
+        self.* = undefined;
+    }
+
+    pub fn encode(self: *const Backend, a: Allocator, text: []const u8) ![]u32 {
+        if (self.tok) |*tok| return tok.encode(a, text);
+        const ids = try a.alloc(u32, text.len);
+        for (text, ids) |byte, *id| id.* = byte;
+        return ids;
+    }
+
+    pub fn piece(self: *const Backend, id: u32, scratch: *[1]u8) []const u8 {
+        if (self.tok) |*tok| return tok.piece(id);
+        scratch[0] = @intCast(id);
+        return scratch;
+    }
+
+    pub fn isEos(self: *const Backend, id: u32) bool {
+        return speculative.isEos(self.eos, id);
+    }
+
+    pub const Output = flash.Output;
+
+    pub fn reset(self: *Backend, lane: usize) !void {
+        switch (self.data) {
+            .synthetic => |*s| s.rows[lane] = @splat(0),
+            .flash_cpu => |r| r.reset(lane),
+            .metal => |resources| if (comptime has_metal) {
+                const target = resources.lane(lane);
+                try target.engine.resetLane(target.index);
+            },
+            .vulkan => |resources| if (comptime vulkan.enabled) resources.engine.reset(),
+        }
+    }
+
+    pub fn prefill(self: *Backend, lane: usize, ids: []const u32, output: Output) !void {
+        switch (self.data) {
+            .synthetic => |*s| for (ids) |id| s.step(lane, id),
+            .flash_cpu => |r| try r.prefill(lane, ids, output),
+            .metal => |resources| if (comptime has_metal) {
+                const target = resources.lane(lane);
+                _ = try target.engine.prefillLane(&resources.hple, target.index, ids, metalOutput(output));
+            },
+            .vulkan => |resources| if (comptime vulkan.enabled) try resources.engine.prefill(&resources.hple, ids, vkOutput(output)),
+        }
+    }
+
+    pub fn prefillMedia(self: *Backend, a: Allocator, lane: usize, ids: []const u32, attachment: vision.Sources, max_prompt: usize, output: Output) !usize {
+        if (!self.options.vision_enabled) return error.UnsupportedVisionOption;
+        switch (self.data) {
+            .flash_cpu => |engine| {
+                var prepared = try vision.prepareFlash(a, self.options.root.?, engine.graph.config, attachment, ids, max_prompt);
+                defer prepared.deinit(a);
+                try engine.prefillImage(lane, prepared.tokens, prepared.image_start, prepared.features.values, output);
+                return prepared.tokens.len;
+            },
+            .metal => |resources| if (comptime has_metal) {
+                var prepared = try vision.prepareSources(a, self.options.root.?, &resources.cfg, attachment, ids, max_prompt);
+                defer prepared.deinit(a);
+                const target = resources.lane(lane);
+                _ = try target.engine.prefillVisionLane(&resources.hple, target.index, prepared.tokens, prepared.prompt(), metalOutput(output));
+                return prepared.tokens.len;
+            } else unreachable,
+            else => return error.UnsupportedVisionOption,
+        }
+    }
+
+    pub fn step(self: *Backend, lane: usize, token: u32, output: Output) !void {
+        switch (self.data) {
+            .synthetic => |*s| s.step(lane, token),
+            .flash_cpu => |r| try r.step(lane, token, output),
+            .metal => |resources| if (comptime has_metal) {
+                const target = resources.lane(lane);
+                _ = try target.engine.stepLane(&resources.hple, target.index, token, metalOutput(output));
+            },
+            .vulkan => |resources| if (comptime vulkan.enabled) try resources.engine.step(&resources.hple, token, vkOutput(output)),
+        }
+    }
+
+    /// Prefix cache entries are private to the immutable model and HPLE file
+    /// owned by this backend; never insert requests with media coordinates.
+    pub fn restorePrefix(self: *Backend, lane: usize, ids: []const u32, output: Output) !usize {
+        if (comptime !has_metal) return 0;
+        if (self.data != .metal) return 0;
+        const r = self.data.metal;
+        const target = r.lane(lane);
+        return r.prefix.restore(target.engine, target.index, ids, metalOutput(output));
+    }
+
+    pub fn rememberPrefix(self: *Backend, lane: usize, ids: []const u32, output: Output) void {
+        if (comptime !has_metal) return;
+        if (self.data != .metal) return;
+        const r = self.data.metal;
+        const target = r.lane(lane);
+        r.prefix.remember(self.a, target.engine, target.index, ids, metalOutput(output)) catch {}; // caching is optional
+    }
+
+    pub const Advance = struct { lane: usize, token: u32, output: Output };
+
+    pub fn advance(self: *Backend, entries: []const Advance) !void {
+        if (entries.len == 0) return;
+        if (comptime has_metal) {
+            if (self.data == .metal) {
+                const resources = self.data.metal;
+                var batch: [16]metal_engine.LaneToken = undefined;
+                for (entries, batch[0..entries.len]) |entry, *row| row.* = .{ .lane = entry.lane, .token = entry.token, .output = metalOutput(entry.output) };
+                _ = try resources.engines[0].stepActive(&resources.hple, batch[0..entries.len]);
+                return;
+            }
+        }
+        for (entries) |entry| try self.step(entry.lane, entry.token, entry.output);
+    }
+
+    pub fn select(self: *Backend, lane: usize, work: []sampling.Candidate, opt: sampling.Options, rng: std.Random) !u32 {
+        return switch (self.data) {
+            .synthetic => |*s| s.select(lane, work, opt, rng),
+            .flash_cpu => |r| sampling.pick(r.lanes[lane].logits, work, opt, rng),
+            .metal => |r| if (comptime has_metal) blk: {
+                const target = r.lane(lane);
+                break :blk if (opt.temperature == 0 or opt.top_k == 1) target.engine.winnerLane(target.index) orelse error.InvalidLogits else sampling.pick(target.engine.logitsLane(target.index) orelse return error.InvalidLogits, work, opt, rng);
+            } else unreachable,
+            .vulkan => |r| if (comptime vulkan.enabled)
+                if (opt.temperature == 0 or opt.top_k == 1) r.engine.winner() else sampling.pick(r.engine.logits(), work, opt, rng)
+            else
+                unreachable,
+        };
+    }
+
+    pub fn hidden(self: *Backend, a: Allocator, lane: usize) ![]f32 {
+        return switch (self.data) {
+            .synthetic => |*s| a.dupe(f32, &s.rows[lane]),
+            .flash_cpu => |r| a.dupe(f32, r.lanes[lane].hidden),
+            .metal => |r| if (comptime has_metal) blk: {
+                const target = r.lane(lane);
+                break :blk a.dupe(f32, target.engine.hiddenStateLane(target.index) orelse return error.HiddenStateUnavailable);
+            } else unreachable,
+            .vulkan => |r| if (comptime vulkan.enabled) a.dupe(f32, r.engine.hiddenState() orelse return error.HiddenStateUnavailable) else unreachable,
+        };
+    }
+
+    pub fn neuralPropose(self: *Backend, lane: usize, anchor: u32, limit: usize) !speculative.CandidateTree {
+        return switch (self.data) {
+            .flash_cpu => |r| if (self.isEos(anchor)) .{} else r.propose(lane, anchor, limit),
+            else => error.MissingNeuralDraftHead,
+        };
+    }
+
+    pub const Verified = struct {
+        tokens: [speculative.max_nodes]u32 = undefined,
+        count: usize = 0,
+        accepted: usize = 0,
+        proposed: usize = 0,
+        winner: u32 = undefined,
+    };
+
+    pub fn verify(self: *Backend, lane: usize, tree: *const speculative.CandidateTree, limit: usize) !Verified {
+        switch (self.data) {
+            .flash_cpu => |r| {
+                // The scalar backend evaluates matching ancestors serially.
+                // It never publishes an unverified draft or mutates a rejected branch.
+                try tree.validate();
+                var random = std.Random.DefaultPrng.init(0);
+                const target_rng = random.random();
+                var v: Verified = .{ .winner = try sampling.pick(r.lanes[lane].logits, &.{}, .{}, target_rng), .proposed = tree.count -| 1 };
+                var parent: ?speculative.NodeIndex = null;
+                while (v.count < limit) {
+                    const index = for (tree.nodes(), 0..) |node, i| {
+                        if (node.parent == parent and node.token == v.winner) break @as(speculative.NodeIndex, @intCast(i));
+                    } else break;
+                    v.tokens[v.count] = v.winner;
+                    v.count += 1;
+                    if (parent != null) v.accepted += 1;
+                    if (self.isEos(v.winner)) break;
+                    try r.step(lane, v.winner, .greedy);
+                    v.winner = try sampling.pick(r.lanes[lane].logits, &.{}, .{}, target_rng);
+                    parent = index;
+                }
+                if (v.count == 0) return error.MissingAnchor;
+                return v;
+            },
+            .metal => |r| if (comptime has_metal) {
+                const target = r.lane(lane);
+                const res = try target.engine.verifyTree(&r.hple, tree, limit, self.eos);
+                var stats: speculative.Metrics = .{};
+                res.record(&stats);
+                var v: Verified = .{ .count = res.committed().len, .accepted = stats.accepted, .proposed = stats.drafted, .winner = target.engine.winner() };
+                @memcpy(v.tokens[0..v.count], res.committed());
+                return v;
+            } else unreachable,
+            else => return error.UnsupportedSpeculativeBackend,
+        }
+    }
+};
+
+fn flashBackend(instance: *flash.Engine, a: Allocator, device: Device) ![]const u8 {
+    switch (device) {
+        .auto => return "cpu",
+        .metal => try instance.enableAttention(a, .metal),
+        .vulkan => try instance.enableAttention(a, .vulkan),
+    }
+    return @tagName(device);
+}
+
+fn identify(io: std.Io, a: Allocator, path: []const u8) !family.Info {
+    const config_path = try std.fs.path.join(a, &.{ path, "config.json" });
+    defer a.free(config_path);
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, config_path, a, .limited(config.max_config_len));
+    defer a.free(data);
+    return family.identify(a, data);
+}
+
+fn openTokenizer(io: std.Io, a: Allocator, path_or_dir: []const u8) !tokenizer.Tokenizer {
+    const path = if (std.mem.endsWith(u8, path_or_dir, ".json")) try a.dupe(u8, path_or_dir) else try std.fs.path.join(a, &.{ path_or_dir, "tokenizer.json" });
+    defer a.free(path);
+    const input = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(128 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            if (std.mem.eql(u8, path, path_or_dir)) return err;
+            const compat = try std.fs.path.join(a, &.{ path_or_dir, "tokenizer-compat", "tokenizer.json" });
+            defer a.free(compat);
+            break :blk try std.Io.Dir.cwd().readFileAlloc(io, compat, a, .limited(128 * 1024 * 1024));
+        },
+        else => return err,
+    };
+    defer a.free(input);
+    return tokenizer.Tokenizer.init(a, input);
+}
+
+fn generationEos(io: std.Io, a: Allocator, root: []const u8, vocab: usize) !?[]usize {
+    const path = try std.fs.path.join(a, &.{ root, "generation_config.json" });
+    defer a.free(path);
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(config.max_config_len)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer a.free(data);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, data, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidGenerationConfig;
+    const value = parsed.value.object.get("eos_token_id") orelse return null;
+    if (value == .null) return null;
+    const values: []const std.json.Value = if (value == .array) value.array.items else &.{value};
+    if (values.len == 0 or values.len > 64) return error.InvalidGenerationConfig;
+    const ids = try a.alloc(usize, values.len);
+    errdefer a.free(ids);
+    for (values, ids) |val, *id| {
+        if (val != .integer or val.integer < 0 or val.integer >= vocab) return error.InvalidGenerationConfig;
+        id.* = @intCast(val.integer);
+    }
+    return ids;
+}
+
+fn openHple(io: std.Io, a: Allocator, opt: Options) !Hple {
+    if (opt.hple) |path| return Hple.openWithIo(a, io, path);
+    const root = opt.root.?;
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    var scan = dir.iterate();
+    var path: ?[]const u8 = null;
+    defer if (path) |p| a.free(p);
+    while (try scan.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".hple") or (entry.kind != .file and entry.kind != .sym_link)) continue;
+        if (path != null) return error.AmbiguousHple;
+        path = try std.fs.path.join(a, &.{ root, entry.name });
+    }
+    return Hple.openWithIo(a, io, path orelse return error.MissingHple);
+}
+
+fn metalOutput(o: Backend.Output) metal_engine.Output {
+    return switch (o) {
+        .none => .none,
+        .greedy => .greedy,
+        .logits => .logits,
+        .hidden => .hidden,
+    };
+}
+fn vkOutput(o: Backend.Output) vk_engine.Output {
+    return switch (o) {
+        .none => .none,
+        .greedy => .greedy,
+        .logits => .logits,
+        .hidden => .hidden,
+    };
+}
+
+const PrefixCache = if (has_metal) struct {
+    const budget = 256 * 1024 * 1024;
+    const Entry = struct {
+        ids: []u32,
+        snapshot: metal_engine.PrefixSnapshot,
+        output: metal_engine.Output,
+        used: u64,
+        fn size(self: Entry) usize {
+            return self.snapshot.byteSize() + self.ids.len * @sizeOf(u32);
+        }
+        fn deinit(self: *Entry, a: Allocator) void {
+            a.free(self.ids);
+            self.snapshot.deinit();
+        }
+    };
+    entries: []?Entry,
+    used: usize = 0,
+    clock: u64 = 0,
+
+    fn init(a: Allocator, n: usize) !PrefixCache {
+        const entries = try a.alloc(?Entry, n);
+        @memset(entries, null);
+        return .{ .entries = entries };
+    }
+    fn deinit(self: *PrefixCache, a: Allocator) void {
+        for (self.entries) |*e| if (e.*) |*entry| entry.deinit(a);
+        a.free(self.entries);
+    }
+    fn restore(self: *PrefixCache, engine: *metal_engine.Engine, lane: usize, ids: []const u32, output: metal_engine.Output) !usize {
+        var best: ?*Entry = null;
+        var len: usize = 0;
+        for (self.entries) |*slot| if (slot.*) |*entry| {
+            const n = entry.ids.len;
+            if (n <= len or n > ids.len or (n == ids.len and entry.output != output)) continue;
+            if (std.mem.eql(u32, entry.ids, ids[0..n])) {
+                best = entry;
+                len = n;
+            }
+        };
+        if (best) |entry| {
+            try engine.restoreLane(lane, &entry.snapshot);
+            self.clock +%= 1;
+            entry.used = self.clock;
+        }
+        return len;
+    }
+    fn remember(self: *PrefixCache, a: Allocator, engine: *metal_engine.Engine, lane: usize, ids: []const u32, output: metal_engine.Output) !void {
+        if (self.entries.len == 0) return;
+        for (self.entries) |*slot| if (slot.*) |*entry| {
+            if (entry.output == output and std.mem.eql(u32, entry.ids, ids)) {
+                self.clock +%= 1;
+                entry.used = self.clock;
+                return;
+            }
+        };
+        const bytes = try engine.snapshotBytes(lane) + ids.len * @sizeOf(u32);
+        if (bytes > budget) return;
+        var i: usize = 0;
+        while (true) {
+            var empty: ?usize = null;
+            var oldest: ?usize = null;
+            for (self.entries, 0..) |maybe, j| if (maybe) |entry| {
+                if (oldest == null or entry.used < self.entries[oldest.?].?.used) oldest = j;
+            } else {
+                empty = j;
+            };
+            if (empty != null and self.used <= budget - bytes) {
+                i = empty.?;
+                break;
+            }
+            const j = oldest.?;
+            self.used -= self.entries[j].?.size();
+            self.entries[j].?.deinit(a);
+            self.entries[j] = null;
+        }
+        const saved = try a.dupe(u32, ids);
+        errdefer a.free(saved);
+        const snap = try engine.snapshotLane(lane, budget - self.used - ids.len * @sizeOf(u32));
+        self.clock +%= 1;
+        self.entries[i] = .{ .ids = saved, .snapshot = snap, .output = output, .used = self.clock };
+        self.used += bytes;
+    }
+} else void;
+
+const Metal = if (has_metal) struct {
+    cfg: config.Config,
+    hple: Hple,
+    device: metal.Device,
+    model: metal_model.Model,
+    engines: []metal_engine.Engine,
+    width: usize,
+    prefix: PrefixCache,
+
+    fn open(io: std.Io, a: Allocator, opt: Options, n: usize) !*Metal {
+        const pool = metal.Pool.init();
+        defer pool.deinit();
+        const self = try a.create(Metal);
+        errdefer a.destroy(self);
+        const root = opt.root.?;
+        self.cfg = try config.Config.load(a, root);
+        errdefer self.cfg.deinit();
+        if (opt.context > self.cfg.max_position_embeddings) return error.InvalidContextLength;
+        try metal_engine.validateConfig(&self.cfg);
+        var quant = try config.QuantizationConfig.load(a, root);
+        defer quant.deinit();
+        self.hple = try openHple(io, a, opt);
+        errdefer self.hple.deinit();
+        self.device = try metal.Device.init();
+        errdefer self.device.deinit();
+        const quant_library = if (opt.bits == 16) null else try self.device.loadLibrary(@embedFile("zord_qwen4.metallib"));
+        defer if (quant_library) |library| library.deinit();
+        self.model = try metal_model.Model.openWithOptions(a, self.device, root, .{
+            .affine_head_bits = if (opt.bits == 16) null else opt.bits,
+            .quant_library = quant_library,
+        });
+        errdefer self.model.deinit();
+        self.width = n;
+        self.engines = try a.alloc(metal_engine.Engine, std.math.divCeil(usize, n, self.width) catch unreachable);
+        errdefer a.free(self.engines);
+        var ready: usize = 0;
+        errdefer for (self.engines[0..ready]) |*engine| engine.deinit();
+        for (self.engines) |*engine| {
+            engine.* = try metal_engine.Engine.initBatch(a, self.device, &self.model, opt.context, opt.bits, self.width);
+            ready += 1;
+            if (opt.speculation != .off and !engine.supportsSpeculative()) return error.UnsupportedSpeculativeBackend;
+        }
+        self.prefix = try PrefixCache.init(a, opt.prefix_cache_size);
+        return self;
+    }
+    fn close(self: *Metal, a: Allocator) void {
+        self.prefix.deinit(a);
+        for (self.engines) |*engine| engine.deinit();
+        a.free(self.engines);
+        self.model.deinit();
+        self.device.deinit();
+        self.hple.deinit();
+        self.cfg.deinit();
+        a.destroy(self);
+    }
+    fn lane(self: *Metal, n: usize) struct { engine: *metal_engine.Engine, index: usize } {
+        return .{ .engine = &self.engines[n / self.width], .index = n % self.width };
+    }
+} else struct {};
+
+const Vulkan = if (vulkan.enabled) struct {
+    cfg: config.Config,
+    hple: Hple,
+    device: vulkan.Device,
+    engine: vk_engine.Engine,
+
+    fn open(io: std.Io, a: Allocator, opt: Options) !*Vulkan {
+        const self = try a.create(Vulkan);
+        errdefer a.destroy(self);
+        self.cfg = try config.Config.load(a, opt.root.?);
+        errdefer self.cfg.deinit();
+        if (opt.context > self.cfg.max_position_embeddings) return error.InvalidContextLength;
+        try vk_engine.validateConfig(&self.cfg);
+        self.hple = try openHple(io, a, opt);
+        errdefer self.hple.deinit();
+        self.device = try vulkan.Device.init();
+        errdefer self.device.deinit();
+        self.engine = try vk_engine.Engine.init(a, &self.device, opt.root.?, &self.cfg, opt.context, opt.bits);
+        return self;
+    }
+    fn close(self: *Vulkan, a: Allocator) void {
+        self.engine.deinit();
+        self.device.deinit();
+        self.hple.deinit();
+        self.cfg.deinit();
+        a.destroy(self);
+    }
+} else struct {};
+
+/// A tiny deterministic recurrent decoder for protocol and queue tests. No
+/// checkpoint, GPU, reference Flash tensor, or production performance claims.
+const Synthetic = struct {
+    rows: [16][16]f32 = @splat(@splat(0)),
+
+    fn weight(i: usize, j: usize) f32 {
+        const seed = std.hash.int(@as(u32, @intCast(i * 257 + j)));
+        return @as(f32, @floatFromInt(seed & 1023)) / 512 - 1;
+    }
+    fn step(self: *Synthetic, lane: usize, id: u32) void {
+        const prev = self.rows[lane];
+        for (&self.rows[lane], 0..) |*x, j| {
+            var v = weight(id, j);
+            for (prev, 0..) |p, i| v += p * weight(i, j) * 0.125;
+            x.* = std.math.tanh(v);
+        }
+    }
+    fn select(self: *Synthetic, lane: usize, work: []sampling.Candidate, opt: sampling.Options, rng: std.Random) !u32 {
+        var logits: [256]f32 = @splat(-std.math.inf(f32));
+        for (32..127) |id| {
+            var v: f32 = 0;
+            for (self.rows[lane], 0..) |x, j| v += x * weight(id + 256, j);
+            logits[id] = v;
+        }
+        return sampling.pick(&logits, work, opt, rng);
+    }
+};

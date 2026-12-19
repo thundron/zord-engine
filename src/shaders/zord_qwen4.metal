@@ -470,8 +470,8 @@ inline void hc_up_collapse(device const ushort* normed, device const ushort* lo,
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Four consecutive output columns per SIMD, across all four streams.
-    // As in the v1.20 kernel, keep the 4-consecutive-K lane traversal,
-    // FP32 SiLU, FMA order, shuffle tree and sequential stream collapse.
+    // Keep 4-consecutive-K lane traversal, FP32 SiLU, FMA order, shuffle
+    // tree, and sequential stream collapse for deterministic rounding.
     device const packed_ushort4* up = reinterpret_cast<device const packed_ushort4*>(w_up);
     const uint stride = p.rank / 4u;
     float acc[4][4] = {};
@@ -802,10 +802,43 @@ kernel void qwen4_gdn_gate(
     }
 }
 
+constant uint gdn_rows_width = 8192u, gdn_rows_raw = 12288u, gdn_rows_out = 4096u;
+
+// Independent decode rows. The packed row maps to a unique physical lane;
+// only that lane's state is read and written, with the single-token math.
+constant Conv gdn_active_conv{gdn_rows_width, 4u};
+struct GdnActive { GDNPost post; uint lanes[16]; };
+
+kernel void qwen4_gdn_active_conv(
+    device const ushort* raw [[buffer(0)]], device const ushort* w_conv [[buffer(1)]],
+    device ushort* tails [[buffer(2)]], device ushort* activated [[buffer(3)]],
+    constant uint* lanes [[buffer(4)]], uint2 c [[thread_position_in_grid]]) {
+    device ushort* tail = tails + size_t(lanes[c.y]) * (3u * gdn_rows_width);
+    gdn_conv(raw + size_t(c.y) * gdn_rows_raw, w_conv, tail, tail,
+             activated + size_t(c.y) * gdn_rows_width, gdn_active_conv, c.x);
+}
+
+kernel void qwen4_gdn_active_step_gate(
+    device const ushort* activated [[buffer(0)]], device const ushort* ba [[buffer(1)]],
+    device const ushort* A_log [[buffer(2)]], device const ushort* dt_bias [[buffer(3)]],
+    device float* states [[buffer(4)]], device const ushort* raw [[buffer(5)]],
+    device const ushort* w_norm [[buffer(6)]], device ushort* out [[buffer(7)]],
+    constant GdnActive& p [[buffer(8)]], uint2 g [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint2 n [[threads_per_threadgroup]]) {
+    const uint row = g.y;
+    device const ushort* b = ba + row * 64u;
+    device float* state = states + size_t(p.lanes[row]) * (gdn_rows_out * 128u);
+    threadgroup float qs[128], ks[128], gates[2], inv[1];
+    threadgroup ushort y[128];
+    gdn_step_gate(activated + row * gdn_rows_width, b + 32u, b, A_log, dt_bias, state, state,
+                  raw + row * gdn_rows_raw + gdn_rows_width, w_norm, out + row * gdn_rows_out,
+                  p.post, g.x, tid.x, simd, lane, n.x, qs, ks, gates, y, inv);
+}
+
 // Causal Nano GDN prefill. Keep a value row's recurrent state in
 // registers across the entire slab instead of round-tripping it per token.
 struct GdnRows { uint rows; float epsilon; };
-constant uint gdn_rows_width = 8192u, gdn_rows_raw = 12288u, gdn_rows_out = 4096u;
 
 kernel void qwen4_gdn_rows_conv(
     device const ushort* raw [[buffer(0)]], device const ushort* weight [[buffer(1)]],
@@ -913,7 +946,7 @@ inline void qsa_prepare(
     device const ushort* qg, device const ushort* k, device const ushort* v,
     device const ushort* q_norm, device const ushort* k_norm, device const float* inv_freq,
     device ushort* q, device ushort* kcache, device ushort* vcache,
-    device const float* positions, constant QSA& p, uint2 g, uint lane) {
+    device const float* positions, QSA p, uint2 g, uint lane) {
     const uint h = g.x, row = g.y, d = p.width;
     const size_t raw_offset = size_t(row) * (2u * (p.heads + p.kv_heads) * d);
     qg += raw_offset;
@@ -966,6 +999,27 @@ kernel void qwen4_qsa_prepare_mrope64(
     constant QSA& p [[buffer(10)]], uint2 g [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
     qsa_prepare<true>(qg, k, v, q_norm, k_norm, inv_freq, q, kcache, vcache, positions, p, g, lane);
+}
+
+// Matches qsa_online.metal and the Zig launch parameters.
+struct QSAActiveRow { uint lane, position; float rope_position; };
+struct QSAActive { uint capacity; QSAActiveRow rows[16]; };
+
+kernel void qwen4_qsa_prepare_active(
+    device const ushort* raw [[buffer(0)]], device const ushort* q_norm [[buffer(1)]],
+    device const ushort* k_norm [[buffer(2)]], device const float* inv_freq [[buffer(3)]],
+    device ushort* q [[buffer(4)]], device ushort* kcache [[buffer(5)]],
+    device ushort* vcache [[buffer(6)]], constant QSAActive& active [[buffer(7)]],
+    uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint heads = 16u, kv_heads = 2u, d = 256u;
+    const QSAActiveRow row = active.rows[g.y];
+    const size_t cache_base = size_t(row.lane) * active.capacity * kv_heads * d;
+    const QSA p{heads, kv_heads, d, 64u, row.position, row.rope_position, 1e-6f};
+    const device ushort* qg = raw + size_t(g.y) * 2u * (heads + kv_heads) * d;
+    const device ushort* k = qg + 2u * heads * d;
+    qsa_prepare<false>(qg, k, k + kv_heads * d, q_norm, k_norm, inv_freq,
+                       q + size_t(g.y) * heads * d, kcache + cache_base, vcache + cache_base,
+                       nullptr, p, uint2(g.x, 0u), lane);
 }
 
 struct MediaEmbed { uint hidden, streams; };
@@ -1563,7 +1617,7 @@ template <typename Weights>
 inline void head_argmax_vec_batch4(device const ushort* x, Weights weights,
                                    device uint* pairs, constant Head& p,
                                    threadgroup float* scores, threadgroup uint* ids,
-                                   uint block, uint simd, uint lane) {
+                                   uint block, uint simd, uint lane, uint active = 4u) {
     device const packed_ushort4* v = reinterpret_cast<device const packed_ushort4*>(x);
     const uint vectors = p.in_size / 4u;
     const uint end = min((block + 1u) * 128u, p.out_size);
@@ -1576,9 +1630,9 @@ inline void head_argmax_vec_batch4(device const ushort* x, Weights weights,
             // _vec accumulation chains, in the original four-column order.
             const float4 w = weights.load(row, j, p);
             dot[0] = head_accumulate_vec4(v[j], w, dot[0]);
-            dot[1] = head_accumulate_vec4(v[j + size_t(vectors)], w, dot[1]);
-            dot[2] = head_accumulate_vec4(v[j + 2u * size_t(vectors)], w, dot[2]);
-            dot[3] = head_accumulate_vec4(v[j + 3u * size_t(vectors)], w, dot[3]);
+            if (active > 1u) dot[1] = head_accumulate_vec4(v[j + size_t(vectors)], w, dot[1]);
+            if (active > 2u) dot[2] = head_accumulate_vec4(v[j + 2u * size_t(vectors)], w, dot[2]);
+            if (active > 3u) dot[3] = head_accumulate_vec4(v[j + 3u * size_t(vectors)], w, dot[3]);
         }
         #pragma unroll
         for (uint b = 0; b < 4u; ++b) {
@@ -1597,7 +1651,7 @@ inline void head_argmax_vec_batch4(device const ushort* x, Weights weights,
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd == 0 && lane < 4u) {
+    if (simd == 0 && lane < active) {
         // One SIMD lane per sequence for the cross-SIMD max; visit the four
         // candidates in the same order as head_store_pair.
         const uint base = lane * 4u;
@@ -1635,6 +1689,31 @@ kernel void qwen4_head_argmax_q8_batch4(
     threadgroup float scores[16];
     threadgroup uint ids[16];
     head_argmax_vec_batch4(x, HeadQ8Batch4Weights{packed, scales, biases}, pairs, p, scores, ids, block, simd, lane);
+}
+
+// A short final tile must not read beyond the packed activation slab or
+// write candidates for nonexistent requests. Full tiles retain their ABI.
+struct PartialHead4 { Head head; uint active; };
+
+kernel void qwen4_head_argmax_bf16_partial4(
+    device const ushort* x [[buffer(0)]], device const ushort* w [[buffer(1)]],
+    device uint* pairs [[buffer(2)]], constant PartialHead4& p [[buffer(3)]],
+    uint block [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scores[16];
+    threadgroup uint ids[16];
+    head_argmax_vec_batch4(x, HeadBF16Batch4Weights{w}, pairs, p.head, scores, ids, block, simd, lane, p.active);
+}
+
+kernel void qwen4_head_argmax_q8_partial4(
+    device const ushort* x [[buffer(0)]], device const uint* packed [[buffer(1)]],
+    device const ushort* scales [[buffer(2)]], device const ushort* biases [[buffer(3)]],
+    device uint* pairs [[buffer(4)]], constant PartialHead4& p [[buffer(5)]],
+    uint block [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scores[16];
+    threadgroup uint ids[16];
+    head_argmax_vec_batch4(x, HeadQ8Batch4Weights{packed, scales, biases}, pairs, p.head, scores, ids, block, simd, lane, p.active);
 }
 
 // Layer-major slabs for causal prefill and independent decode rows. The

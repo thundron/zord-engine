@@ -1,4 +1,4 @@
-//! File-backed Layer-1 PLE lookup for the Phase 1 Qwen4-35B-A3B Megazord Nano.
+//! File-backed Layer-1 PLE lookup for Qwen4-35B-A3B.
 //! HPLE0001 carries the codec layout, but not the model's hash profile. The
 //! constants here are from this Nano export's config and dense safetensors;
 //! a differently trained table with the same shape cannot be identified by

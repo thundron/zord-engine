@@ -1,0 +1,106 @@
+#version 450
+
+// Standalone V4.1-Flash shared key=value attention. See deepseek_v41_gpu.zig.
+// A workgroup, not a hardware subgroup, owns a query/head. No subgroup size
+// assumptions or optional shader capabilities (including BF16) are required.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0, std430) readonly buffer Query      { float q_data[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Raw        { float raw[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Compressed { float compressed[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Routes     { uint routes[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Sink       { float sink[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer Out       { float result[]; };
+layout(push_constant, std430) uniform Attention {
+    uint head_dim, heads, queries, raw_rows, compressed_rows, selected_len;
+    float scale;
+    uint output_cast;
+} p;
+
+const uint lanes = 32;
+const uint max_chunks = 16; // head_dim <= 512
+shared float partial[lanes];
+shared vec2 factors;
+
+float cast_output(float x) {
+    if (p.output_cast == 0) return x;
+    uint bits = floatBitsToUint(x);
+    if ((bits & 0x7fffffffu) > 0x7f800000u)
+        return uintBitsToFloat((bits & 0xffff0000u) | 0x00400000u);
+    return uintBitsToFloat((bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u);
+}
+
+void main() {
+    const uint head = gl_WorkGroupID.x;
+    const uint query = gl_WorkGroupID.y;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint base = (query * p.heads + head) * p.head_dim;
+    const uint chunks = (p.head_dim + lanes - 1) / lanes;
+    const uint route = query * 4;
+    uint raw_row = routes[route];
+    uint raw_left = routes[route + 1];
+    uint selected = routes[route + 2];
+    const uint selected_count = routes[route + 3];
+    bool valid = raw_left <= p.raw_rows && (raw_left == 0 || raw_row < p.raw_rows) &&
+                 selected <= p.selected_len && selected_count <= p.selected_len - selected;
+    const uint end = valid ? selected + selected_count : selected;
+    const uint selected_base = p.queries * 4;
+
+    float q[max_chunks];
+    precise float acc[max_chunks];
+    for (uint j = 0; j < chunks; ++j) {
+        const uint col = j * lanes + lane;
+        q[j] = col < p.head_dim ? q_data[base + col] : 0.0;
+        acc[j] = 0.0;
+    }
+
+    float peak = sink[head];
+    precise float mass = 1.0; // virtual zero-value sink row
+    // All control flow enclosing barriers depends only on the group ID and
+    // the immutable route buffer. Every invocation visits the same rows.
+    while (valid && (raw_left > 0 || selected < end)) {
+        const bool from_raw = raw_left > 0;
+        uint row;
+        if (from_raw) {
+            row = raw_row;
+            --raw_left;
+            if (++raw_row == p.raw_rows) raw_row = 0;
+        } else {
+            row = routes[selected_base + selected++];
+            if (row >= p.compressed_rows) {
+                valid = false;
+                break;
+            }
+        }
+
+        float v[max_chunks];
+        precise float dot = 0.0;
+        for (uint j = 0; j < chunks; ++j) {
+            const uint col = j * lanes + lane;
+            v[j] = 0.0;
+            if (col < p.head_dim) {
+                const uint index = row * p.head_dim + col;
+                v[j] = from_raw ? raw[index] : compressed[index];
+            }
+            dot += q[j] * v[j];
+        }
+        partial[lane] = dot;
+        barrier();
+        if (lane == 0) {
+            precise float total = 0.0;
+            for (uint i = 0; i < lanes; ++i) total += partial[i];
+            const float score = p.scale * total;
+            const float next_peak = max(peak, score);
+            factors = vec2(exp(peak - next_peak), exp(score - next_peak));
+            peak = next_peak;
+        }
+        barrier();
+        const vec2 w = factors;
+        mass = mass * w.x + w.y;
+        for (uint j = 0; j < chunks; ++j) acc[j] = acc[j] * w.x + w.y * v[j];
+    }
+
+    for (uint j = 0; j < chunks; ++j) {
+        const uint col = j * lanes + lane;
+        if (col < p.head_dim) result[base + col] = valid ? cast_output(acc[j] / mass) : 0.0;
+    }
+}

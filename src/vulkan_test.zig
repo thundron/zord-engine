@@ -9,6 +9,10 @@ fn openDevice() !vulkan.Device {
     };
 }
 
+test {
+    _ = @import("deepseek_v41_vulkan.zig");
+}
+
 test "embedded SPIR-V: resident RMSNorm, BF16 head and argmax" {
     var gpu = try openDevice();
     defer gpu.deinit();

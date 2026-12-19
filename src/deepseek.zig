@@ -1,12 +1,6 @@
-//! Native DeepSeek-family detection and scalar reference components.
-//!
-//! The reference follows the flat MLA/HC export used by
-//! `zord_engine/deepseek_runtime.py`. Published V4.1-Flash-1214 native and
-//! One-DGX-Spark EXL3 checkpoints instead have an incompatible
-//! `deepseek_v41[_text]` layout (shared/indexed compressed KV, YaRN, grouped
-//! output, Sinkhorn mHC, different Engram, 384/top-6 sqrt-softplus router).
-//! Neither layout has a complete native Metal checkpoint forward here.
-//! Call `config.rejectUnsupportedForward` before existing Qwen init or I/O.
+//! DeepSeek-family checkpoint views and native reference components.
+//! The Flash-1214 host graph and the older flat MLA layout are different
+//! architectures. Use `forward` for the published V4.1 text graph.
 
 pub const config = @import("deepseek_config.zig");
 pub const hc = @import("deepseek_hc.zig");
@@ -14,6 +8,11 @@ pub const mla = @import("deepseek_mla.zig");
 pub const engram = @import("deepseek_engram.zig");
 pub const moe = @import("deepseek_moe.zig");
 pub const dspark = @import("deepseek_dspark.zig");
+pub const draft = @import("deepseek_draft.zig");
+pub const model = @import("deepseek_model.zig");
+pub const checkpoint = @import("deepseek_checkpoint.zig");
+pub const forward = @import("deepseek_forward.zig");
+pub const speculative = @import("deepseek_speculative.zig");
 pub const math = @import("deepseek_math.zig");
 /// Separately testable on Apple Silicon; deliberately excluded from the
 /// portable reference test block below. Does not authorize a forward path.
@@ -26,4 +25,9 @@ test {
     _ = engram;
     _ = moe;
     _ = dspark;
+    _ = checkpoint;
+    _ = speculative;
+    _ = @import("deepseek_forward_test.zig");
+    _ = @import("deepseek_model_test.zig");
+    _ = @import("deepseek_draft_test.zig");
 }

@@ -1,6 +1,5 @@
-//! Four-stream gated HC of the Zord MLA export (not the published V4.1
-//! Sinkhorn mHC). Activations are [stream, hidden] and residual injection
-//! updates the original, unnormalized streams, never the collapse buffer.
+//! Four-stream HC. Weights is the flat export's gated HC; V41Weights is
+//! the published model's threaded Sinkhorn mHC. Both are [stream, hidden].
 const std = @import("std");
 const math = @import("deepseek_math.zig");
 const config = @import("deepseek_config.zig");
@@ -56,6 +55,105 @@ pub fn inject(residual: []f32, sublayer: []const f32, injection: [streams]f32) !
     for (injection, 0..) |gate, s| for (sublayer, residual[s * sublayer.len ..][0..sublayer.len]) |x, *r| {
         r.* += gate * x;
     };
+}
+
+pub const PreMix = [streams]f32;
+pub const initial_pre: PreMix = .{ 1, 0, 0, 0 };
+pub const mix_count = (2 + streams) * streams;
+
+pub const V41Weights = struct {
+    function: math.Linear, // hc_{attn,ffn}_fn [24, 4*hidden]
+    scale: [3]f32, // pre, post, comb
+    base: [mix_count]f32,
+
+    pub fn check(self: V41Weights, hidden: usize) !void {
+        try self.function.check(mix_count, try math.count(streams, hidden));
+    }
+
+    /// The pre mix produced here is consumed at the *next* sublayer. The
+    /// current sublayer uses the preceding mix (identity for first attention).
+    pub fn mixes(self: V41Weights, residual: []const f32, norm_eps: f32, hc_eps: f32, iters: usize) Mixes {
+        const inv = math.rmsInv(residual, norm_eps);
+        var raw: [mix_count]f32 = undefined;
+        self.function.project(residual, &raw);
+        var out: Mixes = undefined;
+        for (0..streams) |s| {
+            out.pre[s] = math.sigmoid((raw[s] * inv) * self.scale[0] + self.base[s]) + hc_eps;
+            const p = streams + s;
+            out.post[s] = 2 * math.sigmoid((raw[p] * inv) * self.scale[1] + self.base[p]);
+        }
+        for (0..streams) |from| {
+            for (0..streams) |to| {
+                const p = 2 * streams + from * streams + to;
+                out.comb[from][to] = (raw[p] * inv) * self.scale[2] + self.base[p];
+            }
+        }
+        sinkhorn(&out.comb, iters, hc_eps);
+        return out;
+    }
+};
+
+pub const Mixes = struct {
+    pre: PreMix,
+    post: [streams]f32,
+    comb: [streams][streams]f32, // [source stream][destination stream]
+};
+
+fn sinkhorn(comb: *[streams][streams]f32, iters: usize, eps: f32) void {
+    std.debug.assert(iters > 0);
+    for (comb) |*row| {
+        var max: f32 = -std.math.inf(f32);
+        for (row) |v| max = @max(max, v);
+        var sum: f32 = 0;
+        for (row) |*v| {
+            v.* = @exp(v.* - max);
+            sum += v.*;
+        }
+        for (row) |*v| v.* = v.* / sum + eps;
+    }
+    normalizeColumns(comb, eps);
+    for (1..iters) |_| {
+        for (comb) |*row| {
+            var sum: f32 = eps;
+            for (row) |v| sum += v;
+            for (row) |*v| v.* /= sum;
+        }
+        normalizeColumns(comb, eps);
+    }
+}
+
+fn normalizeColumns(comb: *[streams][streams]f32, eps: f32) void {
+    for (0..streams) |to| {
+        var sum: f32 = eps;
+        for (comb) |row| sum += row[to];
+        for (comb) |*row| row[to] /= sum;
+    }
+}
+
+pub fn collapse(residual: []const f32, pre: PreMix, output: []f32, precision: math.Precision) void {
+    std.debug.assert(residual.len == streams * output.len);
+    for (output, 0..) |*x, c| {
+        var acc: f32 = 0;
+        for (pre, 0..) |gate, s| acc += residual[s * output.len + c] * gate;
+        x.* = acc;
+    }
+    precision.cast(output);
+}
+
+/// In-place `comb.T * residual + post * value`. Each channel's streams are
+/// gathered before writing it, so no overwritten stream enters its own mix.
+pub fn combine(residual: []f32, m: Mixes, value: []const f32, precision: math.Precision) void {
+    std.debug.assert(residual.len == streams * value.len);
+    for (value, 0..) |x, c| {
+        var src: [streams]f32 = undefined;
+        for (&src, 0..) |*v, s| v.* = residual[s * value.len + c];
+        for (m.post, 0..) |post, to| {
+            var mixed: f32 = 0;
+            for (src, 0..) |v, from| mixed += m.comb[from][to] * v;
+            residual[to * value.len + c] = mixed + post * x;
+        }
+    }
+    precision.cast(residual);
 }
 
 const t = std.testing;

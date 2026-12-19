@@ -2,7 +2,8 @@
 //! mul1 experts. Supports 384 experts and up to 8 routes without inheriting
 //! Qwen's packed gate_up or shared scalar gate. This is not a GPU dispatch
 //! path. Projection rounding mirrors the native BF16 epilogue, but scalar
-//! dot order is not a bit-exact Metal reduction oracle.
+//! dot order is not a bit-exact Metal reduction oracle. V41Weights below
+//! implements the published graph separately (sqrt-softplus + clamped SwiGLU).
 const std = @import("std");
 const config = @import("deepseek_config.zig");
 const exl3 = @import("exl3.zig");
@@ -67,6 +68,129 @@ pub fn route(logits: []const f32, bias: ?[]const f32, kind: config.Routing, k: u
     }
     return result;
 }
+
+/// Published V4.1 text routing. The correction bias only selects experts;
+/// the unbiased sqrt-softplus values weight the mixture. Exact ties choose
+/// the lower expert ID (upstream torch.topk does not specify tie order).
+pub fn routeV41(logits: []const f32, bias: []const f32, k: usize, normalize: bool, scale: f32) !Routes {
+    if (logits.len > config.export_expert_limit or k == 0 or k > config.export_top_k_limit or
+        k > logits.len or bias.len != logits.len or !std.math.isFinite(scale) or scale <= 0)
+        return error.InvalidRoutes;
+    var result: Routes = .{};
+    var selection: [config.export_top_k_limit]f32 = @splat(-std.math.inf(f32));
+    for (logits, bias, 0..) |x, correction, id| {
+        if (!std.math.isFinite(x) or !std.math.isFinite(correction)) return error.InvalidRouterScore;
+        const prob = @sqrt(@max(x, 0) + std.math.log1p(@exp(-@abs(x))));
+        const score = prob + correction;
+        if (!std.math.isFinite(score)) return error.InvalidRouterScore;
+        var slot: usize = 0;
+        while (slot < result.count and score <= selection[slot]) : (slot += 1) {}
+        if (slot == k) continue;
+        result.count = @min(result.count + 1, k);
+        var j = result.count - 1;
+        while (j > slot) : (j -= 1) {
+            selection[j] = selection[j - 1];
+            result.ids[j] = result.ids[j - 1];
+            result.weights[j] = result.weights[j - 1];
+        }
+        selection[slot] = score;
+        result.ids[slot] = @intCast(id);
+        result.weights[slot] = prob;
+    }
+    var sum: f32 = 1;
+    if (normalize and k > 1) {
+        sum = 0;
+        for (result.weights[0..k]) |w| sum += w;
+        sum += 1e-20;
+    }
+    for (result.weights[0..k]) |*w| w.* = (w.* / sum) * scale;
+    return result;
+}
+
+pub fn routeConfiguredV41(c: config.V41Config, logits: []const f32, correction: []const f32) !Routes {
+    switch (c.scoring_func) {
+        .sqrtsoftplus => return routeV41(logits, correction, c.num_experts_per_tok, c.norm_topk_prob, c.routed_scaling_factor),
+        .softmax => {
+            // Conventional softmax selects by logits, not the correction
+            // vector intended for the published sqrt-softplus router.
+            var routes = try route(logits, null, .softmax, c.num_experts_per_tok, c.norm_topk_prob and c.num_experts_per_tok > 1);
+            for (routes.weights[0..routes.count]) |*w| w.* *= c.routed_scaling_factor;
+            return routes;
+        },
+    }
+}
+
+pub const V41Expert = struct {
+    gate: math.Linear, // w1
+    down: math.Linear, // w2
+    up: math.Linear, // w3
+
+    fn check(self: V41Expert, hidden: usize, intermediate: usize) !void {
+        try self.gate.check(intermediate, hidden);
+        try self.up.check(intermediate, hidden);
+        try self.down.check(hidden, intermediate);
+    }
+
+    fn forward(self: V41Expert, x: []const f32, out: []f32, gate: []f32, up: []f32, coefficient: f32, limit: f32, p: math.Precision) void {
+        p.project(self.gate, x, gate);
+        p.project(self.up, x, up);
+        for (gate, up) |*g, u| {
+            const a = if (limit > 0) @min(g.*, limit) else g.*;
+            const b = if (limit > 0) std.math.clamp(u, -limit, limit) else u;
+            g.* = (math.silu(a) * b) * coefficient;
+        }
+        // Router weighting precedes the rounding and the down projection.
+        p.cast(gate);
+        p.project(self.down, gate, out);
+    }
+};
+
+pub const V41Weights = struct {
+    router: math.Linear,
+    selection_bias: []const f32,
+    experts: []const V41Expert,
+    shared: V41Expert,
+
+    pub fn check(self: V41Weights, c: config.V41Config) !void {
+        if (self.selection_bias.len != c.n_routed_experts or self.experts.len != c.n_routed_experts)
+            return error.InvalidShape;
+        try self.router.check(c.n_routed_experts, c.hidden_size);
+        for (self.selection_bias) |v| if (!std.math.isFinite(v)) return error.InvalidRouterScore;
+        for (self.experts) |e| try e.check(c.hidden_size, c.moe_intermediate_size);
+        try self.shared.check(c.hidden_size, c.moe_intermediate_size);
+    }
+
+    pub const Scratch = struct {
+        gate: []f32,
+        up: []f32,
+        row: []f32,
+
+        pub fn init(a: Allocator, c: config.V41Config) !Scratch {
+            const gate = try a.alloc(f32, c.moe_intermediate_size);
+            errdefer a.free(gate);
+            const up = try a.alloc(f32, c.moe_intermediate_size);
+            errdefer a.free(up);
+            return .{ .gate = gate, .up = up, .row = try a.alloc(f32, c.hidden_size) };
+        }
+    };
+
+    /// Checked graph-owned weights and scratch. A route error is returned
+    /// before writing output. Sum expert outputs in ascending expert order.
+    pub fn forward(self: V41Weights, c: config.V41Config, p: math.Precision, input: []const f32, out: []f32, scratch: Scratch) !void {
+        var logits: [config.export_expert_limit]f32 = undefined;
+        self.router.project(input, logits[0..self.experts.len]); // stays FP32
+        const routes = try routeConfiguredV41(c, logits[0..self.experts.len], self.selection_bias);
+        @memset(out, 0);
+        for (self.experts, 0..) |expert, id| {
+            const slot = std.mem.indexOfScalar(u32, routes.ids[0..routes.count], @intCast(id)) orelse continue;
+            expert.forward(input, scratch.row, scratch.gate, scratch.up, routes.weights[slot], c.swiglu_limit, p);
+            for (out, scratch.row) |*y, v| y.* += v;
+        }
+        self.shared.forward(input, scratch.row, scratch.gate, scratch.up, 1, c.swiglu_limit, p);
+        for (out, scratch.row) |*y, v| y.* += v;
+        p.cast(out);
+    }
+};
 
 /// Byte-addressed native EXL3 matrix descriptor and its retained shard view.
 /// The codebook must already have been identified as mul1 by the caller.
@@ -163,11 +287,7 @@ pub const PackedMatrix = struct {
     }
 };
 
-fn roundBF16(x: f32) f32 {
-    const bits: u32 = @bitCast(x);
-    if (bits & 0x7fffffff > 0x7f800000) return @bitCast((bits & 0xffff0000) | 0x00400000);
-    return @bitCast((bits +% 0x7fff +% ((bits >> 16) & 1)) & 0xffff0000);
-}
+const roundBF16 = math.roundBF16;
 
 fn had128(buf: []f32) void {
     for (0..buf.len / 128) |block| {

@@ -20,25 +20,18 @@ inline float qsa_sigmoid(float v) {
 }
 
 // Only D=256 is used here. Two output dimensions per thread stay in registers.
-kernel void qwen4_qsa_online(
-    device const ushort* qg [[buffer(0)]], device const ushort* q [[buffer(1)]],
-    device const ushort* kcache [[buffer(2)]], device const ushort* vcache [[buffer(3)]],
-    device ushort* out [[buffer(4)]], constant QSAOnline& p [[buffer(5)]],
-    uint2 g [[threadgroup_position_in_grid]], uint2 thread_pos [[thread_position_in_threadgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+inline void qsa_online(
+    device const ushort* qg, device const ushort* q,
+    device const ushort* kcache, device const ushort* vcache, device ushort* out,
+    uint heads, uint kv_heads, uint length, uint h, uint tid, uint simd, uint lane,
+    threadgroup float* weights, threadgroup float& tile_max, threadgroup float& tile_sum) {
     constexpr uint D = 256u, Tile = 32u;
-    const uint h = g.x, row = g.y, tid = thread_pos.x;
-    // K/V for the entire slab is now resident; never attend beyond this row.
-    const uint length = p.position + row + 1u;
-    const uint kh = h / (p.heads / p.kv_heads);
-    const size_t query_offset = (size_t(row) * p.heads + h) * D;
-    device const ushort* query = q + query_offset;
+    const uint kh = h / (heads / kv_heads);
+    device const ushort* query = q + h * D;
     const ushort4 raw0 = reinterpret_cast<device const ushort4*>(query)[lane];
     const ushort4 raw1 = reinterpret_cast<device const ushort4*>(query)[lane + 32u];
     const float4 q0(qsa_fp32(raw0.x), qsa_fp32(raw0.y), qsa_fp32(raw0.z), qsa_fp32(raw0.w));
     const float4 q1(qsa_fp32(raw1.x), qsa_fp32(raw1.y), qsa_fp32(raw1.z), qsa_fp32(raw1.w));
-    threadgroup float weights[Tile];
-    threadgroup float tile_max, tile_sum;
     float max_so_far = -INFINITY, sum_so_far = 0.0f;
     float2 accum(0.0f);
     for (uint start = 0u; start < length; start += Tile) {
@@ -46,7 +39,7 @@ kernel void qwen4_qsa_online(
         for (uint t = simd; t < Tile; t += 4u) {
             float score = -INFINITY;
             if (t < count) {
-                device const ushort4* past = reinterpret_cast<device const ushort4*>(kcache + ((start + t) * p.kv_heads + kh) * D);
+                device const ushort4* past = reinterpret_cast<device const ushort4*>(kcache + ((start + t) * kv_heads + kh) * D);
                 const ushort4 a = past[lane], b = past[lane + 32u];
                 float dot = 0.0f;
                 dot = fma(q0.x, qsa_fp32(a.x), dot);
@@ -80,14 +73,51 @@ kernel void qwen4_qsa_online(
         sum_so_far = fma(sum_so_far, decay, tile_sum);
         accum *= decay;
         for (uint t = 0u; t < count; ++t) {
-            device const ushort* past = vcache + ((start + t) * p.kv_heads + kh) * D;
+            device const ushort* past = vcache + ((start + t) * kv_heads + kh) * D;
             accum = fma(float2(weights[t]), float2(qsa_fp32(past[tid]), qsa_fp32(past[tid + 128u])), accum);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const float inv = 1.0f / sum_so_far;
-    device const ushort* gate = qg + (size_t(row) * (p.heads + p.kv_heads) * 2u + h * 2u + 1u) * D;
-    out += query_offset;
+    device const ushort* gate = qg + (h * 2u + 1u) * D;
+    out += h * D;
     out[tid] = qsa_bf16(qsa_fp32(qsa_bf16(accum.x * inv)) * qsa_sigmoid(qsa_fp32(gate[tid])));
     out[tid + 128u] = qsa_bf16(qsa_fp32(qsa_bf16(accum.y * inv)) * qsa_sigmoid(qsa_fp32(gate[tid + 128u])));
+}
+
+kernel void qwen4_qsa_online(
+    device const ushort* qg [[buffer(0)]], device const ushort* q [[buffer(1)]],
+    device const ushort* kcache [[buffer(2)]], device const ushort* vcache [[buffer(3)]],
+    device ushort* out [[buffer(4)]], constant QSAOnline& p [[buffer(5)]],
+    uint2 g [[threadgroup_position_in_grid]], uint2 thread_pos [[thread_position_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint d = 256u;
+    const size_t query_base = size_t(g.y) * p.heads * d;
+    const size_t raw_base = size_t(g.y) * (p.heads + p.kv_heads) * 2u * d;
+    threadgroup float weights[32], tile_max, tile_sum;
+    // K/V for the entire slab is now resident; never attend beyond this row.
+    qsa_online(qg + raw_base, q + query_base, kcache, vcache, out + query_base,
+               p.heads, p.kv_heads, p.position + g.y + 1u, g.x, thread_pos.x, simd, lane,
+               weights, tile_max, tile_sum);
+}
+
+struct QSAActiveRow { uint lane, position; float rope_position; };
+struct QSAActive { uint capacity; QSAActiveRow rows[16]; };
+
+kernel void qwen4_qsa_online_active(
+    device const ushort* qg [[buffer(0)]], device const ushort* q [[buffer(1)]],
+    device const ushort* kcache [[buffer(2)]], device const ushort* vcache [[buffer(3)]],
+    device ushort* out [[buffer(4)]], constant QSAActive& p [[buffer(5)]],
+    uint2 g [[threadgroup_position_in_grid]], uint2 thread_pos [[thread_position_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const QSAActiveRow row = p.rows[g.y];
+    if (row.position >= 512u) return;  // Uniform for the whole threadgroup.
+    constexpr uint d = 256u, heads = 16u, kv_heads = 2u;
+    const size_t cache_base = size_t(row.lane) * p.capacity * kv_heads * d;
+    const size_t query_base = size_t(g.y) * heads * d;
+    const size_t raw_base = size_t(g.y) * (heads + kv_heads) * 2u * d;
+    threadgroup float weights[32], tile_max, tile_sum;
+    qsa_online(qg + raw_base, q + query_base, kcache + cache_base, vcache + cache_base, out + query_base,
+               heads, kv_heads, row.position + 1u, g.x, thread_pos.x, simd, lane,
+               weights, tile_max, tile_sum);
 }

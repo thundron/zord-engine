@@ -1,6 +1,6 @@
-//! Distinguish the Zord `deepseek_v4` MLA export from published V4.1-Flash.
-//! They are not interchangeable: the latter uses compressed/indexed shared KV,
-//! grouped output, mHC, and different Engram and router contracts.
+//! Separate configs for the flat Zord `deepseek_v4` export and published
+//! V4.1-Flash. V41Config describes the published text graph, not how to
+//! load its checkpoint. The legacy CLI guard still gates checkpoint forward.
 const std = @import("std");
 const Value = std.json.Value;
 const Object = std.json.ObjectMap;
@@ -76,8 +76,8 @@ pub fn detect(allocator: Allocator, io: std.Io, model_dir: []const u8) !Profile 
 }
 
 /// Intended for native CLI/dispatcher use before requesting a Metal device,
-/// opening a Qwen checkpoint or touching its PLE. Both DeepSeek layouts are
-/// recognized, but neither has a complete native checkpoint forward.
+/// opening a Qwen checkpoint or touching its PLE. This legacy dispatch
+/// guard does not describe the capabilities of the file-independent graph.
 pub fn rejectUnsupportedForward(allocator: Allocator, io: std.Io, model_dir: []const u8) !void {
     try checkForwardProfile(try detect(allocator, io, model_dir));
 }
@@ -273,6 +273,281 @@ fn layers(a: Allocator, obj: Object, key: []const u8, count: usize) ![]const usi
             return error.InvalidDeepSeekLayers;
     }
     return out;
+}
+
+pub const Yarn = struct {
+    factor: f32,
+    beta_fast: f32,
+    beta_slow: f32,
+    original_max_position_embeddings: usize,
+};
+
+pub const V41EngramConfig = struct {
+    layer_ids: []const usize,
+    num_embeddings: []const usize,
+    max_ngram_size: usize,
+    vocab_size: usize, // first prime search lower bound (not tokenizer size)
+    n_heads: usize, // per n-gram order
+    head_dim: usize,
+    pad_token_id: u32,
+    compressed_vocab_size: usize,
+
+    pub fn width(self: V41EngramConfig) usize {
+        return (self.max_ngram_size - 1) * self.n_heads * self.head_dim;
+    }
+};
+
+pub const LayerLayout = struct {
+    ratio: usize,
+    kv_source: ?usize,
+    index_source: ?usize,
+    emits_candidates: bool,
+    reads_candidates: bool,
+    engram_index: ?usize,
+};
+
+pub const V41Scoring = enum { sqrtsoftplus, softmax };
+
+/// The published V4.1 text-only architecture. A manually constructed config
+/// borrows its slices; parse() returns an owning wrapper. No quantization or
+/// tokenizer format is implicit in this type.
+pub const V41Config = struct {
+    hidden_size: usize,
+    vocab_size: usize,
+    num_hidden_layers: usize,
+    num_nextn_predict_layers: usize = 0,
+    max_position_embeddings: usize,
+    image_token_id: ?u32 = null,
+    rms_norm_eps: f32,
+    num_attention_heads: usize,
+    head_dim: usize,
+    qk_rope_head_dim: usize,
+    q_lora_rank: usize,
+    o_lora_rank: usize,
+    o_groups: usize,
+    sliding_window: usize,
+    rope_theta: f32,
+    compress_rope_theta: f32,
+    rope_scaling: Yarn,
+    compress_ratios: []const usize,
+    kv_source_layer_ids: []const usize,
+    index_source_layer_ids: []const usize,
+    index_n_heads: usize,
+    index_head_dim: usize,
+    index_topk: usize,
+    candidate_source_layer_id: ?usize = null,
+    candidate_topk_blocks: usize = 0,
+    candidate_block_size: usize = 0,
+    hc_sinkhorn_iters: usize,
+    hc_eps: f32,
+    moe_intermediate_size: usize,
+    n_routed_experts: usize,
+    num_experts_per_tok: usize,
+    scoring_func: V41Scoring = .sqrtsoftplus,
+    norm_topk_prob: bool,
+    routed_scaling_factor: f32,
+    swiglu_limit: f32,
+    engram: ?V41EngramConfig = null,
+
+    pub const Parsed = struct {
+        arena: std.heap.ArenaAllocator,
+        value: V41Config,
+
+        pub fn deinit(self: *Parsed) void {
+            self.arena.deinit();
+            self.* = undefined;
+        }
+    };
+
+    pub fn parse(gpa: Allocator, json: []const u8) !Parsed {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const root = try std.json.parseFromSliceLeaky(Value, a, json, .{});
+        if (try profileFromValue(root) != .published_v41) return error.NotDeepSeekV41Config;
+        const obj = if (root.object.get("text_config")) |text| blk: {
+            if (text != .object) return error.InvalidModelConfig;
+            break :blk text.object;
+        } else root.object;
+        if (try dim(obj, "num_key_value_heads") != 1 or try dim(obj, "hc_mult") != streams or
+            try dim(obj, "n_shared_experts") != 1 or !stringIs(obj, "hidden_act", "silu") or
+            try boolean(obj, "attention_bias", false) or try boolean(obj, "tie_word_embeddings", false) or
+            !try boolean(obj, "use_cache", true)) return error.UnsupportedDeepSeekV41Layout;
+        if (obj.get("attention_dropout")) |dropout| {
+            if (try numeric(dropout) != 0) return error.UnsupportedDeepSeekV41Layout;
+        }
+        const scoring = if (stringIs(obj, "scoring_func", "sqrtsoftplus")) V41Scoring.sqrtsoftplus else if (stringIs(obj, "scoring_func", "softmax")) V41Scoring.softmax else return error.UnsupportedDeepSeekRouting;
+        if (!stringIs(obj, "topk_method", "noaux_tc")) return error.UnsupportedDeepSeekRouting;
+        const rope_scaling = obj.get("rope_scaling") orelse return error.InvalidModelConfig;
+        if (rope_scaling != .object or !stringIs(rope_scaling.object, "rope_type", "yarn"))
+            return error.UnsupportedDeepSeekRoPE;
+        const ro = rope_scaling.object;
+        const n = try dim(obj, "num_hidden_layers");
+        const eg_layers = try layers(a, obj, "engram_layer_ids", n);
+        const value: V41Config = .{
+            .hidden_size = try dim(obj, "hidden_size"),
+            .vocab_size = try dim(obj, "vocab_size"),
+            .num_hidden_layers = n,
+            .num_nextn_predict_layers = try int(obj.get("num_nextn_predict_layers") orelse .{ .integer = 0 }),
+            .max_position_embeddings = try dim(obj, "max_position_embeddings"),
+            .image_token_id = if (root.object.get("image_token_id") orelse obj.get("image_token_id")) |v| @intCast(try int(v)) else null,
+            .rms_norm_eps = try requiredPositive(obj, "rms_norm_eps"),
+            .num_attention_heads = try dim(obj, "num_attention_heads"),
+            .head_dim = try dim(obj, "head_dim"),
+            .qk_rope_head_dim = try dim(obj, "qk_rope_head_dim"),
+            .q_lora_rank = try dim(obj, "q_lora_rank"),
+            .o_lora_rank = try dim(obj, "o_lora_rank"),
+            .o_groups = try dim(obj, "o_groups"),
+            .sliding_window = try dim(obj, "sliding_window"),
+            .rope_theta = try requiredPositive(obj, "rope_theta"),
+            .compress_rope_theta = try requiredPositive(obj, "compress_rope_theta"),
+            .rope_scaling = .{
+                .factor = try requiredPositive(ro, "factor"),
+                .beta_fast = try requiredPositive(ro, "beta_fast"),
+                .beta_slow = try requiredPositive(ro, "beta_slow"),
+                .original_max_position_embeddings = try dim(ro, "original_max_position_embeddings"),
+            },
+            .compress_ratios = try integers(a, obj, "compress_ratios"),
+            .kv_source_layer_ids = try layers(a, obj, "kv_source_layer_ids", n),
+            .index_source_layer_ids = try layers(a, obj, "index_source_layer_ids", n),
+            .index_n_heads = try dim(obj, "index_n_heads"),
+            .index_head_dim = try dim(obj, "index_head_dim"),
+            .index_topk = try dim(obj, "index_topk"),
+            .candidate_source_layer_id = if (obj.get("candidate_source_layer_id")) |v| try int(v) else null,
+            .candidate_topk_blocks = try int(obj.get("candidate_topk_blocks") orelse .{ .integer = 0 }),
+            .candidate_block_size = try int(obj.get("candidate_block_size") orelse .{ .integer = 0 }),
+            .hc_sinkhorn_iters = try dim(obj, "hc_sinkhorn_iters"),
+            .hc_eps = try requiredPositive(obj, "hc_eps"),
+            .moe_intermediate_size = try dim(obj, "moe_intermediate_size"),
+            .n_routed_experts = try dim(obj, "n_routed_experts"),
+            .num_experts_per_tok = try dim(obj, "num_experts_per_tok"),
+            .scoring_func = scoring,
+            .norm_topk_prob = try boolean(obj, "norm_topk_prob", true),
+            .routed_scaling_factor = try requiredPositive(obj, "routed_scaling_factor"),
+            .swiglu_limit = try numeric(obj.get("swiglu_limit") orelse return error.InvalidModelConfig),
+            .engram = if (eg_layers.len == 0) null else .{
+                .layer_ids = eg_layers,
+                .num_embeddings = try integers(a, obj, "engram_num_embeddings"),
+                .max_ngram_size = try dim(obj, "engram_max_ngram_size"),
+                .vocab_size = try dim(obj, "engram_vocab_size"),
+                .n_heads = try dim(obj, "engram_n_heads"),
+                .head_dim = try dim(obj, "engram_head_dim"),
+                .pad_token_id = @intCast(try int(obj.get("engram_pad_token_id") orelse return error.InvalidModelConfig)),
+                .compressed_vocab_size = try dim(obj, "engram_compressed_vocab_size"),
+            },
+        };
+        try value.validate();
+        return .{ .arena = arena, .value = value };
+    }
+
+    pub fn layerLayout(self: V41Config, layer: usize) LayerLayout {
+        const ratio = self.compress_ratios[layer];
+        const kv = if (ratio == 0) null else latest(self.kv_source_layer_ids, layer);
+        const index = if (ratio == 0) null else latest(self.index_source_layer_ids, layer);
+        return .{
+            .ratio = ratio,
+            .kv_source = kv,
+            .index_source = index,
+            .emits_candidates = self.candidate_source_layer_id == layer,
+            .reads_candidates = if (self.candidate_source_layer_id) |src| index == layer and layer > src else false,
+            .engram_index = if (self.engram) |eg| std.mem.indexOfScalar(usize, eg.layer_ids, layer) else null,
+        };
+    }
+
+    pub fn validate(self: V41Config) !void {
+        for ([_]usize{ self.vocab_size, self.hidden_size, self.num_hidden_layers, self.max_position_embeddings, self.num_attention_heads, self.head_dim, self.qk_rope_head_dim, self.q_lora_rank, self.o_lora_rank, self.o_groups, self.sliding_window, self.rope_scaling.original_max_position_embeddings, self.index_n_heads, self.index_head_dim, self.index_topk, self.hc_sinkhorn_iters, self.moe_intermediate_size, self.n_routed_experts, self.num_experts_per_tok }) |v| if (v == 0) return error.InvalidDeepSeekDimensions;
+        if (self.vocab_size > std.math.maxInt(u32) or self.num_attention_heads % self.o_groups != 0 or
+            self.qk_rope_head_dim % 2 != 0 or self.qk_rope_head_dim > self.head_dim or
+            self.qk_rope_head_dim > self.index_head_dim) return error.InvalidDeepSeekDimensions;
+        if (self.image_token_id) |id| if (id >= self.vocab_size) return error.TokenOutOfRange;
+        _ = try std.math.mul(usize, streams + 1, self.hidden_size);
+        _ = try std.math.mul(usize, self.num_attention_heads, self.head_dim);
+        _ = try std.math.mul(usize, self.o_groups, self.o_lora_rank);
+        _ = try std.math.mul(usize, self.index_n_heads, self.index_head_dim);
+        for ([_]f32{ self.rms_norm_eps, self.hc_eps, self.rope_theta, self.compress_rope_theta, self.rope_scaling.factor, self.rope_scaling.beta_fast, self.rope_scaling.beta_slow, self.routed_scaling_factor }) |v| if (!std.math.isFinite(v) or v <= 0) return error.InvalidModelConfig;
+        if (self.compress_rope_theta <= 1 or self.rope_scaling.factor < 1 or
+            self.rope_scaling.beta_fast < self.rope_scaling.beta_slow or
+            !std.math.isFinite(self.swiglu_limit) or self.swiglu_limit < 0) return error.InvalidModelConfig;
+        if (self.n_routed_experts > export_expert_limit or self.num_experts_per_tok > export_top_k_limit or
+            self.num_experts_per_tok > self.n_routed_experts) return error.UnsupportedDeepSeekRouting;
+        const total = try std.math.add(usize, self.num_hidden_layers, self.num_nextn_predict_layers);
+        if (self.compress_ratios.len != self.num_hidden_layers and self.compress_ratios.len != total)
+            return error.InvalidDeepSeekLayers;
+        for (self.compress_ratios[self.num_hidden_layers..]) |ratio| if (ratio != 0) return error.UnsupportedDeepSeekV41Layout;
+        for ([_][]const usize{ self.kv_source_layer_ids, self.index_source_layer_ids }) |ids| {
+            try validateLayerIds(ids, self.num_hidden_layers);
+            for (ids) |id| if (self.compress_ratios[id] == 0) return error.InvalidDeepSeekLayers;
+        }
+        if (self.candidate_source_layer_id) |src| {
+            if (src >= self.num_hidden_layers or
+                std.mem.indexOfScalar(usize, self.index_source_layer_ids, src) == null or
+                self.candidate_block_size == 0 or self.candidate_topk_blocks == 0) return error.InvalidDeepSeekLayers;
+        } else if (self.candidate_block_size != 0 or self.candidate_topk_blocks != 0) return error.InvalidDeepSeekLayers;
+        for (0..self.num_hidden_layers) |layer| {
+            const l = self.layerLayout(layer);
+            if (l.ratio == 0) continue;
+            if (l.ratio > 2) return error.UnsupportedDeepSeekV41Layout;
+            const kv = l.kv_source orelse return error.InvalidDeepSeekLayers;
+            const index = l.index_source orelse return error.InvalidDeepSeekLayers;
+            if (index < kv or self.compress_ratios[kv] != l.ratio or self.compress_ratios[index] != l.ratio)
+                return error.InvalidDeepSeekLayers;
+            // Candidate block IDs are absolute within the compressed
+            // sequence, so their geometry only requires the same ratio.
+            if (l.reads_candidates and self.compress_ratios[self.candidate_source_layer_id.?] != l.ratio)
+                return error.InvalidDeepSeekLayers;
+        }
+        if (self.engram) |e| {
+            try validateLayerIds(e.layer_ids, self.num_hidden_layers);
+            if (e.layer_ids.len == 0 or e.layer_ids.len != e.num_embeddings.len or e.pad_token_id >= self.vocab_size or
+                e.max_ngram_size < 2 or e.max_ngram_size > 8 or e.head_dim == 0 or e.n_heads == 0 or
+                e.vocab_size < 2 or e.compressed_vocab_size == 0 or e.compressed_vocab_size > self.vocab_size)
+                return error.InvalidEngramHash;
+            const heads = try std.math.mul(usize, e.max_ngram_size - 1, e.n_heads);
+            if (heads > 128) return error.InvalidEngramHash;
+            _ = try std.math.mul(usize, heads, e.head_dim);
+            for (e.num_embeddings) |rows| if (rows == 0) return error.InvalidEngramHash;
+        }
+    }
+};
+
+fn stringIs(obj: Object, key: []const u8, value: []const u8) bool {
+    const v = obj.get(key) orelse return false;
+    return v == .string and eql(v.string, value);
+}
+
+fn numeric(v: Value) !f32 {
+    const out: f32 = switch (v) {
+        .float => @floatCast(v.float),
+        .integer => @floatFromInt(v.integer),
+        else => return error.InvalidModelConfig,
+    };
+    if (!std.math.isFinite(out)) return error.InvalidModelConfig;
+    return out;
+}
+
+fn requiredPositive(obj: Object, key: []const u8) !f32 {
+    return positiveFloat(obj, key, 0);
+}
+
+fn integers(a: Allocator, obj: Object, key: []const u8) ![]const usize {
+    const v = obj.get(key) orelse return error.InvalidModelConfig;
+    if (v != .array) return error.InvalidModelConfig;
+    const out = try a.alloc(usize, v.array.items.len);
+    for (out, v.array.items) |*dst, item| dst.* = try int(item);
+    return out;
+}
+
+fn latest(ids: []const usize, layer: usize) ?usize {
+    var result: ?usize = null;
+    for (ids) |i| if (i <= layer) {
+        result = @max(result orelse 0, i);
+    };
+    return result;
+}
+
+fn validateLayerIds(ids: []const usize, n_layers: usize) !void {
+    for (ids, 0..) |id, i| if (id >= n_layers or std.mem.indexOfScalar(usize, ids[0..i], id) != null)
+        return error.InvalidDeepSeekLayers;
 }
 
 const t = std.testing;

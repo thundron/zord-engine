@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const vk_build = @import("zord_engine/vulkan/build.zig");
+const vk_build = @import("src/vulkan/build.zig");
 
 pub fn build(b: *std.Build) void {
     if (!std.mem.eql(u8, builtin.zig_version_string, "0.17.1")) @panic("zord-engine requires Zig 0.17.1");
@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
     const enable_metal = os == .macos and target.result.cpu.arch == .aarch64;
     const enable_vulkan = b.option(bool, "vulkan", "Build the native Vulkan backend (requires Vulkan headers and glslangValidator)") orelse true;
     const io = b.createModule(.{
-        .root_source_file = b.path("zord_engine/zig_io/src/zord_io.zig"),
+        .root_source_file = b.path("src/io/zord_io.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "vulkan_enabled", enable_vulkan);
     const runtime: ?*std.Build.Module = if (enable_vulkan) blk: {
         const vk_options = vk_build.Options.parse(b, target);
-        const path = b.path("zord_engine/vulkan");
+        const path = b.path("src/vulkan");
         const shaders = vk_build.compileShaders(b, path, vk_options.glslang);
         break :blk vk_build.runtimeModule(b, path, "src/native.zig", target, optimize, vk_options, shaders);
     } else null;
@@ -31,8 +31,11 @@ pub fn build(b: *std.Build) void {
     const modules: Modules = .{ .target = target, .optimize = optimize, .io = io, .options = options, .vulkan = runtime, .metal = library };
 
     const root = modules.create(b, "src/main.zig");
-    const exe = b.addExecutable(.{ .name = "zord-engine", .root_module = root, .version = .{ .major = 1, .minor = 22, .patch = 0 } });
+    const exe = b.addExecutable(.{ .name = "zord-engine", .root_module = root, .version = std.SemanticVersion.parse(@import("src/version.zig").number) catch unreachable });
     b.installArtifact(exe);
+    // Same native artifact, also invoked as the interactive command. Installing
+    // a copy avoids symbolic-link permissions on Windows.
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(exe.getEmittedBin(), .bin, if (os == .windows) "zord-chat.exe" else "zord-chat").step);
 
     const filters = if (b.option([]const u8, "test-filter", "Run native tests whose names contain this text")) |filter|
         b.dupeStrings(&.{filter})
@@ -41,7 +44,7 @@ pub fn build(b: *std.Build) void {
     const unit = b.addTest(.{ .root_module = modules.create(b, if (enable_metal) "src/tests.zig" else "src/platform_test.zig"), .filters = filters });
     const compile_tests = b.step("test-compile", "Compile native unit tests without running them");
     compile_tests.dependOn(&unit.step);
-    b.step("test", "Run native unit tests").dependOn(&b.addRunArtifact(unit).step);
+    b.step("test", "Run native unit tests").dependOn(runTests(b, unit));
     if (enable_vulkan) {
         var gpu_modules = modules;
         gpu_modules.metal = null;
@@ -49,14 +52,22 @@ pub fn build(b: *std.Build) void {
         const quant_gpu = b.addTest(.{ .root_module = modules.create(b, "src/quantize_vulkan_test.zig"), .filters = filters });
         compile_tests.dependOn(&gpu.step);
         compile_tests.dependOn(&quant_gpu.step);
-        b.step("test-vulkan", "Run native Vulkan tests on an actual GPU/ICD").dependOn(&b.addRunArtifact(gpu).step);
-        b.step("test-vulkan-quantize", "Compare the Vulkan trellis encoder to the Zig reference").dependOn(&b.addRunArtifact(quant_gpu).step);
+        b.step("test-vulkan", "Run native Vulkan tests on an actual GPU/ICD").dependOn(runTests(b, gpu));
+        b.step("test-vulkan-quantize", "Compare the Vulkan trellis encoder to the Zig reference").dependOn(runTests(b, quant_gpu));
         if (enable_metal) {
             const parity = b.addTest(.{ .root_module = modules.create(b, "src/vulkan_metal_parity_test.zig"), .filters = filters });
             compile_tests.dependOn(&parity.step);
-            b.step("test-gpu-parity", "Compare Qwen4 synthetic attention on Metal and Vulkan").dependOn(&b.addRunArtifact(parity).step);
+            b.step("test-gpu-parity", "Compare Qwen4 synthetic attention on Metal and Vulkan").dependOn(runTests(b, parity));
         }
     }
+}
+
+fn runTests(b: *std.Build, suite: *std.Build.Step.Compile) *std.Build.Step {
+    const run = b.addRunArtifact(suite);
+    // Live fixtures are selected through getenv(), and GPU/ICD availability
+    // is not part of the Zig compile cache key. Reuse the binary, not a result.
+    run.has_side_effects = true;
+    return &run.step;
 }
 
 fn metalLibrary(b: *std.Build) std.Build.LazyPath {
@@ -64,11 +75,13 @@ fn metalLibrary(b: *std.Build) std.Build.LazyPath {
     const exl3 = compileMetal(b, "src/shaders/exl3.metal", "exl3.air");
     const qsa = compileMetal(b, "src/shaders/qsa_online.metal", "qsa.air");
     const quant = compileMetal(b, "src/shaders/quantize_head.metal", "quant.air");
+    const flash = compileMetal(b, "src/shaders/deepseek_v41_attention.metal", "flash-v41.air");
     const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib" });
     link.addFileArg(stages);
     link.addFileArg(exl3);
     link.addFileArg(qsa);
     link.addFileArg(quant);
+    link.addFileArg(flash);
     link.addArg("-o");
     return link.addOutputFileArg("zord_qwen4.metallib");
 }

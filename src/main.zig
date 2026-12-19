@@ -9,6 +9,7 @@ const vulkan = @import("vulkan.zig");
 const quantize_cli = @import("quantize_cli.zig");
 const vision_cli = @import("vision_cli.zig");
 const spec_cli = @import("spec_cli.zig");
+const service_cli = @import("service_cli.zig");
 const vk_engine = @import("qwen4_vulkan.zig");
 const engine_mod = if (has_metal) @import("qwen4_metal.zig") else struct {};
 const Engine = if (has_metal) engine_mod.Engine else opaque {};
@@ -18,7 +19,7 @@ const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
 const Clock = std.Io.Clock.Timestamp;
 
-const version = "1.22.0";
+const version = @import("version.zig").number;
 const has_metal = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 const usage = "zord-engine " ++ version ++ " (pure-zig)\n" ++
     \\Usage:
@@ -36,7 +37,7 @@ const usage = "zord-engine " ++ version ++ " (pure-zig)\n" ++
     \\                    [--decode-tokens 64] [--warmup 1] [--runs 3] [--seed 42] [--no-lookahead] [--serial] [--fused-router] [--prefill-chunk 1..64] [--vector-prefill]
     \\                    [--profile [--verify-router]] [--batch-size 1|4] [--speculative sam|tree [--draft-tokens 4]]
     \\
-++ quantize_cli.usage;
+++ service_cli.usage ++ quantize_cli.usage;
 
 pub fn main(init: std.process.Init) u8 {
     var out_buf: [4096]u8 = undefined;
@@ -60,6 +61,8 @@ pub fn main(init: std.process.Init) u8 {
 fn mainInner(init: std.process.Init, out: *Writer) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const a = init.gpa;
+    const invoked = std.fs.path.basename(args[0]);
+    if (eq(invoked, "zord-chat") or eq(invoked, "zord-chat.exe")) return service_cli.execute(init, out, .chat, args[1..]);
     if (args.len < 2) return error.InvalidArguments;
     const cmd = args[1];
     if (eq(cmd, "--help") or eq(cmd, "help")) {
@@ -71,6 +74,8 @@ fn mainInner(init: std.process.Init, out: *Writer) !void {
         return out.writeAll("zord-engine " ++ version ++ " (pure-zig)\n");
     }
     if (eq(cmd, "quantize")) return quantize_cli.execute(a, init.io, out, args[2..]);
+    if (eq(cmd, "serve")) return service_cli.execute(init, out, .serve, args[2..]);
+    if (eq(cmd, "chat")) return service_cli.execute(init, out, .chat, args[2..]);
     const mode: Mode = std.meta.stringToEnum(Mode, cmd) orelse return error.InvalidArguments;
     const opt = try Options.parse(mode, args[2..]);
     if (mode == .tokenize) {
@@ -91,13 +96,24 @@ fn mainInner(init: std.process.Init, out: *Writer) !void {
         }
         if (model) |m| {
             try out.print("Model family: {s}\n", .{@tagName(m.family)});
-            if (m.family == .deepseek_v4) try out.print("DeepSeek layout: {s} (text inference unavailable)\n", .{@tagName(m.profile)});
+            if (m.family == .deepseek_v4) {
+                try out.print("DeepSeek layout: {s}; Flash-1214 text reference backend: CPU\n", .{@tagName(m.profile)});
+                if (m.profile == .published_v41) {
+                    const inventory = try @import("deepseek_checkpoint.zig").FlashInventory.scan(init.io, opt.model.?);
+                    try out.print("Flash-1214 EXL3 inventory: {d}/40 dense, {d}/40 routed, head={any}, DSpark={any}\n", .{
+                        @popCount(inventory.dense), @popCount(inventory.routed), inventory.head, inventory.dspark or (inventory.mtp_dense and inventory.mtp_native),
+                    });
+                }
+            }
         }
         return;
     }
     if (model) |m| {
-        try @import("deepseek_config.zig").checkForwardProfile(m.profile);
-        if (m.family == .deepseek_v4) return error.DeepSeekTextInferenceUnavailable;
+        if (m.family == .deepseek_v4) {
+            if (m.profile != .published_v41) return error.UnsupportedDeepSeekLayout;
+            if (mode != .run) return error.UnsupportedDeepSeekBenchmark;
+            return runDeepSeek(init, out, opt);
+        }
     }
     switch (backend) {
         .metal => if (has_metal) return runMetal(init, out, mode, opt) else unreachable,
@@ -115,6 +131,71 @@ fn identifyModel(a: Allocator, dir: []const u8) !model_family.Info {
     const json = try file.map();
     defer RegularFile.unmap(json);
     return model_family.identify(a, json);
+}
+
+fn runDeepSeek(init: std.process.Init, out: *Writer, opt: Options) !void {
+    if (opt.attachment != null or opt.metal_tuning or opt.bits == 8) return error.UnsupportedDeepSeekBackendOption;
+    const a = init.gpa;
+    const sampling = @import("sampling.zig");
+    const text_bound = if (opt.prompt) |prompt| prompt.len else opt.prompt_ids.?.len;
+    const context = @max(2, @min(262144, text_bound +| opt.max_tokens));
+    const spec: @import("inference_backend.zig").Speculation = if (opt.speculative_mode) |mode| switch (mode) {
+        .sam => .sam,
+        .tree => .tree,
+    } else .off;
+    var model = try @import("inference_backend.zig").Backend.init(init.io, a, .{
+        .root = opt.model,
+        .hple = opt.hple,
+        .tokenizer = opt.tokenizer,
+        .backend = std.meta.stringToEnum(@import("inference_backend.zig").Device, @tagName(opt.backend)).?,
+        .bits = opt.bits,
+        .context = context,
+        .slots = 1,
+        .speculation = spec,
+    });
+    defer model.deinit();
+    const original_eos = model.eos;
+    defer model.eos = original_eos;
+    if (opt.ignore_eos) model.eos = &.{};
+    const ids = if (opt.prompt) |prompt| try model.encode(a, prompt) else try parseIds(a, opt.prompt_ids.?);
+    defer a.free(ids);
+    if (ids.len == 0) return error.EmptyPrompt;
+    if (ids.len > context -| opt.max_tokens) return error.InvalidContextLength;
+    const chosen = try a.alloc(u32, opt.max_tokens);
+    defer a.free(chosen);
+    const candidates = try a.alloc(sampling.Candidate, model.vocab);
+    defer a.free(candidates);
+    var rng = std.Random.DefaultPrng.init(opt.seed);
+    const options: sampling.Options = .{ .temperature = opt.temperature, .top_p = opt.top_p };
+    const output: @import("inference_backend.zig").Backend.Output = if (opt.temperature == 0) .greedy else .logits;
+    try model.prefill(0, ids, output);
+    var next = try model.select(0, candidates, options, rng.random());
+    var drafter: ?spec_cli.Drafter = if (opt.speculative_mode != null) try spec_cli.Drafter.init(a, @intCast(context), spec_cli.min_match) else null;
+    defer if (drafter) |*d| d.deinit();
+    if (drafter) |*d| try d.start(ids);
+    var count: usize = 0;
+    while (count < chosen.len) {
+        if (drafter) |*d| {
+            const budget = @min(opt.draft_tokens + 1, chosen.len - count);
+            const tree = try d.propose(next, budget, model.eos, opt.speculative_mode.?);
+            if (tree.count > 1) {
+                const accepted = try model.verify(0, &tree, budget);
+                @memcpy(chosen[count..][0..accepted.count], accepted.tokens[0..accepted.count]);
+                try d.commit(accepted.tokens[0..accepted.count]);
+                count += accepted.count;
+                if (model.isEos(chosen[count - 1])) break;
+                next = accepted.winner;
+                continue;
+            }
+        }
+        chosen[count] = next;
+        count += 1;
+        if (model.isEos(next) or count == chosen.len) break;
+        if (drafter) |*d| try d.commit(&.{next});
+        try model.step(0, next, output);
+        next = try model.select(0, candidates, options, rng.random());
+    }
+    return printGeneration(out, a, opt, if (model.tok) |*t| t else null, chosen[0..count]);
 }
 
 fn runMetal(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !void {
@@ -765,10 +846,7 @@ fn benchBatch(out: *Writer, io: std.Io, a: Allocator, opt: Options, ids: []const
 }
 
 fn reportRss(out: *Writer) !void {
-    if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return;
-    var usage_stats: std.c.rusage = undefined;
-    if (std.c.getrusage(0, &usage_stats) == 0 and usage_stats.maxrss >= 0) {
-        const bytes = @as(u64, @intCast(usage_stats.maxrss)) * @as(u64, if (builtin.os.tag == .linux) 1024 else 1);
+    if (@import("observability.zig").peakRssBytes()) |bytes| {
         try out.print("peak RSS: {d} bytes ({d:.3} GB)\n", .{ bytes, @as(f64, @floatFromInt(bytes)) / 1e9 });
     }
 }

@@ -1,6 +1,14 @@
 //! Platform-neutral suites. The Apple GPU fixtures remain in tests.zig.
 test {
     _ = @import("main.zig");
+    _ = @import("service.zig");
+    _ = @import("service_cli.zig");
+    _ = @import("server_test.zig");
+    _ = @import("chat.zig");
+    _ = @import("chat_prompt.zig");
+    _ = @import("scheduler.zig");
+    _ = @import("sampling.zig");
+    _ = @import("text_stream.zig");
     _ = @import("model_family.zig");
     _ = @import("deepseek.zig");
     _ = @import("vision.zig");

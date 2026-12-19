@@ -1,4 +1,4 @@
-//! Phase 1 EXL3 Metal ABI (r1). No Metal driver dependency.
+//! EXL3 Metal ABI descriptor layout. No Metal driver dependency.
 //!
 //! All launch sizes below are *threadgroups*, not total threads. Requires
 //! 32-lane SIMDgroups, 512 threads per group, and 16 KiB of static threadgroup
