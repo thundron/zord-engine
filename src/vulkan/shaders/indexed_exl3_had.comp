@@ -2,9 +2,52 @@
 #extension GL_GOOGLE_include_directive : require
 #include "indexed_exl3.glsl"
 
+// Bound grouping work even at B=64, top_k=64. For the common top_k=8,
+// this is one tile across all 64 rows. Match by ID, not by router rank.
+const uint route_tile = 512u;
+shared uint route_mask[route_tile / 32u];
+
+void prepare_group(uint route, uint expert) {
+    uint lane = gl_LocalInvocationIndex;
+    uint begin = route / route_tile * route_tile;
+    uint end = min(begin + route_tile, route_count());
+    if (lane < route_tile / 32u) route_mask[lane] = 0u;
+    barrier();
+    for (uint j = lane; begin + j < end; j += 128u) {
+        if (uint(ids[begin + j]) == expert) atomicOr(route_mask[j / 32u], 1u << (j & 31u));
+    }
+    barrier();
+    if (lane != 0u) return;
+
+    uint self = route - begin, word = self / 32u, bit = 1u << (self & 31u);
+    uint earlier = bitCount(route_mask[word] & (bit - 1u));
+    for (uint j = 0u; j < word; ++j) earlier += bitCount(route_mask[j]);
+    uint dst = group_at(route);
+    if ((earlier & 3u) != 0u) {
+        y[dst] = 0.0;
+        return;
+    }
+
+    uint next = route_mask[word] & ~((bit - 1u) | bit);
+    uint count = 1u;
+    for (;;) {
+        while (next != 0u && count < 4u) {
+            y[dst + count++] = float(begin + word * 32u + uint(findLSB(next)));
+            next &= next - 1u;
+        }
+        if (count == 4u || ++word == route_tile / 32u) break;
+        next = route_mask[word];
+    }
+    // Initialize every field: consumers load all four before branching.
+    for (uint j = count; j < 4u; ++j) y[dst + j] = 0.0;
+    y[dst] = float(count);
+}
+
 void main() {
+    uint route = gl_WorkGroupID.y;
     uint expert = expert_id();
     if (expert >= pc.experts) return;
+    if (batched() && gl_WorkGroupID.x == 0u && gl_WorkGroupID.z == 0u) prepare_group(route, expert);
     bool is_up = gl_WorkGroupID.z != 0u;
     uint slot = is_up ? 2u : 0u;
     Projection p = lut[expert * 3u + slot];
@@ -13,7 +56,8 @@ void main() {
     uint width = subgroup_width(), lane = logical_lane(width);
     uint i = gl_WorkGroupID.x * 128u + lane;
     uint mode = (pc.modes >> (is_up ? 14u : 12u)) & 3u;
-    float v = rounded(x[i], mode) * uintBitsToFloat(slab_word(slot, p.a + i));
-    uint row = gl_WorkGroupID.y * (split ? 2u : 1u) + gl_WorkGroupID.z;
+    uint src = batched() ? route / pc.top_k * pc.K : 0u;
+    float v = rounded(x[src + i], mode) * uintBitsToFloat(slab_word(slot, p.a + i));
+    uint row = route * (split ? 2u : 1u) + gl_WorkGroupID.z;
     y[row * pc.K + i] = had128(vec2(v, 0.0), lane, width).x;
 }

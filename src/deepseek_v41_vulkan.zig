@@ -173,3 +173,56 @@ test "DeepSeek V4.1 native Vulkan: wrapped raw ring, packed rows and repeated di
     try engine.run(params, .{ .raw_start = 0xffffffff, .raw_count = 0, .selected_first = 0, .selected_count = 0 }, &query, &.{}, &.{}, &.{}, &sink, &out);
     for (out[0 .. heads * dim]) |x| try t.expectEqual(@as(f32, 0), x);
 }
+
+pub const Compute = struct {
+    device: *vulkan.Device,
+    descriptors: vulkan.BatchBindings = .{},
+
+    pub const Buffer = struct { id: u64, bytes: usize };
+
+    pub fn deinit(self: *Compute) void {
+        self.descriptors.deinit(self.device.state);
+    }
+
+    pub fn limit(self: Compute) usize {
+        return self.device.state.storageBufferRange();
+    }
+
+    pub fn allocate(self: Compute, bytes: usize) !Buffer {
+        return .{ .id = try self.device.allocateMapped(bytes), .bytes = bytes };
+    }
+
+    pub fn upload(self: Compute, bytes: []const u8) !Buffer {
+        return .{ .id = try self.device.upload(bytes), .bytes = bytes.len };
+    }
+
+    pub fn free(self: Compute, b: Buffer) void {
+        self.device.state.freeResident(b.id) catch {};
+    }
+
+    pub fn write(self: Compute, b: Buffer, bytes: []const u8) !void {
+        try self.device.state.writeResident(b.id, bytes.ptr, bytes.len, 0);
+    }
+
+    pub fn read(self: Compute, b: Buffer, bytes: []u8) !void {
+        try self.device.state.download(b.id, bytes.ptr, bytes.len);
+    }
+
+    pub fn submit(self: *Compute, calls: anytype) !void {
+        if (calls.len == 0) return;
+        const state = self.device.state;
+        try state.batchBeginBound(&self.descriptors);
+        errdefer state.batchAbort() catch {};
+        for (calls, 0..) |call, i| {
+            if (i != 0) try state.batchBarrier();
+            var ids: [6]u64 = undefined;
+            var capacities: [6]usize = undefined;
+            for (call.bindings, &ids, &capacities) |buffer, *id, *bytes| {
+                id.* = buffer.vulkan.id;
+                bytes.* = buffer.vulkan.bytes;
+            }
+            try state.batchDeepseekV41Attention(ids, capacities, call.groups, &call.push);
+        }
+        try state.batchSubmit();
+    }
+};

@@ -4,15 +4,15 @@
 // A workgroup, not a hardware subgroup, owns a query/head. No subgroup size
 // assumptions or optional shader capabilities (including BF16) are required.
 layout(local_size_x = 32) in;
-layout(set = 0, binding = 0, std430) readonly buffer Query      { float q_data[]; };
-layout(set = 0, binding = 1, std430) readonly buffer Raw        { float raw[]; };
-layout(set = 0, binding = 2, std430) readonly buffer Compressed { float compressed[]; };
+layout(set = 0, binding = 0, std430) readonly buffer Query      { uint q_data[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Raw        { uint raw[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Compressed { uint compressed[]; };
 layout(set = 0, binding = 3, std430) readonly buffer Routes     { uint routes[]; };
-layout(set = 0, binding = 4, std430) readonly buffer Sink       { float sink[]; };
-layout(set = 0, binding = 5, std430) writeonly buffer Out       { float result[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Sink       { uint sink[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer Out       { uint result[]; };
 layout(push_constant, std430) uniform Attention {
     uint head_dim, heads, queries, raw_rows, compressed_rows, selected_len;
-    float scale;
+    uint scale_bits;
     uint output_cast;
 } p;
 
@@ -21,15 +21,15 @@ const uint max_chunks = 16; // head_dim <= 512
 shared float partial[lanes];
 shared vec2 factors;
 
-float cast_output(float x) {
-    if (p.output_cast == 0) return x;
+float cast_output(float x, uint mode) {
+    if (mode == 0) return x;
     uint bits = floatBitsToUint(x);
     if ((bits & 0x7fffffffu) > 0x7f800000u)
         return uintBitsToFloat((bits & 0xffff0000u) | 0x00400000u);
     return uintBitsToFloat((bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u);
 }
 
-void main() {
+void attend() {
     const uint head = gl_WorkGroupID.x;
     const uint query = gl_WorkGroupID.y;
     const uint lane = gl_LocalInvocationID.x;
@@ -49,11 +49,11 @@ void main() {
     precise float acc[max_chunks];
     for (uint j = 0; j < chunks; ++j) {
         const uint col = j * lanes + lane;
-        q[j] = col < p.head_dim ? q_data[base + col] : 0.0;
+        q[j] = col < p.head_dim ? uintBitsToFloat(q_data[base + col]) : 0.0;
         acc[j] = 0.0;
     }
 
-    float peak = sink[head];
+    float peak = uintBitsToFloat(sink[head]);
     precise float mass = 1.0; // virtual zero-value sink row
     // All control flow enclosing barriers depends only on the group ID and
     // the immutable route buffer. Every invocation visits the same rows.
@@ -79,7 +79,7 @@ void main() {
             v[j] = 0.0;
             if (col < p.head_dim) {
                 const uint index = row * p.head_dim + col;
-                v[j] = from_raw ? raw[index] : compressed[index];
+                v[j] = uintBitsToFloat(from_raw ? raw[index] : compressed[index]);
             }
             dot += q[j] * v[j];
         }
@@ -88,7 +88,7 @@ void main() {
         if (lane == 0) {
             precise float total = 0.0;
             for (uint i = 0; i < lanes; ++i) total += partial[i];
-            const float score = p.scale * total;
+            const float score = uintBitsToFloat(p.scale_bits) * total;
             const float next_peak = max(peak, score);
             factors = vec2(exp(peak - next_peak), exp(score - next_peak));
             peak = next_peak;
@@ -101,6 +101,387 @@ void main() {
 
     for (uint j = 0; j < chunks; ++j) {
         const uint col = j * lanes + lane;
-        if (col < p.head_dim) result[base + col] = valid ? cast_output(acc[j] / mass) : 0.0;
+        if (col < p.head_dim) result[base + col] = floatBitsToUint(valid ? cast_output(acc[j] / mass, p.output_cast) : 0.0);
+    }
+}
+
+// Flash decode operations. The high bit of the last push word distinguishes
+// operations from attention. Matrix slab layout: deepseek_v41_ops.zig.
+#define X(i) uintBitsToFloat(q_data[(i)])
+#define W(i) raw[(i)]
+#define R(i) compressed[(i)]
+#define Z(i) uintBitsToFloat(routes[(i)])
+#define E(i) uintBitsToFloat(sink[(i)])
+#define STORE(i, v) result[(i)] = floatBitsToUint(v)
+#define STORE_ID(i, v) result[(i)] = (v)
+#define F uintBitsToFloat
+#define H(i) unpackHalf2x16(i).x
+#define SYNC() barrier()
+#define EXP exp
+#define LOG log
+#define PRECISE precise
+
+shared float had[128];
+shared uint best_ids[32];
+
+float sigmoid_value(float x) {
+    float ex = EXP(-abs(x));
+    return x >= 0.0 ? 1.0 / (1.0 + ex) : ex / (1.0 + ex);
+}
+
+float sqrt_softplus(float x) {
+    float u = EXP(-abs(x));
+    float y = 1.0 + u;
+    return sqrt(max(0.0, x) + (y == 1.0 ? u : LOG(y) * (u / (y - 1.0))));
+}
+
+float decode_e4m3(uint bits) {
+    uint mantissa = bits & 7u;
+    uint exponent = (bits >> 3u) & 15u;
+    if (exponent == 15u && mantissa == 7u) return F(0x7fc00000u);
+    float val = float(exponent == 0u ? mantissa : mantissa + 8u) * F((max(exponent, 1u) + 117u) << 23u);
+    return (bits & 128u) != 0u ? -val : val;
+}
+
+float decode_e8m0(uint bits) {
+    return F(bits == 255u ? 0x7fc00000u : (bits == 0u ? 0x00400000u : bits << 23u));
+}
+
+float mul1(uint state) {
+    uint x = state * 0x83dcd12du;
+    uint sum = (x & 255u) + ((x >> 8u) & 255u) + ((x >> 16u) & 255u) + (x >> 24u);
+    // The FMA result is an integer times 2^-18. Round the integer to
+    // 11 significant bits with ties-to-even, independently of half pack
+    // rounding modes. Small results are already representable as binary16.
+    int numerator = int((1024u + sum) * 1774u) - 1329 * 2048;
+    uint magnitude = uint(abs(numerator));
+    if (magnitude == 0u) return 0.0;
+    uint shift = uint(max(0, (findMSB(magnitude)) - 10));
+    if (shift != 0u) {
+        uint retained = magnitude >> shift;
+        uint halfway = 1u << (shift - 1u);
+        uint remainder = magnitude & ((1u << shift) - 1u);
+        if (remainder > halfway || (remainder == halfway && (retained & 1u) != 0u)) ++retained;
+        magnitude = retained << shift;
+    }
+    float rounded = float(magnitude) * (1.0 / 262144.0);
+    return numerator < 0 ? -rounded : rounded;
+}
+
+void operations(uint group, uint lane, uint a, uint b, uint c, uint d,
+                uint e, uint f, uint g, uint flags) {
+    const uint none = 0xffffffffu;
+    uint op = flags & 255u;
+    uint bf = flags & 256u;
+    uint i = group * 32u + lane;
+    if (op <= 3u) {
+        // a=K, b=N, c=0 for one matrix or number of route slots,
+        // d/e=first expert/count, f=destination offset for static chunks.
+        uint width = op == 1u ? a : b;
+        uint block = op == 2u ? 32u : 128u;
+        uint groups = (width + block - 1u) / block;
+        uint slot = group / groups;
+        uint tile = group % groups;
+        uint m = 0u;
+        if (c != 0u) {
+            uint id = R(slot);
+            if (id < d || id - d >= e) return;
+            m = W(id - d);
+        }
+        uint encoding = W(m);
+        uint rate = W(m + 1u);
+        uint data = m + W(m + 2u);
+        uint xi = g + ((flags & 512u) != 0u ? 0u : slot * a);
+        uint yi = slot * b;
+        if (op == 2u) {
+            uint row = tile * 32u + lane;
+            if (row >= b) return;
+            PRECISE float sum = 0.0;
+            if (encoding == 4u) {
+                uint scales = m + W(m + 5u);
+                for (uint j = 0u; j < a; ++j) {
+                    uint at = j * b + row;
+                    uint si = (row / 32u) * rate + j / 32u;
+                    uint wc = (W(data + at / 4u) >> ((at & 3u) * 8u)) & 255u;
+                    uint sc = (W(scales + si / 4u) >> ((si & 3u) * 8u)) & 255u;
+                    sum += X(xi + j) * (decode_e4m3(wc) * decode_e8m0(sc));
+                }
+            } else if (encoding != 3u) {
+                for (uint j = 0u; j < a; ++j) {
+                    uint at = j * b + row;
+                    uint code = W(data + (encoding == 0u ? at : at / 2u));
+                    if (encoding != 0u) code = (code >> ((at & 1u) * 16u)) & 65535u;
+                    float w = encoding == 0u ? F(code) : (encoding == 1u ? F(code << 16u) : H(code));
+                    sum += X(xi + j) * w;
+                }
+            } else {
+                uint words = 4u * rate;
+                uint bits = words * 32u;
+                for (uint kt = 0u; kt < a / 16u; ++kt) {
+                    uint ring = data + (kt * (b / 16u) + row / 16u) * words;
+                    for (uint j = 0u; j < 16u; ++j) {
+                        uint ring_lane = (row & 7u) * 4u + (j >> 2u);
+                        uint code = 4u * ((row >> 3u) & 1u) + (j & 2u) + (j & 1u);
+                        // The reference visits each lane before moving to
+                        // the next pair of inputs; keep that FMA order.
+                        uint take = (bits + ring_lane * words + (code + 1u) * rate / 2u - 16u) % bits;
+                        uint k = take / 32u;
+                        uint shift = take & 31u;
+                        uint hi = W(ring + k);
+                        uint state = shift <= 16u ? hi >> (16u - shift) :
+                            (hi << (shift - 16u)) | (W(ring + ((k + 1u) % words)) >> (48u - shift));
+                        uint col = 2u * (j >> 2u) + (j & 1u) + 4u * (j & 2u);
+                        sum = fma(Z(slot * a + kt * 16u + col), mul1(state & 65535u), sum);
+                    }
+                }
+            }
+            if ((flags & 2048u) != 0u) {
+                STORE(f + yi + row, cast_output(sum, bf));
+            } else {
+                STORE(yi + row, sum);
+            }
+            return;
+        }
+        if (op == 1u && encoding != 3u) return;
+        if (encoding != 3u) {
+            for (uint row = tile * 128u + lane; row < min(b, (tile + 1u) * 128u); row += 32u) {
+                STORE(f + yi + row, cast_output(X(yi + row), bf));
+            }
+            return;
+        }
+        uint base = tile * 128u;
+        uint meta = W(m + (op == 1u ? 3u : 4u));
+        for (uint j = lane; j < 128u; j += 32u) {
+            uint at = base + j;
+            had[j] = op == 1u ? X(xi + at) * F(W(m + meta + at)) : X(yi + at);
+        }
+        SYNC();
+        for (uint step = 1u; step < 128u; step *= 2u) {
+            for (uint j = lane; j < 64u; j += 32u) {
+                uint l = (j / step) * 2u * step + j % step;
+                float v0 = had[l];
+                float v1 = had[l + step];
+                had[l] = v0 + v1;
+                had[l + step] = v0 - v1;
+            }
+            SYNC();
+        }
+        uint scale = W(m + 5u);
+        uint bias = W(m + 6u);
+        for (uint j = lane; j < 128u; j += 32u) {
+            uint at = base + j;
+            PRECISE float v = had[j] * 0.08838834764831844;
+            if (op == 1u) {
+                STORE(slot * a + at, v);
+            } else {
+                v *= F(W(m + meta + at));
+                if (scale != none) v *= F(W(m + scale + at));
+                if (bias != none) v += F(W(m + bias + at));
+                STORE(f + yi + at, cast_output(v, bf));
+            }
+        }
+    } else if (op == 4u) {
+        // a=flattened residual width, b=Sinkhorn iterations, c/d=epsilons.
+        PRECISE float sum = 0.0;
+        for (uint j = lane; j < a; j += 32u) sum += X(j) * X(j);
+        had[lane] = sum;
+        SYNC();
+        if (lane != 0u) return;
+        sum = 0.0;
+        for (uint j = 0u; j < 32u; ++j) sum += had[j];
+        float inv = 1.0 / sqrt(sum / float(a) + F(c));
+        float eps = F(d);
+        for (uint j = 0u; j < 4u; ++j) {
+            STORE(j, sigmoid_value((Z(j) * inv) * F(W(0u)) + F(W(3u + j))) + eps);
+            STORE(4u + j, 2.0 * sigmoid_value((Z(4u + j) * inv) * F(W(1u)) + F(W(7u + j))));
+        }
+        float mixv[16];
+        for (uint j = 0u; j < 16u; ++j) mixv[j] = (Z(8u + j) * inv) * F(W(2u)) + F(W(11u + j));
+        for (uint iter = 0u; iter < b; ++iter) {
+            for (uint r = 0u; r < 16u; r += 4u) {
+                sum = eps;
+                if (iter == 0u) {
+                    float peak = max(max(mixv[r], mixv[r + 1u]), max(mixv[r + 2u], mixv[r + 3u]));
+                    sum = 0.0;
+                    for (uint j = r; j < r + 4u; ++j) {
+                        mixv[j] = EXP(mixv[j] - peak);
+                        sum += mixv[j];
+                    }
+                } else {
+                    for (uint j = r; j < r + 4u; ++j) sum += mixv[j];
+                }
+                for (uint j = r; j < r + 4u; ++j) mixv[j] = mixv[j] / sum + (iter == 0u ? eps : 0.0);
+            }
+            for (uint j = 0u; j < 4u; ++j) {
+                sum = eps;
+                for (uint r = j; r < 16u; r += 4u) sum += mixv[r];
+                for (uint r = j; r < 16u; r += 4u) mixv[r] /= sum;
+            }
+        }
+        for (uint j = 0u; j < 16u; ++j) STORE(8u + j, mixv[j]);
+    } else if (op == 5u || op == 6u) {
+        if (i >= a) return;
+        if (op == 5u) {
+            PRECISE float sum = 0.0;
+            for (uint s = 0u; s < 4u; ++s) sum += X(s * a + i) * F(W(s));
+            STORE(i, cast_output(sum, bf));
+        } else {
+            for (uint to = 0u; to < 4u; ++to) {
+                PRECISE float sum = 0.0;
+                for (uint s = 0u; s < 4u; ++s) sum += X(s * a + i) * F(W(8u + s * 4u + to));
+                STORE(to * a + i, cast_output(sum + F(W(4u + to)) * Z(i), bf));
+            }
+        }
+    } else if (op == 7u) {
+        // a=experts, b=top-k, g=routed scaling factor. The unweighted
+        // shared expert is an extra slot. Output order matches the oracle.
+        if (lane != 0u) return;
+        bool softmax = (flags & 1024u) != 0u;
+        float score[8];
+        float prob[8];
+        uint ids[8];
+        float peak = -F(0x7f800000u);
+        float denom = 1.0;
+        for (uint j = 0u; j < a; ++j) {
+            float v = X(j);
+            if (isnan(v) || isinf(v)) {
+                for (uint s = 0u; s <= b; ++s) STORE_ID(s, none);
+                return;
+            }
+            peak = max(peak, v);
+        }
+        if (softmax) {
+            denom = 0.0;
+            for (uint j = 0u; j < a; ++j) denom += EXP(X(j) - peak);
+        }
+        uint count = 0u;
+        for (uint j = 0u; j < a; ++j) {
+            float logit = X(j);
+            float v = softmax ? EXP(logit - peak) / denom : sqrt_softplus(logit);
+            float sel = softmax ? logit : (v + F(W(j)));
+            uint s = 0u;
+            while (s < count && sel <= score[s]) ++s;
+            if (s == b) continue;
+            count = min(count + 1u, b);
+            for (uint j2 = count - 1u; j2 > s; --j2) {
+                score[j2] = score[j2 - 1u];
+                prob[j2] = prob[j2 - 1u];
+                ids[j2] = ids[j2 - 1u];
+            }
+            score[s] = sel;
+            prob[s] = v;
+            ids[s] = j;
+        }
+        denom = 1.0;
+        if ((flags & 512u) != 0u && b > 1u) {
+            denom = 0.0;
+            for (uint s = 0u; s < b; ++s) denom += prob[s];
+            denom = softmax ? max(denom, 1e-12) : denom + 1e-20;
+        }
+        for (uint s = 0u; s < b; ++s) {
+            uint rank = 0u;
+            for (uint j = 0u; j < b; ++j) if (ids[j] < ids[s]) ++rank;
+            STORE_ID(rank, ids[s]);
+            STORE(b + 1u + rank, (prob[s] / denom) * F(g));
+        }
+        STORE_ID(b, a);
+        STORE(2u * b + 1u, 1.0);
+    } else if (op == 8u) {
+        // a=intermediate width, b=route slots, g=clamp limit.
+        if (i >= a * b || R(i / a) == none) return;
+        float gate = X(i);
+        float up = F(W(i));
+        float limit = F(g);
+        if (limit > 0.0) {
+            gate = min(gate, limit);
+            up = clamp(up, -limit, limit);
+        }
+        PRECISE float activated = (gate * sigmoid_value(gate)) * up;
+        STORE(i, cast_output(activated * F(R(b + i / a)), bf));
+    } else if (op == 9u) {
+        if (i >= a) return;
+        if (R(0u) == none) {
+            STORE(i, F(0x7fc00000u));
+            return;
+        }
+        PRECISE float sum = 0.0;
+        for (uint slot = 0u; slot < b; ++slot) sum += X(slot * a + i);
+        STORE(i, cast_output(sum, bf));
+    } else if (op == 10u) {
+        // a=logit count, [b,c)=permitted tokens, d=excluded token.
+        // A separate score buffer is optional (DSpark Markov addition).
+        float best = -F(0x7f800000u);
+        uint id = none;
+        bool invalid = false;
+        for (uint j = b + lane; j < min(a, c); j += 32u) {
+            if (j == d) continue;
+            float score = X(j);
+            if (e != 0u) {
+                score += E(j);
+                invalid = invalid || !(!isnan(score) && !isinf(score));
+            }
+            if (score > best || (score == best && j < id)) {
+                best = score;
+                id = j;
+            }
+        }
+        had[lane] = best;
+        had[32u + lane] = invalid ? 1.0 : 0.0;
+        best_ids[lane] = id;
+        SYNC();
+        if (lane == 0u) {
+            for (uint j = 1u; j < 32u; ++j) {
+                if (had[j] > best || (had[j] == best && best_ids[j] < id)) {
+                    best = had[j];
+                    id = best_ids[j];
+                }
+            }
+            for (uint j = 0u; j < 32u; ++j) if (had[32u + j] != 0.0) id = none;
+            STORE_ID(0u, id);
+        }
+    } else if (op == 11u) {
+        if (lane == 0u) {
+            PRECISE float sum = 0.0;
+            for (uint j = 0u; j < a; ++j) sum += X(j) * X(j);
+            had[0] = 1.0 / sqrt(sum / float(a) + F(g));
+        }
+        SYNC();
+        for (uint j = lane; j < a; j += 32u) {
+            PRECISE float value = (X(j) * had[0]) * F(W(j));
+            STORE(j, cast_output(value, bf));
+        }
+    } else if (op == 12u) {
+        uint offset = group * a;
+        if (lane == 0u) {
+            PRECISE float dot = 0.0;
+            PRECISE float qnorm = 0.0;
+            PRECISE float knorm = 0.0;
+            for (uint j = offset; j < offset + a; ++j) {
+                float x0 = X(j);
+                float k0 = Z(j);
+                dot += ((x0 * F(W(j))) * F(R(j))) * k0;
+                qnorm += x0 * x0;
+                knorm += k0 * k0;
+            }
+            float qi = 1.0 / sqrt(qnorm / float(a) + F(g));
+            float ki = 1.0 / sqrt(knorm / float(a) + F(g));
+            dot *= (qi * ki) * (1.0 / sqrt(float(a)));
+            float mag = sqrt(max(abs(dot), 1e-6));
+            had[0] = sigmoid_value(dot < 0.0 ? -mag : mag);
+        }
+        SYNC();
+        for (uint j = lane; j < a; j += 32u) {
+            PRECISE float value = X(offset + j) + had[0] * Z(4u * a + j);
+            STORE(offset + j, cast_output(value, bf));
+        }
+    }
+}
+
+void main() {
+    if ((p.output_cast & 0x80000000u) != 0u) {
+        operations(gl_WorkGroupID.x, gl_LocalInvocationID.x, p.head_dim, p.heads,
+            p.queries, p.raw_rows, p.compressed_rows, p.selected_len, p.scale_bits, p.output_cast);
+    } else {
+        attend();
     }
 }

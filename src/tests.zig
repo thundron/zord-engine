@@ -55,6 +55,89 @@ test "build-time metallib is embedded and loadable" {
     try std.testing.expectEqual(@as(usize, 32), exl3.threadExecutionWidth());
 }
 
+test "EXL3 5 bpw dense single, paired and four-row paths match generic projection" {
+    const abi = @import("exl3.zig");
+    const k = 2048;
+    const n = 512;
+    const rows = 3; // Exercise a pair and an unpaired row, and a short four-row group.
+    const trellis_bytes = k * n * 10 / 16;
+    const projection: abi.ProjectionParams = .{
+        .k = k,
+        .n = n,
+        .matrix = .{ .trellis = 0, .suh = trellis_bytes, .svh = trellis_bytes + k * 2, .scale = trellis_bytes + (k + n) * 2, .rate_x2 = 10 },
+    };
+    const group: abi.ProjectionGroup = .{
+        .rows = rows,
+        .count = 1,
+        .input_width = k,
+        .output_width = n,
+        .projections = @splat(projection),
+    };
+    var generic = group;
+    generic.projections[0].matrix.scale = abi.missing_offset; // Same unit scale, but bypasses the FP16 fast path.
+
+    const pool = metal.Pool.init();
+    defer pool.deinit();
+    const device = try metal.Device.init();
+    defer device.deinit();
+    const lib = try device.loadLibrary(@embedFile("zord_qwen4.metallib"));
+    defer lib.deinit();
+    const queue = try device.newQueue();
+    defer queue.deinit();
+    const pair = try lib.pipeline(device, "exl3_project_group");
+    defer pair.deinit();
+    const had = try lib.pipeline(device, "exl3_dense_input_had");
+    defer had.deinit();
+    const dot = try lib.pipeline(device, "exl3_dense_input_dot");
+    defer dot.deinit();
+    const weights = try device.newBuffer(trellis_bytes + (k + 2 * n) * 2);
+    defer weights.deinit();
+    const x = try device.newBuffer(rows * k * 2);
+    defer x.deinit();
+    const rotated = try device.newBuffer(rows * k * 4);
+    defer rotated.deinit();
+    const expected = try device.newBuffer(rows * n * 2);
+    defer expected.deinit();
+    const paired = try device.newBuffer(rows * n * 2);
+    defer paired.deinit();
+    const grouped = try device.newBuffer(rows * n * 2);
+    defer grouped.deinit();
+
+    var prng = std.Random.DefaultPrng.init(1210);
+    const rng = prng.random();
+    rng.bytes(weights.contents()[0..trellis_bytes]);
+    @memset(std.mem.bytesAsSlice(u16, weights.contents()[trellis_bytes..][0 .. (k + 2 * n) * 2]), 0x3c00);
+    for (std.mem.bytesAsSlice(u16, x.contents())[0 .. rows * k]) |*v|
+        v.* = 0x3e00 | (rng.int(u16) & 0x807f);
+
+    const cmd = try queue.commandBuffer();
+    const enc = try cmd.encoder();
+    enc.setPipeline(pair);
+    enc.setBuffer(0, x.binding());
+    enc.setBuffer(1, weights.binding());
+    for ([_]abi.ProjectionGroup{ generic, group }, [_]metal.Buffer{ expected, paired }) |params, y| {
+        enc.setBytes(2, std.mem.asBytes(&params));
+        enc.setBuffer(3, y.binding());
+        enc.dispatchGroups(.{ .width = n / 128, .height = (rows + 1) / 2 }, .{ .width = 512 });
+    }
+    enc.setPipeline(had);
+    enc.setBuffer(2, rotated.binding());
+    enc.setBytes(3, std.mem.asBytes(&group));
+    enc.dispatchGroups(.{ .width = k / 128, .height = rows }, .{ .width = 32 });
+    enc.barrier();
+    enc.setPipeline(dot);
+    enc.setBuffer(0, rotated.binding());
+    enc.setBuffer(2, grouped.binding());
+    enc.dispatchGroups(.{ .width = n / 128 }, .{ .width = 512 });
+    enc.end();
+    _ = try cmd.submitAndWait();
+
+    const ref = expected.contents()[0 .. rows * n * 2];
+    try std.testing.expect(!std.mem.allEqual(u8, ref, 0));
+    try std.testing.expectEqualSlices(u8, ref, paired.contents()[0..ref.len]);
+    try std.testing.expectEqualSlices(u8, ref, grouped.contents()[0..ref.len]);
+}
+
 test "batch4 BF16 and Q8 greedy heads match four vector dispatches bit for bit" {
     const pool = metal.Pool.init();
     defer pool.deinit();

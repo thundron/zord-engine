@@ -1,6 +1,34 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#define INDEXED_EXL3_VECTOR_INPUT
 #include "indexed_exl3.glsl"
+
+#ifdef INDEXED_EXL3_FUSED_HAD
+// Single-row Nano: each of the four SIMD32 waves rotates one 128-wide
+// segment of this split-K tile. No cross-workgroup producer is needed.
+shared float rotated_slice[512];
+
+void rotate_slice(Projection p, uint k0) {
+    uint lane = gl_SubgroupInvocationID;
+    uint base = gl_SubgroupID * 128u;
+    uvec4 src = k0 * 16u + base + lane + uvec4(0u, 32u, 64u, 96u);
+    uint mode = (pc.modes >> 12u) & 3u;
+    vec4 v;
+    for (uint j = 0u; j < 4u; ++j) {
+        uint i = src[j];
+        v[j] = rounded(x2[i / 2u][i & 1u], mode) * uintBitsToFloat(gate[p.a + i]);
+    }
+    for (uint stride = 1u; stride < 32u; stride <<= 1u) {
+        vec4 peer = subgroupShuffleXor(v, stride);
+        v = (lane & stride) == 0u ? v + peer : peer - v;
+    }
+    // Indexed Had applies stride 32 before stride 64 (unlike dense Had).
+    vec4 a = vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = vec4(a.xy + a.zw, a.xy - a.zw) * norm;
+    for (uint j = 0u; j < 4u; ++j) rotated_slice[base + lane + j * 32u] = v[j];
+    barrier();
+}
+#endif
 
 #ifdef INDEXED_EXL3_DOWN
 layout(std430, binding = 7) readonly buffer Router { float mixture[]; };
@@ -14,8 +42,7 @@ struct Fragment {
     uint word;
     uint next;
     uint last;
-    uvec4 left_lo;
-    uvec4 left_hi;
+    uint shift;
 };
 
 Fragment fragment_at(uint lane, uint rate) {
@@ -27,19 +54,22 @@ Fragment fragment_at(uint lane, uint rate) {
     // All supported rates have shift + 4*rate <= 80 (and hence their
     // final 16-bit window never requires a fourth source word).
     uint last = next + 1u == words ? 0u : next + 1u;
-    return Fragment(word, next, shift + words > 48u ? last : 0xffffffffu,
-                    shift + ((uvec4(1u, 2u, 3u, 4u) * rate) >> 1u),
-                    shift + ((uvec4(5u, 6u, 7u, 8u) * rate) >> 1u));
+    return Fragment(word, next, shift + words > 48u ? last : 0xffffffffu, shift);
 }
 
-vec4 decode_states(uvec4 offsets, uint a, uint b, uint c) {
-    uvec4 high = mix(mix(uvec4(a), uvec4(b), greaterThanEqual(offsets, uvec4(32u))),
-                     uvec4(c), greaterThanEqual(offsets, uvec4(64u)));
-    uvec4 low = mix(uvec4(b), uvec4(c), greaterThanEqual(offsets, uvec4(32u)));
-    uvec4 sh = offsets & 31u;
-    // For offsets >= 64 the state fits entirely in c; low is unused.
-    uvec4 code = ((high << sh) >> 16u) | ((low >> 1u) >> (31u - sh) >> 16u);
-    uvec4 hash = code * 0x83DCD12Du;
+uint align_window(uint a, uint b, uint shift) {
+    return (a << shift) | ((b >> 1u) >> (31u - shift));
+}
+
+uint state_code(uint a, uint b, uint c, uint end) {
+    if (end <= 16u) return a >> (16u - end);
+    if (end <= 48u) return (a << (end - 16u)) | (b >> (48u - end));
+    // The aligned stream ends at or before bit 64 for all indexed rates.
+    return (b << (end - 48u)) | (c >> (80u - end));
+}
+
+vec4 decode_states(uvec4 code) {
+    uvec4 hash = (code & 65535u) * 0x83DCD12Du;
     uvec4 pairs = (hash & 0x00ff00ffu) + ((hash >> 8u) & 0x00ff00ffu);
     vec4 sum = vec4((pairs & 65535u) + (pairs >> 16u));
     // Same exact half-rounded mul1 as exl3_decode: before the half
@@ -48,33 +78,121 @@ vec4 decode_states(uvec4 offsets, uint a, uint b, uint c) {
     return vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
 }
 
-vec2 dot_fragment(uint slot, uint base, Fragment f, vec4 input_values, vec2 acc) {
-    uint a = slab_word(slot, base + f.word);
-    uint b = slab_word(slot, base + f.next);
-    uint c = f.last == 0xffffffffu ? 0u : slab_word(slot, base + f.last);
-    vec4 lo = decode_states(f.left_lo, a, b, c);
-    vec4 hi = decode_states(f.left_hi, a, b, c);
+mat2x4 load_fragment(uint slot, uint base, Fragment f, uint rate) {
+    uint hi = slab_word(slot, base + f.word);
+    uint lo = slab_word(slot, base + f.next);
+    uint end = f.last == 0xffffffffu ? 0u : slab_word(slot, base + f.last);
+    uint a = align_window(hi, lo, f.shift), b = align_window(lo, end, f.shift), c = end << f.shift;
+#define CODE(i) state_code(a, b, c, (i) * rate / 2u)
+    vec4 lo_weights = decode_states(uvec4(CODE(1u), CODE(2u), CODE(3u), CODE(4u)));
+    vec4 hi_weights = decode_states(uvec4(CODE(5u), CODE(6u), CODE(7u), CODE(8u)));
+#undef CODE
+    return mat2x4(lo_weights, hi_weights);
+}
+
+vec2 dot_decoded(mat2x4 weights, vec4 input_values, vec2 acc) {
+    vec4 lo = weights[0], hi = weights[1];
     acc = fma(vec2(input_values.x), vec2(lo.x, hi.x), acc);
     acc = fma(vec2(input_values.y), vec2(lo.y, hi.y), acc);
     acc = fma(vec2(input_values.z), vec2(lo.z, hi.z), acc);
     return fma(vec2(input_values.w), vec2(lo.w, hi.w), acc);
 }
 
-vec4 tile_dots(uint slot, Projection p, uint n, uint tile, uint row, uint k0, uint k1, uint lane) {
+vec4 load_input(uint at) {
+#ifdef INDEXED_EXL3_FUSED_HAD
+    return vec4(rotated_slice[at], rotated_slice[at + 1u], rotated_slice[at + 8u], rotated_slice[at + 9u]);
+#else
+    return vec4(x2[at / 2u], x2[at / 2u + 4u]);
+#endif
+}
+
+vec4 tile_dots(uint slot, Projection p, uint n, uint tile, uint row, uint k0, uint k1, uint lane, uint rate) {
     uint nt = lane / 32u, fragment = lane % 32u;
-    uint words = 4u * p.p, stride = n / 16u * words;
+    uint words = 4u * rate, stride = n / 16u * words;
     uint ring = p.w + k0 * stride + (tile / 16u + nt) * words;
+#ifdef INDEXED_EXL3_FUSED_HAD
+    uint input_at = 2u * (lane & 3u);
+#else
     uint input_at = row + k0 * 16u + 2u * (lane & 3u);
-    Fragment f = fragment_at(fragment, p.p);
+#endif
+    Fragment f = fragment_at(fragment, rate);
     vec4 acc = vec4(0.0);
     for (uint kt = k0; kt < k1; ++kt, ring += stride, input_at += 16u) {
-        vec4 v = vec4(x[input_at], x[input_at + 1u], x[input_at + 8u], x[input_at + 9u]);
-        acc.xy = dot_fragment(slot, ring, f, v, acc.xy);
+        vec4 v = load_input(input_at);
+        acc.xy = dot_decoded(load_fragment(slot, ring, f, rate), v, acc.xy);
 #ifdef INDEXED_EXL3_DOWN
-        acc.zw = dot_fragment(slot, ring + 4u * words, f, v, acc.zw);
+        acc.zw = dot_decoded(load_fragment(slot, ring + 4u * words, f, rate), v, acc.zw);
 #endif
     }
     return acc;
+}
+
+// Only the weight load/decode is shared. Each column of acc carries one
+// route's own FP32 dot sequence, with the same K slices and FMA order as
+// tile_dots. Explicit indices keep the four accumulators registerable.
+vec4 dot_member(mat2x4 lo, mat2x4 hi, uint input_at, vec4 acc) {
+    vec4 v = load_input(input_at);
+    acc.xy = dot_decoded(lo, v, acc.xy);
+#ifdef INDEXED_EXL3_DOWN
+    acc.zw = dot_decoded(hi, v, acc.zw);
+#endif
+    return acc;
+}
+
+mat4 tile_group_dots(uint slot, Projection p, uint n, uint tile, uvec4 rows, uint count, uint k0, uint k1, uint lane, uint rate) {
+    uint nt = lane / 32u, fragment = lane % 32u;
+    uint words = 4u * rate, stride = n / 16u * words;
+    uint ring = p.w + k0 * stride + (tile / 16u + nt) * words;
+    uvec4 input_at = rows + k0 * 16u + 2u * (lane & 3u);
+    Fragment f = fragment_at(fragment, rate);
+    mat4 acc = mat4(0.0);
+    for (uint kt = k0; kt < k1; ++kt, ring += stride, input_at += 16u) {
+        mat2x4 lo = load_fragment(slot, ring, f, rate);
+#ifdef INDEXED_EXL3_DOWN
+        mat2x4 hi = load_fragment(slot, ring + 4u * words, f, rate);
+#else
+        mat2x4 hi = mat2x4(0.0);
+#endif
+        acc[0] = dot_member(lo, hi, input_at.x, acc[0]);
+        acc[1] = dot_member(lo, hi, input_at.y, acc[1]);
+        if (count > 2u) acc[2] = dot_member(lo, hi, input_at.z, acc[2]);
+        if (count > 3u) acc[3] = dot_member(lo, hi, input_at.w, acc[3]);
+    }
+    return acc;
+}
+
+// The rates used by the Nano routed bank are uniform across the workgroup.
+// glslang inlines the selected loop and removes dynamic bit-selection for
+// these constant windows; keep the generic variant for other EXL3 banks.
+#define INDEXED_RATE_DISPATCH(DOT) \
+    switch (p.p) { \
+        case 3u: return DOT(3u); \
+        case 4u: return DOT(4u); \
+        case 5u: return DOT(5u); \
+        case 6u: return DOT(6u); \
+        default: return DOT(p.p); \
+    }
+
+vec4 dot_route(uint slot, Projection p, uint n, uint tile, uint row, uint k0, uint k1, uint lane) {
+#define DOT(rate) tile_dots(slot, p, n, tile, row, k0, k1, lane, rate)
+    INDEXED_RATE_DISPATCH(DOT)
+#undef DOT
+}
+
+mat4 dot_group(uint slot, Projection p, uint n, uint tile, uvec4 rows, uint count, uint k0, uint k1, uint lane) {
+#define DOT(rate) tile_group_dots(slot, p, n, tile, rows, count, k0, k1, lane, rate)
+    INDEXED_RATE_DISPATCH(DOT)
+#undef DOT
+}
+#undef INDEXED_RATE_DISPATCH
+
+uvec4 route_group(uint route) {
+    if (!batched()) return uvec4(1u, 0u, 0u, 0u);
+    uint at = group_at(route);
+    vec2 leader = x2[at / 2u];
+    uint count = uint(leader.x);
+    if (count <= 1u) return uvec4(count, 0u, 0u, 0u);
+    return uvec4(uvec2(leader), uvec2(x2[at / 2u + 1u]));
 }
 
 vec4 reduce_quads(vec4 v, uint lane, uint width) {
@@ -101,30 +219,78 @@ vec4 reduce_quads(vec4 v, uint lane, uint width) {
 #endif
 }
 
-void main() {
-    uint width = subgroup_width(), lane = logical_lane(width);
-    uint route = gl_WorkGroupID.y;
-    uint block = gl_WorkGroupID.x;
-    uint col = (lane / 32u) * 16u + (lane % 32u) / 4u;
 #ifdef INDEXED_EXL3_DOWN
-    uint dst = route * pc.N;
-    Projection g, d, u;
-    bool good = route_projections(g, d, u);
-    if (block == 0u && lane == 0u) y[pc.top_k * pc.N + route] = good ? 1.0 : 0.0;
-    if (!good) return;
-    vec4 v = reduce_quads(tile_dots(1u, d, pc.N, block * 128u, route * pc.I, 0u, pc.I / 16u, lane), lane, width);
+void write_down(uint route, Projection d, uint col, uint lane, uint width, vec4 acc) {
+    vec4 v = reduce_quads(acc, lane, width);
     if ((lane & 3u) == 0u) {
         dots[col] = v.x; dots[col + 8u] = v.y;
         dots[col + 64u] = v.z; dots[col + 72u] = v.w;
     }
     barrier();
-    col = block * 128u + lane;
+    col = gl_WorkGroupID.x * 128u + lane;
     float val = had128(vec2(dots[lane], 0.0), lane, width).x;
     precise float weighted = finish_projection(1u, d, val, col, (pc.modes >> 6u) & 3u) * mixture[route];
-    y[dst + col] = weighted;
+    y[route * pc.N + col] = weighted;
+}
 #else
+void write_gate(uint route, uint part, uint col, uint lane, uint width, vec4 acc) {
+    vec4 v = reduce_quads(acc, lane, width);
+    if ((lane & 3u) == 0u) {
+        uint dst = (route * pc.parts + part) * (2u * pc.I) + col;
+        y[dst] = v.x; y[dst + 8u] = v.y;
+    }
+}
+#endif
+
+void main() {
+    uint width = subgroup_width(), lane = logical_lane(width);
+    uint route = gl_WorkGroupID.y;
+    uint block = gl_WorkGroupID.x;
+    uint col = (lane / 32u) * 16u + (lane % 32u) / 4u;
     uint expert = expert_id();
+#ifdef INDEXED_EXL3_DOWN
+    bool publish_valid = block == 0u && lane == 0u;
+    uint valid = route_count() * pc.N;
+    if (expert >= pc.experts) {
+        if (publish_valid) y[valid + route] = 0.0;
+        return;
+    }
+#else
     if (expert >= pc.experts) return;
+#endif
+
+    uvec4 group = route_group(route);
+    uint count = group.x;
+    if (count == 0u) return;
+    uvec4 members = uvec4(route, group.yzw);
+#ifdef INDEXED_EXL3_DOWN
+    Projection g, d, u;
+    bool good = expert_projections(expert, g, d, u);
+    if (publish_valid) {
+        for (uint j = 0u; j < count; ++j) y[valid + members[j]] = good ? 1.0 : 0.0;
+    }
+    if (!good) return;
+    uint tile = block * 128u;
+    if (count == 1u) {
+        vec4 v = dot_route(1u, d, pc.N, tile, route * pc.I, 0u, pc.I / 16u, lane);
+        write_down(route, d, col, lane, width, v);
+    } else {
+        mat4 v = dot_group(1u, d, pc.N, tile, members * pc.I, count, 0u, pc.I / 16u, lane);
+        write_down(members.x, d, col, lane, width, v[0]);
+        // The inverse Hadamard consumes all of dots[] before the next row
+        // may overwrite it (including on a subgroup of width 128).
+        barrier();
+        write_down(members.y, d, col, lane, width, v[1]);
+        if (count > 2u) {
+            barrier();
+            write_down(members.z, d, col, lane, width, v[2]);
+        }
+        if (count > 3u) {
+            barrier();
+            write_down(members.w, d, col, lane, width, v[3]);
+        }
+    }
+#else
     bool split = split_up(), is_up = split && block * 64u >= pc.I;
     uint slot = is_up ? 2u : 0u;
     uint n = split ? pc.I : 2u * pc.I;
@@ -132,14 +298,27 @@ void main() {
     if (!valid_exl3(p, pc.K, n, slab_size(slot))) return;
     uint part = gl_WorkGroupID.z, tiles = pc.K / 16u;
     uint k0 = tiles * part / pc.parts, k1 = tiles * (part + 1u) / pc.parts;
-    vec4 v;
+#ifdef INDEXED_EXL3_FUSED_HAD
+    rotate_slice(p, k0);
+#endif
+    uint row_stride = (split ? 2u : 1u) * pc.K;
+    uint tile = block * 64u;
+    uint dst_col = tile + col;
     // Select the slab before the K loop, not at every trellis word load.
-    if (is_up) v = tile_dots(2u, p, n, block * 64u - pc.I, (2u * route + 1u) * pc.K, k0, k1, lane);
-    else v = tile_dots(0u, p, n, block * 64u, route * (split ? 2u : 1u) * pc.K, k0, k1, lane);
-    v = reduce_quads(v, lane, width);
-    if ((lane & 3u) == 0u) {
-        uint dst = (route * pc.parts + part) * (2u * pc.I) + block * 64u + col;
-        y[dst] = v.x; y[dst + 8u] = v.y;
+    if (count == 1u) {
+        vec4 v;
+        if (is_up) v = dot_route(2u, p, n, tile - pc.I, route * row_stride + pc.K, k0, k1, lane);
+        else v = dot_route(0u, p, n, tile, route * row_stride, k0, k1, lane);
+        write_gate(route, part, dst_col, lane, width, v);
+    } else {
+        mat4 v;
+        uvec4 rows = members * row_stride;
+        if (is_up) v = dot_group(2u, p, n, tile - pc.I, rows + pc.K, count, k0, k1, lane);
+        else v = dot_group(0u, p, n, tile, rows, count, k0, k1, lane);
+        write_gate(members.x, part, dst_col, lane, width, v[0]);
+        write_gate(members.y, part, dst_col, lane, width, v[1]);
+        if (count > 2u) write_gate(members.z, part, dst_col, lane, width, v[2]);
+        if (count > 3u) write_gate(members.w, part, dst_col, lane, width, v[3]);
     }
 #endif
 }

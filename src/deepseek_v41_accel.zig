@@ -1,11 +1,14 @@
-//! Host/device bridge for Flash-1214 attention. Weight projections, route
-//! selection and cache ownership remain on the host. A GPU sees only the
-//! current token's causal raw suffix and selected compressed rows.
+//! Host/device bridge for Flash-1214. Attention receives the causal raw
+//! suffix and selected compressed rows from the host cache. The same device
+//! also owns the packed projection, mHC and MoE execution context.
 const std = @import("std");
 const builtin = @import("builtin");
 const shader = @import("deepseek_v41_gpu.zig");
 const mla = @import("deepseek_mla.zig");
 const forward = @import("deepseek_forward.zig");
+const compute = @import("deepseek_v41_compute.zig");
+const hc = @import("deepseek_hc.zig");
+const dspark = @import("deepseek_dspark.zig");
 const has_metal = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 const metal = if (has_metal) @import("metal.zig") else struct {};
 const vulkan = @import("vulkan.zig");
@@ -20,11 +23,16 @@ pub const Context = struct {
     comp: []f32,
     ids: []u32,
     driver: union(Kind) { metal: if (has_metal) MetalEngine else noreturn, vulkan: VulkanEngine },
+    compute_ops: ?compute.Compute = null,
 
     pub fn init(a: Allocator, c: forward.Config, capacity: usize, kind: Kind) !*Context {
+        return initWithDraft(a, c, capacity, kind, 0);
+    }
+
+    pub fn initWithDraft(a: Allocator, c: forward.Config, capacity: usize, kind: Kind, draft_rows: usize) !*Context {
         const self = try a.create(Context);
         errdefer a.destroy(self);
-        const raw_rows = @min(capacity, c.sliding_window);
+        const raw_rows = try std.math.add(usize, @min(capacity, c.sliding_window), draft_rows);
         const selected = @min(capacity, c.index_topk);
         const raw = try a.alloc(f32, try std.math.mul(usize, raw_rows, c.head_dim));
         errdefer a.free(raw);
@@ -46,7 +54,83 @@ pub const Context = struct {
         return self;
     }
 
+    pub fn enableCompute(self: *Context, c: forward.Config, draft_width: usize) !void {
+        std.debug.assert(self.compute_ops == null);
+        const driver: compute.Driver = switch (self.driver) {
+            .metal => |*drv| if (comptime has_metal) blk: {
+                const pool = metal.Pool.init();
+                defer pool.deinit();
+                const lib = try drv.device.loadLibrary(@embedFile("zord_qwen4.metallib"));
+                defer lib.deinit();
+                break :blk .{ .metal = try shader.Compute.init(drv.device, drv.queue, lib) };
+            } else unreachable,
+            .vulkan => |*drv| if (comptime vulkan.enabled) .{ .vulkan = .{ .device = &drv.device } } else unreachable,
+        };
+        self.compute_ops = try compute.Compute.init(self.a, driver, c, draft_width);
+    }
+
+    pub fn graphExecutor(self: *Context) forward.Executor {
+        return .{
+            .projector = .{ .context = &self.compute_ops.?, .run = project },
+            .prepare_sublayer = prepare,
+            .attention_projections = .{ .context = &self.compute_ops.?, .input = attentionInput, .output = attentionOutput },
+            .collapse_streams = collapse,
+            .inject_engram = injectEngram,
+            .finish_layer = finishLayer,
+            .read_head = head,
+        };
+    }
+
+    pub fn draftExecutor(self: *Context) dspark.HeadExecutor {
+        return .{ .context = &self.compute_ops.?, .main = draftMain, .score = draftScore };
+    }
+
+    fn draftMain(ptr: *anyopaque, w: dspark.MainProjection, x: []const f32, y: []f32) !void {
+        try cast(ptr).draftMain(w, x, y);
+    }
+
+    fn draftScore(ptr: *anyopaque, w: dspark.HeadWeights, head_weights: dspark.VocabularyProjection, previous: u32, hidden: []const f32, norm: []const f32) !dspark.HeadWeights.Score {
+        return cast(ptr).draftScore(w, head_weights, previous, hidden, norm);
+    }
+
+    fn cast(ptr: *anyopaque) *compute.Compute {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn project(ptr: *anyopaque, p: forward.Precision, w: forward.Linear, first: usize, x: []const f32, y: []f32) !void {
+        try cast(ptr).project(p, w, first, x, y);
+    }
+
+    fn prepare(ptr: *anyopaque, w: forward.HyperConnection, x: []const f32, pre: hc.PreMix, norm: []const f32, c: forward.Config, p: forward.Precision, out: []f32) !hc.Mixes {
+        return cast(ptr).prepare(w, x, pre, norm, c, p, out);
+    }
+
+    fn attentionInput(ptr: *anyopaque, w: forward.Attention, x: []const f32, qr: []f32, q: []f32, kv: []f32, eps: f32, p: forward.Precision) !void {
+        try cast(ptr).attentionInput(w, x, qr, q, kv, eps, p);
+    }
+
+    fn attentionOutput(ptr: *anyopaque, w: forward.Attention, groups: usize, rank: usize, x: []const f32, out: []f32, p: forward.Precision) !void {
+        try cast(ptr).attentionOutput(w, groups, rank, x, out, p);
+    }
+
+    fn collapse(ptr: *anyopaque, x: []const f32, pre: hc.PreMix, p: forward.Precision, y: []f32, norm: ?[]const f32, eps: f32) !void {
+        try cast(ptr).collapse(x, pre, p, y, norm, eps);
+    }
+
+    fn injectEngram(ptr: *anyopaque, w: forward.Engram, embedding: []const f32, residual: []f32, eps: f32, p: forward.Precision) !void {
+        try cast(ptr).injectEngram(w, embedding, residual, eps, p);
+    }
+
+    fn finishLayer(ptr: *anyopaque, ffn: forward.Ffn, c: forward.Config, p: forward.Precision, residual: []f32, mix: hc.Mixes, attn: []const f32) !hc.PreMix {
+        return cast(ptr).finishLayer(ffn, c, p, residual, mix, attn);
+    }
+
+    fn head(ptr: *anyopaque, w: forward.Linear, p: forward.Precision, x: []const f32, lo: u32, hi: u32, excluded: ?u32, logits: ?[]f32) !u32 {
+        return cast(ptr).head(w, p, x, lo, hi, excluded, logits);
+    }
+
     pub fn deinit(self: *Context) void {
+        if (self.compute_ops) |*dev| dev.deinit();
         switch (self.driver) {
             .metal => |*driver| if (comptime has_metal) driver.deinit(),
             .vulkan => |*driver| if (comptime vulkan.enabled) driver.deinit(),

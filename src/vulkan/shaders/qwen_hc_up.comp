@@ -10,39 +10,88 @@ layout(std430, set = 0, binding = 1) readonly buffer Weight { uvec4 w[]; };
 layout(std430, set = 0, binding = 2) readonly buffer Mid { vec4 mid[]; };
 layout(std430, set = 0, binding = 3) writeonly buffer Mix { float mix_out[]; };
 
-shared vec4 partial[128];
+// Grid (H/4, ceil(M/4), 1); normed, mid, and mix are row-major.
+layout(push_constant) uniform Params { uint m; } pc;
+
+shared vec4 partial[ROW_TILE][128];
+
+void loadMid(uint row, uint lane, out vec4 even, out vec4 odd) {
+    uint at = row * (R / 4u) + lane * 2u;
+    vec4 x0 = mid[at], x1 = mid[at + 1u];
+    even = vec4(x0.xz, x1.xz);
+    odd = vec4(x0.yw, x1.yw);
+}
+
+float dotLane(vec4 even, vec4 odd, vec4 aEven, vec4 aOdd) {
+    return dotPart(fma(even, aEven, vec4(0.0)), fma(odd, aOdd, vec4(0.0)));
+}
+
+void storeResult(uint row, uint col, vec4 dots) {
+    precise float collapsed = 0.0;
+    for (uint s = 0u; s < S; ++s) {
+        uint word = normed[(row * W + s * H + col) / 2u];
+        uint bits = (col & 1u) == 0u ? word << 16u : word & 0xffff0000u;
+        collapsed += uintBitsToFloat(bits) * sigmoid(dots[s]);
+    }
+    mix_out[row * H + col] = roundBf16(collapsed * (1.0 / float(S)));
+}
 
 void main() {
     bool fast = gl_SubgroupSize == 32u && gl_NumSubgroups == 4u;
     uint local = gl_LocalInvocationIndex;
     uint lane = fast ? gl_SubgroupInvocationID : (local % 32u);
     uint col = gl_WorkGroupID.x * 4u + (fast ? gl_SubgroupID : local / 32u);
-    vec4 x0 = mid[lane * 2u], x1 = mid[lane * 2u + 1u];
-    vec4 even = vec4(x0.xz, x1.xz), odd = vec4(x0.yw, x1.yw);
-    vec4 dots;
+#ifdef QWEN_HC_SINGLE
+    const uint row = 0u, count = 1u;
+#else
+    uint row = gl_WorkGroupID.y * ROW_TILE;
+    uint count = min(pc.m - row, ROW_TILE);
+#endif
+    vec4 e0, o0, e1, o1, e2, o2, e3, o3;
+    loadMid(row, lane, e0, o0);
+    if (count > 1u) loadMid(row + 1u, lane, e1, o1);
+    if (count > 2u) loadMid(row + 2u, lane, e2, o2);
+    if (count > 3u) loadMid(row + 3u, lane, e3, o3);
+    vec4 d0, d1, d2, d3;
     for (uint s = 0u; s < S; ++s) {
         uvec4 a = w[(s * H + col) * (R / 8u) + lane];
-        dots[s] = dotPart(fma(even, bf16Even(a), vec4(0.0)), fma(odd, bf16Odd(a), vec4(0.0)));
+        vec4 aEven = bf16Even(a), aOdd = bf16Odd(a);
+        d0[s] = dotLane(e0, o0, aEven, aOdd);
+        if (count > 1u) d1[s] = dotLane(e1, o1, aEven, aOdd);
+        if (count > 2u) d2[s] = dotLane(e2, o2, aEven, aOdd);
+        if (count > 3u) d3[s] = dotLane(e3, o3, aEven, aOdd);
     }
     if (fast) {
         // Rank 256 fills exactly 32 of the old GEMV's vector-load lanes.
-        dots = subgroupAdd(dots);
+        d0 = subgroupAdd(d0);
+        if (count > 1u) d1 = subgroupAdd(d1);
+        if (count > 2u) d2 = subgroupAdd(d2);
+        if (count > 3u) d3 = subgroupAdd(d3);
     } else {
-        partial[local] = dots;
+        partial[0][local] = d0;
+        if (count > 1u) partial[1][local] = d1;
+        if (count > 2u) partial[2][local] = d2;
+        if (count > 3u) partial[3][local] = d3;
         barrier();
         for (uint stride = 16u; stride > 0u; stride >>= 1u) {
-            if (lane < stride) partial[local] += partial[local + stride];
+            if (lane < stride) {
+                uint other = local + stride;
+                partial[0][local] += partial[0][other];
+                if (count > 1u) partial[1][local] += partial[1][other];
+                if (count > 2u) partial[2][local] += partial[2][other];
+                if (count > 3u) partial[3][local] += partial[3][other];
+            }
             barrier();
         }
-        dots = partial[local];
+        d0 = partial[0][local];
+        if (count > 1u) d1 = partial[1][local];
+        if (count > 2u) d2 = partial[2][local];
+        if (count > 3u) d3 = partial[3][local];
     }
     if (lane == 0u) {
-        precise float collapsed = 0.0;
-        for (uint s = 0u; s < S; ++s) {
-            uint word = normed[(s * H + col) / 2u];
-            uint bits = (col & 1u) == 0u ? word << 16u : word & 0xffff0000u;
-            collapsed += uintBitsToFloat(bits) * sigmoid(dots[s]);
-        }
-        mix_out[col] = roundBf16(collapsed * (1.0 / float(S)));
+        storeResult(row, col, d0);
+        if (count > 1u) storeResult(row + 1u, col, d1);
+        if (count > 2u) storeResult(row + 2u, col, d2);
+        if (count > 3u) storeResult(row + 3u, col, d3);
     }
 }

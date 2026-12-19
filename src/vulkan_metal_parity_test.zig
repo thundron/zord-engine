@@ -69,6 +69,13 @@ test "synthetic Qwen4 QSA including BF16 rounding and causal cache agrees across
     var v_values: [n_kv]f32 = undefined;
     var phase: [rotary / 2 + 1]f32 = undefined;
     var result: [n_query]f32 = undefined;
+    // Use deliberately padded phase rows to exercise the matrix push ABI.
+    const phase_pitch = rotary / 2 + 3;
+    var slab_qg: [sequence][2 * n_query]f32 = undefined;
+    var slab_k: [sequence][n_kv]f32 = undefined;
+    var slab_v: [sequence][n_kv]f32 = undefined;
+    var slab_phase: [sequence][phase_pitch]f32 = @splat(@splat(0));
+    var slab_expected: [sequence][n_query]f32 = undefined;
     fill(norms[0..width], 0, 7, 512);
     fill(norms[width..], 1, 13, 512);
     pack(std.mem.bytesAsSlice(u16, q_norm.contents()), norms[0..width]);
@@ -96,6 +103,10 @@ test "synthetic Qwen4 QSA including BF16 rounding and causal cache agrees across
         const pos: f32 = @floatFromInt(row);
         for (phase[0 .. rotary / 2], inv_freq) |*f, inv| f.* = pos * inv;
         phase[rotary / 2] = @bitCast(@as(u32, @intCast(row)));
+        slab_qg[row] = qg_values;
+        slab_k[row] = k_values;
+        slab_v[row] = v_values;
+        slab_phase[row][0..phase.len].* = phase;
         pack(std.mem.bytesAsSlice(u16, qg.contents()), &qg_values);
         pack(std.mem.bytesAsSlice(u16, key.contents()), &k_values);
         pack(std.mem.bytesAsSlice(u16, value.contents()), &v_values);
@@ -117,6 +128,7 @@ test "synthetic Qwen4 QSA including BF16 rounding and causal cache agrees across
         try qwen.recordQsa(state, bindings, @intCast(row));
         try state.batchSubmit();
         try state.download(bindings.out, std.mem.asBytes(&result).ptr, @sizeOf(@TypeOf(result)));
+        slab_expected[row] = result;
         for (result, std.mem.bytesAsSlice(u16, out.contents())) |actual, expected_bits| {
             const expected = bf16(expected_bits);
             try t.expect(std.math.isFinite(actual) and std.math.isFinite(expected));
@@ -126,4 +138,26 @@ test "synthetic Qwen4 QSA including BF16 rounding and causal cache agrees across
     }
     try t.expect(max_signal > 0.001);
     try t.expectApproxEqAbs(@as(f32, 0), max_err, 1e-4);
+
+    const slab = qwen.QsaBindings{
+        .qg = try vk.upload(std.mem.asBytes(&slab_qg)),
+        .key = try vk.upload(std.mem.asBytes(&slab_k)),
+        .value = try vk.upload(std.mem.asBytes(&slab_v)),
+        .phase = try vk.upload(std.mem.asBytes(&slab_phase)),
+        .norms = vk_norm,
+        .q_rot = try vk.allocate(sequence * n_query * 4),
+        .k_cache = try vk.allocate(sequence * n_kv * 4),
+        .v_cache = try vk.allocate(sequence * n_kv * 4),
+        .out = try vk.allocate(sequence * n_query * 4),
+    };
+    const state = vk.state;
+    try state.batchBegin();
+    errdefer state.batchAbort() catch {};
+    try state.batchQwenNanoQsaPrepareRows(.{ slab.qg, slab.key, slab.value, slab.norms, slab.phase, slab.q_rot, slab.k_cache, slab.v_cache }, sequence - 1, sequence, phase_pitch);
+    try state.batchBarrier();
+    try state.batchQwenNanoQsaDecodeRows(.{ slab.q_rot, slab.k_cache, slab.v_cache, slab.qg, slab.out, slab.phase }, sequence - 1, sequence, phase_pitch);
+    try state.batchSubmit();
+    var slab_actual: @TypeOf(slab_expected) = undefined;
+    try state.download(slab.out, std.mem.asBytes(&slab_actual).ptr, @sizeOf(@TypeOf(slab_actual)));
+    for (&slab_expected, &slab_actual) |*want, *got| try t.expectEqualSlices(f32, want, got);
 }

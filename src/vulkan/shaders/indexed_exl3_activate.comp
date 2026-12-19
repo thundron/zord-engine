@@ -4,7 +4,7 @@
 
 void main() {
     Projection g, d, u;
-    if (!route_projections(g, d, u)) return;
+    if (!expert_projections(expert_id(), g, d, u)) return;
     uint width = subgroup_width(), lane = logical_lane(width);
     uint col = gl_WorkGroupID.x * 128u + lane;
     uint at = (gl_WorkGroupID.y * pc.parts) * (2u * pc.I) + col;

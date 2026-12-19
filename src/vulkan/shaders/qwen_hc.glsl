@@ -1,9 +1,10 @@
-// Fixed Qwen Nano B=1 hyper-connection geometry. Graph activations are
-// BF16-rounded FP32 except for this graph's private packed norm scratch.
+// Fixed per-row Qwen Nano hyper-connection geometry. Graph activations
+// are BF16-rounded FP32 except for the private packed norm scratch.
 const uint H = 2048u;
 const uint S = 4u;
 const uint W = H * S;
 const uint R = 256u;
+const uint ROW_TILE = 4u;
 
 uint bf16Bits(float x) {
     uint bits = floatBitsToUint(x);
@@ -28,3 +29,33 @@ vec4 bf16Odd(uvec4 v) { return uintBitsToFloat(v & 0xffff0000u); }
 float dotPart(vec4 even, vec4 odd) {
     return dot(even, vec4(1.0)) + dot(odd, vec4(1.0));
 }
+
+float injectResidual(float h, float delta, float gate) {
+    precise float sum = h + delta * gate;
+    return roundBf16(sum);
+}
+
+#ifdef QWEN_HC_NORM_REDUCE
+shared float sums[64];
+
+// Both norm paths use the same lane mapping, 64 strided FMA chains, and
+// halving tree. The 32-lane shuffle path evaluates that same tree for lane 0.
+float normInv(float squares, uint lane, bool fast) {
+    sums[lane] = squares;
+    barrier();
+    if (fast) {
+        uint slot = gl_SubgroupInvocationID;
+        float sum = sums[slot] + sums[slot + 32u];
+        for (uint stride = 16u; stride > 0u; stride >>= 1u)
+            sum += subgroupShuffleXor(sum, stride);
+        squares = subgroupShuffle(sum, 0u);
+    } else {
+        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) sums[lane] += sums[lane + stride];
+            barrier();
+        }
+        squares = sums[0];
+    }
+    return inversesqrt(squares * (1.0 / float(H)) + 1e-6);
+}
+#endif

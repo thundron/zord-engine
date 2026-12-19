@@ -1403,7 +1403,7 @@ pub const Engine = struct {
             const sh_up = try layerProj(model, idx, "mlp.shared_expert.up_proj", hidden, intermediate);
             const sh_down = try layerProj(model, idx, "mlp.shared_expert.down_proj", intermediate, hidden);
             l.shared_params = .{ .gate = sh_gate.params.matrix, .up = sh_up.params.matrix, .down = sh_down.params.matrix };
-            if (!l.shared_params.gate.sharedFastLayout() or !l.shared_params.up.sharedFastLayout() or !l.shared_params.down.sharedFastLayout())
+            if (!l.shared_params.gate.alignedF16Layout() or !l.shared_params.up.alignedF16Layout() or !l.shared_params.down.alignedF16Layout())
                 return error.UnsupportedSharedExpertLayout;
             l.shared_shard = sh_gate.shard;
             l.shared_scalar = try layerWeight(model, idx, "mlp.shared_expert_gate.weight");
@@ -1688,7 +1688,7 @@ pub const Engine = struct {
     }
 
     fn canSplitOutput(p: Proj) bool {
-        return p.params.k == 4096 and p.params.n == hidden and p.params.matrix.sharedFastLayout();
+        return p.params.k == 4096 and p.params.n == hidden and p.params.matrix.alignedF16Layout();
     }
 
     fn project(self: *const Engine, enc: metal.Encoder, p: Proj, x: B, out: B) void {
@@ -1712,7 +1712,7 @@ pub const Engine = struct {
         var params = group.params;
         params.rows = rows;
         const dense = rows >= 4 and group.params.input_width == hidden and for (params.projections[0..params.count]) |p| {
-            if (!(p.n == 512 or p.n == 4096 or p.n == 8192) or !p.matrix.sharedFastLayout()) break false;
+            if (!(p.n == 512 or p.n == 4096 or p.n == 8192) or !p.matrix.alignedF16Layout()) break false;
         } else true;
         if (dense) {
             const rotated = self.rows.expert_dots;

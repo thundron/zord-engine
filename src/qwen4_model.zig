@@ -1,13 +1,12 @@
-//! Native text-weight loader for Qwen4-35B-A3B-Megazord-Nano-EXL3.
-//! Dimensions and key templates describe this export, not arbitrary Qwen4 configs.
+//! Native text-weight loader for Qwen4-35B-A3B-Megazord EXL3 exports.
+//! Dimensions and key templates describe this model, not arbitrary Qwen4 configs.
 //! Vision, tokenizer and the external HPLE table are separate from these weights.
 //!
-//! Dense EXL3 groups use a 4-bpw I16 trellis [K/16,N/16,64], where K
-//! is input width and N is output width. The routed names are
+//! Dense and routed EXL3 groups use an I16 trellis [K/16,N/16,16*bpw],
+//! where K is input width and N is output width. The routed names are
 //! layers.{L}.experts.{E}.{gate_up|down}.{trellis|suh|svh|out_scales}.
-//! Their logical [N,K] shapes are [1024,2048] and [2048,512]; trellis
-//! words per tile are 24/32/40/48 (1.5/2/2.5/3 bpw). The three F16
-//! vectors are [K], [N] and [N] respectively, in mul1 codebook format.
+//! Their logical [N,K] shapes are [1024,2048] and [2048,512]. The three
+//! F16 vectors are [K], [N] and [N] respectively, in mul1 codebook format.
 const std = @import("std");
 const metal = @import("metal.zig");
 const safetensors = @import("safetensors.zig");
@@ -36,9 +35,10 @@ pub fn attention(layer: usize) error{InvalidLayer}!Attention {
     return if (layer % 4 == 3) .qsa else .gdn;
 }
 
-/// Both fields borrow from Model and must not be released. Dense offsets may
-/// be used directly as typed bindings. Routed offsets can be unaligned: bind
-/// the whole buffer at offset zero and pass the byte offset in the EXL3 ABI.
+/// Both fields borrow from Model and must not be released. Dense bindings
+/// are aligned; their GPU offsets may differ from tensor.offset in the file.
+/// Routed offsets can be unaligned: bind the whole buffer at offset zero and
+/// pass the byte offset in the EXL3 ABI.
 pub const Resolved = struct {
     binding: metal.Binding,
     tensor: safetensors.Tensor,
@@ -225,11 +225,16 @@ fn baOffset(layer: usize) usize {
     return layer * layer_pack_bytes + 2 * hc_pack_bytes;
 }
 
+// Keep the existing dense binding alignment for typed Metal consumers.
+const dense_alignment = 8;
+
 const Shard = struct {
     file: safetensors.File,
     buffer: metal.Buffer,
-    /// File offset represented by byte zero of the Metal buffer.
-    alignment: usize,
+    kind: enum { dense, routed },
+    // Present only if the GPU buffer had to be repacked. The file's arena owns
+    // this index, and its original offsets and CPU byte views stay unchanged.
+    gpu_offsets: ?std.StringHashMapUnmanaged(usize) = null,
 
     fn open(allocator: std.mem.Allocator, root: []const u8, name: []const u8, layer: ?usize) !Shard {
         const path = try std.Io.Dir.path.join(allocator, &.{ root, name });
@@ -254,23 +259,53 @@ const Shard = struct {
                 return error.InvalidCheckpointMetadata;
             }
         }
-        // Only dense bindings are typed by Metal. The routed EXL3 kernel
-        // loads from raw byte offsets within the whole mapped file.
-        return .{ .file = file, .buffer = undefined, .alignment = if (layer == null) 8 else 1 };
+        return .{ .file = file, .buffer = undefined, .kind = if (layer == null) .dense else .routed };
     }
 
     fn makeBuffer(self: *Shard, device: metal.Device) !void {
+        // Routed kernels use raw byte offsets, including odd offsets. Dense
+        // kernels also bind typed weights directly and group projections from
+        // the same buffer, so keep the entire dense shard in one buffer.
+        if (self.kind == .dense) {
+            var tensors = self.file.tensors.valueIterator();
+            while (tensors.next()) |tensor| {
+                if (tensor.offset % dense_alignment != 0) {
+                    return self.makeAlignedDenseBuffer(device);
+                }
+            }
+        }
         self.buffer = try device.mapBuffer(self.file.mapping);
     }
 
-    fn tensorOffset(self: *const Shard, tensor: safetensors.Tensor) !usize {
-        if (tensor.offset % self.alignment != 0) return error.InvalidTensorAlignment;
-        return tensor.offset;
+    fn makeAlignedDenseBuffer(self: *Shard, device: metal.Device) !void {
+        var offsets: std.StringHashMapUnmanaged(usize) = .empty;
+        const arena = self.file.arena.allocator();
+        try offsets.ensureTotalCapacity(arena, self.file.tensors.count());
+
+        var len: usize = 0;
+        var tensors = self.file.tensors.iterator();
+        while (tensors.next()) |entry| {
+            const padding = (0 -% len) % dense_alignment;
+            const offset = try std.math.add(usize, len, padding);
+            offsets.putAssumeCapacityNoClobber(entry.key_ptr.*, offset);
+            len = try std.math.add(usize, offset, entry.value_ptr.bytes.len);
+        }
+
+        const buffer = try device.newBuffer(len);
+        const dst = buffer.contents();
+        tensors = self.file.tensors.iterator();
+        while (tensors.next()) |entry| {
+            const bytes = entry.value_ptr.bytes;
+            @memcpy(dst[offsets.get(entry.key_ptr.*).?..][0..bytes.len], bytes);
+        }
+        self.buffer = buffer;
+        self.gpu_offsets = offsets;
     }
 
     fn resolve(self: *const Shard, name: []const u8) !Resolved {
         const tensor = try self.file.get(name);
-        return .{ .binding = .{ .buffer = self.buffer, .offset = try self.tensorOffset(tensor) }, .tensor = tensor };
+        const offset = if (self.gpu_offsets) |offsets| offsets.get(name).? else tensor.offset;
+        return .{ .binding = .{ .buffer = self.buffer, .offset = offset }, .tensor = tensor };
     }
 
     fn require(self: *const Shard, prefix: []const u8, suffix: []const u8, expected: DType, dims: []const usize) !void {
@@ -284,15 +319,10 @@ const Shard = struct {
     }
 
     fn requiredTensor(self: *const Shard, name: []const u8) !safetensors.Tensor {
-        const tensor = self.file.get(name) catch |err| {
+        return self.file.get(name) catch |err| {
             std.log.err("required tensor {s}: {s}", .{ name, @errorName(err) });
             return err;
         };
-        _ = self.tensorOffset(tensor) catch |err| {
-            std.log.err("{s}: {s}", .{ name, @errorName(err) });
-            return err;
-        };
-        return tensor;
     }
 };
 
@@ -303,15 +333,18 @@ fn validateHC(shard: *const Shard, prefix: []const u8, inject: bool) !void {
     if (inject) try shard.require(prefix, ".block_inject_weight.weight", .bf16, &.{ hc_count, hc_width });
 }
 
-fn validateExl3(shard: *const Shard, prefix: []const u8, n: usize, k: usize, routed: bool) !void {
+fn validTrellisWords(words: usize) bool {
+    // The EXL3 ABI expresses the rate in half-bit steps (8 I16 words
+    // per tile per step). Kernel-specific constraints belong to the backend.
+    return words >= 16 and words <= 96 and words % 8 == 0;
+}
+
+fn validateExl3(shard: *const Shard, prefix: []const u8, n: usize, k: usize) !void {
     var storage: [256]u8 = undefined;
     const name = try std.fmt.bufPrint(&storage, "{s}.trellis", .{prefix});
     const t = try shard.requiredTensor(name);
     if (t.dtype != .i16 or t.shape.len != 3 or t.shape[0] != k / 16 or t.shape[1] != n / 16 or
-        !(if (routed) switch (t.shape[2]) {
-            24, 32, 40, 48 => true,
-            else => false,
-        } else t.shape[2] == 64))
+        !validTrellisWords(t.shape[2]))
     {
         std.log.err("{s}: invalid EXL3 trellis {s} {any} for logical [{d},{d}]", .{ name, @tagName(t.dtype), t.shape, n, k });
         return error.InvalidTensorShape;
@@ -335,9 +368,9 @@ fn validateDense(shard: *const Shard) !void {
         try shard.require(prefix, ".mlp.gate.weight", bf16, &.{ expert_count, hidden_size });
         try shard.require(prefix, ".mlp.shared_expert_gate.weight", bf16, &.{ 1, hidden_size });
         var stem: [128]u8 = undefined;
-        try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.mlp.shared_expert.gate_proj", .{prefix}), intermediate_size, hidden_size, false);
-        try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.mlp.shared_expert.up_proj", .{prefix}), intermediate_size, hidden_size, false);
-        try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.mlp.shared_expert.down_proj", .{prefix}), hidden_size, intermediate_size, false);
+        try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.mlp.shared_expert.gate_proj", .{prefix}), intermediate_size, hidden_size);
+        try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.mlp.shared_expert.up_proj", .{prefix}), intermediate_size, hidden_size);
+        try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.mlp.shared_expert.down_proj", .{prefix}), hidden_size, intermediate_size);
         switch (try attention(layer)) {
             .gdn => {
                 try shard.require(prefix, ".linear_attn.in_proj_b.weight", bf16, &.{ gdn_gate_count, hidden_size });
@@ -346,9 +379,9 @@ fn validateDense(shard: *const Shard) !void {
                 try shard.require(prefix, ".linear_attn.dt_bias", bf16, &.{gdn_gate_count});
                 try shard.require(prefix, ".linear_attn.A_log", bf16, &.{gdn_gate_count});
                 try shard.require(prefix, ".linear_attn.norm.weight", bf16, &.{128});
-                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.linear_attn.in_proj_qkv", .{prefix}), 8192, hidden_size, false);
-                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.linear_attn.in_proj_z", .{prefix}), 4096, hidden_size, false);
-                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.linear_attn.out_proj", .{prefix}), hidden_size, 4096, false);
+                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.linear_attn.in_proj_qkv", .{prefix}), 8192, hidden_size);
+                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.linear_attn.in_proj_z", .{prefix}), 4096, hidden_size);
+                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.linear_attn.out_proj", .{prefix}), hidden_size, 4096);
             },
             .qsa => {
                 try shard.require(prefix, ".self_attn.q_norm.weight", bf16, &.{256});
@@ -356,10 +389,10 @@ fn validateDense(shard: *const Shard) !void {
                 try shard.require(prefix, ".self_attn.indexer.index_qk_proj.weight", bf16, &.{ 640, hidden_size });
                 try shard.require(prefix, ".self_attn.indexer.q_layernorm.weight", bf16, &.{128});
                 try shard.require(prefix, ".self_attn.indexer.k_layernorm.weight", bf16, &.{128});
-                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.self_attn.q_proj", .{prefix}), 8192, hidden_size, false);
-                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.self_attn.k_proj", .{prefix}), 512, hidden_size, false);
-                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.self_attn.v_proj", .{prefix}), 512, hidden_size, false);
-                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.self_attn.o_proj", .{prefix}), hidden_size, 4096, false);
+                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.self_attn.q_proj", .{prefix}), 8192, hidden_size);
+                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.self_attn.k_proj", .{prefix}), 512, hidden_size);
+                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.self_attn.v_proj", .{prefix}), 512, hidden_size);
+                try validateExl3(shard, try std.fmt.bufPrint(&stem, "{s}.self_attn.o_proj", .{prefix}), hidden_size, 4096);
             },
         }
         if (layer == ple_layer) {
@@ -379,8 +412,8 @@ fn validateDense(shard: *const Shard) !void {
 fn validateRouted(shard: *const Shard, layer: usize) !void {
     for (0..expert_count) |expert| {
         var name: [96]u8 = undefined;
-        try validateExl3(shard, try std.fmt.bufPrint(&name, "layers.{d}.experts.{d}.gate_up", .{ layer, expert }), 2 * intermediate_size, hidden_size, true);
-        try validateExl3(shard, try std.fmt.bufPrint(&name, "layers.{d}.experts.{d}.down", .{ layer, expert }), hidden_size, intermediate_size, true);
+        try validateExl3(shard, try std.fmt.bufPrint(&name, "layers.{d}.experts.{d}.gate_up", .{ layer, expert }), 2 * intermediate_size, hidden_size);
+        try validateExl3(shard, try std.fmt.bufPrint(&name, "layers.{d}.experts.{d}.down", .{ layer, expert }), hidden_size, intermediate_size);
     }
 }
 
@@ -573,6 +606,66 @@ test "GPU affine quantizer matches the CPU packer byte for byte" {
     try std.testing.expectError(error.NonFiniteHeadWeight, quantizeGpu(device, library, input.binding(), groups, 6));
 }
 
+test "safetensors bindings align dense weights and preserve routed byte offsets" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.Io.Dir.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer t.allocator.free(path);
+    const pool = metal.Pool.init();
+    defer pool.deinit();
+    const device = try metal.Device.init();
+    defer device.deinit();
+
+    const header =
+        \\{"__metadata__":{"quant_method":"exl3","codebook":"mul1","layer":"0"},"head":{"dtype":"BF16","shape":[16],"data_offsets":[0,32]},"odd":{"dtype":"U8","shape":[1],"data_offsets":[32,33]},"ring":{"dtype":"I16","shape":[16],"data_offsets":[33,65]}}
+    ;
+    const payload = "0123456789abcdef0123456789abcdef" ++ "_" ++ "zyxwvutsrqponmlkzyxwvutsrqponmlk";
+    var contents: [8 + header.len + dense_alignment + payload.len]u8 = undefined;
+    // Cover both an odd header and an aligned header with an odd data offset.
+    for ([_]usize{ 1, 0 }) |misalignment| {
+        const len = std.mem.alignForward(usize, header.len, dense_alignment) + misalignment;
+        std.mem.writeInt(u64, contents[0..8], len, .little);
+        @memcpy(contents[8..][0..header.len], header);
+        @memset(contents[8 + header.len .. 8 + len], ' ');
+        @memcpy(contents[8 + len ..][0..payload.len], payload);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "shard", .data = contents[0 .. 8 + len + payload.len] });
+
+        var dense = try Shard.open(t.allocator, path, "shard", null);
+        defer dense.file.deinit();
+        try dense.makeBuffer(device);
+        defer dense.buffer.deinit();
+        var routed = try Shard.open(t.allocator, path, "shard", 0);
+        defer routed.file.deinit();
+        try routed.makeBuffer(device);
+        defer routed.buffer.deinit();
+
+        const head = try dense.resolve("head");
+        const dense_ring = try dense.resolve("ring");
+        const routed_ring = try routed.resolve("ring");
+        try t.expectEqual(8 + len, head.tensor.offset);
+        try t.expectEqual(8 + len + 33, dense_ring.tensor.offset);
+        try t.expectEqualStrings(payload[0..32], head.tensor.bytes);
+        try t.expectEqualStrings(payload[33..], dense_ring.tensor.bytes);
+        try t.expectEqual(0, head.binding.offset % dense_alignment);
+        try t.expectEqual(0, dense_ring.binding.offset % dense_alignment);
+        try t.expectEqual(head.binding.buffer.raw, dense_ring.binding.buffer.raw);
+        try t.expectEqual(routed_ring.tensor.offset, routed_ring.binding.offset);
+        try t.expect(routed.gpu_offsets == null);
+        try expectGpuReads(device, dense_ring, routed_ring);
+    }
+}
+
+test "safetensors EXL3 trellis words encode rates from 1 to 6 bpw" {
+    for (0..105) |words| {
+        const expected = switch (words) {
+            16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96 => true,
+            else => false,
+        };
+        try std.testing.expectEqual(expected, validTrellisWords(words));
+    }
+}
+
 test "live Qwen4 model resolves mmap weights and exact packed rows" {
     const root = std.mem.span(std.c.getenv("ZORD_QWEN4_CHECKPOINT") orelse return error.SkipZigTest);
     const pool = metal.Pool.init();
@@ -604,7 +697,8 @@ test "live Qwen4 model resolves mmap weights and exact packed rows" {
     try std.testing.expectError(error.TensorNotFound, model.resolveRouted(39, "layers.38.experts.0.down.trellis"));
 
     const routed = try model.resolveExpert(39, 255, "down.trellis");
-    try std.testing.expect(routed.binding.offset % 4 != 0); // odd header, no payload copy
+    try std.testing.expectEqual(routed.tensor.offset, routed.binding.offset);
+    try std.testing.expectEqual(0, head.binding.offset % dense_alignment);
     try expectGpuReads(device, head, routed);
 }
 

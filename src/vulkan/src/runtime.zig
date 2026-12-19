@@ -132,12 +132,42 @@ pub const Kernel = enum {
     qwen_nano_gdn_prepare,
     qwen_nano_gdn_recur,
     qwen_nano_gdn_rms,
+    qwen_nano_gdn_recur_rms,
+    qwen_nano_gdn_step,
+    qwen_nano_gdn_sequence,
+    qwen_hc_residual_norm,
+    lm_head_argmax_rows,
+    lm_head_argmax_rows_final,
+    lm_head_argmax_rows_bf16,
+    lm_head_argmax_rows_q6,
+    lm_head_argmax_rows_q8,
+    gemv_bf16_rows,
+    indexed_exl3_reduce_shared,
+    indexed_exl3_reduce_shared_dot,
+    exl3_dense_dot_rows_r3,
+    exl3_dense_dot_rows_r4,
+    exl3_dense_dot_rows_r5,
+    exl3_dense_dot_rows_r6,
+    exl3_dense_dot_rows_r7,
+    exl3_dense_dot_rows_r8,
+    exl3_dense_dot_rows_r10,
+    exl3_dense_multi_dot,
+    exl3_dense_multi_dot_rows,
+    exl3_dense_multi_side_dot,
+    exl3_dense_multi_side_dot_rows,
+    exl3_dense_multi_finish,
+    qwen_hc_down_single,
+    qwen_hc_down_simd32,
+    qwen_hc_up_single,
+    indexed_exl3_dot_single,
+    indexed_exl3_dot_had_single,
+    indexed_exl3_down_single,
 };
 pub const deepseek_v41_push_bytes = 8 * @sizeOf(u32);
 const deepseek_v41_lanes = 32;
 const KvAppendPush = extern struct { key_words: u32, value_words: u32, pos: u32 };
 const VecPush = extern struct { count: u32, width: u32, streams: u32, op: u32, modes: u32, index: u32 };
-const RouterPush = extern struct { experts: u32, top_k: u32, mode: u32, normalize: u32 };
+const RouterPush = extern struct { experts: u32, top_k: u32, mode: u32, normalize: u32, stride: u32 };
 const CopyPush = extern struct { count: u32, width: u32, src_stride: u32, dst_stride: u32, src_start: u32, dst_start: u32, clear: u32 };
 const ConvPush = extern struct { width: u32, taps: u32, has_history: u32, mode: u32, dilation: u32 };
 const FeaturePush = extern struct { width: u32, signed_sqrt: u32, round_bf16: u32 };
@@ -145,6 +175,7 @@ const MlaPush = extern struct { count: u32, heads: u32, nope: u32, rope: u32, va
 const PointwisePush = extern struct { count: u32, width: u32, stride: u32, start: u32, modes: u32, op: u32 };
 const Exl3BatchPush = extern struct { qmm: common.Exl3Push, rows: u32, rounding: u32 = 0 };
 const IndexedExl3Push = extern struct { moe: common.IndexedMoePush, parts: u32 };
+const ArgmaxRowsPush = extern struct { head: common.ArgmaxPush, rows: u32, pair_stride: u32 };
 const GdnPush = extern struct { dk: u32, dv: u32, hv: u32, repeat_factor: u32, precision: u32 };
 // Fixed resident layout shared with qwen_nano.glsl and qwen4_vulkan.zig.
 const Nano = struct {
@@ -164,13 +195,18 @@ const SpecTable = std.enums.EnumArray(Kernel, Spec);
 const fixed_exl3_rates = @import("build_options").exl3_fixed_rates;
 const fused_exl3_kernels = [_]Kernel{ .exl3_fused1, .exl3_fused4, .exl3_fused8, .exl3_fused1_bias, .exl3_fused4_bias, .exl3_fused8_bias };
 const DenseExl3Push = extern struct { qmm: common.Exl3Push, parts: u32, rounding: u32 };
-const dense_exl3_kernels: [fixed_exl3_rates.len]Kernel = blk: {
+const DenseExl3RowsPush = extern struct { dense: DenseExl3Push, rows: u32 };
+const DenseExl3MultiPush = extern struct { group: DenseExl3RowsPush, n0: u32, n1: u32, swiglu: u32, side_cols: u32 };
+const GemvRowsPush = extern struct { gemv: common.GemvPush, rows: u32 };
+const dense_exl3_kernels = denseExl3Kernels("exl3_dense_dot");
+const dense_exl3_rows_kernels = denseExl3Kernels("exl3_dense_dot_rows");
+
+fn denseExl3Kernels(comptime prefix: []const u8) [fixed_exl3_rates.len]Kernel {
     var result: [fixed_exl3_rates.len]Kernel = undefined;
-    for (fixed_exl3_rates, &result) |rate, *kernel| {
-        kernel.* = @field(Kernel, "exl3_dense_dot" ++ exl3RateSuffix(rate));
-    }
-    break :blk result;
-};
+    for (fixed_exl3_rates, &result) |rate, *kernel|
+        kernel.* = @field(Kernel, prefix ++ exl3RateSuffix(rate));
+    return result;
+}
 const fixed_exl3_kernels = blk: {
     var result: [fused_exl3_kernels.len][fixed_exl3_rates.len]Kernel = undefined;
     for (fused_exl3_kernels, &result) |base, *variants| {
@@ -202,10 +238,16 @@ const specs = addFixedExl3Specs(SpecTable.initDefault(.{ .filename = "", .bindin
     .exl3_fused8_bias = .{ .filename = "exl3_mul1_qmm_fused8_bias.spv", .bindings = 7, .push_bytes = @sizeOf(Exl3BatchPush) },
     .exl3_dense_finish = .{ .filename = "exl3_mul1_qmm_dense_finish.spv", .bindings = 4, .push_bytes = @sizeOf(DenseExl3Push) },
     .exl3_dense_finish_bias = .{ .filename = "exl3_mul1_qmm_dense_finish_bias.spv", .bindings = 5, .push_bytes = @sizeOf(DenseExl3Push) },
+    .exl3_dense_multi_dot = .{ .filename = "exl3_mul1_qmm_dense_multi_dot_r8.spv", .bindings = 8, .push_bytes = @sizeOf(DenseExl3MultiPush) },
+    .exl3_dense_multi_dot_rows = .{ .filename = "exl3_mul1_qmm_dense_multi_dot_rows_r8.spv", .bindings = 8, .push_bytes = @sizeOf(DenseExl3MultiPush) },
+    .exl3_dense_multi_side_dot = .{ .filename = "exl3_mul1_qmm_dense_multi_side_dot_r8.spv", .bindings = 10, .push_bytes = @sizeOf(DenseExl3MultiPush) },
+    .exl3_dense_multi_side_dot_rows = .{ .filename = "exl3_mul1_qmm_dense_multi_side_dot_rows_r8.spv", .bindings = 10, .push_bytes = @sizeOf(DenseExl3MultiPush) },
+    .exl3_dense_multi_finish = .{ .filename = "exl3_mul1_qmm_dense_multi_finish.spv", .bindings = 10, .push_bytes = @sizeOf(DenseExl3MultiPush) },
     .rmsnorm = .{ .filename = "rmsnorm.spv", .bindings = 3, .push_bytes = @sizeOf(common.RmsNormPush) },
     .rope_mrope = .{ .filename = "rope_mrope.spv", .bindings = 4, .push_bytes = @sizeOf(common.RopePush) },
     .sdpa_decode = .{ .filename = "sdpa_decode.spv", .bindings = 4, .push_bytes = @sizeOf(common.SdpaPush) },
     .gemv_bf16 = .{ .filename = "gemv_bf16.spv", .bindings = 3, .push_bytes = @sizeOf(common.GemvPush) },
+    .gemv_bf16_rows = .{ .filename = "gemv_bf16_rows.spv", .bindings = 3, .push_bytes = @sizeOf(GemvRowsPush) },
     .qmm_dense_affine = .{ .filename = "qmm_dense_affine.spv", .bindings = 5, .push_bytes = @sizeOf(common.DensePush) },
     .hc_gated_residual = .{ .filename = "hc_gated_residual.spv", .bindings = 6, .push_bytes = @sizeOf(common.HcPush) },
     .hc_gated_residual_batch = .{ .filename = "hc_gated_residual_batch.spv", .bindings = 8, .push_bytes = @sizeOf(common.HcBatchPush) },
@@ -243,17 +285,34 @@ const specs = addFixedExl3Specs(SpecTable.initDefault(.{ .filename = "", .bindin
     .indexed_exl3_dot = .{ .filename = "indexed_exl3_dot.spv", .bindings = 7, .push_bytes = @sizeOf(IndexedExl3Push) },
     .indexed_exl3_activate = .{ .filename = "indexed_exl3_activate.spv", .bindings = 7, .push_bytes = @sizeOf(IndexedExl3Push) },
     .indexed_exl3_down = .{ .filename = "indexed_exl3_down.spv", .bindings = 8, .push_bytes = @sizeOf(IndexedExl3Push) },
+    .indexed_exl3_dot_single = .{ .filename = "indexed_exl3_dot_single.spv", .bindings = 7, .push_bytes = @sizeOf(IndexedExl3Push) },
+    .indexed_exl3_dot_had_single = .{ .filename = "indexed_exl3_dot_had_single.spv", .bindings = 7, .push_bytes = @sizeOf(IndexedExl3Push) },
+    .indexed_exl3_down_single = .{ .filename = "indexed_exl3_down_single.spv", .bindings = 8, .push_bytes = @sizeOf(IndexedExl3Push) },
     .indexed_exl3_reduce = .{ .filename = "indexed_exl3_reduce.spv", .bindings = 2, .push_bytes = @sizeOf(IndexedExl3Push) },
+    .indexed_exl3_reduce_shared = .{ .filename = "indexed_exl3_reduce_shared.spv", .bindings = 4, .push_bytes = @sizeOf(IndexedExl3Push) },
+    .indexed_exl3_reduce_shared_dot = .{ .filename = "indexed_exl3_reduce_shared_dot.spv", .bindings = 6, .push_bytes = @sizeOf(IndexedExl3Push) },
     .deepseek_v41_attention = .{ .filename = "deepseek_v41_attention.spv", .bindings = 6, .push_bytes = deepseek_v41_push_bytes },
     .qwen_hc_norm = .{ .filename = "qwen_hc_norm.spv", .bindings = 3, .push_bytes = 0 },
-    .qwen_hc_down = .{ .filename = "qwen_hc_down.spv", .bindings = 4, .push_bytes = 0 },
-    .qwen_hc_up = .{ .filename = "qwen_hc_up.spv", .bindings = 4, .push_bytes = 0 },
+    .qwen_hc_down = .{ .filename = "qwen_hc_down.spv", .bindings = 4, .push_bytes = @sizeOf(u32) },
+    .qwen_hc_up = .{ .filename = "qwen_hc_up.spv", .bindings = 4, .push_bytes = @sizeOf(u32) },
+    .qwen_hc_down_single = .{ .filename = "qwen_hc_down_single.spv", .bindings = 4, .push_bytes = @sizeOf(u32) },
+    .qwen_hc_down_simd32 = .{ .filename = "qwen_hc_down_simd32.spv", .bindings = 4, .push_bytes = @sizeOf(u32) },
+    .qwen_hc_up_single = .{ .filename = "qwen_hc_up_single.spv", .bindings = 4, .push_bytes = @sizeOf(u32) },
     .qwen_hc_residual = .{ .filename = "qwen_hc_residual.spv", .bindings = 3, .push_bytes = 0 },
-    .qwen_nano_qsa_prepare = .{ .filename = "qwen_nano_qsa_prepare.spv", .bindings = 8, .push_bytes = 0 },
-    .qwen_nano_qsa_decode = .{ .filename = "qwen_nano_qsa_decode.spv", .bindings = 6, .push_bytes = 0 },
+    .qwen_nano_qsa_prepare = .{ .filename = "qwen_nano_qsa_prepare.spv", .bindings = 8, .push_bytes = @sizeOf(u32) },
+    .qwen_nano_qsa_decode = .{ .filename = "qwen_nano_qsa_decode.spv", .bindings = 6, .push_bytes = @sizeOf(u32) },
     .qwen_nano_gdn_prepare = .{ .filename = "qwen_nano_gdn_prepare.spv", .bindings = 8, .push_bytes = @sizeOf(u32) },
     .qwen_nano_gdn_recur = .{ .filename = "qwen_nano_gdn_recur.spv", .bindings = 3, .push_bytes = @sizeOf(u32) },
     .qwen_nano_gdn_rms = .{ .filename = "qwen_nano_gdn_rms.spv", .bindings = 4, .push_bytes = @sizeOf(common.RmsPush) },
+    .qwen_nano_gdn_recur_rms = .{ .filename = "qwen_nano_gdn_recur_rms.spv", .bindings = 6, .push_bytes = @sizeOf(u32) },
+    .qwen_nano_gdn_step = .{ .filename = "qwen_nano_gdn_step.spv", .bindings = 11, .push_bytes = @sizeOf(u32) },
+    .qwen_nano_gdn_sequence = .{ .filename = "qwen_nano_gdn_sequence.spv", .bindings = 11, .push_bytes = 2 * @sizeOf(u32) },
+    .qwen_hc_residual_norm = .{ .filename = "qwen_hc_residual_norm.spv", .bindings = 5, .push_bytes = 0 },
+    .lm_head_argmax_rows = .{ .filename = "lm_head_argmax_rows.spv", .bindings = 5, .push_bytes = @sizeOf(ArgmaxRowsPush) },
+    .lm_head_argmax_rows_final = .{ .filename = "lm_head_argmax_rows_final.spv", .bindings = 2, .push_bytes = @sizeOf(u32) },
+    .lm_head_argmax_rows_bf16 = .{ .filename = "lm_head_argmax_rows_bf16.spv", .bindings = 5, .push_bytes = @sizeOf(ArgmaxRowsPush) },
+    .lm_head_argmax_rows_q6 = .{ .filename = "lm_head_argmax_rows_q6.spv", .bindings = 5, .push_bytes = @sizeOf(ArgmaxRowsPush) },
+    .lm_head_argmax_rows_q8 = .{ .filename = "lm_head_argmax_rows_q8.spv", .bindings = 5, .push_bytes = @sizeOf(ArgmaxRowsPush) },
 }));
 const Spec = struct { filename: []const u8, bindings: u32, push_bytes: u32 };
 
@@ -272,11 +331,16 @@ fn addFixedExl3Specs(base_specs: SpecTable) SpecTable {
             table.set(kernel, spec);
         }
     }
-    for (dense_exl3_kernels, fixed_exl3_rates) |kernel, rate| {
+    for (dense_exl3_kernels, dense_exl3_rows_kernels, fixed_exl3_rates) |kernel, rows_kernel, rate| {
         table.set(kernel, .{
             .filename = "exl3_mul1_qmm_dense_dot" ++ exl3RateSuffix(rate) ++ ".spv",
             .bindings = 4,
             .push_bytes = @sizeOf(DenseExl3Push),
+        });
+        table.set(rows_kernel, .{
+            .filename = "exl3_mul1_qmm_dense_dot_rows" ++ exl3RateSuffix(rate) ++ ".spv",
+            .bindings = 4,
+            .push_bytes = @sizeOf(DenseExl3RowsPush),
         });
     }
     for (table.values) |spec| if (spec.filename.len == 0) @compileError("Missing Vulkan shader spec");
@@ -618,6 +682,7 @@ const Resident = struct {
     parent: u64 = 0,
     view_offset: usize = 0,
     views: usize = 0,
+    tensor_slab: bool = false,
 
     fn bindWeight(self: Resident, padded: usize) vk.VkDescriptorBufferInfo {
         return .{ .buffer = self.storage.buffer, .offset = self.view_offset, .range = padded };
@@ -801,6 +866,7 @@ pub const BatchBindings = struct {
 pub const RecordedBatch = struct {
     command: vk.VkCommandBuffer = null,
     dispatches: u32 = 0,
+    barriers: u32 = 0,
 
     pub fn deinit(self: *RecordedBatch, state: *State) void {
         // If a wait failed, the command pool owns this buffer until teardown.
@@ -836,6 +902,7 @@ pub const State = struct {
     timestamp_pool: vk.VkQueryPool = nil(vk.VkQueryPool),
     timestamp_capacity: u32 = 0,
     timestamp_count: u32 = 0,
+    mvk_direct_bindings: bool = false,
     batch_timing: ?*BatchTiming = null,
     batch_bindings: ?*BatchBindings = null,
     batch_probe: bool = false,
@@ -866,6 +933,7 @@ pub const State = struct {
     batch_pool_used: u32 = 0,
     batch_recording: bool = false,
     batch_dispatches: u32 = 0,
+    batch_barriers: u32 = 0,
     batch_barrier_at: u32 = 0,
     batch_rotated: Buffer = .{},
     batch_old_rotated: std.ArrayList(Buffer) = .empty,
@@ -914,12 +982,43 @@ pub const State = struct {
         app.apiVersion = api_1_1;
         var create = info(vk.VkInstanceCreateInfo, vk.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
         create.pApplicationInfo = &app;
-        const ext_names = [_][*c]const u8{portability_enumeration};
+        var ext_names: [2][*c]const u8 = undefined;
+        create.ppEnabledExtensionNames = &ext_names;
         if (hasExtension(extensions, portability_enumeration)) {
             // Value defined by VK_KHR_portability_enumeration.
             create.flags = 1;
-            create.enabledExtensionCount = ext_names.len;
-            create.ppEnabledExtensionNames = &ext_names;
+            ext_names[create.enabledExtensionCount] = portability_enumeration;
+            create.enabledExtensionCount += 1;
+        }
+        const can_set_mvk = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64 and
+            @hasDecl(vk, "VkLayerSettingsCreateInfoEXT");
+        var settings: if (can_set_mvk) vk.VkLayerSettingsCreateInfoEXT else void = undefined;
+        var setting: if (can_set_mvk) vk.VkLayerSettingEXT else void = undefined;
+        const argument_buffers: vk.VkBool32 = vk.VK_FALSE;
+        if (can_set_mvk) {
+            const layer_settings = "VK_EXT_layer_settings";
+            const option = "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS";
+            // Short, descriptor-heavy compute dispatches are faster with
+            // direct bindings on Apple Silicon. Keep this instance-local and
+            // respect an explicit MoltenVK environment override.
+            if (std.c.getenv(option)) |value| {
+                self.mvk_direct_bindings = std.mem.eql(u8, std.mem.span(value), "0");
+            } else if (hasExtension(extensions, layer_settings)) {
+                setting = .{
+                    .pLayerName = "MoltenVK",
+                    .pSettingName = option,
+                    .type = vk.VK_LAYER_SETTING_TYPE_BOOL32_EXT,
+                    .valueCount = 1,
+                    .pValues = &argument_buffers,
+                };
+                settings = info(vk.VkLayerSettingsCreateInfoEXT, vk.VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT);
+                settings.settingCount = 1;
+                settings.pSettings = &setting;
+                create.pNext = &settings;
+                self.mvk_direct_bindings = true;
+                ext_names[create.enabledExtensionCount] = layer_settings;
+                create.enabledExtensionCount += 1;
+            }
         }
         var instance: vk.VkInstance = null;
         try check(global.vkCreateInstance(&create, null, &instance), "vkCreateInstance");
@@ -1363,11 +1462,12 @@ pub const State = struct {
         try self.checkRun(self.device_api.vkBeginCommandBuffer(self.command, &start), "vkBeginCommandBuffer");
     }
 
-    fn barrier(self: *const State, src_stage: vk.VkPipelineStageFlags, dst_stage: vk.VkPipelineStageFlags, src_access: vk.VkAccessFlags, dst_access: vk.VkAccessFlags) void {
+    fn barrier(self: *State, src_stage: vk.VkPipelineStageFlags, dst_stage: vk.VkPipelineStageFlags, src_access: vk.VkAccessFlags, dst_access: vk.VkAccessFlags) void {
         var memory = info(vk.VkMemoryBarrier, vk.VK_STRUCTURE_TYPE_MEMORY_BARRIER);
         memory.srcAccessMask = src_access;
         memory.dstAccessMask = dst_access;
         self.device_api.vkCmdPipelineBarrier(self.command, src_stage, dst_stage, 0, 1, &memory, 0, null, 0, null);
+        if (self.batch_recording) self.batch_barriers += 1;
     }
 
     fn submit(self: *State) !void {
@@ -1579,7 +1679,9 @@ pub const State = struct {
     fn residentBinding(self: *State, handle: u64, bytes: usize, padded: usize) !vk.VkDescriptorBufferInfo {
         try self.checkRange(padded);
         const entry = try self.lookup(handle, bytes);
-        if (entry.parent != 0 or entry.views != 0) return report("Vulkan slab views are read-only weight bindings", .{});
+        if (!entry.tensor_slab and (entry.parent != 0 or entry.views != 0))
+            return report("Vulkan slab views are read-only weight bindings", .{});
+        if (entry.tensor_slab) return entry.bindWeight(if (entry.parent == 0) entry.bytes else padded);
         return entry.storage.bind(padded);
     }
 
@@ -1588,19 +1690,32 @@ pub const State = struct {
     }
 
     pub fn createWeightView(self: *State, id: u64, base: u64, bytes: usize, offset: usize) !void {
+        return self.createView(id, base, bytes, offset, false);
+    }
+
+    pub fn createTensorView(self: *State, id: u64, base: u64, bytes: usize, offset: usize) !void {
+        if ((bytes | offset) % 4 != 0) return report("Tensor view is not word aligned", .{});
+        return self.createView(id, base, bytes, offset, true);
+    }
+
+    fn createView(self: *State, id: u64, base: u64, bytes: usize, offset: usize, tensor: bool) !void {
         try self.requireIdle();
         const padded = try self.paddedRange(bytes);
-        if (offset % self.storageBufferAlignment() != 0) return report("Vulkan weight view offset is misaligned", .{});
+        if (offset % self.storageBufferAlignment() != 0) return report("Vulkan view offset is misaligned", .{});
         try self.resident.ensureUnusedCapacity(alloc, 1);
         const entry = try self.lookup(base, offset);
-        if (entry.parent != 0 or padded > entry.bytes - offset) return report("Vulkan weight view exceeds its base slab", .{});
+        if (entry.parent != 0 or padded > entry.bytes - offset) return report("Vulkan view exceeds its base slab", .{});
+        if (entry.views != 0 and entry.tensor_slab != tensor) return report("Cannot mix weight and tensor views", .{});
+        if (tensor and entry.bytes % 4 != 0) return report("Tensor slab is not word aligned", .{});
         const buffer = entry.storage.buffer;
         entry.views += 1;
+        entry.tensor_slab = tensor;
         self.resident.putAssumeCapacityNoClobber(id, .{
             .storage = .{ .buffer = buffer },
             .bytes = bytes,
             .parent = base,
             .view_offset = offset,
+            .tensor_slab = tensor,
         });
     }
 
@@ -1651,7 +1766,7 @@ pub const State = struct {
         return entry;
     }
 
-    fn afterTransferWrite(self: *const State) void {
+    fn afterTransferWrite(self: *State) void {
         self.barrier(transfer_stage, compute_stage | transfer_stage, vk.VK_ACCESS_TRANSFER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_TRANSFER_READ_BIT | vk.VK_ACCESS_TRANSFER_WRITE_BIT);
     }
 
@@ -1685,7 +1800,7 @@ pub const State = struct {
 
     pub fn writeResident(self: *State, handle: u64, src: ?[*]const u8, bytes: usize, offset: usize) !void {
         const entry = try self.subrange(handle, bytes, offset);
-        if (entry.views != 0) return report("Cannot modify a Vulkan slab with live weight views", .{});
+        if (entry.views != 0 and !entry.tensor_slab) return report("Cannot modify a Vulkan slab with live weight views", .{});
         if (bytes == 0) return;
         const b = &entry.storage;
         const input = try common.readSpan(src, bytes);
@@ -2129,7 +2244,7 @@ pub const State = struct {
         }
     }
 
-    fn afterComputeWrites(self: *const State) void {
+    fn afterComputeWrites(self: *State) void {
         self.barrier(compute_stage, compute_stage | host_stage | transfer_stage, vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT | vk.VK_ACCESS_HOST_READ_BIT | vk.VK_ACCESS_TRANSFER_READ_BIT | vk.VK_ACCESS_TRANSFER_WRITE_BIT);
     }
 
@@ -2221,6 +2336,7 @@ pub const State = struct {
         self.afterComputeWrites();
         try self.checkRun(self.device_api.vkEndCommandBuffer(self.command), "vkEndCommandBuffer (static batch)");
         record_batch.dispatches = self.batch_dispatches;
+        record_batch.barriers = self.batch_barriers;
         return record_batch;
     }
 
@@ -2249,9 +2365,13 @@ pub const State = struct {
                 return report("Invalid Vulkan batch buffer copy", .{});
             const src = try self.lookup(entry.source, std.math.add(usize, entry.source_offset, entry.bytes) catch return report("Vulkan batch copy exceeds source", .{}));
             const dst = try self.lookup(entry.target, std.math.add(usize, entry.target_offset, entry.bytes) catch return report("Vulkan batch copy exceeds destination", .{}));
-            if (src.parent != 0 or dst.parent != 0 or dst.views != 0)
+            if ((src.parent != 0 and !src.tensor_slab) or (!dst.tensor_slab and (dst.parent != 0 or dst.views != 0)))
                 return report("Cannot batch copy Vulkan weight views", .{});
-            const region = vk.VkBufferCopy{ .srcOffset = entry.source_offset, .dstOffset = entry.target_offset, .size = entry.bytes };
+            const from = src.view_offset + entry.source_offset;
+            const to = dst.view_offset + entry.target_offset;
+            if (src.storage.buffer == dst.storage.buffer and from < to + entry.bytes and to < from + entry.bytes)
+                return report("Overlapping Vulkan batch buffer copy", .{});
+            const region = vk.VkBufferCopy{ .srcOffset = from, .dstOffset = to, .size = entry.bytes };
             self.device_api.vkCmdCopyBuffer(self.command, src.storage.buffer, dst.storage.buffer, 1, &region);
         }
         self.afterTransferWrite();
@@ -2266,6 +2386,7 @@ pub const State = struct {
         };
         try self.beginCommand(reusable);
         self.batch_dispatches = 0;
+        self.batch_barriers = 0;
         self.batch_barrier_at = 0;
         self.batch_pool_index = 0;
         self.batch_pool_used = 0;
@@ -2407,11 +2528,14 @@ pub const State = struct {
         const weights = try self.weightBinding(w, try common.tensorBytes(&.{ n, (k + 1) / 2 }));
         const push = common.GemvPush{ .out = n, .in = k, .scalar_weights = common.scalarWeightLoads(weights.offset), .round_bf16 = @intFromBool(round_bf16) };
         const grid = self.batchDenseGrid(n);
-        try self.batchRecord(.gemv_bf16, &.{
+        const bindings = [_]vk.VkDescriptorBufferInfo{
             try self.bindTensor(x, try common.tensorBytes(&.{ b, k })),
             weights,
             try self.bindTensor(y, try common.tensorBytes(&.{ b, n })),
-        }, grid.x, b, grid.z, &push);
+        };
+        if (b == 1) return self.batchRecord(.gemv_bf16, &bindings, grid.x, 1, grid.z, &push);
+        const tiled = GemvRowsPush{ .gemv = push, .rows = b };
+        try self.batchRecord(.gemv_bf16_rows, &bindings, grid.x, (b - 1) / 4 + 1, grid.z, &tiled);
     }
 
     pub const QmmMeta = enum { fp16, bf16, fp32, infer_fp16_or_fp32 };
@@ -2517,11 +2641,15 @@ pub const State = struct {
     }
 
     pub fn batchLmHeadArgmax(self: *State, x: u64, y: u64, k: u32, rounding: u32, shards: []const common.ArgmaxShard) !void {
+        return self.batchLmHeadArgmaxRows(x, y, 1, k, rounding, shards);
+    }
+
+    pub fn batchLmHeadArgmaxRows(self: *State, x: u64, y: u64, rows: u32, k: u32, rounding: u32, shards: []const common.ArgmaxShard) !void {
         try self.requireBatch();
-        if (shards.len == 0 or shards.len >= batch_max_dispatches) return report("Invalid lm_head shard count", .{});
+        if (rows == 0 or shards.len == 0 or shards.len >= batch_max_dispatches) return report("Invalid lm_head batch dimensions", .{});
         try rejectAlias(y, &.{x});
-        const inp = try self.bindTensor(x, try common.wordBytes(k));
-        const out = try self.bindTensor(y, 4);
+        const inp = try self.bindTensor(x, try common.tensorBytes(&.{ rows, k }));
+        const out = try self.bindTensor(y, try common.wordBytes(rows));
         // A fixed stack buffer covers the resident text graph. Preserve the
         // generic API for callers with a larger number of shards.
         var stack: [64]HeadStage = undefined;
@@ -2546,7 +2674,7 @@ pub const State = struct {
             tokens += shard.out;
             count += stage.push.groups(stage.vectorized);
         }
-        const bytes = try common.wordBytes(@as(u64, count) * 2);
+        const bytes = try common.tensorBytes(&.{ rows, count, 2 });
         try self.checkRange(bytes);
         try self.ensureBatchRotated(bytes);
         const pairs = self.batch_rotated.bind(bytes);
@@ -2555,10 +2683,21 @@ pub const State = struct {
         for (stages) |*stage| {
             const grid = self.batchDenseGrid(stage.push.groups(stage.vectorized));
             stage.bindings[4] = pairs;
-            try self.batchRecord(stage.kernel(false), &stage.bindings, grid.x, 1, grid.z, &stage.push);
+            if (rows == 1) {
+                try self.batchRecord(stage.kernel(false), &stage.bindings, grid.x, 1, grid.z, &stage.push);
+            } else {
+                const kernel: Kernel = switch (stage.kernel(false)) {
+                    .lm_head_argmax_bf16 => .lm_head_argmax_rows_bf16,
+                    .lm_head_argmax_q6 => .lm_head_argmax_rows_q6,
+                    .lm_head_argmax_q8 => .lm_head_argmax_rows_q8,
+                    else => .lm_head_argmax_rows,
+                };
+                const push = ArgmaxRowsPush{ .head = stage.push, .rows = rows, .pair_stride = count };
+                try self.batchRecord(kernel, &stage.bindings, grid.x, (rows - 1) / 4 + 1, grid.z, &push);
+            }
         }
         self.betweenStages();
-        try self.batchRecord(.lm_head_argmax_final, &.{ pairs, out }, 1, 1, 1, &count);
+        try self.batchRecord(if (rows == 1) .lm_head_argmax_final else .lm_head_argmax_rows_final, &.{ pairs, out }, 1, rows, 1, &count);
     }
 
     pub fn batchQmm(self: *State, ids: [5]u64, b: u32, k: u32, n: u32, bits: u32, group: u32, meta: QmmMeta) !void {
@@ -2769,15 +2908,54 @@ pub const State = struct {
     // y, optional HERO signs. The LUT is read only by shaders; no host route
     // readback. Independent EXL3 route rows are reduced in original rank order.
     pub fn batchIndexedMoe(self: *State, ids: [9]u64, config: common.IndexedMoePush, exl3: bool) !void {
+        return self.batchIndexedMoeImpl(ids, config, exl3, 1, null);
+    }
+
+    pub fn batchIndexedExl3Rows(self: *State, ids: [9]u64, config: common.IndexedMoePush, m: u32) !void {
+        return self.batchIndexedMoeImpl(ids, config, true, m, null);
+    }
+
+    const SharedDownDot = struct {
+        rows: u32,
+        width: u32,
+        dots: u64,
+        signs: u64,
+        scales: u64,
+    };
+    const SharedMoeBindings = struct {
+        values: [2]vk.VkDescriptorBufferInfo,
+        metadata: ?[2]vk.VkDescriptorBufferInfo = null,
+    };
+
+    // Qwen's shared-expert output (or unfinished projection) and router gate.
+    pub fn batchIndexedExl3Shared(self: *State, ids: [9]u64, config: common.IndexedMoePush, m: u32, shared_out: u64, logits: u64, dot: ?SharedDownDot) !void {
+        try config.validate(true);
+        try rejectAlias(ids[7], &.{ shared_out, logits });
+        var shared: SharedMoeBindings = .{ .values = .{
+            try self.bindTensor(shared_out, try common.tensorBytes(&.{ m, if (dot == null) 1 else 2, config.out })),
+            try self.bindTensor(logits, try common.tensorBytes(&.{ m, config.experts + 1 })),
+        } };
+        if (dot) |d| {
+            if (d.rows != m or d.width != config.out or d.dots != shared_out)
+                return report("Shared EXL3 dot does not match the routed output shape", .{});
+            try rejectAlias(ids[7], &.{ d.signs, d.scales });
+            const bytes = try common.wordBytes(config.out);
+            shared.metadata = .{ try self.weightBinding(d.signs, bytes), try self.weightBinding(d.scales, bytes) };
+        }
+        return self.batchIndexedMoeImpl(ids, config, true, m, shared);
+    }
+
+    fn batchIndexedMoeImpl(self: *State, ids: [9]u64, config: common.IndexedMoePush, exl3: bool, m: u32, shared: ?SharedMoeBindings) !void {
         try self.requireBatch();
+        if (m == 0 or m > 64) return report("Invalid indexed MoE row count", .{});
         if (!self.supportsIndexedMoe(exl3)) return report("Device does not support indexed MoE", .{});
         try config.validate(exl3);
         try rejectAlias(ids[7], ids[0..7]);
         try rejectAlias(ids[7], ids[8..9]);
         const split = config.flags & common.IndexedMoePush.split != 0;
         const rotate = config.flags & common.IndexedMoePush.rotate != 0;
-        const x_bytes = try common.wordBytes(config.in);
-        const route_bytes = try common.wordBytes(config.top_k);
+        const x_bytes = try common.tensorBytes(&.{ m, config.in });
+        const route_bytes = try common.tensorBytes(&.{ m, config.top_k });
         const gate = try self.wordSlab(ids[1]);
         const bindings: [9]vk.VkDescriptorBufferInfo = .{
             try self.bindTensor(ids[0], x_bytes),
@@ -2787,10 +2965,10 @@ pub const State = struct {
             try self.weightBinding(ids[4], try common.tensorBytes(&.{ config.experts, common.IndexedMoePush.lut_words })),
             try self.bindTensor(ids[5], route_bytes),
             try self.bindTensor(ids[6], route_bytes),
-            try self.bindTensor(ids[7], try common.wordBytes(config.out)),
+            try self.bindTensor(ids[7], try common.tensorBytes(&.{ m, config.out })),
             if (rotate) try self.weightBinding(ids[8], signs_bytes) else gate,
         };
-        if (exl3) return self.batchIndexedExl3(bindings, config, split);
+        if (exl3) return self.batchIndexedExl3(bindings, config, split, m, shared);
         if (config.top_k > batch_max_dispatches - self.batch_dispatches) return report("Too many indexed MoE dispatches in batch", .{});
         var push = config;
         while (push.rank < push.top_k) : (push.rank += 1) {
@@ -2799,17 +2977,22 @@ pub const State = struct {
         }
     }
 
-    fn batchIndexedExl3(self: *State, bindings: [9]vk.VkDescriptorBufferInfo, config: common.IndexedMoePush, split: bool) !void {
+    fn batchIndexedExl3(self: *State, bindings: [9]vk.VkDescriptorBufferInfo, config: common.IndexedMoePush, split: bool, m: u32, shared: ?SharedMoeBindings) !void {
         if (5 > batch_max_dispatches - self.batch_dispatches) return report("Too many indexed EXL3 dispatches in batch", .{});
         const block = common.exl3_block;
         const planes: u32 = if (split) 2 else 1;
         // Independent, balanced K slices boost occupancy for narrow gate/up.
         const parts = @min(4, (config.in + 511) / 512);
-        const push = IndexedExl3Push{ .moe = config, .parts = parts };
-        const rotated_bytes = try common.tensorBytes(&.{ config.top_k, planes, config.in });
-        const mid_bytes = try common.tensorBytes(&.{ config.top_k, config.intermediate });
-        const dots_bytes = try common.tensorBytes(&.{ config.top_k, parts, 2, config.intermediate });
-        const rows_bytes = try common.tensorBytes(&.{ config.top_k, config.out + 1 });
+        var push = IndexedExl3Push{ .moe = config, .parts = parts };
+        if (m > 1) push.moe.rank = m;
+        const routes = m * config.top_k;
+        const rotated_size = try common.tensorBytes(&.{ routes, planes, config.in });
+        const mid_size = try common.tensorBytes(&.{ routes, config.intermediate });
+        const route_map = if (m == 1) 0 else @max(rotated_size, mid_size) + try common.tensorBytes(&.{ routes, 4 });
+        const rotated_bytes = @max(rotated_size, route_map);
+        const mid_bytes = @max(mid_size, route_map);
+        const dots_bytes = try common.tensorBytes(&.{ routes, parts, 2, config.intermediate });
+        const rows_bytes = try common.tensorBytes(&.{ routes, config.out + 1 });
         // Alternate two non-overlapping scratch spans across stages. The
         // same batch scratch allocator keeps a grown buffer alive until submit.
         const offset = std.mem.alignForward(usize, @max(rotated_bytes, mid_bytes), @intCast(self.properties.limits.minStorageBufferOffsetAlignment));
@@ -2823,16 +3006,34 @@ pub const State = struct {
         dots.offset = offset;
         rows.offset = offset;
         const weights = bindings[1..6].*;
+        // The deferred shared dot writes its own buffer, independent of this
+        // Hadamard. Its entry barrier already made inputs and scratch ready.
+        if (shared == null or shared.?.metadata == null) try self.batchBarrier();
+        const fused_had = m == 1 and !split and config.in == 2048 and parts == 4 and
+            builtin.os.tag == .macos and self.properties.vendorID == 0x106b and self.subgroup_size == 32 and
+            self.properties.limits.maxComputeSharedMemorySize >= 4096;
+        if (fused_had) {
+            try self.batchRecord(.indexed_exl3_dot_had_single, &(.{bindings[0]} ++ weights ++ .{dots}), 2 * config.intermediate / 64, routes, parts, &push);
+        } else {
+            try self.batchRecord(.indexed_exl3_had, &(.{bindings[0]} ++ weights ++ .{rotated}), config.in / block, routes, planes, &push);
+            try self.batchBarrier();
+            try self.batchRecord(if (m == 1) .indexed_exl3_dot_single else .indexed_exl3_dot, &(.{rotated} ++ weights ++ .{dots}), 2 * config.intermediate / 64, routes, parts, &push);
+        }
         try self.batchBarrier();
-        try self.batchRecord(.indexed_exl3_had, &(.{bindings[0]} ++ weights ++ .{rotated}), config.in / block, config.top_k, planes, &push);
+        try self.batchRecord(.indexed_exl3_activate, &(.{dots} ++ weights ++ .{mid}), config.intermediate / block, routes, 1, &push);
         try self.batchBarrier();
-        try self.batchRecord(.indexed_exl3_dot, &(.{rotated} ++ weights ++ .{dots}), 2 * config.intermediate / 64, config.top_k, parts, &push);
+        try self.batchRecord(if (m == 1) .indexed_exl3_down_single else .indexed_exl3_down, &(.{mid} ++ weights ++ .{ rows, bindings[6] }), config.out / block, routes, 1, &push);
         try self.batchBarrier();
-        try self.batchRecord(.indexed_exl3_activate, &(.{dots} ++ weights ++ .{mid}), config.intermediate / block, config.top_k, 1, &push);
-        try self.batchBarrier();
-        try self.batchRecord(.indexed_exl3_down, &(.{mid} ++ weights ++ .{ rows, bindings[6] }), config.out / block, config.top_k, 1, &push);
-        try self.batchBarrier();
-        try self.batchRecord(.indexed_exl3_reduce, &.{ rows, bindings[7] }, config.out / block, 1, 1, &push);
+        const output = .{ rows, bindings[7] };
+        if (shared) |extra| {
+            if (extra.metadata) |metadata| {
+                try self.batchRecord(.indexed_exl3_reduce_shared_dot, &(output ++ extra.values ++ metadata), config.out / block, m, 1, &push);
+            } else {
+                try self.batchRecord(.indexed_exl3_reduce_shared, &(output ++ extra.values), config.out / block, m, 1, &push);
+            }
+        } else {
+            try self.batchRecord(.indexed_exl3_reduce, &output, config.out / block, m, 1, &push);
+        }
     }
 
     pub fn batchRmsNorm(self: *State, x: u64, w: u64, y: u64, rows: u32, cols: u32, eps: f32, add_one: u32, per_row: bool) !void {
@@ -2902,6 +3103,13 @@ pub const State = struct {
         }
     }
 
+    pub fn reserveBatchScratch(self: *State, bytes: usize) !void {
+        try self.requireIdle();
+        try self.checkRange(bytes);
+        try self.ensureBatchRotated(bytes);
+        self.clearOldBatchScratch();
+    }
+
     fn ensureBatchRotated(self: *State, bytes: usize) !void {
         if (self.batch_rotated.capacity >= bytes) return;
         if (self.batch_bindings != null or self.binding_pools.items.len != 0)
@@ -2929,43 +3137,150 @@ pub const State = struct {
         // Workgroup geometry of EXL3_DENSE_DOT in exl3_mul1_qmm.comp.
         const lanes = 128;
         const columns = 64;
-        const split_k = 256;
+        const max_slice = 512;
+
+        fn slice(k: u32) u32 {
+            // Wide K has enough independent column tiles with four Had
+            // blocks per workgroup; shorter projections keep split-K width.
+            return if (k >= 2048) max_slice else 256;
+        }
     };
 
     fn denseExl3Plan(self: *const State, shape: common.Exl3, rows: u32, bias: bool) ?DenseExl3 {
         const k = shape.push.in;
         const n = shape.push.out;
-        // Tuned on Apple SIMD32 for decode and fixed-width prompt slabs.
-        // Small projections and other devices use the existing plans.
+        // Apple SIMD32 owns a complete trellis tile. Other devices use the
+        // portable fused or pre-rotated row-tiled kernels.
         if (builtin.os.tag != .macos or self.properties.vendorID != 0x106b or self.subgroup_size != 32 or
-            (rows != 1 and rows != 8) or k < 512 or n < 512 or @as(u64, k) * n < 512 * 1024) return null;
+            rows == 0 or rows > 64 or k < 512 or n < 512 or @as(u64, k) * n < 512 * 1024) return null;
         const rate_index = std.mem.indexOfScalar(u32, fixed_exl3_rates, shape.push.rate_x2) orelse return null;
         const finish: Kernel = if (bias) .exl3_dense_finish_bias else .exl3_dense_finish;
         const limits = self.properties.limits;
-        const parts = (k - 1) / DenseExl3.split_k + 1;
+        const parts = (k - 1) / DenseExl3.slice(k) + 1;
         const bytes = @as(u64, n) * parts * rows * @sizeOf(f32);
         if (limits.maxComputeWorkGroupInvocations < DenseExl3.lanes or limits.maxComputeWorkGroupSize[0] < DenseExl3.lanes or
-            limits.maxComputeSharedMemorySize < DenseExl3.split_k * @sizeOf(f32) or
+            limits.maxComputeSharedMemorySize < DenseExl3.max_slice * @sizeOf(f32) * @as(u32, if (rows == 1) 1 else 4) or
             limits.maxComputeWorkGroupCount[0] < n / DenseExl3.columns or limits.maxComputeWorkGroupCount[1] < parts or
             limits.maxComputeWorkGroupCount[2] < rows or self.exl3DescriptorLimit() < specs.get(finish).bindings or bytes > limits.maxStorageBufferRange) return null;
-        return .{ .dot = dense_exl3_kernels[rate_index], .finish = finish, .parts = parts, .dots_bytes = @intCast(bytes), .rows = rows };
+        const kernels = if (rows == 1) dense_exl3_kernels else dense_exl3_rows_kernels;
+        return .{ .dot = kernels[rate_index], .finish = finish, .parts = parts, .dots_bytes = @intCast(bytes), .rows = rows };
     }
 
     fn recordDenseExl3(self: *State, plan: DenseExl3, sets: [2]vk.VkDescriptorSet, scratch: Buffer, qmm: common.Exl3Push, rounding: u32, bindings: [7]vk.VkDescriptorBufferInfo) !void {
         const n = qmm.out;
         const dots = scratch.bind(plan.dots_bytes);
-        const push = DenseExl3Push{ .qmm = qmm, .parts = plan.parts, .rounding = rounding };
+        const push = DenseExl3RowsPush{ .dense = .{ .qmm = qmm, .parts = plan.parts, .rounding = rounding }, .rows = plan.rows };
+        const dot_rows = (plan.rows - 1) / 4 + 1;
         const input = [_]vk.VkDescriptorBufferInfo{ bindings[0], bindings[1], dots, bindings[2] };
         const epilogue = [_]vk.VkDescriptorBufferInfo{ dots, bindings[3], bindings[4], bindings[5], bindings[6] };
         if (self.batch_recording) {
-            try self.recordBatchGrid(plan.dot, sets[0], &input, n / DenseExl3.columns, plan.parts, plan.rows, &push);
+            try self.recordBatchGrid(plan.dot, sets[0], &input, n / DenseExl3.columns, plan.parts, dot_rows, &push);
             self.betweenStages();
             try self.recordBatchGrid(plan.finish, sets[1], epilogue[0..specs.get(plan.finish).bindings], n / common.exl3_block, 1, plan.rows, &push);
         } else {
-            self.recordGrid(plan.dot, sets[0], &input, n / DenseExl3.columns, plan.parts, plan.rows, &push);
+            self.recordGrid(plan.dot, sets[0], &input, n / DenseExl3.columns, plan.parts, dot_rows, &push);
             self.betweenStages();
             self.recordGrid(plan.finish, sets[1], epilogue[0..specs.get(plan.finish).bindings], n / common.exl3_block, 1, plan.rows, &push);
         }
+    }
+
+    /// Record just the dense shared down dot. The caller owns `dots`, since
+    /// the routed stages reuse the ordinary EXL3 scratch before the merge.
+    pub fn batchExl3SharedDownDot(self: *State, x: u64, p: anytype, dots: u64, m: u32) !?SharedDownDot {
+        try self.requireBatch();
+        if (p.scales == 0 or self.exl3DescriptorLimit() < specs.get(.indexed_exl3_reduce_shared_dot).bindings) return null;
+        const shape = try common.Exl3.shape(m, p.n, p.k, p.rate, true);
+        const plan = self.denseExl3Plan(shape, m, false) orelse return null;
+        if (plan.parts != 2) return null;
+        try rejectAlias(dots, &.{ x, p.trellis, p.suh, p.svh, p.scales });
+        const push = DenseExl3RowsPush{ .dense = .{ .qmm = shape.push, .parts = plan.parts, .rounding = 1 }, .rows = m };
+        try self.batchBarrier();
+        try self.batchRecord(plan.dot, &.{
+            try self.bindTensor(x, shape.x_bytes),
+            try self.weightBinding(p.trellis, shape.weights_bytes[0]),
+            try self.bindTensor(dots, plan.dots_bytes),
+            try self.weightBinding(p.suh, shape.weights_bytes[1]),
+        }, p.n / DenseExl3.columns, plan.parts, (m - 1) / 4 + 1, &push);
+        return .{ .rows = m, .width = p.n, .dots = dots, .signs = p.svh, .scales = p.scales };
+    }
+
+    /// Record a bundle of 4-bpw EXL3 projections in two dispatches.
+    /// The caller orders input/scratch reuse before this group; unrelated
+    /// dispatches can run between that barrier and the initial dot.
+    /// A false return leaves the command stream untouched for the portable path.
+    pub fn batchExl3Group(self: *State, x: u64, projections: anytype, outputs: []const u64, b: u32, swiglu: bool) !bool {
+        return self.batchExl3GroupSide(x, projections, outputs, b, swiglu, null);
+    }
+
+    pub const SideGemv = struct { weight: u64, out: u64, cols: u32 };
+
+    /// Add disjoint workgroups for an independent, aligned BF16 GEMV.
+    pub fn batchExl3GroupSide(self: *State, x: u64, projections: anytype, outputs: []const u64, b: u32, swiglu: bool, side: ?SideGemv) !bool {
+        try self.requireBatch();
+        if (projections.len < 2 or projections.len > 3 or outputs.len != projections.len or
+            self.exl3DescriptorLimit() < specs.get(.exl3_dense_multi_finish).bindings) return false;
+        const k = projections[0].k;
+        if (swiglu and (projections.len != 2 or projections[0].n != projections[1].n)) return false;
+        var n: u32 = 0;
+        for (projections) |p| {
+            if (p.k != k or p.rate != 8 or p.n % common.exl3_block != 0) return false;
+            n = std.math.add(u32, n, p.n) catch return false;
+        }
+        const shape = try common.Exl3.shape(b, n, k, 8, true);
+        const plan = self.denseExl3Plan(shape, b, false) orelse return false;
+        const input = try self.bindTensor(x, shape.x_bytes);
+        var dot: [10]vk.VkDescriptorBufferInfo = @splat(input);
+        var dot_x = n / DenseExl3.columns;
+        var dot_y = plan.parts;
+        const dot_kernel: Kernel = if (side != null)
+            (if (b == 1) .exl3_dense_multi_side_dot else .exl3_dense_multi_side_dot_rows)
+        else if (b == 1) .exl3_dense_multi_dot else .exl3_dense_multi_dot_rows;
+        if (side) |s| {
+            if (s.cols == 0) return false;
+            const cols: u64 = @as(u64, dot_x) * dot_y + (s.cols - 1) / 2 + 1;
+            if (cols > self.properties.limits.maxComputeWorkGroupCount[0]) return false;
+            try rejectAlias(s.out, &.{ x, s.weight });
+            try rejectAlias(s.out, outputs);
+            dot[8] = try self.weightBinding(s.weight, (try common.tensorBytes(&.{ s.cols, k })) / 2);
+            if (dot[8].offset % 16 != 0 or input.offset % 16 != 0) return false;
+            dot[9] = try self.bindTensor(s.out, try common.tensorBytes(&.{ b, s.cols }));
+            dot_x = @intCast(cols);
+            dot_y = 1;
+        }
+        var finish: [10]vk.VkDescriptorBufferInfo = @splat(input);
+        for (projections, outputs, 0..) |p, output, i| {
+            const item = try common.Exl3.shape(b, p.n, p.k, p.rate, true);
+            if (side) |s| {
+                try rejectAlias(s.out, &.{ p.trellis, p.suh, p.svh, p.scales });
+                if (!swiglu or i == 0) try rejectAlias(output, &.{s.weight});
+            }
+            dot[if (i == 0) 1 else 2 + i * 2] = try self.weightBinding(p.trellis, item.weights_bytes[0]);
+            dot[3 + i * 2] = try self.weightBinding(p.suh, item.weights_bytes[1]);
+            finish[1 + i * 3] = try self.weightBinding(p.svh, item.weights_bytes[2]);
+            finish[2 + i * 3] = try self.weightBinding(p.scales, item.weights_bytes[3]);
+            if (!swiglu or i == 0) {
+                try rejectAlias(output, &.{x});
+                for (projections) |weight| try rejectAlias(output, &.{ weight.trellis, weight.suh, weight.svh, weight.scales });
+                try rejectAlias(output, outputs[0..i]);
+                finish[3 + i * 3] = try self.bindTensor(output, item.out_bytes);
+            }
+        }
+        try self.ensureBatchRotated(plan.dots_bytes);
+        const dots = self.batch_rotated.bind(plan.dots_bytes);
+        dot[2] = dots;
+        finish[0] = dots;
+        const push = DenseExl3MultiPush{
+            .group = .{ .dense = .{ .qmm = shape.push, .parts = plan.parts, .rounding = 1 }, .rows = b },
+            .n0 = projections[0].n,
+            .n1 = projections[1].n,
+            .swiglu = @intFromBool(swiglu),
+            .side_cols = if (side) |s| s.cols else 0,
+        };
+        try self.batchRecord(dot_kernel, dot[0..specs.get(dot_kernel).bindings], dot_x, dot_y, (b - 1) / 4 + 1, &push);
+        try self.batchBarrier();
+        const finish_width = if (swiglu) push.n0 else n;
+        try self.batchRecord(.exl3_dense_multi_finish, &finish, finish_width / common.exl3_block, 1, b, &push);
+        return true;
     }
 
     pub fn batchExl3(self: *State, ids: [7]u64, b: u32, k: u32, n: u32, rate: u32, rounding: u32) !void {
@@ -2991,9 +3306,9 @@ pub const State = struct {
             self.batch_dispatches += sets.len;
             return;
         }
-        if (self.exl3FusedKernel(b, rate, w.offset, bias != null)) |kernel| {
+        if (self.exl3FusedKernel(@min(b, 8), rate, w.offset, bias != null)) |kernel| {
             const bindings = [_]vk.VkDescriptorBufferInfo{ x, w, suh, svh, scales, out, bias orelse svh };
-            return self.batchRecord(kernel, bindings[0..specs.get(kernel).bindings], out_groups, 1, 1, &batch_push);
+            return self.batchRecord(kernel, bindings[0..specs.get(kernel).bindings], out_groups, (b - 1) / 8 + 1, 1, &batch_push);
         }
         // Most devices fuse the epilogue into the original second stage. The
         // baseline five-binding path still works, using pointwise for bias
@@ -3056,6 +3371,14 @@ pub const State = struct {
     /// Convolution with a three-token tail, Q/K L2 norm and gate transforms.
     /// ids: raw QKV, taps, previous tail, next tail, packed output, A, B, parameters.
     pub fn batchQwenNanoGdnPrepare(self: *State, ids: [8]u64, reset_state: bool) !void {
+        return self.batchQwenNanoGdnPrepareImpl(ids, reset_state, false);
+    }
+
+    pub fn batchQwenNanoGdnPrepareBa(self: *State, ids: [7]u64, reset_state: bool) !void {
+        return self.batchQwenNanoGdnPrepareImpl(ids[0..6].* ++ .{ ids[5], ids[6] }, reset_state, true);
+    }
+
+    fn batchQwenNanoGdnPrepareImpl(self: *State, ids: [8]u64, reset_state: bool, packed_gates: bool) !void {
         try self.requireBatch();
         try rejectAlias(ids[3], ids[0..3]);
         try rejectAlias(ids[4], ids[0..4]);
@@ -3064,15 +3387,16 @@ pub const State = struct {
         const word = @sizeOf(f32);
         const raw_bytes = Nano.gdn_qkv * word;
         const tail_bytes = 3 * raw_bytes;
-        const push: u32 = @intFromBool(reset_state);
+        const gate_bytes = Nano.gdn_heads * word * @as(usize, if (packed_gates) 2 else 1);
+        const push: u32 = @as(u32, @intFromBool(reset_state)) | (@as(u32, @intFromBool(packed_gates)) << 1);
         try self.batchRecord(.qwen_nano_gdn_prepare, &.{
             try self.bindTensor(ids[0], raw_bytes),
             try self.weightBinding(ids[1], 4 * raw_bytes),
             try self.bindTensor(ids[2], tail_bytes),
             try self.bindTensor(ids[3], tail_bytes),
             try self.bindTensor(ids[4], Nano.gdn_packed * word),
-            try self.bindTensor(ids[5], Nano.gdn_heads * word),
-            try self.bindTensor(ids[6], Nano.gdn_heads * word),
+            try self.bindTensor(ids[5], gate_bytes),
+            try self.bindTensor(ids[6], gate_bytes),
             try self.weightBinding(ids[7], 2 * Nano.gdn_heads * word),
         }, Nano.gdn_qkv / Nano.gdn_dim, 1, 1, &push);
     }
@@ -3089,6 +3413,90 @@ pub const State = struct {
             try self.bindTensor(ids[1], Nano.gdn_y * Nano.gdn_dim * word),
             try self.bindTensor(ids[2], Nano.gdn_y * word),
         }, Nano.gdn_dim, Nano.gdn_heads, 1, &push);
+    }
+
+    pub fn batchQwenNanoGdnRecurRms(self: *State, ids: [6]u64, reset_state: bool) !void {
+        return self.batchQwenNanoGdnRecurFrom(ids, ids[1], reset_state);
+    }
+
+    /// The branch can consume its parent's recurrent state without copying it.
+    pub fn batchQwenNanoGdnRecurFrom(self: *State, ids: [6]u64, previous: u64, reset_state: bool) !void {
+        const state_bytes = Nano.gdn_y * Nano.gdn_dim * @sizeOf(f32);
+        const limits = self.properties.limits;
+        if (limits.maxComputeWorkGroupInvocations < 256 or limits.maxComputeWorkGroupSize[0] < 256 or self.subgroup_size > 64) {
+            if (!reset_state and previous != ids[1])
+                try self.batchCopyResidents(&.{.{ .source = previous, .target = ids[1], .bytes = state_bytes }});
+            try self.batchQwenNanoGdnRecur(.{ ids[0], ids[1], ids[5] }, reset_state);
+            try self.batchBarrier();
+            return self.batchQwenNanoGdnRms(.{ ids[5], ids[2], ids[3], ids[4] });
+        }
+        try self.requireBatch();
+        try rejectAlias(ids[1], &.{ ids[0], ids[2], ids[3], ids[4] });
+        try rejectAlias(ids[4], ids[0..4]);
+        try rejectAlias(ids[4], &.{previous});
+        const word = @sizeOf(f32);
+        const push: u32 = @intFromBool(reset_state);
+        try self.batchRecord(.qwen_nano_gdn_recur_rms, &.{
+            try self.bindTensor(ids[0], Nano.gdn_packed * word),
+            try self.bindTensor(ids[1], state_bytes),
+            try self.bindTensor(ids[2], Nano.gdn_y * word),
+            try self.bindTensor(ids[3], Nano.gdn_dim * word),
+            try self.bindTensor(ids[4], Nano.gdn_y * word),
+            try self.bindTensor(previous, state_bytes),
+        }, Nano.gdn_heads, 1, 1, &push);
+    }
+
+    pub const NanoGdnStep = struct {
+        raw: u64,
+        taps: u64,
+        tail_in: u64,
+        tail_out: u64,
+        state_in: u64,
+        state_out: u64,
+        z: u64,
+        ba: u64,
+        params: u64,
+        norm: u64,
+        out: u64,
+    };
+
+    /// False leaves the command stream untouched for the split fallback.
+    pub fn batchQwenNanoGdnStep(self: *State, ids: NanoGdnStep, reset_state: bool) !bool {
+        return self.batchQwenNanoGdnRows(ids, reset_state, 1);
+    }
+
+    /// Advance consecutive rows with one owner per recurrent head. Only the
+    /// final convolution tail is written; input and output tails are distinct.
+    pub fn batchQwenNanoGdnRows(self: *State, ids: NanoGdnStep, reset_state: bool, m: u32) !bool {
+        try self.requireBatch();
+        if (m == 0 or m > 64) return report("Invalid GDN row count", .{});
+        const limits = self.properties.limits;
+        if (limits.maxComputeWorkGroupInvocations < 256 or limits.maxComputeWorkGroupSize[0] < 256 or
+            self.subgroup_size > 64 or limits.maxComputeSharedMemorySize < 4096 or
+            self.exl3DescriptorLimit() < specs.get(.qwen_nano_gdn_step).bindings) return false;
+        const inputs = [7]u64{ ids.raw, ids.taps, ids.tail_in, ids.z, ids.ba, ids.params, ids.norm };
+        try rejectAlias(ids.state_out, &inputs);
+        try rejectAlias(ids.tail_out, &(inputs ++ .{ ids.state_out, ids.state_in }));
+        try rejectAlias(ids.out, &(inputs ++ .{ ids.state_out, ids.state_in, ids.tail_out }));
+        const raw_bytes = Nano.gdn_qkv * @sizeOf(f32);
+        const value_bytes = Nano.gdn_y * @sizeOf(f32);
+        const state_bytes = value_bytes * Nano.gdn_dim;
+        const ba_bytes = 2 * Nano.gdn_heads * @sizeOf(f32);
+        const push = [2]u32{ @intFromBool(reset_state), m };
+        try self.batchRecord(if (m == 1) .qwen_nano_gdn_step else .qwen_nano_gdn_sequence, &.{
+            try self.bindTensor(ids.raw, m * raw_bytes),
+            try self.bindTensor(ids.state_out, state_bytes),
+            try self.bindTensor(ids.z, m * value_bytes),
+            try self.weightBinding(ids.norm, Nano.gdn_dim * @sizeOf(f32)),
+            try self.bindTensor(ids.out, m * value_bytes),
+            try self.bindTensor(ids.state_in, state_bytes),
+            try self.weightBinding(ids.taps, 4 * raw_bytes),
+            try self.bindTensor(ids.tail_in, 3 * raw_bytes),
+            try self.bindTensor(ids.tail_out, 3 * raw_bytes),
+            try self.bindTensor(ids.ba, m * ba_bytes),
+            try self.weightBinding(ids.params, ba_bytes),
+        }, Nano.gdn_heads, 1, 1, &push);
+        return true;
     }
 
     pub fn batchQwenNanoGdnRms(self: *State, ids: [4]u64) !void {
@@ -3155,35 +3563,54 @@ pub const State = struct {
         return self.residentBinding(id, live_bytes, entry.bytes);
     }
 
+    const qsa_phase_words = Nano.rotary / 2 + 1;
+
+    fn qsaPhaseBytes(m: u32, pitch: u32) !usize {
+        if (m == 0 or m > 64 or pitch < qsa_phase_words) return report("Invalid QSA row layout", .{});
+        return common.wordBytes(@as(u64, m - 1) * pitch + qsa_phase_words);
+    }
+
     /// ids: interleaved Q/gate, K, V, packed Q/K norm weights, phase, rotated Q, K cache, V cache.
     pub fn batchQwenNanoQsaPrepare(self: *State, ids: [8]u64, pos: u32) !void {
+        try self.batchQwenNanoQsaPrepareRows(ids, pos, 1, qsa_phase_words);
+    }
+
+    /// Rows share one cache but must write distinct positions no greater than
+    /// `last_pos`. Each phase slot carries that row's actual causal position.
+    pub fn batchQwenNanoQsaPrepareRows(self: *State, ids: [8]u64, last_pos: u32, m: u32, phase_words: u32) !void {
         try self.requireBatch();
+        const phase_bytes = try qsaPhaseBytes(m, phase_words);
         for (ids[5..], 5..) |id, i| try rejectAlias(id, ids[0..i]);
-        const word = @sizeOf(f32);
+        const row_words = m * @sizeOf(f32);
         try self.batchRecord(.qwen_nano_qsa_prepare, &.{
-            try self.bindTensor(ids[0], 2 * Nano.q_width * word),
-            try self.bindTensor(ids[1], Nano.kv_width * word),
-            try self.bindTensor(ids[2], Nano.kv_width * word),
-            try self.weightBinding(ids[3], 2 * Nano.qsa_dim * word),
-            try self.bindTensor(ids[4], (Nano.rotary / 2 + 1) * word),
-            try self.bindTensor(ids[5], Nano.q_width * word),
-            try self.bindNanoCache(ids[6], pos),
-            try self.bindNanoCache(ids[7], pos),
-        }, Nano.q_heads + Nano.kv_heads, 1, 1, &{});
+            try self.bindTensor(ids[0], 2 * Nano.q_width * row_words),
+            try self.bindTensor(ids[1], Nano.kv_width * row_words),
+            try self.bindTensor(ids[2], Nano.kv_width * row_words),
+            try self.weightBinding(ids[3], 2 * Nano.qsa_dim * @sizeOf(f32)),
+            try self.bindTensor(ids[4], phase_bytes),
+            try self.bindTensor(ids[5], Nano.q_width * row_words),
+            try self.bindNanoCache(ids[6], last_pos),
+            try self.bindNanoCache(ids[7], last_pos),
+        }, Nano.q_heads + Nano.kv_heads, m, 1, &phase_words);
     }
 
     /// ids: rotated Q, K cache, V cache, original interleaved Q/gate, gated context, phase plus position.
     pub fn batchQwenNanoQsaDecode(self: *State, ids: [6]u64, pos: u32) !void {
+        try self.batchQwenNanoQsaDecodeRows(ids, pos, 1, qsa_phase_words);
+    }
+
+    pub fn batchQwenNanoQsaDecodeRows(self: *State, ids: [6]u64, last_pos: u32, m: u32, phase_words: u32) !void {
         try self.requireBatch();
+        const phase_bytes = try qsaPhaseBytes(m, phase_words);
         try rejectAlias(ids[4], ids[0..4]);
         try rejectAlias(ids[4], ids[5..]);
-        const q_bytes = Nano.q_width * @sizeOf(f32);
-        const keys = try self.bindNanoCache(ids[1], pos);
-        const values = try self.bindNanoCache(ids[2], pos);
+        const q_bytes = m * Nano.q_width * @sizeOf(f32);
+        const keys = try self.bindNanoCache(ids[1], last_pos);
+        const values = try self.bindNanoCache(ids[2], last_pos);
         try self.batchRecord(.qwen_nano_qsa_decode, &.{
             try self.bindTensor(ids[0], q_bytes),     keys,                                 values,
-            try self.bindTensor(ids[3], 2 * q_bytes), try self.bindTensor(ids[4], q_bytes), try self.bindTensor(ids[5], (Nano.rotary / 2 + 1) * @sizeOf(f32)),
-        }, Nano.q_heads, 1, 1, &{});
+            try self.bindTensor(ids[3], 2 * q_bytes), try self.bindTensor(ids[4], q_bytes), try self.bindTensor(ids[5], phase_bytes),
+        }, Nano.q_heads, m, 1, &phase_words);
     }
 
     fn sdpaBindings(self: *State, ids: [4]u64, b: u32, push: common.SdpaPush) ![4]vk.VkDescriptorBufferInfo {
@@ -3251,69 +3678,106 @@ pub const State = struct {
         try self.batchRecord(.vec_ops, &.{ a, other, gates, try self.bindTensor(ids[3], bytes) }, grid.x, grid.y, 1, &push);
     }
 
-    // Fixed Qwen Nano B=1 HC geometry (also used in qwen_hc.glsl).
+    // Fixed per-row Qwen Nano HC geometry (also used in qwen_hc.glsl).
     const hc_hidden = 2048;
     const hc_streams = 4;
     const hc_width = hc_hidden * hc_streams;
     const hc_rank = 256;
 
     pub fn batchQwenHcNorm(self: *State, h: u64, weight: u64, normed: u64) !void {
+        return self.batchQwenHcNormRows(h, weight, normed, 1);
+    }
+
+    pub fn batchQwenHcNormRows(self: *State, h: u64, weight: u64, normed: u64, m: u32) !void {
         try self.requireBatch();
         try rejectAlias(normed, &.{ h, weight });
         try self.batchRecord(.qwen_hc_norm, &.{
-            try self.bindTensor(h, hc_width * 4),
+            try self.bindTensor(h, try common.tensorBytes(&.{ m, hc_width })),
             try self.weightBinding(weight, hc_width * 2),
-            try self.bindTensor(normed, hc_width * 2),
-        }, hc_hidden / 256, hc_streams, 1, &{});
+            try self.bindTensor(normed, try common.tensorBytes(&.{ m, hc_width / 2 })),
+        }, hc_hidden / 256, hc_streams, m, &{});
     }
 
     pub fn batchQwenHcDown(self: *State, normed: u64, weight: u64, mid: u64, inject: u64, has_inject: bool) !void {
+        return self.batchQwenHcDownRows(normed, weight, mid, inject, has_inject, 1);
+    }
+
+    pub fn batchQwenHcDownRows(self: *State, normed: u64, weight: u64, mid: u64, inject: u64, has_inject: bool, m: u32) !void {
         try self.requireBatch();
         try rejectAlias(mid, &.{ normed, weight, inject });
         try rejectAlias(inject, &.{ normed, weight });
         const rows: u32 = hc_rank + @as(u32, if (has_inject) hc_streams else 0);
         const w = try self.weightBinding(weight, rows * hc_width * 2);
         if (w.offset % 16 != 0) return report("Qwen HC matrix binding is misaligned", .{});
-        try self.batchRecord(.qwen_hc_down, &.{
-            try self.bindTensor(normed, hc_width * 2),
+        const limits = self.properties.limits;
+        const simd32 = m == 1 and self.subgroup_size == 32 and rows % 4 == 0 and
+            limits.maxComputeWorkGroupInvocations >= 128 and limits.maxComputeWorkGroupSize[0] >= 128;
+        const kernel: Kernel = if (simd32) .qwen_hc_down_simd32 else if (m == 1) .qwen_hc_down_single else .qwen_hc_down;
+        try self.batchRecord(kernel, &.{
+            try self.bindTensor(normed, try common.tensorBytes(&.{ m, hc_width / 2 })),
             w,
-            try self.bindTensor(mid, hc_rank * 4),
-            try self.bindTensor(inject, hc_streams * 4),
-        }, rows, 1, 1, &{});
+            try self.bindTensor(mid, try common.tensorBytes(&.{ m, hc_rank })),
+            try self.bindTensor(inject, try common.tensorBytes(&.{ m, hc_streams })),
+        }, if (simd32) rows / 4 else rows, (m - 1) / 4 + 1, 1, &m);
     }
 
     pub fn batchQwenHcUp(self: *State, normed: u64, weight: u64, mid: u64, mix: u64) !void {
+        return self.batchQwenHcUpRows(normed, weight, mid, mix, 1);
+    }
+
+    pub fn batchQwenHcUpRows(self: *State, normed: u64, weight: u64, mid: u64, mix: u64, m: u32) !void {
         try self.requireBatch();
         try rejectAlias(mix, &.{ normed, weight, mid });
         const w = try self.weightBinding(weight, hc_width * hc_rank * 2);
         if (w.offset % 16 != 0) return report("Qwen HC matrix binding is misaligned", .{});
-        try self.batchRecord(.qwen_hc_up, &.{
-            try self.bindTensor(normed, hc_width * 2),
+        try self.batchRecord(if (m == 1) .qwen_hc_up_single else .qwen_hc_up, &.{
+            try self.bindTensor(normed, try common.tensorBytes(&.{ m, hc_width / 2 })),
             w,
-            try self.bindTensor(mid, hc_rank * 4),
-            try self.bindTensor(mix, hc_hidden * 4),
-        }, hc_hidden / 4, 1, 1, &{});
+            try self.bindTensor(mid, try common.tensorBytes(&.{ m, hc_rank })),
+            try self.bindTensor(mix, try common.tensorBytes(&.{ m, hc_hidden })),
+        }, hc_hidden / 4, (m - 1) / 4 + 1, 1, &m);
     }
 
     pub fn batchQwenHcResidual(self: *State, h: u64, delta: u64, inject: u64) !void {
+        return self.batchQwenHcResidualRows(h, delta, inject, 1);
+    }
+
+    pub fn batchQwenHcResidualRows(self: *State, h: u64, delta: u64, inject: u64, m: u32) !void {
         try self.requireBatch();
         try rejectAlias(h, &.{ delta, inject });
         try self.batchRecord(.qwen_hc_residual, &.{
-            try self.bindTensor(h, hc_width * 4),
-            try self.bindTensor(delta, hc_hidden * 4),
-            try self.bindTensor(inject, hc_streams * 4),
-        }, hc_width / (4 * 64), 1, 1, &{});
+            try self.bindTensor(h, try common.tensorBytes(&.{ m, hc_width })),
+            try self.bindTensor(delta, try common.tensorBytes(&.{ m, hc_hidden })),
+            try self.bindTensor(inject, try common.tensorBytes(&.{ m, hc_streams })),
+        }, hc_width / (4 * 64), m, 1, &{});
+    }
+
+    pub fn batchQwenHcResidualNorm(self: *State, h: u64, delta: u64, inject: u64, weight: u64, normed: u64, m: u32) !void {
+        try self.requireBatch();
+        try rejectAlias(h, &.{ delta, inject, weight, normed });
+        try rejectAlias(normed, &.{ delta, inject, weight });
+        try self.batchRecord(.qwen_hc_residual_norm, &.{
+            try self.bindTensor(h, try common.tensorBytes(&.{ m, hc_width })),
+            try self.bindTensor(delta, try common.tensorBytes(&.{ m, hc_hidden })),
+            try self.bindTensor(inject, try common.tensorBytes(&.{ m, hc_streams })),
+            try self.weightBinding(weight, hc_width * 2),
+            try self.bindTensor(normed, try common.tensorBytes(&.{ m, hc_width / 2 })),
+        }, 1, hc_streams, m, &{});
     }
 
     pub fn batchRouter(self: *State, ids: [4]u64, rows: u32, experts: u32, top_k: u32, mode: u32, normalize: u32) !void {
+        return self.batchRouterStrided(ids, rows, experts, experts, top_k, mode, normalize);
+    }
+
+    pub fn batchRouterStrided(self: *State, ids: [4]u64, rows: u32, experts: u32, stride: u32, top_k: u32, mode: u32, normalize: u32) !void {
         try self.requireBatch();
-        if (top_k > experts or mode > 2 or normalize > 2 or (mode == 2) != (ids[1] != 0))
+        if (stride < experts or top_k > experts or mode > 2 or normalize > 2 or (mode == 2) != (ids[1] != 0))
             return report("Invalid Top-K router parameters", .{});
         try rejectAlias(ids[2], ids[0..2]);
         try rejectAlias(ids[3], ids[0..3]);
-        const logits = try self.bindTensor(ids[0], try common.tensorBytes(&.{ rows, experts }));
+        const logits = try self.bindTensor(ids[0], try common.tensorBytes(&.{ rows, stride }));
         const out = try common.tensorBytes(&.{ rows, top_k });
-        const push = RouterPush{ .experts = experts, .top_k = top_k, .mode = mode, .normalize = normalize };
+        const push = RouterPush{ .experts = experts, .top_k = top_k, .mode = mode, .normalize = normalize, .stride = stride };
         try self.batchRecord(.topk_router, &.{
             logits,                           if (mode == 2) try self.bindTensor(ids[1], try common.wordBytes(experts)) else logits,
             try self.bindTensor(ids[2], out), try self.bindTensor(ids[3], out),
@@ -3437,7 +3901,7 @@ pub const State = struct {
         try self.batchRecord(kernel, bindings[0 .. inputs.len + 1], grid.x, grid.y, 1, &count);
     }
 
-    fn betweenStages(self: *const State) void {
+    fn betweenStages(self: *State) void {
         self.barrier(compute_stage, compute_stage, vk.VK_ACCESS_SHADER_WRITE_BIT, vk.VK_ACCESS_SHADER_READ_BIT);
     }
 };
@@ -3453,7 +3917,7 @@ test "EXL3 dense split-K plan checks Apple SIMD32, tail slices and limits" {
     limits.maxComputeWorkGroupCount[0] = 32;
     limits.maxComputeWorkGroupCount[1] = 3;
     limits.maxComputeWorkGroupCount[2] = 8;
-    limits.maxComputeSharedMemorySize = 1024;
+    limits.maxComputeSharedMemorySize = 2048;
     limits.maxPerStageDescriptorStorageBuffers = 5;
     limits.maxDescriptorSetStorageBuffers = 5;
     limits.maxStorageBufferRange = 24 * 1024;
@@ -3462,6 +3926,15 @@ test "EXL3 dense split-K plan checks Apple SIMD32, tail slices and limits" {
     if (builtin.os.tag != .macos) return std.testing.expectEqual(null, plan);
     try std.testing.expectEqual(State.DenseExl3{ .dot = .exl3_dense_dot_r8, .finish = .exl3_dense_finish_bias, .parts = 3, .dots_bytes = 24 * 1024 }, plan.?);
     try std.testing.expectEqual(null, state.denseExl3Plan(shape, 2, true));
+    limits.maxComputeSharedMemorySize = 8192;
+    limits.maxStorageBufferRange *= 2;
+    try std.testing.expectEqual(Kernel.exl3_dense_dot_rows_r8, state.denseExl3Plan(shape, 2, true).?.dot);
+    const wide = try common.Exl3.shape(2, 1024, 2048, 8, true);
+    limits.maxComputeWorkGroupCount[1] = 4;
+    try std.testing.expectEqual(@as(u32, 4), state.denseExl3Plan(wide, 2, true).?.parts);
+    limits.maxComputeWorkGroupCount[1] = 3;
+    limits.maxComputeSharedMemorySize = 2048;
+    limits.maxStorageBufferRange /= 2;
     const small = try common.Exl3.shape(1, 512, 512, 8, true);
     try std.testing.expectEqual(null, state.denseExl3Plan(small, 1, true));
     const dynamic = try common.Exl3.shape(1, 2048, 640, 12, true);

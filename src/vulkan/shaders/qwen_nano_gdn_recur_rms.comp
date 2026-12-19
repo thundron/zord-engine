@@ -1,0 +1,246 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "qwen_nano.glsl"
+
+const uint LANES = 256u;
+const uint TILE = 16u;
+const uint ROWS = LANES / TILE;
+
+// One workgroup per value head, keeping all 128 readouts local for RMS.
+layout(local_size_x = LANES) in;
+#ifdef GDN_FUSED_PREPARE
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 6) readonly buffer Taps { float w[]; };
+layout(std430, binding = 7) readonly buffer History { float history[]; };
+layout(std430, binding = 8) writeonly buffer NextHistory { float next[]; };
+layout(std430, binding = 9) readonly buffer Gates { float ba[]; };
+layout(std430, binding = 10) readonly buffer Parameters { float params[]; };
+#include "qwen_nano_gdn_prepare.glsl"
+
+shared vec2 qk[GDN_DIM];
+shared vec2 squares[64];
+shared float values[GDN_DIM];
+shared vec2 decay_beta;
+#else
+layout(std430, binding = 0) readonly buffer Packed { float packed_qkv[]; };
+#endif
+#ifdef GDN_SEQUENCE
+layout(std430, set = 0, binding = 1) coherent buffer Recurrent { float state[]; };
+#else
+layout(std430, set = 0, binding = 1) writeonly buffer Recurrent { float state[]; };
+#endif
+layout(std430, set = 0, binding = 2) readonly buffer Gate { float gate[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Weight { float rms_weight[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Output { float y[]; };
+layout(std430, set = 0, binding = 5) readonly buffer PreviousState { float previous[]; };
+layout(push_constant, std430) uniform Push {
+    uint reset;
+#ifdef GDN_SEQUENCE
+    uint rows;
+#endif
+} pc;
+
+shared float readouts[GDN_DIM];
+shared float partial[LANES];
+
+// The original 64-lane dot pairs columns i and i+64, then reduces in
+// strides 32,16,8,4,2,1. A 16-lane tile owns four pairs per lane and
+// folds the first two strides locally in exactly that order.
+#ifdef GDN_FUSED_PREPARE
+void prepare(uint head, uint slot, bool simd32, uint row) {
+    bool reset = pc.reset != 0u;
+#ifdef GDN_SEQUENCE
+    bool publish_tail = row + 1u == pc.rows;
+#else
+    const bool publish_tail = true;
+#endif
+    if (slot < GDN_DIM)
+        values[slot] = convolve(2u * GDN_QK + head * GDN_DIM + slot, reset, publish_tail, row);
+    if (slot == 0u) {
+        uint gate_at = row * (2u * GDN_VALUE_HEADS) + head;
+        decay_beta = gdn_gates(ba[gate_at], ba[GDN_VALUE_HEADS + gate_at], params[head], params[GDN_VALUE_HEADS + head]);
+    }
+    const uint repeat_count = GDN_VALUE_HEADS / GDN_KEY_HEADS;
+    vec2 lo, hi;
+    if (slot < 64u) {
+        uint i = (head / repeat_count) * GDN_DIM + slot;
+        // Sibling heads each compute Q/K, but just one publishes their tail.
+        bool save_tail = publish_tail && head % repeat_count == 0u;
+        lo = vec2(convolve(i, reset, save_tail, row), convolve(GDN_QK + i, reset, save_tail, row));
+        hi = vec2(convolve(i + 64u, reset, save_tail, row), convolve(GDN_QK + i + 64u, reset, save_tail, row));
+        squares[slot] = fma(hi, hi, lo * lo);
+    }
+    barrier();
+    vec2 sum;
+    if (simd32) {
+        if (slot < 32u) {
+            sum = squares[slot] + squares[slot + 32u];
+            for (uint stride = 16u; stride != 0u; stride >>= 1u)
+                sum += subgroupShuffleXor(sum, stride);
+            if (slot == 0u) squares[0] = sum;
+        }
+        barrier();
+    } else {
+        for (uint stride = 32u; stride != 0u; stride >>= 1u) {
+            if (slot < stride) squares[slot] += squares[slot + stride];
+            barrier();
+        }
+    }
+    if (slot < 64u) {
+        float dim = float(GDN_DIM);
+        vec2 l2 = inversesqrt(squares[0] / dim + vec2(1e-6 / dim));
+        vec2 scale = vec2(bf16_round(1.0 / dim), bf16_round(inversesqrt(dim)));
+        lo *= l2;
+        hi *= l2;
+        qk[slot] = vec2(bf16_round(bf16_round(lo.x) * scale.x), bf16_round(bf16_round(lo.y) * scale.y));
+        qk[slot + 64u] = vec2(bf16_round(bf16_round(hi.x) * scale.x), bf16_round(bf16_round(hi.y) * scale.y));
+    }
+    barrier();
+}
+
+vec4 load_qk(uint i, uint k) {
+    return vec4(qk[i][k], qk[i + 16u][k], qk[i + 32u][k], qk[i + 48u][k]);
+}
+#else
+vec4 load_packed(uint i) {
+    return vec4(packed_qkv[i], packed_qkv[i + 16u], packed_qkv[i + 32u], packed_qkv[i + 48u]);
+}
+#endif
+
+vec4 load_row(uint i, uint row) {
+#ifdef GDN_SEQUENCE
+    if (row != 0u) return vec4(state[i], state[i + 16u], state[i + 32u], state[i + 48u]);
+#endif
+    return vec4(previous[i], previous[i + 16u], previous[i + 32u], previous[i + 48u]);
+}
+
+void store_row(uint i, vec4 v) {
+    state[i] = v.x;
+    state[i + 16u] = v.y;
+    state[i + 32u] = v.z;
+    state[i + 48u] = v.w;
+}
+
+float row_dot(vec4 a0, vec4 a1, vec4 b0, vec4 b1, uint slot, bool shuffle) {
+    vec4 p = vec4(0.0);
+    p += a0 * b0;
+    p += a1 * b1;
+    float sum = (p.x + p.z) + (p.y + p.w);
+    if (shuffle) {
+        for (uint stride = TILE / 2u; stride != 0u; stride >>= 1u)
+            sum += subgroupShuffleXor(sum, stride);
+        return subgroupShuffle(sum, gl_SubgroupInvocationID & ~(TILE - 1u));
+    }
+
+    // Correct even on devices with subgroups smaller than a tile, or when
+    // the workgroup is not dispatched with full subgroups.
+    partial[slot] = sum;
+    barrier();
+    uint lane = slot % TILE;
+    for (uint stride = TILE / 2u; stride != 0u; stride >>= 1u) {
+        if (lane < stride) partial[slot] += partial[slot + stride];
+        barrier();
+    }
+    sum = partial[slot - lane];
+    barrier(); // Finish every tile's read before the next dot reuses partial.
+    return sum;
+}
+
+float rms_squares(uint col) {
+    float v0 = readouts[col], v1 = readouts[col + 64u];
+    return fma(v1, v1, fma(v0, v0, 0.0));
+}
+
+void step_row(uint row) {
+    uint head = gl_WorkGroupID.x;
+    uint base = head * GDN_DIM;
+    bool full_subgroups = gl_SubgroupSize * gl_NumSubgroups == LANES;
+    bool shuffle = full_subgroups && gl_SubgroupSize >= TILE;
+    // Do not assume the implementation maps local IDs to subgroup lanes.
+    uint slot = full_subgroups ? gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID
+                               : gl_LocalInvocationIndex;
+    uint lane = slot % TILE;
+#ifdef GDN_FUSED_PREPARE
+    prepare(head, slot, full_subgroups && gl_SubgroupSize == 32u, row);
+    vec4 k0 = load_qk(lane, 1u), k1 = load_qk(lane + 64u, 1u);
+    vec4 q0 = load_qk(lane, 0u), q1 = load_qk(lane + 64u, 0u);
+    float decay = decay_beta.x, beta = decay_beta.y;
+#else
+    uint qi = (head / (GDN_VALUE_HEADS / GDN_KEY_HEADS)) * GDN_DIM + lane;
+    uint ki = GDN_QK + qi;
+    vec4 k0 = load_packed(ki), k1 = load_packed(ki + 64u);
+    vec4 q0 = load_packed(qi), q1 = load_packed(qi + 64u);
+    float decay = packed_qkv[GDN_QKV + head];
+    float beta = packed_qkv[GDN_QKV + GDN_VALUE_HEADS + head];
+#endif
+
+    for (uint first = 0u; first < GDN_DIM; first += ROWS) {
+        uint col = first + slot / TILE;
+        uint out_idx = base + col;
+        uint si = out_idx * GDN_DIM + lane;
+        vec4 row0 = vec4(0.0), row1 = vec4(0.0);
+        if (row != 0u || pc.reset == 0u) {
+            row0 = load_row(si, row) * decay;
+            row1 = load_row(si + 64u, row) * decay;
+        }
+        float pred = row_dot(row0, row1, k0, k1, slot, shuffle);
+#ifdef GDN_FUSED_PREPARE
+        float value = values[col];
+#else
+        float value = packed_qkv[2u * GDN_QK + out_idx];
+#endif
+        float delta = (value - pred) * beta;
+        vec4 next0 = row0 + k0 * delta, next1 = row1 + k1 * delta;
+        store_row(si, next0);
+        store_row(si + 64u, next1);
+        float readout = row_dot(next0, next1, q0, q1, slot, shuffle);
+        // Preserve the formerly materialized BF16 readout before squaring.
+        if (lane == 0u) readouts[col] = bf16_round(readout);
+    }
+    barrier();
+
+    float sum;
+    if (full_subgroups) {
+        // Same 64 strided FMA chains and subgroup sum as the split RMS.
+        if (slot < 64u) {
+            float wave_sum = subgroupAdd(rms_squares(slot));
+            if (subgroupElect()) partial[gl_SubgroupID] = wave_sum;
+        }
+        barrier();
+        sum = partial[0];
+        uint groups = (64u + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+        for (uint sg = 1u; sg < groups; ++sg) sum += partial[sg];
+    } else {
+        if (slot < 64u) partial[slot] = rms_squares(slot);
+        barrier();
+        for (uint stride = 32u; stride != 0u; stride >>= 1u) {
+            if (slot < stride) partial[slot] += partial[slot + stride];
+            barrier();
+        }
+        sum = partial[0];
+    }
+
+    if (slot < GDN_DIM) {
+        float inv_rms = inversesqrt(sum / float(GDN_DIM) + 1e-6);
+        uint idx = (row * GDN_VALUE_HEADS + head) * GDN_DIM + slot;
+        float sigmoid = 1.0 / (1.0 + exp(-gate[idx]));
+        y[idx] = bf16_round((readouts[slot] * inv_rms) * rms_weight[slot] * sigmoid);
+    }
+}
+
+void main() {
+#ifdef GDN_SEQUENCE
+    for (uint row = 0u; row < pc.rows; ++row) {
+        step_row(row);
+        // One workgroup owns the head throughout the slab. Order its state
+        // and shared-memory reuse before proceeding to the next causal row.
+        memoryBarrierBuffer();
+        barrier();
+    }
+#else
+    step_row(0u);
+#endif
+}

@@ -4,6 +4,7 @@
 //! any subsequent activation quantization and output projections.
 const std = @import("std");
 const metal = @import("metal.zig");
+const ops = @import("deepseek_v41_ops.zig");
 
 pub const metal_source = @embedFile("shaders/deepseek_v41_attention.metal");
 pub const metal_kernel = "deepseek_v41_attention";
@@ -107,3 +108,46 @@ pub fn encodeMetal(enc: metal.Encoder, pipe: metal.Pipeline, p: Params, b: Metal
     enc.setBytes(6, std.mem.asBytes(&p));
     enc.dispatchGroups(.{ .width = p.heads, .height = p.queries }, .{ .width = workgroup_width });
 }
+
+pub const Compute = struct {
+    device: metal.Device,
+    queue: metal.Queue,
+    pipeline: metal.Pipeline,
+
+    pub fn init(device: metal.Device, queue: metal.Queue, lib: metal.Library) !Compute {
+        return .{ .device = device, .queue = queue, .pipeline = try lib.pipeline(device, ops.kernel) };
+    }
+
+    pub fn deinit(self: *Compute) void {
+        self.pipeline.deinit();
+    }
+
+    pub fn limit(self: Compute) usize {
+        return self.device.maxBufferLength();
+    }
+
+    pub fn allocate(self: Compute, bytes: usize) !metal.Buffer {
+        return self.device.newBuffer(bytes);
+    }
+
+    pub fn upload(self: Compute, bytes: []const u8) !metal.Buffer {
+        return self.device.copyBuffer(bytes);
+    }
+
+    pub fn submit(self: Compute, calls: anytype) !void {
+        if (calls.len == 0) return;
+        const pool = metal.Pool.init();
+        defer pool.deinit();
+        const cmd = try self.queue.commandBuffer();
+        const enc = try cmd.encoder();
+        enc.setPipeline(self.pipeline);
+        for (calls, 0..) |call, i| {
+            if (i != 0) enc.barrier();
+            for (call.bindings, 0..) |buffer, index| enc.setBuffer(index, buffer.metal.binding());
+            enc.setBytes(6, std.mem.asBytes(&call.push));
+            enc.dispatchGroups(.{ .width = call.groups }, .{ .width = ops.lanes });
+        }
+        enc.end();
+        _ = try cmd.submitAndWait();
+    }
+};

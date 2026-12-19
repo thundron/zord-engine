@@ -45,9 +45,19 @@ pub const FlashInventory = struct {
         }
     }
 
+    /// Filename readiness for the canonical publisher split, independent
+    /// of tensor-key binding (which also accepts consolidated inventories).
     pub fn check(self: FlashInventory, need_draft: bool) !void {
-        if (self.dense != layer_mask or self.routed != layer_mask or !self.head) return error.IncompleteDeepSeekCheckpoint;
+        if (self.missingDense() != 0 or self.missingRouted() != 0 or !self.head) return error.IncompleteDeepSeekCheckpoint;
         if (need_draft and !(self.dspark or (self.mtp_dense and self.mtp_native))) return error.MissingDeepSeekDraftCheckpoint;
+    }
+
+    pub fn missingDense(self: FlashInventory) u64 {
+        return layer_mask & ~self.dense;
+    }
+
+    pub fn missingRouted(self: FlashInventory) u64 {
+        return layer_mask & ~self.routed;
     }
 
     pub fn scan(io: std.Io, root: []const u8) !FlashInventory {

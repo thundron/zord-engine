@@ -75,8 +75,8 @@ fn compileBaseShaders(b: *std.Build, base: std.Build.LazyPath, glslang: []const 
         "fused_moe_in_sram_exl3", "fused_moe_indexed_affine", "indexed_exl3_had",            "indexed_exl3_dot",
         "indexed_exl3_activate",  "indexed_exl3_reduce",
     };
-    const qwen_hc = [_][]const u8{ "qwen_hc_norm", "qwen_hc_down", "qwen_hc_up", "qwen_hc_residual" };
-    const qwen_attention = [_][]const u8{ "qwen_nano_qsa_prepare", "qwen_nano_qsa_decode", "qwen_nano_gdn_prepare", "qwen_nano_gdn_recur" };
+    const qwen_hc = [_][]const u8{ "qwen_hc_norm", "qwen_hc_down", "qwen_hc_up", "qwen_hc_residual", "qwen_hc_residual_norm" };
+    const qwen_attention = [_][]const u8{ "qwen_nano_qsa_prepare", "qwen_nano_qsa_decode", "qwen_nano_gdn_prepare", "qwen_nano_gdn_recur", "qwen_nano_gdn_recur_rms" };
     for (shaders ++ qwen_hc ++ qwen_attention) |name| {
         const compile = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet" });
         if (std.mem.startsWith(u8, name, "indexed_exl3_")) {
@@ -97,14 +97,44 @@ fn compileBaseShaders(b: *std.Build, base: std.Build.LazyPath, glslang: []const 
             compile.addFileInput(base.path(b, "shaders/qwen_hc.glsl"));
         if (std.mem.startsWith(u8, name, "qwen_nano_"))
             compile.addFileInput(base.path(b, "shaders/qwen_nano.glsl"));
+        if (std.mem.eql(u8, name, "qwen_nano_gdn_prepare"))
+            compile.addFileInput(base.path(b, "shaders/qwen_nano_gdn_prepare.glsl"));
         _ = shader_files.addCopyFile(spv, b.fmt("{s}.spv", .{name}));
     }
+
+    for ([_][]const u8{ "qwen_nano_gdn_step.spv", "qwen_nano_gdn_sequence.spv" }, 0..) |name, i| {
+        const fused_gdn = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", "-DGDN_FUSED_PREPARE=1" });
+        if (i != 0) fused_gdn.addArg("-DGDN_SEQUENCE=1");
+        fused_gdn.addArg("-o");
+        const fused_gdn_spv = fused_gdn.addOutputFileArg2(name, .{});
+        fused_gdn.addFileArg(base.path(b, "shaders/qwen_nano_gdn_recur_rms.comp"));
+        fused_gdn.addFileInput(base.path(b, "shaders/qwen_nano.glsl"));
+        fused_gdn.addFileInput(base.path(b, "shaders/qwen_nano_gdn_prepare.glsl"));
+        _ = shader_files.addCopyFile(fused_gdn_spv, name);
+    }
+
+    const gemv_rows = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", "-Os", "-DGEMV_ROWS=4", "-o" });
+    const gemv_rows_spv = gemv_rows.addOutputFileArg2("gemv_bf16_rows.spv", .{});
+    gemv_rows.addFileArg(base.path(b, "shaders/gemv_bf16.comp"));
+    gemv_rows.addFileInput(base.path(b, "shaders/activation_round.glsl"));
+    _ = shader_files.addCopyFile(gemv_rows_spv, "gemv_bf16_rows.spv");
 
     const argmax_final = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", "-DARGMAX_FINAL=1", "-o" });
     const argmax_spv = argmax_final.addOutputFileArg2("lm_head_argmax_final.spv", .{});
     argmax_final.addFileArg(base.path(b, "shaders/lm_head_argmax.comp"));
     _ = shader_files.addCopyFile(argmax_spv, "lm_head_argmax_final.spv");
+    const batch_argmax_final = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", "-DARGMAX_FINAL=1", "-DHEAD_BATCHED=1", "-o" });
+    const batch_argmax_spv = batch_argmax_final.addOutputFileArg2("lm_head_argmax_rows_final.spv", .{});
+    batch_argmax_final.addFileArg(base.path(b, "shaders/lm_head_argmax.comp"));
+    _ = shader_files.addCopyFile(batch_argmax_spv, "lm_head_argmax_rows_final.spv");
     for ([_][]const u8{ "", "_bf16", "_q6", "_q8" }, [_][]const u8{ "", "-DHEAD_BITS=0", "-DHEAD_BITS=6", "-DHEAD_BITS=8" }) |suffix, bits| {
+        const rows_name = b.fmt("lm_head_argmax_rows{s}.spv", .{suffix});
+        const batch_cmd = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", "-DHEAD_BATCHED=1" });
+        if (bits.len != 0) batch_cmd.addArg(bits);
+        batch_cmd.addArg("-o");
+        const rows_spv = batch_cmd.addOutputFileArg2(rows_name, .{});
+        batch_cmd.addFileArg(base.path(b, "shaders/lm_head_argmax.comp"));
+        _ = shader_files.addCopyFile(rows_spv, rows_name);
         for ([_]bool{ false, true }) |logits| {
             if (!logits and bits.len == 0) continue; // Generic argmax is built above.
             const name = b.fmt("lm_head_{s}{s}.spv", .{ if (logits) "logits" else "argmax", suffix });
@@ -137,6 +167,52 @@ fn compileBaseShaders(b: *std.Build, base: std.Build.LazyPath, glslang: []const 
     indexed_down.addFileInput(base.path(b, "shaders/indexed_exl3.glsl"));
     indexed_down.addFileInput(base.path(b, "shaders/indexed_moe.glsl"));
     _ = shader_files.addCopyFile(indexed_down_spv, "indexed_exl3_down.spv");
+
+    const shared_reduce = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", "-Os", "-DINDEXED_EXL3_SHARED=1", "-o" });
+    const shared_reduce_spv = shared_reduce.addOutputFileArg2("indexed_exl3_reduce_shared.spv", .{});
+    shared_reduce.addFileArg(base.path(b, "shaders/indexed_exl3_reduce.comp"));
+    shared_reduce.addFileInput(base.path(b, "shaders/indexed_exl3.glsl"));
+    shared_reduce.addFileInput(base.path(b, "shaders/indexed_moe.glsl"));
+    shared_reduce.addFileInput(base.path(b, "shaders/activation_round.glsl"));
+    _ = shader_files.addCopyFile(shared_reduce_spv, "indexed_exl3_reduce_shared.spv");
+
+    const shared_dot_reduce = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", "-Os", "-DINDEXED_EXL3_SHARED=1", "-DINDEXED_EXL3_SHARED_DOT=1", "-o" });
+    const shared_dot_reduce_spv = shared_dot_reduce.addOutputFileArg2("indexed_exl3_reduce_shared_dot.spv", .{});
+    shared_dot_reduce.addFileArg(base.path(b, "shaders/indexed_exl3_reduce.comp"));
+    for ([_][]const u8{ "indexed_exl3.glsl", "indexed_moe.glsl", "activation_round.glsl", "exl3_dense_had.glsl" }) |dep|
+        shared_dot_reduce.addFileInput(base.path(b, b.fmt("shaders/{s}", .{dep})));
+    _ = shader_files.addCopyFile(shared_dot_reduce_spv, "indexed_exl3_reduce_shared_dot.spv");
+
+    for ([_][]const u8{ "qwen_hc_down", "qwen_hc_up", "indexed_exl3_dot", "indexed_exl3_down" }, 0..) |name, i| {
+        const hc = i < 2;
+        const down = i == 3;
+        const cmd = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", "-Os", if (hc) "-DQWEN_HC_SINGLE=1" else "-DINDEXED_EXL3_SINGLE=1" });
+        if (down) cmd.addArg("-DINDEXED_EXL3_DOWN=1");
+        cmd.addArg("-o");
+        const filename = b.fmt("{s}_single.spv", .{name});
+        const spv = cmd.addOutputFileArg2(filename, .{});
+        cmd.addFileArg(base.path(b, b.fmt("shaders/{s}.comp", .{if (down) "indexed_exl3_dot" else name})));
+        if (hc) {
+            cmd.addFileInput(base.path(b, "shaders/qwen_hc.glsl"));
+        } else {
+            cmd.addFileInput(base.path(b, "shaders/indexed_exl3.glsl"));
+            cmd.addFileInput(base.path(b, "shaders/indexed_moe.glsl"));
+        }
+        _ = shader_files.addCopyFile(spv, filename);
+    }
+
+    const hc_down_simd = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", "-Os", "-DQWEN_HC_SIMD32=1", "-o" });
+    const hc_down_simd_spv = hc_down_simd.addOutputFileArg2("qwen_hc_down_simd32.spv", .{});
+    hc_down_simd.addFileArg(base.path(b, "shaders/qwen_hc_down.comp"));
+    hc_down_simd.addFileInput(base.path(b, "shaders/qwen_hc.glsl"));
+    _ = shader_files.addCopyFile(hc_down_simd_spv, "qwen_hc_down_simd32.spv");
+
+    const indexed_dot_had = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", "-Os", "-DINDEXED_EXL3_SINGLE=1", "-DINDEXED_EXL3_FUSED_HAD=1", "-o" });
+    const indexed_dot_had_spv = indexed_dot_had.addOutputFileArg2("indexed_exl3_dot_had_single.spv", .{});
+    indexed_dot_had.addFileArg(base.path(b, "shaders/indexed_exl3_dot.comp"));
+    indexed_dot_had.addFileInput(base.path(b, "shaders/indexed_exl3.glsl"));
+    indexed_dot_had.addFileInput(base.path(b, "shaders/indexed_moe.glsl"));
+    _ = shader_files.addCopyFile(indexed_dot_had_spv, "indexed_exl3_dot_had_single.spv");
 
     const batch_gdn = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", "-DGDN_BATCH=1", "-o" });
     const gdn_spv = batch_gdn.addOutputFileArg2("gdn_decode_step_batch.spv", .{});
@@ -177,10 +253,16 @@ fn compileBaseShaders(b: *std.Build, base: std.Build.LazyPath, glslang: []const 
     }
     for (exl3_fixed_rates) |rate| {
         addExl3Shader(b, base, shader_files, glslang, spirv_target, "dense_dot", "-DEXL3_DENSE_DOT=1", false, rate);
+        addExl3Shader(b, base, shader_files, glslang, spirv_target, "dense_dot_rows", "-DEXL3_DENSE_DOT=1", false, rate);
     }
     for ([_]bool{ false, true }) |bias| {
         addExl3Shader(b, base, shader_files, glslang, spirv_target, "dense_finish", "-DEXL3_DENSE_FINISH=1", bias, 0);
     }
+    addExl3Shader(b, base, shader_files, glslang, spirv_target, "dense_multi_dot", "-DEXL3_DENSE_DOT=1", false, 8);
+    addExl3Shader(b, base, shader_files, glslang, spirv_target, "dense_multi_dot_rows", "-DEXL3_DENSE_DOT=1", false, 8);
+    addExl3Shader(b, base, shader_files, glslang, spirv_target, "dense_multi_side_dot", "-DEXL3_DENSE_DOT=1", false, 8);
+    addExl3Shader(b, base, shader_files, glslang, spirv_target, "dense_multi_side_dot_rows", "-DEXL3_DENSE_DOT=1", false, 8);
+    addExl3Shader(b, base, shader_files, glslang, spirv_target, "dense_multi_finish", "-DEXL3_DENSE_FINISH=1", false, 0);
     return shader_files;
 }
 
@@ -191,6 +273,9 @@ fn addExl3Shader(b: *std.Build, base: std.Build.LazyPath, shaders: *std.Build.St
     });
     const compile = b.addSystemCommand(&.{ glslang, "-V", "--target-env", target, "--quiet", flag });
     if (bias) compile.addArg("-DEXL3_BIAS=1");
+    if (std.mem.startsWith(u8, variant, "dense_multi_")) compile.addArg("-DEXL3_DENSE_MULTI=1");
+    if (std.mem.startsWith(u8, variant, "dense_multi_side_")) compile.addArg("-DEXL3_DENSE_SIDE=1");
+    if (std.mem.endsWith(u8, variant, "_dot_rows")) compile.addArg("-DEXL3_DENSE_ROWS=4");
     if (rate != 0) {
         // Inline the window helper and fold the eight literal state offsets
         // ahead of driver compilation, instead of relying on driver unrolls.
@@ -199,6 +284,8 @@ fn addExl3Shader(b: *std.Build, base: std.Build.LazyPath, shaders: *std.Build.St
     compile.addArg("-o");
     const spv = compile.addOutputFileArg2(name, .{});
     compile.addFileArg(base.path(b, "shaders/exl3_mul1_qmm.comp"));
+    if (std.mem.startsWith(u8, variant, "dense_"))
+        compile.addFileInput(base.path(b, "shaders/exl3_dense_had.glsl"));
     compile.addFileInput(base.path(b, "shaders/exl3_mul1_decode.glsl"));
     _ = shaders.addCopyFile(spv, name);
 }

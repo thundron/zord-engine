@@ -74,6 +74,19 @@ pub const Linear = struct {
     }
 };
 
+/// Optional projection executor. The unbound path is the scalar oracle;
+/// device errors propagate rather than changing numerical mode mid-token.
+pub const Projector = struct {
+    context: *anyopaque,
+    run: *const fn (*anyopaque, Precision, Linear, usize, []const f32, []f32) anyerror!void,
+
+    pub fn project(exec: ?Projector, p: Precision, w: Linear, first: usize, input: []const f32, out: []f32) !void {
+        if (exec) |dev| return dev.run(dev.context, p, w, first, input, out);
+        w.projectRows(first, input, out);
+        p.cast(out);
+    }
+};
+
 /// Random-access [rows, width] embedding view. The optional provider may
 /// fail, and is called before the current token updates any logical state.
 /// No file/network operations are defined by the forward graph itself.

@@ -9,6 +9,19 @@
 #extension GL_EXT_control_flow_attributes : require
 #endif
 
+#ifdef EXL3_DENSE_SIDE
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+#ifdef EXL3_DENSE_MULTI
+#ifdef EXL3_BIAS
+#error The combined dense projections do not support bias
+#endif
+#if defined(EXL3_DENSE_DOT) && EXL3_RATE_X2 != 8
+#error The combined dense dot requires rate_x2=8
+#endif
+#endif
+
 // Keep FP32 buffers and match pointwise.comp's BF16/FP16 rounding, including
 // rounding the bias independently before a typed addition.
 float exl3_rounded(float x, uint mode) {
@@ -32,7 +45,35 @@ layout(push_constant) uniform Shape {
     uint rows;
 #endif
     uint rounding;
+#if defined(EXL3_DENSE_MULTI) || (defined(EXL3_DENSE_DOT) && defined(EXL3_DENSE_ROWS))
+    uint rows;
+#endif
+#ifdef EXL3_DENSE_MULTI
+    uint n0;
+    uint n1;
+    uint swiglu;
+    uint side_cols;
+#endif
 } shape;
+
+#ifdef EXL3_DENSE_MULTI
+// Scratch uses one concatenated width. Every active projection starts at a
+// Had128 boundary, so each dot/finish workgroup stays in one projection.
+uint dense_multi_slot(inout uint col, out uint width) {
+    if (col < shape.n0) {
+        width = shape.n0;
+        return 0u;
+    }
+    col -= shape.n0;
+    if (col < shape.n1) {
+        width = shape.n1;
+        return 1u;
+    }
+    col -= shape.n1;
+    width = shape.width_out - shape.n0 - shape.n1;
+    return 2u;
+}
+#endif
 
 float exl3_epilogue(float value, float offset) {
     float rounded = exl3_rounded(value, shape.rounding);
@@ -46,16 +87,7 @@ float exl3_epilogue(float value, float offset) {
 }
 
 #if defined(EXL3_DENSE_DOT) || defined(EXL3_DENSE_FINISH)
-// Selected only on Apple SIMD32. One subgroup rotates an entire aligned
-// Had128 block; the final two steps combine four registers per lane.
-vec4 dense_had(vec4 v, uint lane) {
-    [[unroll]] for (uint step = 1u; step < 32u; step <<= 1u) {
-        vec4 peer = subgroupShuffleXor(v, step);
-        v = (lane & step) == 0u ? v + peer : peer - v;
-    }
-    vec4 a = vec4(v.xy + v.zw, v.xy - v.zw);
-    return vec4(a.x + a.y, a.x - a.y, a.z + a.w, a.z - a.w) * 0.08838834764831844;
-}
+#include "exl3_dense_had.glsl"
 #endif
 
 #if defined(EXL3_DENSE_DOT)
@@ -64,11 +96,36 @@ layout(std430, binding = 0) readonly buffer Input { float x[]; };
 layout(std430, binding = 1) readonly buffer Trellis { uint rings[]; };
 layout(std430, binding = 2) writeonly buffer Partials { float dots[]; };
 layout(std430, binding = 3) readonly buffer InputSigns { float suh[]; };
+#ifdef EXL3_DENSE_MULTI
+layout(std430, binding = 4) readonly buffer Trellis1 { uint rings1[]; };
+layout(std430, binding = 5) readonly buffer InputSigns1 { float suh1[]; };
+layout(std430, binding = 6) readonly buffer Trellis2 { uint rings2[]; };
+layout(std430, binding = 7) readonly buffer InputSigns2 { float suh2[]; };
 
-// Four subgroups consume 64 columns; one workgroup owns a K slice of
-// 16 trellis tiles (256 inputs). Rotate its two Had blocks in parallel,
-// then reuse that input across all tiles, without staging trellis words.
-shared float rotated[256];
+vec4 dense_multi_signs(uint slot, uvec4 p) {
+    if (slot == 0u) return vec4(suh[p.x], suh[p.y], suh[p.z], suh[p.w]);
+    if (slot == 1u) return vec4(suh1[p.x], suh1[p.y], suh1[p.z], suh1[p.w]);
+    return vec4(suh2[p.x], suh2[p.y], suh2[p.z], suh2[p.w]);
+}
+#endif
+
+// Four subgroups consume 64 columns. A workgroup rotates two or four
+// 128-wide Had blocks in parallel, then reuses that input across all N
+// tiles without staging trellis words.
+#if defined(EXL3_DENSE_ROWS) && EXL3_DENSE_ROWS != 1 && EXL3_DENSE_ROWS != 4
+#error The dense dot uses one or four rows per workgroup
+#endif
+#if EXL3_DENSE_ROWS == 4
+// Consecutive rows occupy components of one element, so each decoded
+// fragment can update four rows without changing the order within a row.
+#define DenseDotInput mat4
+#define DenseDotAcc mat2x4
+shared vec4 rotated[512];
+#else
+#define DenseDotInput vec4
+#define DenseDotAcc vec2
+shared float rotated[512];
+#endif
 
 // A SIMD32 group consumes one contiguous 16x16 trellis tile. Each lane
 // decodes its eight consecutive states and reuses the four x values for
@@ -94,9 +151,22 @@ uint state_code(uint a, uint b, uint end) {
     return (a << (end - 16u)) | (b >> (48u - end));
 }
 
-vec2 dot_fragment(uint base, uint lane, uint word, uint next, uint third, uint shift, vec4 v, vec2 acc) {
+DenseDotAcc dot_fragment(uint base, uint lane,
+#ifdef EXL3_DENSE_MULTI
+                        uint slot,
+#else
+                        uint word, uint next, uint third, uint shift,
+#endif
+                        DenseDotInput v, DenseDotAcc acc) {
 #if EXL3_RATE_X2 == 8
+#ifdef EXL3_DENSE_MULTI
+    uint b;
+    if (slot == 0u) b = rings[base + lane];
+    else if (slot == 1u) b = rings1[base + lane];
+    else b = rings2[base + lane];
+#else
     uint b = rings[base + lane];
+#endif
     uint a = subgroupShuffle(b, (lane + 31u) & 31u);
     a = (a << 16u) | (b >> 16u);
     b <<= 16u;
@@ -113,28 +183,158 @@ vec2 dot_fragment(uint base, uint lane, uint word, uint next, uint third, uint s
     vec4 lo_weights = decode_codes(uvec4(CODE(1u), CODE(2u), CODE(3u), CODE(4u)));
     vec4 hi_weights = decode_codes(uvec4(CODE(5u), CODE(6u), CODE(7u), CODE(8u)));
 #undef CODE
+#if EXL3_DENSE_ROWS == 4
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        acc[0] = fma(v[j], vec4(lo_weights[j]), acc[0]);
+        acc[1] = fma(v[j], vec4(hi_weights[j]), acc[1]);
+    }
+    return acc;
+#else
     acc = fma(vec2(v.x), vec2(lo_weights.x, hi_weights.x), acc);
     acc = fma(vec2(v.y), vec2(lo_weights.y, hi_weights.y), acc);
     acc = fma(vec2(v.z), vec2(lo_weights.z, hi_weights.z), acc);
     return fma(vec2(v.w), vec2(lo_weights.w, hi_weights.w), acc);
+#endif
 }
+
+#ifdef EXL3_DENSE_SIDE
+// A final region of workgroups evaluates an independent BF16 projection
+// on the same input (router or GDN gate). Pair waves per output column,
+// matching the GEMV's 64 strided chains and subgroup summation order.
+layout(std430, binding = 0) readonly buffer Input4 { vec4 x4[]; };
+layout(std430, binding = 8) readonly buffer SideWeight { uvec4 side_w[]; };
+layout(std430, binding = 9) writeonly buffer SideOutput { float side_y[]; };
+shared vec4 side_sum[4];
+
+void dense_side(uint column_pair) {
+#ifdef EXL3_DENSE_ROWS
+    const uint row_tile = EXL3_DENSE_ROWS;
+#else
+    const uint row_tile = 1u;
+#endif
+    uint first_row = gl_WorkGroupID.z * row_tile;
+    uint valid = min(shape.rows - first_row, row_tile);
+    uint sg = gl_SubgroupID;
+    uint col = column_pair * 2u + sg / 2u;
+    uint lane = (sg & 1u) * 32u + gl_SubgroupInvocationID;
+    vec4 even[row_tile], odd[row_tile];
+    [[unroll]] for (uint r = 0u; r < row_tile; ++r) {
+        even[r] = vec4(0.0);
+        odd[r] = vec4(0.0);
+    }
+    if (col < shape.side_cols) {
+        uint vectors = shape.width_in / 8u;
+        for (uint i = lane; i < vectors; i += 64u) {
+            uvec4 w = side_w[col * vectors + i];
+            vec4 weight_even = uintBitsToFloat(w << 16u), weight_odd = uintBitsToFloat(w & 0xffff0000u);
+            [[unroll]] for (uint r = 0u; r < row_tile; ++r) {
+                uint row = first_row + min(r, valid - 1u);
+                uint k = row * (shape.width_in / 4u) + i * 2u;
+                vec4 a = x4[k], b = x4[k + 1u];
+                even[r] = fma(vec4(a.xz, b.xz), weight_even, even[r]);
+                odd[r] = fma(vec4(a.yw, b.yw), weight_odd, odd[r]);
+            }
+        }
+    }
+    vec4 sum = vec4(0.0);
+    [[unroll]] for (uint r = 0u; r < row_tile; ++r)
+        sum[r] = subgroupAdd(dot(even[r], vec4(1.0)) + dot(odd[r], vec4(1.0)));
+    if (subgroupElect()) side_sum[sg] = sum;
+    barrier();
+    if ((sg & 1u) == 0u && gl_SubgroupInvocationID == 0u && col < shape.side_cols) {
+        sum = side_sum[sg] + side_sum[sg + 1u];
+        [[unroll]] for (uint r = 0u; r < row_tile; ++r) {
+            if (r < valid) side_y[(first_row + r) * shape.side_cols + col] = sum[r];
+        }
+    }
+}
+#endif
+
+#ifdef EXL3_DENSE_MULTI
+DenseDotAcc dense_multi_accumulate(uint slot, uint width, uint tile, uint k0, uint k1, uint lane) {
+    uint stride = width / 16u * words;
+    uint base = k0 * stride + tile * words;
+    uint at = 2u * (lane & 3u);
+    DenseDotAcc acc = DenseDotAcc(0.0);
+    for (uint kt = k0; kt < k1; ++kt, base += stride, at += 16u) {
+        DenseDotInput v = DenseDotInput(rotated[at], rotated[at + 1u], rotated[at + 8u], rotated[at + 9u]);
+        acc = dot_fragment(base, lane, slot, v, acc);
+    }
+    return acc;
+}
+#endif
 
 void main() {
     uint lane = gl_SubgroupInvocationID;
-    uint tile = gl_WorkGroupID.x * 4u + gl_SubgroupID;
-    uint k0 = gl_WorkGroupID.y * 16u;
-    uint k1 = min(k0 + 16u, shape.width_in / 16u);
+    uint tile_group = gl_WorkGroupID.x, part = gl_WorkGroupID.y;
+#ifdef EXL3_DENSE_SIDE
+    uint cols = shape.width_out / 64u;
+    uint dot_groups = cols * shape.parts;
+    if (tile_group >= dot_groups) {
+        dense_side(tile_group - dot_groups);
+        return;
+    }
+    part = tile_group / cols;
+    tile_group %= cols;
+#endif
+    uint tile = tile_group * 4u + gl_SubgroupID;
+#ifdef EXL3_DENSE_MULTI
+    uint local_col = tile_group * 64u;
+    uint width;
+    uint slot = dense_multi_slot(local_col, width);
+    uint local_tile = local_col / 16u + gl_SubgroupID;
+#endif
+    uint tiles_per_slice = shape.width_in >= 2048u ? 32u : 16u;
+    uint k0 = part * tiles_per_slice;
+    uint k1 = min(k0 + tiles_per_slice, shape.width_in / 16u);
     uint local_block = gl_SubgroupID * 128u;
     uint block = k0 * 16u + local_block;
+#if EXL3_DENSE_ROWS == 4
+    uint first_row = gl_WorkGroupID.z * uint(EXL3_DENSE_ROWS);
+    if (first_row >= shape.rows) return;
+    uint valid = min(shape.rows - first_row, uint(EXL3_DENSE_ROWS));
+#else
     uint row = gl_WorkGroupID.z;
-    if (gl_SubgroupID < 2u && block < shape.width_in) {
+#ifdef EXL3_DENSE_MULTI
+    if (row >= shape.rows) return;
+#endif
+#endif
+    if (gl_SubgroupID * 8u < tiles_per_slice && block < shape.width_in) {
         uvec4 p = block + lane + uvec4(0u, 32u, 64u, 96u);
+#ifdef EXL3_DENSE_MULTI
+        vec4 signs = dense_multi_signs(slot, p);
+#endif
+#if EXL3_DENSE_ROWS == 4
+#ifndef EXL3_DENSE_MULTI
+        vec4 signs = vec4(suh[p.x], suh[p.y], suh[p.z], suh[p.w]);
+#endif
+        mat4 v;
+        [[unroll]] for (uint j = 0u; j < uint(EXL3_DENSE_ROWS); ++j) {
+            // Duplicate the last row in a partial group; only valid rows
+            // are stored, and all subgroups still take the same barriers.
+            uint row = first_row + min(j, valid - 1u);
+            uvec4 at = p + row * shape.width_in;
+            v[j] = dense_had(vec4(x[at.x], x[at.y], x[at.z], x[at.w]) * signs, lane);
+        }
+        v = transpose(v);
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) rotated[local_block + lane + 32u * j] = v[j];
+#else
         uvec4 input_at = p + row * shape.width_in;
+#ifdef EXL3_DENSE_MULTI
+        vec4 v = vec4(x[input_at.x], x[input_at.y], x[input_at.z], x[input_at.w]) * signs;
+#else
         vec4 v = vec4(x[input_at.x], x[input_at.y], x[input_at.z], x[input_at.w]) * vec4(suh[p.x], suh[p.y], suh[p.z], suh[p.w]);
+#endif
         v = dense_had(v, lane);
         [[unroll]] for (uint j = 0u; j < 4u; ++j) rotated[local_block + lane + 32u * j] = v[j];
+#endif
     }
     barrier();
+#ifdef EXL3_DENSE_MULTI
+    // Keep SIMD shuffles in one control-flow path; only the weight load
+    // selects a binding, so the shuffle remains uniform on MoltenVK.
+    DenseDotAcc acc = dense_multi_accumulate(slot, width, local_tile, k0, k1, lane);
+#else
     uint base = (k0 * (shape.width_out / 16u) + tile) * words;
     uint stride = shape.width_out / 16u * words;
     uint first = lane * words;
@@ -143,18 +343,37 @@ void main() {
     uint next = word + 1u == words ? 0u : word + 1u;
     uint third = next + 1u == words ? 0u : next + 1u;
     uint at = 2u * (lane & 3u);
-    vec2 acc = vec2(0.0);
+    DenseDotAcc acc = DenseDotAcc(0.0);
     for (uint kt = k0; kt < k1; ++kt, base += stride, at += 16u) {
-        vec4 v = vec4(rotated[at], rotated[at + 1u], rotated[at + 8u], rotated[at + 9u]);
+        DenseDotInput v = DenseDotInput(rotated[at], rotated[at + 1u], rotated[at + 8u], rotated[at + 9u]);
         acc = dot_fragment(base, lane, word, next, third, shift, v, acc);
     }
+#endif
+#if EXL3_DENSE_ROWS == 4
+    acc[0] += subgroupShuffleXor(acc[0], 1u);
+    acc[1] += subgroupShuffleXor(acc[1], 1u);
+    acc[0] += subgroupShuffleXor(acc[0], 2u);
+    acc[1] += subgroupShuffleXor(acc[1], 2u);
+    if ((lane & 3u) == 0u) {
+        uint col = part * shape.width_out + tile * 16u + lane / 4u;
+        uint pitch = shape.parts * shape.width_out;
+        [[unroll]] for (uint j = 0u; j < uint(EXL3_DENSE_ROWS); ++j) {
+            if (j < valid) {
+                uint dst = (first_row + j) * pitch + col;
+                dots[dst] = acc[0][j];
+                dots[dst + 8u] = acc[1][j];
+            }
+        }
+    }
+#else
     acc += subgroupShuffleXor(acc, 1u);
     acc += subgroupShuffleXor(acc, 2u);
     if ((lane & 3u) == 0u) {
-        uint col = (row * shape.parts + gl_WorkGroupID.y) * shape.width_out + tile * 16u + lane / 4u;
+        uint col = (row * shape.parts + part) * shape.width_out + tile * 16u + lane / 4u;
         dots[col] = acc.x;
         dots[col + 8u] = acc.y;
     }
+#endif
 }
 
 #elif defined(EXL3_DENSE_FINISH)
@@ -163,6 +382,82 @@ layout(std430, binding = 0) readonly buffer Partials { float dots[]; };
 layout(std430, binding = 1) readonly buffer OutputSigns { float svh[]; };
 layout(std430, binding = 2) readonly buffer OutScales { float scales[]; };
 layout(std430, binding = 3) writeonly buffer Output { float y[]; };
+#ifdef EXL3_DENSE_MULTI
+layout(std430, binding = 4) readonly buffer OutputSigns1 { float svh1[]; };
+layout(std430, binding = 5) readonly buffer OutScales1 { float scales1[]; };
+layout(std430, binding = 6) writeonly buffer Output1 { float y1[]; };
+layout(std430, binding = 7) readonly buffer OutputSigns2 { float svh2[]; };
+layout(std430, binding = 8) readonly buffer OutScales2 { float scales2[]; };
+layout(std430, binding = 9) writeonly buffer Output2 { float y2[]; };
+
+vec4 dense_multi_had(uvec4 col, uint row, uint lane) {
+    uvec4 at = col + row * shape.parts * shape.width_out;
+    precise vec4 v = vec4(dots[at.x], dots[at.y], dots[at.z], dots[at.w]);
+    for (uint p = 1u; p < shape.parts; ++p) {
+        at += shape.width_out;
+        v += vec4(dots[at.x], dots[at.y], dots[at.z], dots[at.w]);
+    }
+    // Finish the FP32 split-K sum before applying the output transform.
+    return dense_had(v, lane);
+}
+
+float dense_multi_output(float value, uint slot, uint c, uint mode) {
+    if (slot == 0u) {
+        value *= svh[c];
+        if (shape.use_out_scales != 0u) value *= scales[c];
+    } else if (slot == 1u) {
+        value *= svh1[c];
+        if (shape.use_out_scales != 0u) value *= scales1[c];
+    } else {
+        value *= svh2[c];
+        if (shape.use_out_scales != 0u) value *= scales2[c];
+    }
+    return exl3_rounded(value, mode);
+}
+
+float dense_multi_swiglu(float gate, float up) {
+    // Match pointwise op3 with modes=(BF16 << 2): both projected inputs are
+    // already BF16, and the stable SiLU and multiply run in FP32.
+    precise float ex = exp(abs(gate));
+    precise float reciprocal = 1.0 / (1.0 + ex);
+    precise float sigmoid = gate < 0.0 ? reciprocal : 1.0 - reciprocal;
+    precise float product = (gate * sigmoid) * up;
+    return exl3_rounded(product, 1u);
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint block_col = gl_WorkGroupID.x * 128u;
+    uint row = gl_WorkGroupID.z;
+    uint columns = shape.swiglu != 0u ? shape.n0 : shape.width_out;
+    if (row >= shape.rows || block_col >= columns) return;
+    uvec4 offset = lane + uvec4(0u, 32u, 64u, 96u);
+    uvec4 col = block_col + offset;
+    vec4 v = dense_multi_had(col, row, lane);
+    if (shape.swiglu != 0u) {
+        // Gate/up have equal widths, and only output slot 0 is written.
+        vec4 up = dense_multi_had(col + shape.n0, row, lane);
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint c = col[j];
+            float g = dense_multi_output(v[j], 0u, c, 1u);
+            float u = dense_multi_output(up[j], 1u, c, 1u);
+            y[row * shape.n0 + c] = dense_multi_swiglu(g, u);
+        }
+        return;
+    }
+    uint width;
+    uint slot = dense_multi_slot(block_col, width);
+    uvec4 local_col = block_col + offset;
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        uint c = local_col[j];
+        uint dst = row * width + c;
+        float value = dense_multi_output(v[j], slot, c, shape.rounding);
+        if (slot == 0u) y[dst] = value;
+        else if (slot == 1u) y1[dst] = value;
+        else y2[dst] = value;
+    }
+}
+#else // Single projection.
 #ifdef EXL3_BIAS
 layout(std430, binding = 4) readonly buffer Bias { float bias[]; };
 #endif
@@ -190,6 +485,7 @@ void main() {
         y[row * shape.width_out + c] = exl3_epilogue(value, offset);
     }
 }
+#endif
 
 #elif defined(EXL3_FUSED_ROWS)
 layout(local_size_x = 128) in;
@@ -353,6 +649,10 @@ void main() {
     uint fragment = lane % 32u;
     uint nt = lane / 32u;
     uint block_col = gl_WorkGroupID.x * 128u;
+#if EXL3_FUSED_ROWS > 1
+    uint first_row = gl_WorkGroupID.y * uint(EXL3_FUSED_ROWS);
+    if (first_row >= shape.rows) return;
+#endif
 #ifdef EXL3_RATE_X2
     const uint rate = EXL3_RATE_X2;
 #else
@@ -373,7 +673,7 @@ void main() {
 #else
             TileRow v = TileRow(0.0);
             [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                uint row = p * 4u + j;
+                uint row = first_row + p * 4u + j;
                 if (row < shape.rows) v[j] = x[row * shape.width_in + k] * sign_in;
             }
 #endif
@@ -447,7 +747,7 @@ void main() {
         y[col] = exl3_epilogue(v, offset);
 #else
         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-            uint row = p * 4u + j;
+            uint row = first_row + p * 4u + j;
             if (row < shape.rows) y[row * shape.width_out + col] = exl3_epilogue(v[j], offset);
         }
 #endif

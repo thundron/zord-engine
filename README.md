@@ -82,20 +82,18 @@ Apple M4 Max (128 GiB), `Qwen4-35B-A3B-Megazord-Nano-EXL3` and its `3.0 bpw` HPL
 
 | Workload | Metal | Vulkan (MoltenVK) |
 | --- | ---: | ---: |
-| B=1 decode, BF16, 64 prompt + 64 decode | 78.56 | 29.02–36.25 |
-| B=1 decode, Q8, 64 + 64 | 83.48 | 37.80 |
-| B=1 decode, Q6, 64 + 64 | 87.13 | 37.78 |
-| B=4 aggregate decode, BF16, 32 + 64 per lane | 146.36 | 32.21 |
-| B=4 aggregate decode, Q8, 32 + 64 per lane | 147.61 | 29.51 |
-| SAM, BF16, 76-token coding prompt + 64 decode | 112.75 | 27.35 |
-| Tree, BF16, 76 + 64 | 106.54 | 23.52 |
-| Prefill, 64 tokens, BF16 / Q8 / Q6 | 493.49 / 497.06 / 497.16 | 41.99–55.43 / 53.40 / 53.87 |
-| Prefill, 256 tokens, BF16 | 499.01 | 46.44 |
-| BF16 ready time / peak process RSS (64 + 64) | 0.123 s / 0.836 GB | 1.812–2.536 s / 19.149–19.154 GB |
+| B=1 decode, BF16, 64 prompt + 64 decode | 78.56 | 58.34 |
+| B=1 decode, Q8, 64 + 64 | 83.48 | 61.87 |
+| B=1 decode, Q6, 64 + 64 | 87.13 | 60.86 |
+| B=4 aggregate decode, BF16, 32 + 64 per lane | 146.36 | 143.92 |
+| B=4 aggregate decode, Q8, 32 + 64 per lane | 147.61 | 142.43 |
+| SAM, BF16, 76-token coding prompt + 64 decode | 112.75 | 110.00 |
+| Tree, BF16, 76 + 64 | 106.54 | 99.26 |
+| Prefill, 64 tokens, BF16 | 493.49 | 384.56 |
+| Prefill, 256 tokens, BF16 | 499.01 | 384.23 |
+| BF16 ready time / peak process RSS (64 + 64) | 0.123 s / 0.836 GB | 1.81 s / 19.15 GB |
 
-Ranges show two independent BF16 Vulkan runs with the same settings.
-
-Both backends accepted 83.02% of SAM drafts and 67.69% of tree drafts on the pinned coding prompt. The BF16 Vulkan oracle matched 64/64 tokens in B=1, on each of four concurrent lanes, and with SAM and tree. The Vulkan verifier submits one command buffer per candidate tree, but evaluates nodes in order with resident prefix copies; neither it nor the multi-lane decode path uses Metal's batched target kernels.
+Both backends use weight-sharing multi-row kernels for continuous batching, SAM/Tree verification, and prefill slabs up to 64 rows, accept 83.02% of SAM drafts and 67.69% of tree drafts on the pinned coding prompt, and match 64/64 exact greedy tokens in B=1, on each of four concurrent lanes, and with SAM and Tree. All six Qwen4-35B-A3B EXL3 configurations (including 5.0 bpw dense/shared Ultra, Mini, and Nano variants) are supported natively.
 
 `bench --backend vulkan --profile` replays greedy steps with GPU timestamp queries when the device and queue support them. It reports per-stage GPU timings separately from host input, encoding, descriptor handling, submission, and readback. The GPU timing run isolates some normally overlapping stages. On this model, the profiled B=1 decode uses one queue submission per token and no descriptor allocations or updates.
 

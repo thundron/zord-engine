@@ -40,8 +40,8 @@ pub const Model = struct {
     /// With no override, an embedded BF16 table of the exact shape may be used.
     ///
     /// All Graphs/States/borrowed views must be released before close. Do not
-    /// modify mapped shards or table files. This is a scalar reference, not
-    /// the device kernel or an assertion of full-checkpoint parity.
+    /// modify mapped shards or table files. The graph exposes scalar and
+    /// device-readable views of the same validated tensor payloads.
     pub fn open(io: std.Io, allocator: Allocator, root: []const u8, hple_path: ?[]const u8) !*Model {
         const self = try allocator.create(Model);
         errdefer allocator.destroy(self);
@@ -63,7 +63,11 @@ pub const Model = struct {
         errdefer self.inventory.deinit();
         const b: Builder = .{ .a = a, .cp = &self.inventory };
         const head = b.projection("head", c.vocab_size, c.hidden_size, true) catch |err| switch (err) {
-            error.TensorNotFound => return error.MissingTargetHead,
+            error.TensorNotFound => {
+                if (try b.hasPacked("head") or self.inventory.find("head.bias") != null)
+                    return error.IncompleteTargetHead;
+                return error.MissingTargetHead;
+            },
             else => return err,
         };
         const embed = try checkpoint.targetEmbedding(b.cp, c.vocab_size, c.hidden_size);
@@ -384,6 +388,20 @@ const GroupedProjection = struct {
         }
     }
 };
+
+/// Inspect loader-owned custom projections without assuming that arbitrary
+/// providers of a logical Linear expose device-readable storage.
+pub fn packedWeight(w: Linear) ?EXL3Weight {
+    if (w.storage != .custom or w.storage.custom.project != ScalarProjection.run) return null;
+    const p: *const ScalarProjection = @ptrCast(@alignCast(w.storage.custom.ctx));
+    return p.w;
+}
+
+pub fn groupedWeights(w: Linear) ?[]const Linear {
+    if (w.storage != .custom or w.storage.custom.project != GroupedProjection.run) return null;
+    const p: *const GroupedProjection = @ptrCast(@alignCast(w.storage.custom.ctx));
+    return p.groups;
+}
 
 /// Checked borrowed EXL3 matrix for CPU reference, f32 activation math with
 /// exact binary16 mul1 codewords. Graph precision applies independently.

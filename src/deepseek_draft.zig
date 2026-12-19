@@ -76,6 +76,8 @@ pub const StageRunner = struct {
     precision: forward.Precision,
     rope: mla.V41Rope,
     scratch: Scratch,
+    executor: ?forward.Executor = null,
+    attention_executor: ?mla.V41AttentionExecutor = null,
 
     const Scratch = struct {
         residual: []f32, // [block, streams, hidden]
@@ -214,74 +216,84 @@ pub const StageRunner = struct {
             for (0..past) |r| {
                 @memcpy(s.out, input.main[r * h ..][0..h]);
                 p.cast(s.out);
-                self.projectKV(stage.attention, s.out, input.main_start + r, kv[r * c.head_dim ..][0..c.head_dim]);
+                try self.projectKV(stage.attention, s.out, input.main_start + r, kv[r * c.head_dim ..][0..c.head_dim]);
             }
             // Prepare *all* block keys before applying attention. Nor can
             // the keys for one row consume another row's post-attention state.
             for (0..block) |r| {
                 const residual = s.residual[r * r_width ..][0..r_width];
-                s.attn_mix[r] = stage.attn_hc.mixes(residual, c.rms_norm_eps, c.hc_eps, c.hc_sinkhorn_iters);
                 const x = s.block_input[r * h ..][0..h];
-                hc.collapse(residual, s.previous_pre[r], x, p);
-                p.norm(x, stage.attn_norm, x, c.rms_norm_eps);
-                self.projectKV(stage.attention, x, input.anchor_position + r, kv[(past + r) * c.head_dim ..][0..c.head_dim]);
+                s.attn_mix[r] = try forward.Executor.prepare(self.executor, stage.attn_hc, residual, s.previous_pre[r], stage.attn_norm, c, p, x);
+                try self.projectKV(stage.attention, x, input.anchor_position + r, kv[(past + r) * c.head_dim ..][0..c.head_dim]);
             }
             for (0..block) |r| {
                 const residual = s.residual[r * r_width ..][0..r_width];
                 const x = s.block_input[r * h ..][0..h];
-                self.attention(stage.attention, x, input.anchor_position + r, kv);
-                const attn_mix = s.attn_mix[r];
-                hc.combine(residual, attn_mix, s.out, p);
-
-                const ffn_mix = stage.ffn_hc.mixes(residual, c.rms_norm_eps, c.hc_eps, c.hc_sinkhorn_iters);
-                hc.collapse(residual, attn_mix.pre, x, p); // FFN consumes the attention's pre mix
-                p.norm(x, stage.ffn_norm, x, c.rms_norm_eps);
-                try stage.moe.forward(c, p, x, s.out, s.moe);
-                hc.combine(residual, ffn_mix, s.out, p);
-                s.previous_pre[r] = ffn_mix.pre;
+                try self.attention(stage.attention, x, input.anchor_position + r, kv);
+                const ffn: forward.Ffn = .{ .hc = stage.ffn_hc, .norm = stage.ffn_norm, .moe = stage.moe };
+                s.previous_pre[r] = try forward.Executor.finish(self.executor, ffn, c, p, residual, s.attn_mix[r], x, s.out, s.moe);
             }
         }
         for (0..block) |r| {
-            hc.collapse(s.residual[r * r_width ..][0..r_width], s.previous_pre[r], s.block_input[r * h ..][0..h], p);
+            try forward.Executor.collapse(self.executor, s.residual[r * r_width ..][0..r_width], s.previous_pre[r], p, s.block_input[r * h ..][0..h]);
         }
         try checkFinite(s.block_input);
         @memcpy(collapsed, s.block_input);
     }
 
-    fn projectKV(self: *const StageRunner, w: forward.Attention, x: []const f32, pos: usize, kv: []f32) void {
+    fn projectKV(self: *const StageRunner, w: forward.Attention, x: []const f32, pos: usize, kv: []f32) !void {
         const p = self.precision;
-        p.project(w.kv, x, kv);
+        try math.Projector.project(forward.Executor.projection(self.executor), p, w.kv, 0, x, kv);
         p.norm(kv, w.kv_norm, kv, self.geometry.rms_norm_eps);
         self.rope.apply(kv, pos, false, p);
         if (p.quantizesAttention()) math.quantizeActivation(.fp8, kv, p);
     }
 
-    fn attention(self: *StageRunner, w: forward.Attention, x: []const f32, pos: usize, kv: []const f32) void {
+    fn attention(self: *StageRunner, w: forward.Attention, x: []const f32, pos: usize, kv: []const f32) !void {
         const c = self.geometry;
         const p = self.precision;
         const s = &self.scratch;
         const d = c.head_dim;
         const scale: f32 = 1 / @sqrt(@as(f32, @floatFromInt(d)));
-        p.project(w.q_a, x, s.qr);
+        try math.Projector.project(forward.Executor.projection(self.executor), p, w.q_a, 0, x, s.qr);
         p.norm(s.qr, w.q_norm, s.qr, c.rms_norm_eps);
-        p.project(w.q_b, s.qr, s.q); // V4.1 has no per-head Q RMS norm
-        for (w.sink, 0..) |sink, head| {
-            const q = s.q[head * d ..][0..d];
-            self.rope.apply(q, pos, false, p);
-            const out = s.attn[head * d ..][0..d];
-            attend(q, kv, sink, scale, out);
-            p.cast(out);
-            self.rope.apply(out, pos, true, p);
+        try math.Projector.project(forward.Executor.projection(self.executor), p, w.q_b, 0, s.qr, s.q); // V4.1 has no per-head Q RMS norm
+        for (0..w.sink.len) |head| self.rope.apply(s.q[head * d ..][0..d], pos, false, p);
+        if (self.attention_executor) |exec| {
+            try exec.run(exec.context, .{
+                .query = s.q,
+                .raw_ring = kv,
+                .raw_start = 0,
+                .raw_count = kv.len / d,
+                .compressed = &.{},
+                .selected = &.{},
+                .sink = w.sink,
+                .head_dim = d,
+                .scale = scale,
+                .precision = p,
+            }, s.attn);
+        } else {
+            for (w.sink, 0..) |sink, head| {
+                const out = s.attn[head * d ..][0..d];
+                attend(s.q[head * d ..][0..d], kv, sink, scale, out);
+                p.cast(out);
+            }
         }
+        for (0..w.sink.len) |head| self.rope.apply(s.attn[head * d ..][0..d], pos, true, p);
         const group_width = s.attn.len / c.o_groups;
-        for (0..c.o_groups) |group| {
-            const values = s.attn[group * group_width ..][0..group_width];
-            if (p.quantizesAttention()) math.quantizeActivation(.fp8, values, p);
-            const first = group * c.o_lora_rank;
-            w.o_a.projectRows(first, values, s.grouped[first..][0..c.o_lora_rank]);
+        if (p.quantizesAttention()) math.quantizeActivation(.fp8, s.attn, p);
+        if (self.executor) |dev| {
+            const exec = dev.attention_projections;
+            try exec.output(exec.context, w, c.o_groups, c.o_lora_rank, s.attn, s.out, p);
+        } else {
+            for (0..c.o_groups) |group| {
+                const values = s.attn[group * group_width ..][0..group_width];
+                const first = group * c.o_lora_rank;
+                w.o_a.projectRows(first, values, s.grouped[first..][0..c.o_lora_rank]);
+            }
+            p.cast(s.grouped);
+            p.project(w.o_b, s.grouped, s.out);
         }
-        p.cast(s.grouped);
-        p.project(w.o_b, s.grouped, s.out);
     }
 };
 

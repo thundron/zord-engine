@@ -1,7 +1,7 @@
 //! File-independent scalar host graph for DeepSeek-V4.1-Flash text
 //! inference. Threads four-stream mHC pre-mixes, shares compressed K/V
-//! across layers, and omits a separate HC head. No checkpoint formats,
-//! I/O, shell, compute backend or DSpark policy are selected here.
+//! across layers, and omits a separate HC head. Optional device executors
+//! preserve these activation boundaries; this graph selects no backend.
 //!
 //! Contract v1: Graph borrows checked logical weights (row-major [out,in]);
 //! State owns single-sequence buffers and can be reset/reused independently.
@@ -28,6 +28,8 @@ pub const HyperConnection = hc.V41Weights;
 pub const Moe = moe.V41Weights;
 pub const Expert = moe.V41Expert;
 pub const Engram = engram.V41Weights;
+
+pub const Ffn = struct { hc: HyperConnection, norm: []const f32, moe: Moe };
 
 pub const LayerWeights = struct {
     attn_hc: HyperConnection,
@@ -98,6 +100,7 @@ pub const Graph = struct {
             .streams = try a.alloc(f32, streams * h),
             .input = try a.alloc(f32, h),
             .output = try a.alloc(f32, h),
+            .head_logits = try a.alloc(f32, c.vocab_size),
             .engram_rows = try a.alloc(f32, eg_rows),
             .engram_kv = try a.alloc(f32, if (c.engram != null) (streams + 1) * h else 0),
             .moe = try moe.V41Weights.Scratch.init(a, c),
@@ -128,6 +131,7 @@ const Scratch = struct {
     streams: []f32,
     input: []f32,
     output: []f32,
+    head_logits: []f32,
     engram_rows: []f32,
     engram_kv: []f32,
     moe: moe.V41Weights.Scratch,
@@ -141,12 +145,61 @@ pub const Tap = struct {
     output: []f32,
 };
 
+pub const Greedy = struct {
+    ids: []u32,
+    first: u32 = 0,
+    end: u32 = std.math.maxInt(u32),
+    exclude: ?u32 = null,
+};
+
 pub const Output = struct {
     /// Final threaded collapse then norm, [tokens, hidden].
     hidden: ?[]f32 = null,
     /// Head projection, [tokens, vocab]. Skipped if null.
     logits: ?[]f32 = null,
+    greedy: ?Greedy = null,
     taps: []const Tap = &.{},
+};
+
+pub const Executor = struct {
+    projector: math.Projector,
+    prepare_sublayer: *const fn (*anyopaque, HyperConnection, []const f32, hc.PreMix, []const f32, Config, Precision, []f32) anyerror!hc.Mixes,
+    attention_projections: mla.V41ProjectionExecutor,
+    collapse_streams: *const fn (*anyopaque, []const f32, hc.PreMix, Precision, []f32, ?[]const f32, f32) anyerror!void,
+    inject_engram: *const fn (*anyopaque, Engram, []const f32, []f32, f32, Precision) anyerror!void,
+    finish_layer: *const fn (*anyopaque, Ffn, Config, Precision, []f32, hc.Mixes, []const f32) anyerror!hc.PreMix,
+    read_head: *const fn (*anyopaque, Linear, Precision, []const f32, u32, u32, ?u32, ?[]f32) anyerror!u32,
+
+    pub fn projection(exec: ?Executor) ?math.Projector {
+        return if (exec) |dev| dev.projector else null;
+    }
+
+    pub fn prepare(exec: ?Executor, w: HyperConnection, residual: []const f32, pre: hc.PreMix, norm: []const f32, c: Config, p: Precision, out: []f32) !hc.Mixes {
+        if (exec) |dev| return dev.prepare_sublayer(dev.projector.context, w, residual, pre, norm, c, p, out);
+        const mix = w.mixes(residual, c.rms_norm_eps, c.hc_eps, c.hc_sinkhorn_iters);
+        hc.collapse(residual, pre, out, p);
+        p.norm(out, norm, out, c.rms_norm_eps);
+        return mix;
+    }
+
+    pub fn collapse(exec: ?Executor, residual: []const f32, pre: hc.PreMix, p: Precision, out: []f32) !void {
+        try collapseNorm(exec, residual, pre, p, out, null, 0);
+    }
+
+    fn collapseNorm(exec: ?Executor, residual: []const f32, pre: hc.PreMix, p: Precision, out: []f32, norm: ?[]const f32, eps: f32) !void {
+        if (exec) |dev| return dev.collapse_streams(dev.projector.context, residual, pre, p, out, norm, eps);
+        hc.collapse(residual, pre, out, p);
+        if (norm) |w| p.norm(out, w, out, eps);
+    }
+
+    pub fn finish(exec: ?Executor, ffn: Ffn, c: Config, p: Precision, residual: []f32, attn_mix: hc.Mixes, input: []f32, value: []f32, scratch: Moe.Scratch) !hc.PreMix {
+        if (exec) |dev| return dev.finish_layer(dev.projector.context, ffn, c, p, residual, attn_mix, value);
+        hc.combine(residual, attn_mix, value, p);
+        const ffn_mix = try prepare(null, ffn.hc, residual, attn_mix.pre, ffn.norm, c, p, input);
+        try ffn.moe.forward(c, p, input, value, scratch);
+        hc.combine(residual, ffn_mix, value, p);
+        return ffn_mix.pre;
+    }
 };
 
 /// One sequence, owning scratch plus raw sliding rings, shared compressed
@@ -164,6 +217,7 @@ pub const State = struct {
     scratch: Scratch,
     position: usize = 0,
     past: [engram.v41_max_order - 1]u32 = undefined, // newest first
+    executor: ?Executor = null,
 
     pub fn deinit(self: *State) void {
         self.arena.deinit();
@@ -174,6 +228,12 @@ pub const State = struct {
     /// Callers serialize all states sharing one executor and retain its life.
     pub fn setAttentionExecutor(self: *State, executor: ?mla.V41AttentionExecutor) void {
         self.scratch.attention.executor = executor;
+    }
+
+    pub fn setExecutor(self: *State, executor: ?Executor) void {
+        self.executor = executor;
+        self.scratch.attention.projector = Executor.projection(executor);
+        self.scratch.attention.projections = if (executor) |dev| dev.attention_projections else null;
     }
 
     pub fn reset(self: *State) void {
@@ -215,6 +275,11 @@ pub const State = struct {
         const hidden_count = try math.count(len, c.hidden_size);
         if (output.hidden) |buf| if (buf.len != hidden_count) return error.InvalidShape;
         if (output.logits) |buf| if (buf.len != try math.count(len, c.vocab_size)) return error.InvalidShape;
+        if (output.greedy) |g| {
+            const end = @min(g.end, c.vocab_size);
+            if (g.ids.len != len or end <= g.first or (end == g.first + 1 and g.exclude == g.first))
+                return error.InvalidGreedyRange;
+        }
         for (output.taps, 0..) |t, i| {
             if (t.output.len != hidden_count or t.layer >= c.num_hidden_layers) return error.InvalidShape;
             for (output.taps[0..i]) |earlier| if (earlier.layer == t.layer) return error.DuplicateTap;
@@ -250,27 +315,31 @@ pub const State = struct {
             if (layer.engram) |eg| {
                 const width = c.engram.?.width();
                 const index = l.layout.engram_index.?;
-                eg.inject(s.engram_rows[index * width ..][0..width], s.streams, s.engram_kv, c.rms_norm_eps, p);
+                const embedding = s.engram_rows[index * width ..][0..width];
+                if (self.executor) |dev| {
+                    try dev.inject_engram(dev.projector.context, eg, embedding, s.streams, c.rms_norm_eps, p);
+                } else eg.inject(embedding, s.streams, s.engram_kv, c.rms_norm_eps, p);
             }
             for (output.taps) |t| if (t.layer == id)
                 hc.collapse(s.streams, @splat(1.0 / @as(f32, @floatFromInt(streams))), t.output[row * h ..][0..h], p);
-            const attn_mix = layer.attn_hc.mixes(s.streams, c.rms_norm_eps, c.hc_eps, c.hc_sinkhorn_iters);
-            hc.collapse(s.streams, pre, s.input, p);
-            p.norm(s.input, layer.attn_norm, s.input, c.rms_norm_eps);
+            const attn_mix = try Executor.prepare(self.executor, layer.attn_hc, s.streams, pre, layer.attn_norm, c, p, s.input);
             try mla.V41Cache.forward(self.cache, c, l.layout, id, layer.attention, pos, s.input, s.output, if (l.layout.ratio == 0) self.raw_rope else self.comp_rope, p, &s.attention);
-            hc.combine(s.streams, attn_mix, s.output, p);
-            const ffn_mix = layer.ffn_hc.mixes(s.streams, c.rms_norm_eps, c.hc_eps, c.hc_sinkhorn_iters);
-            hc.collapse(s.streams, attn_mix.pre, s.input, p);
-            p.norm(s.input, layer.ffn_norm, s.input, c.rms_norm_eps);
-            try layer.moe.forward(c, p, s.input, s.output, s.moe);
-            hc.combine(s.streams, ffn_mix, s.output, p);
-            pre = ffn_mix.pre;
+            pre = try Executor.finish(self.executor, .{ .hc = layer.ffn_hc, .norm = layer.ffn_norm, .moe = layer.moe }, c, p, s.streams, attn_mix, s.input, s.output, s.moe);
         }
-        if (output.hidden != null or output.logits != null) {
-            hc.collapse(s.streams, pre, s.input, p);
-            p.norm(s.input, w.norm, s.input, c.rms_norm_eps);
+        if (output.hidden != null or output.logits != null or output.greedy != null) {
+            try Executor.collapseNorm(self.executor, s.streams, pre, p, s.input, w.norm, c.rms_norm_eps);
             if (output.hidden) |buf| @memcpy(buf[row * h ..][0..h], s.input);
-            if (output.logits) |buf| p.project(w.head, s.input, buf[row * c.vocab_size ..][0..c.vocab_size]);
+            const logits = if (output.logits) |buf| buf[row * c.vocab_size ..][0..c.vocab_size] else null;
+            if (output.greedy) |g| {
+                const end: u32 = @intCast(@min(g.end, c.vocab_size));
+                if (self.executor) |dev| {
+                    g.ids[row] = try dev.read_head(dev.projector.context, w.head, p, s.input, g.first, end, g.exclude, logits);
+                } else {
+                    const buf = logits orelse s.head_logits;
+                    p.project(w.head, s.input, buf);
+                    g.ids[row] = greedyArgmax(buf, g.first, end, g.exclude);
+                }
+            } else if (logits) |buf| try math.Projector.project(Executor.projection(self.executor), p, w.head, 0, s.input, buf);
         }
         if (c.engram) |ec| {
             const count = @min(ec.max_ngram_size - 2, pos);
@@ -280,3 +349,16 @@ pub const State = struct {
         self.position += 1;
     }
 };
+
+fn greedyArgmax(logits: []const f32, first: u32, end: u32, exclude: ?u32) u32 {
+    var best: f32 = -std.math.inf(f32);
+    var id: u32 = std.math.maxInt(u32);
+    for (logits[first..end], first..) |score, token| {
+        if (exclude == @as(u32, @intCast(token))) continue;
+        if (score > best or (score == best and token < id)) {
+            best = score;
+            id = @intCast(token);
+        }
+    }
+    return id;
+}

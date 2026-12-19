@@ -12,6 +12,8 @@ layout(std430, set = 0, binding = 5) writeonly buffer QueryRot { float q_rot[]; 
 layout(std430, set = 0, binding = 6) writeonly buffer KeyCache { float k_cache[]; };
 layout(std430, set = 0, binding = 7) writeonly buffer ValueCache { float v_cache[]; };
 
+layout(push_constant) uniform Params { uint phase_words; } pc;
+
 shared float sums[64];
 
 float input_at(bool query, uint base, uint d) {
@@ -33,10 +35,12 @@ void main() {
     uint lane = gl_LocalInvocationIndex;
     bool query = group < QSA_HEADS;
     uint head = query ? group : group - QSA_HEADS;
-    uint base = head * QSA_WIDTH * (query ? 2u : 1u);
+    uint row = gl_WorkGroupID.y;
+    uint base = (query ? (row * QSA_HEADS + head) * 2u : row * QSA_KV_HEADS + head) * QSA_WIDTH;
+    uint phase_at = row * pc.phase_words;
     uint capacity = min(uint(k_cache.length()), uint(v_cache.length())) / (QSA_KV_HEADS * QSA_WIDTH);
-    uint pos = min(floatBitsToUint(phase[QSA_ROTARY / 2u]), capacity - 1u);
-    uint out_base = query ? head * QSA_WIDTH : (pos * QSA_KV_HEADS + head) * QSA_WIDTH;
+    uint pos = min(floatBitsToUint(phase[phase_at + QSA_ROTARY / 2u]), capacity - 1u);
+    uint out_base = (query ? row * QSA_HEADS + head : pos * QSA_KV_HEADS + head) * QSA_WIDTH;
 
     float squares = 0.0;
     for (uint d = lane; d < QSA_WIDTH; d += 64u) {
@@ -55,7 +59,7 @@ void main() {
     if (lane < half_rot) {
         float lo = normalize_at(query, base, lane, inv_rms);
         float hi = normalize_at(query, base, lane + half_rot, inv_rms);
-        float c = cos(phase[lane]), s = sin(phase[lane]);
+        float c = cos(phase[phase_at + lane]), s = sin(phase[phase_at + lane]);
         store(query, out_base, lane, bf16_round(lo * c - hi * s));
         store(query, out_base, lane + half_rot, bf16_round(hi * c + lo * s));
     }

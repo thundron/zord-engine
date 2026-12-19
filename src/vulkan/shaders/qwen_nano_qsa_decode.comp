@@ -10,6 +10,8 @@ layout(std430, set = 0, binding = 3) readonly buffer QueryGate { vec4 qg[]; };
 layout(std430, set = 0, binding = 4) writeonly buffer Output { vec4 y[]; };
 layout(std430, set = 0, binding = 5) readonly buffer Phase { float phase[]; };
 
+layout(push_constant) uniform Params { uint phase_words; } pc;
+
 const uint TILE = 64u;
 const uint VECTORS = QSA_WIDTH / 4u;
 shared vec4 query[VECTORS];
@@ -46,7 +48,8 @@ void main() {
     uint lane = gl_LocalInvocationIndex;
     uint head = gl_WorkGroupID.x;
     uint kv_head = head / (QSA_HEADS / QSA_KV_HEADS);
-    uint out_idx = head * VECTORS + lane;
+    uint row_head = gl_WorkGroupID.y * QSA_HEADS + head;
+    uint out_idx = row_head * VECTORS + lane;
     query[lane] = q[out_idx];
     barrier();
 
@@ -55,7 +58,7 @@ void main() {
     float running_sum = 0.0;
     vec4 acc = vec4(0.0);
     uint capacity = min(uint(k.length()), uint(v.length())) / (QSA_KV_HEADS * VECTORS);
-    uint seq = min(floatBitsToUint(phase[QSA_ROTARY / 2u]), capacity - 1u) + 1u;
+    uint seq = min(floatBitsToUint(phase[gl_WorkGroupID.y * pc.phase_words + QSA_ROTARY / 2u]), capacity - 1u) + 1u;
     for (uint start = 0u; start < seq; start += TILE) {
         uint count = min(seq - start, TILE);
         // Skip reduction levels whose upper half would be entirely padding.
@@ -87,7 +90,7 @@ void main() {
         barrier();
     }
     vec4 x = acc / running_sum;
-    vec4 gate = qg[(2u * head + 1u) * VECTORS + lane];
+    vec4 gate = qg[(2u * row_head + 1u) * VECTORS + lane];
     y[out_idx] = vec4(gate_output(x.x, gate.x), gate_output(x.y, gate.y),
                       gate_output(x.z, gate.z), gate_output(x.w, gate.w));
 }

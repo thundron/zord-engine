@@ -1,0 +1,45 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define QWEN_HC_NORM_REDUCE
+#include "qwen_hc.glsl"
+
+// Grid (1, S, M): exactly one workgroup owns each state stream in place.
+// Output and in-place state must not alias each other or any input.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer State { float h[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Delta { float delta[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Inject { float inject[]; };
+layout(std430, set = 0, binding = 3) readonly buffer NextNormWeight { uint w[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Normed { uint normed[]; };
+
+shared float updated[H];
+
+void main() {
+    bool fast = gl_SubgroupSize == 32u && gl_NumSubgroups == 2u;
+    uint lane = fast ? gl_SubgroupID * 32u + gl_SubgroupInvocationID : gl_LocalInvocationIndex;
+    uint stream = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.z;
+    uint weightBase = stream * H;
+    uint base = row * W + weightBase;
+    uint deltaBase = row * H;
+    float gate = inject[row * S + stream];
+    float squares = 0.0;
+    for (uint j = lane; j < H; j += 64u) {
+        float x = injectResidual(h[base + j], delta[deltaBase + j], gate);
+        h[base + j] = x;
+        updated[j] = x;
+        squares = fma(x, x, squares);
+    }
+    // normInv's first barrier also publishes the rounded residuals from
+    // shared storage; the packing pass needs no SSBO read-after-write.
+    float inv = normInv(squares, lane, fast);
+    for (uint i = lane; i < H / 2u; i += 64u) {
+        uint weight = w[weightBase / 2u + i];
+        // Match the standalone norm's scalar packing expressions.
+        uint lo = bf16Bits((updated[2u * i] * inv) * (1.0 + uintBitsToFloat(weight << 16u)));
+        uint hi = bf16Bits((updated[2u * i + 1u] * inv) * (1.0 + uintBitsToFloat(weight & 0xffff0000u)));
+        normed[base / 2u + i] = lo | (hi << 16u);
+    }
+}

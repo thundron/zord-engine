@@ -268,6 +268,7 @@ pub const QuantizationConfig = struct {
     routed_avg_bpw: ?f64,
     ldlq_gate_up: ?bool,
     ldlq_down: ?bool,
+    /// Complete quantization measurements, absent for reuse-only manifests.
     dense_stats: ?DenseStats,
     routed_total_gb: ?f64,
     ple_hple: ?[]const u8,
@@ -301,15 +302,7 @@ pub const QuantizationConfig = struct {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
-        const dense_stats: ?DenseStats = if (root.get("dense_stats")) |v| blk: {
-            const stats = try object(v);
-            break :blk .{
-                .dense_gb = try nonNegativeFloat(try required(stats, "dense_gb")),
-                .n_quant = try uint(try required(stats, "n_quant")),
-                .n_bf16 = try uint(try required(stats, "n_bf16")),
-                .mean_sqnr_db = try float(try required(stats, "mean_sqnr_db")),
-            };
-        } else null;
+        const dense_stats = if (root.get("dense_stats")) |v| try parseDenseStats(v) else null;
         var tensor_storage: std.StringHashMapUnmanaged(TensorStorage) = .empty;
         if (root.get("tensor_storage")) |storage| {
             const items = try object(storage);
@@ -346,6 +339,25 @@ pub const QuantizationConfig = struct {
         };
         result.arena = arena;
         return result;
+    }
+
+    fn parseDenseStats(value: Value) !?DenseStats {
+        const stats = try object(value);
+        const dense_gb = try nonNegativeFloat(try required(stats, "dense_gb"));
+        if (stats.get("reused_from")) |v| {
+            // Export-time provenance only, not a path to resolve or open.
+            const source = try string(v);
+            if (source.len == 0 or std.mem.indexOfScalar(u8, source, 0) != null) return error.InvalidDenseProvenance;
+            if (stats.get("n_quant") == null and stats.get("n_bf16") == null and stats.get("mean_sqnr_db") == null) {
+                return null;
+            }
+        }
+        return .{
+            .dense_gb = dense_gb,
+            .n_quant = try uint(try required(stats, "n_quant")),
+            .n_bf16 = try uint(try required(stats, "n_bf16")),
+            .mean_sqnr_db = try float(try required(stats, "mean_sqnr_db")),
+        };
     }
 };
 
@@ -570,6 +582,41 @@ test "quantization manifest owns strings and checks EXL3 declarations" {
     inline for (invalid) |case| try testing.expectError(case[0], QuantizationConfig.parse(testing.allocator, case[1]));
 }
 
+test "quantization config validates measured and reused dense stats" {
+    const prefix = "{\"quant_method\":\"exl3\",\"dense_stats\": ";
+    const reused = "\"reused_from\":\"/exports/source/dense.safetensors\"";
+    const measured = "\"n_quant\":250,\"n_bf16\":644,\"mean_sqnr_db\":22.239";
+    var reuse_only = try QuantizationConfig.parse(testing.allocator, prefix ++ "{\"dense_gb\":3.547," ++ reused ++ "}}");
+    defer reuse_only.deinit();
+    try testing.expectEqual(null, reuse_only.dense_stats);
+
+    inline for (.{ "", "," ++ reused }) |suffix| {
+        var complete = try QuantizationConfig.parse(testing.allocator, prefix ++ "{\"dense_gb\":3.547," ++ measured ++ suffix ++ "}}");
+        defer complete.deinit();
+        try testing.expectEqual(QuantizationConfig.DenseStats{
+            .dense_gb = 3.547,
+            .n_quant = 250,
+            .n_bf16 = 644,
+            .mean_sqnr_db = 22.239,
+        }, complete.dense_stats.?);
+    }
+
+    const invalid = .{
+        .{ error.MissingField, "{\"dense_gb\":3.547}" },
+        .{ error.MissingField, "{" ++ reused ++ "}" },
+        .{ error.InvalidNumber, "{\"dense_gb\":-1," ++ reused ++ "}" },
+        .{ error.ExpectedString, "{\"dense_gb\":3.547,\"reused_from\":true}" },
+        .{ error.InvalidDenseProvenance, "{\"dense_gb\":3.547,\"reused_from\":\"\"}" },
+        .{ error.InvalidDenseProvenance, "{\"dense_gb\":3.547,\"reused_from\":\"source\\u0000/dense.safetensors\"}" },
+        .{ error.MissingField, "{\"dense_gb\":3.547," ++ reused ++ ",\"n_quant\":250}" },
+        .{ error.MissingField, "{\"dense_gb\":3.547," ++ reused ++ ",\"n_bf16\":644}" },
+        .{ error.MissingField, "{\"dense_gb\":3.547," ++ reused ++ ",\"mean_sqnr_db\":22.239}" },
+        .{ error.ExpectedUnsignedInteger, "{\"dense_gb\":3.547," ++ reused ++ ",\"n_quant\":null,\"n_bf16\":644,\"mean_sqnr_db\":22.239}" },
+        .{ error.InvalidNumber, "{\"dense_gb\":3.547,\"n_quant\":250,\"n_bf16\":644,\"mean_sqnr_db\":1e1000}" },
+    };
+    inline for (invalid) |case| try testing.expectError(case[0], QuantizationConfig.parse(testing.allocator, prefix ++ case[1] ++ "}"));
+}
+
 test "live Qwen4 config and quantization manifest" {
     const path = std.mem.span(std.c.getenv("ZORD_QWEN4_CHECKPOINT") orelse return error.SkipZigTest);
     var cfg = try Config.load(testing.allocator, path);
@@ -589,12 +636,25 @@ test "live Qwen4 config and quantization manifest" {
     try testing.expectEqual(1, cfg.ple_layer_index.?);
     try testing.expectEqual(256, cfg.num_experts);
     try testing.expectEqual(27, cfg.vision_config.?.depth);
-    try testing.expectEqualStrings("thundron/Qwen4-35B-A3B-Megazord-Nano-EXL3", quant.model_name.?);
+    const model_prefix = "thundron/Qwen4-35B-A3B-Megazord-";
+    const tier: []const u8 = tier: {
+        inline for (.{ "Nano", "Mini", "Ultra" }) |name| {
+            if (eql(quant.model_name.?, model_prefix ++ name ++ "-EXL3") or
+                eql(quant.model_name.?, model_prefix ++ name ++ "-Abliterated-EXL3")) break :tier name;
+        }
+        return error.UnexpectedTestCheckpoint;
+    };
     try testing.expectEqualStrings("layer_1_ple_3.0bpw.hple", quant.ple_hple.?);
     try testing.expectEqualStrings("vision.safetensors", quant.vision_safetensors.?);
-    try testing.expectEqual(250, quant.dense_stats.?.n_quant);
-    try testing.expectEqual(4, quant.dense_bpw.?);
-    try testing.expectEqual(1.8125, quant.routed_avg_bpw.?);
+    const mini = eql(tier, "Mini");
+    const ultra = eql(tier, "Ultra");
+    if (mini) {
+        try testing.expectEqual(null, quant.dense_stats);
+    } else {
+        try testing.expectEqual(250, quant.dense_stats.?.n_quant);
+    }
+    try testing.expectEqual(@as(f64, if (ultra) 5 else 4), quant.dense_bpw.?);
+    try testing.expectEqual(@as(f64, if (ultra) 2.8125 else if (mini) 2.3125 else 1.8125), quant.routed_avg_bpw.?);
 
     const dense_path = try std.Io.Dir.path.join(testing.allocator, &.{ path, "dense.safetensors" });
     defer testing.allocator.free(dense_path);

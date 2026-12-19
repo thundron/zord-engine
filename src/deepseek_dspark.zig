@@ -23,7 +23,7 @@ pub const Taps = struct {
         return .{ .layer_ids = cfg.dspark_target_layer_ids, .layers = cfg.num_hidden_layers, .hidden = cfg.hidden_size, .window_size = cfg.dspark_window_size };
     }
 
-    fn width(taps: Taps) !usize {
+    pub fn width(taps: Taps) !usize {
         if (taps.layer_ids.len == 0 or taps.window_size == 0) return error.DSparkDisabled;
         for (taps.layer_ids, 0..) |id, i| {
             if (id >= taps.layers or std.mem.indexOfScalar(usize, taps.layer_ids[0..i], id) != null)
@@ -329,6 +329,12 @@ pub const PackedProjection = struct {
     run: *const fn (*anyopaque, checkpoint.EXL3Weight, []const f32, []f32) anyerror!void,
 };
 
+pub const HeadExecutor = struct {
+    context: *anyopaque,
+    main: *const fn (*anyopaque, MainProjection, []const f32, []f32) anyerror!void,
+    score: *const fn (*anyopaque, HeadWeights, VocabularyProjection, u32, []const f32, []const f32) anyerror!HeadWeights.Score,
+};
+
 /// Weights for the input feature projection and terminal heads, not draft
 /// stages. Shared target embeddings and vocabulary projection stay outside
 /// this object (see checkpoint.targetEmbedding/targetHead).
@@ -377,6 +383,10 @@ pub const HeadWeights = struct {
     /// Apply `main_norm(main_proj(features))` to the committed chronological
     /// suffix, with no anchor row. Output [rows, hidden] must not alias input.
     pub fn projectMain(self: HeadWeights, context: Context, exec: ?PackedProjection, dest: []f32) !void {
+        try self.projectMainWith(context, exec, null, dest);
+    }
+
+    fn projectMainWith(self: HeadWeights, context: Context, exec: ?PackedProjection, device: ?HeadExecutor, dest: []f32) !void {
         const k = try self.cfg.taps.width();
         const h = self.cfg.taps.hidden;
         const rows = try contextRows(self.cfg.taps, context);
@@ -384,7 +394,9 @@ pub const HeadWeights = struct {
         for (0..rows) |r| {
             const src = context.features[r * k ..][0..k];
             const out = dest[r * h ..][0..h];
-            switch (self.main) {
+            if (device) |dev| {
+                try dev.main(dev.context, self.main, src, out);
+            } else switch (self.main) {
                 .native => |w| for (out, 0..) |*x, i| {
                     x.* = viewDot(w, i * k, src);
                 },
@@ -491,6 +503,7 @@ pub const HeadProposer = struct {
     shared_embedding: checkpoint.FloatView,
     shared_head: VocabularyProjection,
     project: ?PackedProjection = null,
+    executor: ?HeadExecutor = null,
     stage_context: *anyopaque,
     stages: *const fn (*anyopaque, StageInput, []f32) anyerror!void,
     threshold: ?f32 = null,
@@ -513,7 +526,7 @@ pub const HeadProposer = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const main = try a.alloc(f32, try std.math.mul(usize, rows, h));
-        try self.head.projectMain(context, self.project, main);
+        try self.head.projectMainWith(context, self.project, self.executor, main);
         const block = try a.alloc(u32, cfg.block_size);
         try cfg.blockTokens(anchor, block);
         const collapsed = try a.alloc(f32, try math.count(block.len, h));
@@ -532,13 +545,15 @@ pub const HeadProposer = struct {
             .anchor_position = context.anchor_position,
         }, collapsed);
         const norm = try a.alloc(f32, h);
-        const logits = try a.alloc(f32, cfg.vocab);
+        const logits: []f32 = if (self.executor == null) try a.alloc(f32, cfg.vocab) else &.{};
         var prev = anchor;
         for (0..@min(dest.len, cfg.block_size)) |row| {
             const hidden = collapsed[row * h ..][0..h];
             try self.head.normalizeOutput(hidden, norm);
-            try self.shared_head.project(self.project, norm, logits);
-            const result = try self.head.score(prev, hidden, logits);
+            const result = if (self.executor) |dev| try dev.score(dev.context, self.head, self.shared_head, prev, hidden, norm) else blk: {
+                try self.shared_head.project(self.project, norm, logits);
+                break :blk try self.head.score(prev, hidden, logits);
+            };
             if (self.threshold) |p| if (math.sigmoid(result.confidence_logit) < p) return row;
             dest[row] = result.token;
             if (result.token == cfg.eos) return row + 1;

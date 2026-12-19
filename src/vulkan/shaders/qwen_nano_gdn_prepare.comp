@@ -11,38 +11,20 @@ layout(std430, set = 0, binding = 4) writeonly buffer Packed { float packed_qkv[
 layout(std430, set = 0, binding = 5) readonly buffer DecayGate { float a[]; };
 layout(std430, set = 0, binding = 6) readonly buffer UpdateGate { float b_gate[]; };
 layout(std430, set = 0, binding = 7) readonly buffer Parameters { float params[]; };
-layout(push_constant, std430) uniform Push { uint reset; } pc;
+// Bit 0 resets history. Bit 1 reads [A[32], B[32]] from binding 5
+// instead of using separate A and B buffers (bindings 5 and 6).
+layout(push_constant, std430) uniform Push { uint flags; } pc;
 
 shared float sums[64];
 
-float convolve(uint i) {
-    precise float sum = 0.0;
-    for (uint j = 0u; j < 3u; ++j) {
-        float value = pc.reset != 0u ? 0.0 : history[j * GDN_QKV + i];
-        sum += value * w[j * GDN_QKV + i];
-        if (j != 0u) next[(j - 1u) * GDN_QKV + i] = value;
-    }
-    float x0 = x[i];
-    sum += x0 * w[3u * GDN_QKV + i];
-    next[2u * GDN_QKV + i] = x0;
-    float z = exp(-abs(sum));
-    return bf16_round(sum * ((sum < 0.0 ? z : 1.0) / (1.0 + z)));
-}
-
-float softplus(float x) {
-    float z = bf16_round(exp(-abs(x)));
-    // As in the generic recurrence, preserve the tail when 1 + z rounds to 1.
-    float log1p_z = z < 0.0625
-        ? z * (1.0 + z * (-0.5 + z * (1.0 / 3.0 + z * (-0.25 + z * 0.2))))
-        : log(1.0 + z);
-    return bf16_round(max(x, 0.0) + bf16_round(log1p_z));
-}
+#include "qwen_nano_gdn_prepare.glsl"
 
 void main() {
     uint group = gl_WorkGroupID.x;
     uint lane = gl_LocalInvocationIndex;
     uint i = group * GDN_DIM + lane;
-    float x0 = convolve(i), x1 = convolve(i + 64u);
+    bool reset = (pc.flags & 1u) != 0u;
+    float x0 = convolve(i, reset, true, 0u), x1 = convolve(i + 64u, reset, true, 0u);
     if (group < 2u * GDN_KEY_HEADS) {
         // Precompute Q/K normalization once per head instead of repeating it
         // for every output channel in the recurrence. Keep both BF16 roundings.
@@ -62,13 +44,10 @@ void main() {
         x1 = bf16_round(bf16_round(x1 * l2) * scale);
     } else if (lane == 0u) {
         uint head = group - 2u * GDN_KEY_HEADS;
-        // GEMV wrote FP32 words; reproduce the former A/B round dispatches
-        // before any gate arithmetic, then share the gates across state rows.
-        float dt = softplus(bf16_round(bf16_round(a[head]) + params[GDN_VALUE_HEADS + head]));
-        float b = bf16_round(b_gate[head]);
-        float neg_sig = bf16_round(1.0 / bf16_round(1.0 + bf16_round(exp(abs(b)))));
-        packed_qkv[GDN_QKV + head] = exp(-exp(params[head]) * dt);
-        packed_qkv[GDN_QKV + GDN_VALUE_HEADS + head] = bf16_round(b < 0.0 ? neg_sig : 1.0 - neg_sig);
+        float b = (pc.flags & 2u) != 0u ? a[GDN_VALUE_HEADS + head] : b_gate[head];
+        vec2 gates = gdn_gates(a[head], b, params[head], params[GDN_VALUE_HEADS + head]);
+        packed_qkv[GDN_QKV + head] = gates.x;
+        packed_qkv[GDN_QKV + GDN_VALUE_HEADS + head] = gates.y;
     }
     packed_qkv[i] = x0;
     packed_qkv[i + 64u] = x1;

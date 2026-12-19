@@ -20,15 +20,15 @@
 //!   buf(0) x: u16[K], buf(1) weights: raw shard bytes,
 //!   buf(2) params: ProjectionParams, buf(3) y: u16[N].
 //!   groups=(N/128,1,1), threads=(K>=512 ? 512 : 256,1,1).
-//!   For common dense 4 bpw shapes, the same entrypoint selects a fixed-shape
-//!   FP16 metadata fast path without changing buffers or accumulation order.
+//!   For common dense 4 and 5 bpw shapes, the same entrypoint selects a
+//!   fixed-shape FP16 path without changing buffers or accumulation order.
 //! `exl3_project_group` uses the same bindings, replacing params with a
 //!   ProjectionGroup. All 1–3 matrices share a shard and input width; outputs
 //!   are concatenated per row. Bind x[rows][input_width], y[rows][output_width].
 //!   groups=(output_width/128,ceil(rows/2),1), same group width as projection.
 //!   The native 2048-wide dense path shares ring loads/decodes across pairs
 //!   of prompt rows while preserving each row's original accumulation order.
-//! For K=4096, N=2048 and `Matrix.sharedFastLayout()`, an alternative splits
+//! For K=4096, N=2048 and `Matrix.alignedF16Layout()`, an alternative splits
 //! the projection into the same four K slices but schedules them separately:
 //! `exl3_out_dot` binds x, weights, dots: f32[4][2048], ProjectionParams.
 //!   groups=(16,4,1), threads=(256,1,1).
@@ -58,8 +58,8 @@
 //! route weight is NaN. Real IDs may be repeated; route order is preserved.
 //!
 //! Optional Qwen4 shared expert: fixed K=2048, I=512, single row. All three
-//! matrices refer to the same shard and must pass `Matrix.sharedFastLayout`.
-//! Each descriptor is independent (no fused packing or shared input signs).
+//! matrices refer to the same shard and must pass `Matrix.alignedF16Layout`.
+//! Each descriptor has its own rate and input signs (no fused packing).
 //! `exl3_shared_dot`:
 //!   buf(0) x: u16[K], buf(1) dense shard, buf(2) SharedParams,
 //!   buf(3) scalar-gate weight: u16[K], buf(4) dots: f32[8193] (scratch).
@@ -97,10 +97,10 @@ pub const Matrix = extern struct {
     rate_x2: u32,
     formats: u32 = 0,
 
-    /// In addition to this layout check, validate the fixed projection shapes,
-    /// common shard, and bounds before using the shared expert entrypoints.
-    pub fn sharedFastLayout(self: Matrix) bool {
-        return self.rate_x2 == 8 and self.formats == 0 and self.bias == missing_offset and
+    /// Layout required by the aligned FP16 kernels, independent of the rate.
+    /// The caller validates the rate, projection shapes, shard and bounds.
+    pub fn alignedF16Layout(self: Matrix) bool {
+        return self.formats == 0 and self.bias == missing_offset and
             (self.trellis & 3) == 0 and ((self.suh | self.svh | self.scale) & 1) == 0;
     }
 };
@@ -172,19 +172,21 @@ test "EXL3 Metal ABI encodes fields in shader order" {
     try std.testing.expectEqual(@as(u32, 4), moe.parts());
 }
 
-test "shared layout needs an aligned 4bpw trellis and FP16 scales without bias" {
+test "EXL3 aligned FP16 layout accepts both 4 and 5 bpw without relaxing metadata constraints" {
     const expect = @import("std").testing.expect;
-    var matrix: Matrix = .{ .trellis = 0, .suh = 2, .svh = 4, .scale = 6, .rate_x2 = 8 };
-    try expect(matrix.sharedFastLayout());
-    matrix.trellis = 2;
-    try expect(!matrix.sharedFastLayout());
-    matrix.trellis = 4;
-    matrix.scale = missing_offset;
-    try expect(!matrix.sharedFastLayout());
-    matrix.scale = 6;
-    matrix.bias = 8;
-    try expect(!matrix.sharedFastLayout());
-    matrix.bias = missing_offset;
-    matrix.formats = format(.f16, .bf16, .f16, .f16);
-    try expect(!matrix.sharedFastLayout());
+    for ([_]u32{ 8, 10 }) |rate| {
+        var matrix: Matrix = .{ .trellis = 0, .suh = 2, .svh = 4, .scale = 6, .rate_x2 = rate };
+        try expect(matrix.alignedF16Layout());
+        matrix.trellis = 2;
+        try expect(!matrix.alignedF16Layout());
+        matrix.trellis = 4;
+        matrix.scale = missing_offset;
+        try expect(!matrix.alignedF16Layout());
+        matrix.scale = 6;
+        matrix.bias = 8;
+        try expect(!matrix.alignedF16Layout());
+        matrix.bias = missing_offset;
+        matrix.formats = format(.f16, .bf16, .f16, .f16);
+        try expect(!matrix.alignedF16Layout());
+    }
 }

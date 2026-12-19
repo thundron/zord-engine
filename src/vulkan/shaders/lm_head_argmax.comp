@@ -12,8 +12,15 @@ layout(local_size_x = 64) in;
 const uint tile = 128u;
 #endif
 struct Result { float value; uint token; };
+#if defined(HEAD_BATCHED) && !defined(ARGMAX_FINAL)
+const uint batch_tile = 4u;
+#endif
 #ifndef HEAD_LOGITS
+#if defined(HEAD_BATCHED) && !defined(ARGMAX_FINAL)
+shared Result candidates[batch_tile][gl_WorkGroupSize.x];
+#else
 shared Result candidates[gl_WorkGroupSize.x];
+#endif
 #endif
 const uint invalid = 0xffffffffu;
 
@@ -32,9 +39,15 @@ layout(push_constant) uniform Params { uint count; } pc;
 
 void main() {
     uint lane = gl_LocalInvocationIndex;
+#ifdef HEAD_BATCHED
+    uint row = gl_WorkGroupID.y;
+#else
+    uint row = 0u;
+#endif
+    uint base = row * pc.count;
     Result best = empty_result();
     for (uint i = lane; i < pc.count; i += 64u)
-        if (better(pairs[i], best)) best = pairs[i];
+        if (better(pairs[base + i], best)) best = pairs[base + i];
     candidates[lane] = best;
     barrier();
     for (uint step = 32u; step != 0u; step >>= 1u) {
@@ -42,7 +55,7 @@ void main() {
             candidates[lane] = candidates[lane + step];
         barrier();
     }
-    if (lane == 0u) token[0] = int(candidates[0].token);
+    if (lane == 0u) token[row] = int(candidates[0].token);
 }
 #else
 #ifdef HEAD_BITS
@@ -65,51 +78,140 @@ layout(std430, binding = 4) writeonly buffer Pairs { Result pairs[]; };
 layout(push_constant) uniform Params {
     uint N; uint K; uint bits; uint group_size; uint scale_mode; uint bias_mode;
     uint rounding; uint token_offset; uint pair_offset;
+#ifdef HEAD_BATCHED
+    uint M; uint pair_stride;
+#endif
 } pc;
 
 #ifdef HEAD_BITS
 // One lane computes eight consecutive columns. In BF16 every lane performs
 // one 16-byte load; in Q8 it loads two 32-bit words. In Q6 adjacent lanes
 // cover consecutive 48-bit chunks of the same stream (one shared word).
+void vector_weights(uint row, uint chunks, uint j, out vec4 wa, out vec4 wb) {
+#if HEAD_BITS == 0
+    uvec4 packed = w4[row * chunks + j];
+    wa = uintBitsToFloat(packed << 16u);
+    wb = uintBitsToFloat(packed & 0xffff0000u);
+#else
+    uint g = row * (pc.K >> 6u) + (j >> 3u);
+    uint shift = (g & 1u) * 16u;
+    float scale = uintBitsToFloat((scales[g >> 1u] >> shift) << 16u);
+    float bias = uintBitsToFloat((biases[g >> 1u] >> shift) << 16u);
+#if HEAD_BITS == 8
+    uint word = 2u * (row * chunks + j);
+    uint q0 = w[word], q1 = w[word + 1u];
+#else
+    uint word = row * (chunks * 3u / 2u) + (j * 3u >> 1u);
+    uint lo = w[word], hi = w[word + 1u];
+    uint q0 = (j & 1u) == 0u ? lo : (lo >> 16u) | (hi << 16u);
+    uint q1 = (j & 1u) == 0u ? (lo >> 24u) | (hi << 8u) : hi >> 8u;
+#endif
+    const uvec4 shifts = uvec4(0u, HEAD_BITS, 2u * HEAD_BITS, 3u * HEAD_BITS);
+    const uint mask = (1u << HEAD_BITS) - 1u;
+    wa = fma(vec4((uvec4(q0) >> shifts) & mask), vec4(scale), vec4(bias));
+    wb = fma(vec4((uvec4(q1) >> shifts) & mask), vec4(scale), vec4(bias));
+#endif
+}
+
+void vector_accumulate(uint i, vec4 wa, vec4 wb, inout vec4 acc0, inout vec4 acc1) {
+    vec4 a = x4[i], b = x4[i + 1u];
+#if HEAD_BITS == 0
+    acc0 = fma(vec4(a.xz, b.xz), wa, acc0);
+    acc1 = fma(vec4(a.yw, b.yw), wb, acc1);
+#else
+    acc0 = fma(a, wa, acc0);
+    acc1 = fma(b, wb, acc1);
+#endif
+}
+
+#ifdef HEAD_BATCHED
+vec4 batch_dot(uint row, uint m0, uint rows) {
+    uint chunks = pc.K >> 3u;
+    uint stride = chunks * 2u;
+    uint start = m0 * stride;
+    vec4 a0 = vec4(0.0), b0 = vec4(0.0);
+    vec4 a1 = vec4(0.0), b1 = vec4(0.0);
+    vec4 a2 = vec4(0.0), b2 = vec4(0.0);
+    vec4 a3 = vec4(0.0), b3 = vec4(0.0);
+    for (uint j = gl_SubgroupInvocationID; j < chunks; j += gl_SubgroupSize) {
+        vec4 wa, wb;
+        vector_weights(row, chunks, j, wa, wb);
+        uint i = start + 2u * j;
+        vector_accumulate(i, wa, wb, a0, b0);
+        if (rows > 1u) vector_accumulate(i + stride, wa, wb, a1, b1);
+        if (rows > 2u) vector_accumulate(i + 2u * stride, wa, wb, a2, b2);
+        if (rows > 3u) vector_accumulate(i + 3u * stride, wa, wb, a3, b3);
+    }
+    return vec4(subgroupAdd(dot(a0 + b0, vec4(1.0))),
+                subgroupAdd(dot(a1 + b1, vec4(1.0))),
+                subgroupAdd(dot(a2 + b2, vec4(1.0))),
+                subgroupAdd(dot(a3 + b3, vec4(1.0))));
+}
+#else
 float vector_dot(uint row) {
     uint chunks = pc.K >> 3u;
     vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
     for (uint j = gl_SubgroupInvocationID; j < chunks; j += gl_SubgroupSize) {
-        vec4 a = x4[2u*j], b = x4[2u*j + 1u];
-#if HEAD_BITS == 0
-        uvec4 packed = w4[row * chunks + j];
-        acc0 = fma(vec4(a.xz, b.xz), uintBitsToFloat(packed << 16u), acc0);
-        acc1 = fma(vec4(a.yw, b.yw), uintBitsToFloat(packed & 0xffff0000u), acc1);
-#else
-        uint g = row * (pc.K >> 6u) + (j >> 3u);
-        uint shift = (g & 1u) * 16u;
-        float scale = uintBitsToFloat((scales[g >> 1u] >> shift) << 16u);
-        float bias = uintBitsToFloat((biases[g >> 1u] >> shift) << 16u);
-#if HEAD_BITS == 8
-        uint word = 2u * (row * chunks + j);
-        uint q0 = w[word], q1 = w[word + 1u];
-#else
-        uint word = row * (chunks * 3u / 2u) + (j * 3u >> 1u);
-        uint lo = w[word], hi = w[word + 1u];
-        uint q0 = (j & 1u) == 0u ? lo : (lo >> 16u) | (hi << 16u);
-        uint q1 = (j & 1u) == 0u ? (lo >> 24u) | (hi << 8u) : hi >> 8u;
-#endif
-        const uvec4 shifts = uvec4(0u, HEAD_BITS, 2u * HEAD_BITS, 3u * HEAD_BITS);
-        const uint mask = (1u << HEAD_BITS) - 1u;
-        vec4 wa = fma(vec4((uvec4(q0) >> shifts) & mask), vec4(scale), vec4(bias));
-        vec4 wb = fma(vec4((uvec4(q1) >> shifts) & mask), vec4(scale), vec4(bias));
-        acc0 = fma(a, wa, acc0);
-        acc1 = fma(b, wb, acc1);
-#endif
+        vec4 wa, wb;
+        vector_weights(row, chunks, j, wa, wb);
+        vector_accumulate(2u * j, wa, wb, acc0, acc1);
     }
     return subgroupAdd(dot(acc0 + acc1, vec4(1.0)));
 }
+#endif
 #else
 float meta(uint packed, uint idx, uint mode) {
     if (mode == 2u) return uintBitsToFloat(packed);
     if (mode == 1u) return uintBitsToFloat((packed >> ((idx & 1u) * 16u)) << 16u);
     return unpackHalf2x16(packed)[idx & 1u];
 }
+float affine_weight(uint row, uint base, uint k) {
+    uint bit = k * pc.bits, shift = bit & 31u, wi = base + (bit >> 5u);
+    uint q = w[wi] >> shift;
+    if (shift + pc.bits > 32u) q |= w[wi+1u] << (32u-shift);
+    uint g = row * (pc.K/pc.group_size) + k/pc.group_size;
+    float s = meta(scales[pc.scale_mode == 2u ? g : g >> 1u], g, pc.scale_mode);
+    float b = meta(biases[pc.bias_mode == 2u ? g : g >> 1u], g, pc.bias_mode);
+    return fma(float(q & ((1u << pc.bits)-1u)), s, b);
+}
+
+#ifdef HEAD_BATCHED
+vec4 batch_inputs(uint idx, uint rows) {
+    vec4 values = vec4(x[idx], 0.0, 0.0, 0.0);
+    if (rows > 1u) values.y = x[idx + pc.K];
+    if (rows > 2u) values.z = x[idx + 2u * pc.K];
+    if (rows > 3u) values.w = x[idx + 3u * pc.K];
+    return values;
+}
+vec4 batch_dot_bf16(uint row, uint lane, uint start, uint rows) {
+    uint words = (pc.K + 1u) >> 1u;
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+    for (uint j = lane; j < words; j += 64u) {
+        uint packed = w[row * words + j];
+        acc0 = fma(batch_inputs(start + 2u*j, rows), vec4(uintBitsToFloat(packed << 16u)), acc0);
+        if (2u*j + 1u < pc.K)
+            acc1 = fma(batch_inputs(start + 2u*j + 1u, rows), vec4(uintBitsToFloat(packed & 0xffff0000u)), acc1);
+    }
+    return acc0 + acc1;
+}
+vec4 batch_dot_affine(uint row, uint lane, uint start, uint rows) {
+    uint base = row * ((pc.K >> 5u) * pc.bits);
+    vec4 acc = vec4(0.0);
+    for (uint k = lane; k < pc.K; k += 64u)
+        acc = fma(batch_inputs(start + k, rows), vec4(affine_weight(row, base, k)), acc);
+    return acc;
+}
+vec4 batch_dot(uint row, uint m0, uint rows) {
+    vec4 dots = vec4(0.0);
+    uint start = m0 * pc.K;
+    for (uint base = 0u; base < 64u; base += gl_SubgroupSize) {
+        uint lane = base + gl_SubgroupInvocationID;
+        vec4 v = lane >= 64u ? vec4(0.0) : (pc.bits == 0u ? batch_dot_bf16(row, lane, start, rows) : batch_dot_affine(row, lane, start, rows));
+        dots += vec4(subgroupAdd(v.x), subgroupAdd(v.y), subgroupAdd(v.z), subgroupAdd(v.w));
+    }
+    return dots;
+}
+#else
 float dot_bf16(uint row, uint lane) {
     uint words = (pc.K + 1u) >> 1u;
     vec2 acc = vec2(0.0);
@@ -124,17 +226,11 @@ float dot_bf16(uint row, uint lane) {
 float dot_affine(uint row, uint lane) {
     uint base = row * ((pc.K >> 5u) * pc.bits);
     float acc = 0.0;
-    for (uint k = lane; k < pc.K; k += 64u) {
-        uint bit = k * pc.bits, shift = bit & 31u, wi = base + (bit >> 5u);
-        uint q = w[wi] >> shift;
-        if (shift + pc.bits > 32u) q |= w[wi+1u] << (32u-shift);
-        uint g = row * (pc.K/pc.group_size) + k/pc.group_size;
-        float s = meta(scales[pc.scale_mode == 2u ? g : g >> 1u], g, pc.scale_mode);
-        float b = meta(biases[pc.bias_mode == 2u ? g : g >> 1u], g, pc.bias_mode);
-        acc = fma(x[k], fma(float(q & ((1u << pc.bits)-1u)), s, b), acc);
-    }
+    for (uint k = lane; k < pc.K; k += 64u)
+        acc = fma(x[k], affine_weight(row, base, k), acc);
     return acc;
 }
+#endif
 #endif
 float rounded(float v) {
     if (pc.rounding == 1u && !is_nan(v)) {
@@ -145,6 +241,50 @@ float rounded(float v) {
     return v;
 }
 
+#ifdef HEAD_BATCHED
+void main() {
+    uint block = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+    uint blocks = (pc.N - 1u) / tile + 1u;
+    uint m0 = gl_WorkGroupID.y * batch_tile;
+    if (block >= blocks || m0 >= pc.M) return;
+    uint rows = min(pc.M - m0, batch_tile);
+    uint begin = block * tile;
+    uint count = min(pc.N - begin, tile);
+#ifndef HEAD_LOGITS
+    Result best[batch_tile];
+    for (uint m = 0u; m < rows; ++m) best[m] = empty_result();
+#endif
+    for (uint j = gl_SubgroupID; j < count; j += gl_NumSubgroups) {
+        uint row = begin + j;
+        vec4 dots = batch_dot(row, m0, rows);
+        if (subgroupElect()) {
+            for (uint m = 0u; m < rows; ++m) {
+                float value = rounded(dots[m]);
+#ifdef HEAD_LOGITS
+                logits[(m0 + m) * pc.N + row] = value;
+#else
+                Result r = Result(value, pc.token_offset + row);
+                if (better(r, best[m])) best[m] = r;
+#endif
+            }
+        }
+    }
+#ifndef HEAD_LOGITS
+    if (subgroupElect()) {
+        for (uint m = 0u; m < rows; ++m) candidates[m][gl_SubgroupID] = best[m];
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        for (uint m = 0u; m < rows; ++m) {
+            Result winner = candidates[m][0];
+            for (uint s = 1u; s < gl_NumSubgroups; ++s)
+                if (better(candidates[m][s], winner)) winner = candidates[m][s];
+            pairs[(m0 + m) * pc.pair_stride + pc.pair_offset + block] = winner;
+        }
+    }
+#endif
+}
+#else
 void main() {
     uint block = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
     uint blocks = (pc.N - 1u) / tile + 1u;
@@ -188,4 +328,5 @@ void main() {
     }
 #endif
 }
+#endif
 #endif

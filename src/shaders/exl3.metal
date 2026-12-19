@@ -190,6 +190,14 @@ inline half2x4 exl3_tile_specialized(device const uchar* ring, uint lane) {
                          exl3_state<Rate, 6>(hi, lo, extra), exl3_state<Rate, 7>(hi, lo, extra)));
 }
 
+// Pick 4/5 bpw specializations outside the hot dot loops. Rate=0 keeps
+// the same tiled math for other valid rings, using the descriptor's rate.
+template <uint Rate>
+inline half2x4 exl3_aligned_tile(device const uchar* ring, uint lane, uint rate) {
+    if (Rate) return exl3_tile_specialized<Rate ? Rate : 8, 4>(ring, lane);
+    return exl3_tile(ring, lane, rate, true);
+}
+
 inline float2 exl3_dot_value(half2x4 w, float4 v, float2 acc) {
     #pragma unroll
     for (uint j = 0u; j < 4u; ++j)
@@ -239,10 +247,10 @@ inline void exl3_input_rotate(device const ushort* x, device const uchar* weight
     for (uint j = 0u; j < 4u; ++j) dst[lane + j * 32u] = v[j];
 }
 
-// Fast path for the dense checkpoint layout: aligned FP16 scales and a
-// 4 bpw ring. Optional scale/bias semantics outside this layout stay generic.
-inline bool exl3_dense_f16(Exl3Matrix m) {
-    return m.rate_x2 == 8u && m.formats == 0u && m.bias == 0xffffffffu &&
+// Mirrors Matrix.alignedF16Layout on the host. Rate is independent of
+// the metadata layout; optional scale/bias semantics stay generic.
+inline bool exl3_aligned_f16(Exl3Matrix m) {
+    return m.formats == 0u && m.bias == 0xffffffffu &&
         (m.trellis & 3u) == 0u && ((m.suh | m.svh | m.scale) & 1u) == 0u;
 }
 
@@ -272,12 +280,12 @@ inline void exl3_rotate_f16(device const ushort* x, device const half* suh,
     for (uint j = 0u; j < 4u; ++j) dst[lane + j * 32u] = v[j];
 }
 
-template <uint K, uint N, uint Parts>
+template <uint Rate, uint K, uint N, uint Parts>
 inline void exl3_project_f16(device const ushort* x, device const uchar* weights, Exl3Matrix m,
                              device ushort* y, threadgroup float* scratch, uint group, uint sg, uint lane) {
     constexpr uint groups = 16u, tile_groups = groups / Parts, strips = 8u / tile_groups;
     constexpr uint blocks = K / 128u, chunk = K / Parts;
-    constexpr uint bytes = 128u, stride = N / 16u * bytes;
+    constexpr uint bytes = Rate * 16u, stride = N / 16u * bytes;
     const uint part = sg / tile_groups, tile = sg % tile_groups;
     const uint base = group * 128u;
     device const half* suh = exl3_half_at(weights, m.suh);
@@ -292,7 +300,7 @@ inline void exl3_project_f16(device const ushort* x, device const uchar* weights
         const float4 v = exl3_dot_input(xp);
         #pragma unroll
         for (uint s = 0u; s < strips; ++s)
-            acc[s] = exl3_dot_value(exl3_tile_specialized<8, 4>(ring + s * tile_groups * bytes, lane), v, acc[s]);
+            acc[s] = exl3_dot_value(exl3_tile_specialized<Rate, 4>(ring + s * tile_groups * bytes, lane), v, acc[s]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
@@ -314,21 +322,36 @@ inline void exl3_project_f16(device const ushort* x, device const uchar* weights
     }
 }
 
+template <uint Rate>
+inline bool exl3_project_f16_shape(device const ushort* x, device const uchar* weights,
+    Exl3ProjectionParams p, device ushort* y, threadgroup float* scratch, uint group, uint sg, uint lane) {
+    const Exl3Matrix m = p.matrix;
+    if (p.k == 2048u) {
+        switch (p.n) {
+            case 512u: exl3_project_f16<Rate, 2048, 512, 8>(x, weights, m, y, scratch, group, sg, lane); return true;
+            case 4096u: exl3_project_f16<Rate, 2048, 4096, 8>(x, weights, m, y, scratch, group, sg, lane); return true;
+            case 8192u: exl3_project_f16<Rate, 2048, 8192, 8>(x, weights, m, y, scratch, group, sg, lane); return true;
+        }
+    } else if (p.n == 2048u) {
+        if (p.k == 512u) {
+            exl3_project_f16<Rate, 512, 2048, 4>(x, weights, m, y, scratch, group, sg, lane);
+            return true;
+        }
+        if (p.k == 4096u) {
+            exl3_project_f16<Rate, 4096, 2048, 4>(x, weights, m, y, scratch, group, sg, lane);
+            return true;
+        }
+    }
+    return false;
+}
+
 inline void exl3_project_row(device const ushort* x, device const uchar* weights,
                              Exl3ProjectionParams p, device ushort* y, threadgroup float* scratch,
                              uint group, uint sg, uint lane) {
     const Exl3Matrix m = p.matrix;
-    if (exl3_dense_f16(m)) {
-        if (p.k == 2048u) {
-            switch (p.n) {
-                case 512u: return exl3_project_f16<2048, 512, 8>(x, weights, m, y, scratch, group, sg, lane);
-                case 4096u: return exl3_project_f16<2048, 4096, 8>(x, weights, m, y, scratch, group, sg, lane);
-                case 8192u: return exl3_project_f16<2048, 8192, 8>(x, weights, m, y, scratch, group, sg, lane);
-            }
-        } else if (p.n == 2048u) {
-            if (p.k == 512u) return exl3_project_f16<512, 2048, 4>(x, weights, m, y, scratch, group, sg, lane);
-            if (p.k == 4096u) return exl3_project_f16<4096, 2048, 4>(x, weights, m, y, scratch, group, sg, lane);
-        }
+    if (exl3_aligned_f16(m)) {
+        if (m.rate_x2 == 8u && exl3_project_f16_shape<8>(x, weights, p, y, scratch, group, sg, lane)) return;
+        if (m.rate_x2 == 10u && exl3_project_f16_shape<10>(x, weights, p, y, scratch, group, sg, lane)) return;
     }
     const uint base = group * 128u;
     const uint groups = p.k >= 512u ? 16u : 8u;
@@ -394,18 +417,18 @@ kernel void exl3_project(
 
 // Two independently rotated prompt rows share the ring decode and weight
 // traffic. Carry the original M=1 partials and epilogue order for each row.
-template <uint N>
+template <uint Rate, uint N>
 inline void exl3_project_pair(device const ushort* x, device const uchar* weights,
                               Exl3Matrix m, device ushort* y, uint row_stride,
                               threadgroup float* scratch, uint group, uint sg, uint lane) {
-    constexpr uint K = 2048u, Parts = 8u, Strips = 4u, Stride = N * 8u;
+    constexpr uint K = 2048u, Parts = 8u, Strips = 4u, Bytes = Rate * 16u, Stride = N * Rate;
     const uint part = sg / 2u, tile = sg % 2u;
     const uint base = group * 128u;
     device const half* suh = exl3_half_at(weights, m.suh);
     exl3_rotate_f16(x, suh, scratch + sg * 128u, sg * 128u, lane);
     exl3_rotate_f16(x + K, suh, scratch + K + sg * 128u, sg * 128u, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device const uchar* ring = weights + m.trellis + part * 16u * Stride + (base / 16u + tile) * 128u;
+    device const uchar* ring = weights + m.trellis + part * 16u * Stride + (base / 16u + tile) * Bytes;
     threadgroup const float* xp = scratch + part * 256u + 2u * (lane & 3u);
     float2 a[Strips], b[Strips];
     #pragma unroll
@@ -414,7 +437,7 @@ inline void exl3_project_pair(device const ushort* x, device const uchar* weight
         const float4 v0 = exl3_dot_input(xp), v1 = exl3_dot_input(xp + K);
         #pragma unroll
         for (uint s = 0u; s < Strips; ++s) {
-            const half2x4 w = exl3_tile_specialized<8, 4>(ring + s * 256u, lane);
+            const half2x4 w = exl3_tile_specialized<Rate, 4>(ring + s * 2u * Bytes, lane);
             a[s] = exl3_dot_value(w, v0, a[s]);
             b[s] = exl3_dot_value(w, v1, b[s]);
         }
@@ -442,6 +465,17 @@ inline void exl3_project_pair(device const ushort* x, device const uchar* weight
     }
 }
 
+template <uint Rate>
+inline bool exl3_project_pair_shape(device const ushort* x, device const uchar* weights,
+    Exl3ProjectionParams p, device ushort* y, uint row_stride, threadgroup float* scratch, uint tile, uint sg, uint lane) {
+    switch (p.n) {
+        case 512u: exl3_project_pair<Rate, 512>(x, weights, p.matrix, y, row_stride, scratch, tile, sg, lane); return true;
+        case 4096u: exl3_project_pair<Rate, 4096>(x, weights, p.matrix, y, row_stride, scratch, tile, sg, lane); return true;
+        case 8192u: exl3_project_pair<Rate, 8192>(x, weights, p.matrix, y, row_stride, scratch, tile, sg, lane); return true;
+        default: return false;
+    }
+}
+
 kernel void exl3_project_group(
     device const ushort* x [[buffer(0)]], device const uchar* weights [[buffer(1)]],
     constant Exl3ProjectionGroup& g [[buffer(2)]], device ushort* y [[buffer(3)]],
@@ -457,12 +491,9 @@ kernel void exl3_project_group(
     x += row * g.input_width;
     y += row * g.output_width + start;
     threadgroup float scratch[4096];
-    if (paired && p.k == 2048u && exl3_dense_f16(p.matrix)) {
-        switch (p.n) {
-            case 512u: return exl3_project_pair<512>(x, weights, p.matrix, y, g.output_width, scratch, tile, sg, lane);
-            case 4096u: return exl3_project_pair<4096>(x, weights, p.matrix, y, g.output_width, scratch, tile, sg, lane);
-            case 8192u: return exl3_project_pair<8192>(x, weights, p.matrix, y, g.output_width, scratch, tile, sg, lane);
-        }
+    if (paired && p.k == 2048u && exl3_aligned_f16(p.matrix)) {
+        if (p.matrix.rate_x2 == 8u && exl3_project_pair_shape<8>(x, weights, p, y, g.output_width, scratch, tile, sg, lane)) return;
+        if (p.matrix.rate_x2 == 10u && exl3_project_pair_shape<10>(x, weights, p, y, g.output_width, scratch, tile, sg, lane)) return;
     }
     exl3_project_row(x, weights, p, y, scratch, tile, sg, lane);
     if (paired) {
@@ -487,13 +518,15 @@ kernel void exl3_dense_input_had(
     for (uint j = 0u; j < 4u; ++j) rotated[lane + j * 32u] = v[j];
 }
 
-template <uint N>
+template <uint Rate>
 inline void exl3_dense_from_had(device const float* rotated, device const uchar* weights,
-                                Exl3Matrix m, device ushort* y, uint stride_y, uint active,
+                                Exl3ProjectionParams p, device ushort* y, uint stride_y, uint active,
                                 threadgroup float* scratch, uint block, uint sg, uint lane) {
-    constexpr uint k = 2048u, stride = N * 8u, parts = 8u, M = 4u;
+    constexpr uint k = 2048u, parts = 8u, M = 4u;
+    const Exl3Matrix m = p.matrix;
+    const uint rate = Rate ? Rate : m.rate_x2, bytes = rate * 16u, stride = p.n * rate;
     const uint part = sg / 2u, tile = sg % 2u, base = block * 128u;
-    device const uchar* ring = weights + m.trellis + part * 16u * stride + (base / 16u + tile) * 128u;
+    device const uchar* ring = weights + m.trellis + part * 16u * stride + (base / 16u + tile) * bytes;
     device const float* at = rotated + part * 256u + 2u * (lane & 3u);
     float2 acc[M][4] = {};
     for (uint j = 0u; j < 16u; ++j, ring += stride, at += 16u) {
@@ -505,7 +538,7 @@ inline void exl3_dense_from_had(device const float* rotated, device const uchar*
         }
         #pragma unroll
         for (uint s = 0u; s < 4u; ++s) {
-            const half2x4 w = exl3_tile_specialized<8, 4>(ring + s * 256u, lane);
+            const half2x4 w = exl3_aligned_tile<Rate>(ring + s * 2u * bytes, lane, rate);
             #pragma unroll
             for (uint r = 0u; r < M; ++r) if (r < active) acc[r][s] = exl3_dot_value(w, v[r], acc[r][s]);
         }
@@ -544,10 +577,10 @@ kernel void exl3_dense_input_dot(
     y += row * g.output_width + start;
     threadgroup float scratch[4096];
     const uint active = min(4u, g.rows - row);
-    switch (p.n) {
-        case 512u: return exl3_dense_from_had<512>(rotated, weights, p.matrix, y, g.output_width, active, scratch, block, sg, lane);
-        case 4096u: return exl3_dense_from_had<4096>(rotated, weights, p.matrix, y, g.output_width, active, scratch, block, sg, lane);
-        case 8192u: return exl3_dense_from_had<8192>(rotated, weights, p.matrix, y, g.output_width, active, scratch, block, sg, lane);
+    switch (p.matrix.rate_x2) {
+        case 8u: return exl3_dense_from_had<8>(rotated, weights, p, y, g.output_width, active, scratch, block, sg, lane);
+        case 10u: return exl3_dense_from_had<10>(rotated, weights, p, y, g.output_width, active, scratch, block, sg, lane);
+        default: return exl3_dense_from_had<0>(rotated, weights, p, y, g.output_width, active, scratch, block, sg, lane);
     }
 }
 
@@ -567,6 +600,16 @@ inline float2 exl3_dot_range(device const uchar* packed, threadgroup const float
     return acc;
 }
 
+template <uint N, uint Count>
+inline float2 exl3_aligned_dot(device const uchar* packed, threadgroup const float* x,
+    uint t, uint k0, uint lane, uint rate) {
+    switch (rate) {
+        case 8u: return exl3_dot_range<8, 4, N, Count>(packed, x, t, N, k0, Count, lane, rate, float2(0));
+        case 10u: return exl3_dot_range<10, 4, N, Count>(packed, x, t, N, k0, Count, lane, rate, float2(0));
+        default: return exl3_dot_range<0, 4, N, Count>(packed, x, t, N, k0, Count, lane, rate, float2(0));
+    }
+}
+
 // Give each K slice its own threadgroup for the narrow 2048-column outputs.
 // This keeps the original four K slices and FMA order but allows 64
 // threadgroups (rather than 16) to execute the trellis dots concurrently.
@@ -581,8 +624,8 @@ kernel void exl3_out_dot(
     exl3_rotate_f16(x, exl3_half_at(weights, p.matrix.suh), rotated + block, start + block, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint t = group.x * 8u + sg;
-    float2 v = exl3_dot_range<8, 4>(weights + p.matrix.trellis, rotated, t, 2048u,
-                                    start / 16u, chunk / 16u, lane, 8u, float2(0.0f));
+    float2 v = exl3_aligned_dot<2048, chunk / 16u>(weights + p.matrix.trellis, rotated, t,
+        start / 16u, lane, p.matrix.rate_x2);
     v += simd_shuffle_xor(v, 1u);
     v += simd_shuffle_xor(v, 2u);
     if ((lane & 3u) == 0u) {
@@ -596,12 +639,26 @@ kernel void exl3_out_dot(
 // across two rows. All reductions remain independent and in M=1 order.
 struct Exl3OutRows { Exl3ProjectionParams proj; uint rows; };
 
+template <uint Rate>
+inline void exl3_out_pair_acc(device const uchar* packed, threadgroup const float (*rotated)[1024],
+    uint start, uint t, uint lane, uint rate, bool paired, thread float2& a, thread float2& b) {
+    const uint bytes = (Rate ? Rate : rate) * 16u, stride = 2048u / 16u * bytes;
+    device const uchar* ring = packed + start / 16u * stride + t * bytes;
+    #pragma clang loop unroll_count(2)
+    for (uint j = 0u; j < 1024u / 16u; ++j, ring += stride) {
+        const uint col = j * 16u + 2u * (lane & 3u);
+        const half2x4 w = exl3_aligned_tile<Rate>(ring, lane, rate);
+        a = exl3_dot(w, rotated[0] + col, a);
+        if (paired) b = exl3_dot(w, rotated[1] + col, b);
+    }
+}
+
 kernel void exl3_out_pair_dot(
     device const ushort* x [[buffer(0)]], device const uchar* weights [[buffer(1)]],
     device float* dots [[buffer(2)]], constant Exl3OutRows& cfg [[buffer(3)]],
     uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    constexpr uint chunk = 1024u, k = 4096u, n = 2048u, stride = n * 8u;
+    constexpr uint chunk = 1024u, k = 4096u, n = 2048u;
     const uint row = group.z * 2u, part = group.y, start = part * chunk, block = sg * 128u;
     const bool paired = row + 1u < cfg.rows;
     const Exl3ProjectionParams p = cfg.proj;
@@ -611,14 +668,13 @@ kernel void exl3_out_pair_dot(
     if (paired) exl3_rotate_f16(x + (row + 1u) * k, suh, rotated[1] + block, start + block, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint t = group.x * 8u + sg;
-    device const uchar* ring = weights + p.matrix.trellis + start / 16u * stride + t * 128u;
+    device const uchar* packed = weights + p.matrix.trellis;
+    const uint rate = p.matrix.rate_x2;
     float2 a(0.0f), b(0.0f);
-    #pragma clang loop unroll_count(2)
-    for (uint j = 0u; j < chunk / 16u; ++j, ring += stride) {
-        const uint col = j * 16u + 2u * (lane & 3u);
-        const half2x4 w = exl3_tile_specialized<8, 4>(ring, lane);
-        a = exl3_dot(w, rotated[0] + col, a);
-        if (paired) b = exl3_dot(w, rotated[1] + col, b);
+    switch (rate) {
+        case 8u: exl3_out_pair_acc<8>(packed, rotated, start, t, lane, rate, paired, a, b); break;
+        case 10u: exl3_out_pair_acc<10>(packed, rotated, start, t, lane, rate, paired, a, b); break;
+        default: exl3_out_pair_acc<0>(packed, rotated, start, t, lane, rate, paired, a, b); break;
     }
     a += simd_shuffle_xor(a, 1u);
     a += simd_shuffle_xor(a, 2u);
@@ -736,8 +792,8 @@ inline void exl3_shared_dot_impl(device const ushort* x, device const uchar* wei
     if (sg < blocks)
         exl3_rotate_f16(x, exl3_half_at(weights, m.suh), rotated + sg * 128u, (first + sg) * 128u, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float2 v = exl3_dot_range<8, 4>(weights + m.trellis, rotated, t % (i / 16u), i,
-                                    first * 8u, blocks * 8u, lane, 8u, float2(0.0f));
+    float2 v = exl3_aligned_dot<i, blocks * 8u>(weights + m.trellis, rotated, t % (i / 16u),
+        first * 8u, lane, m.rate_x2);
     v += simd_shuffle_xor(v, 1u);
     v += simd_shuffle_xor(v, 2u);
     if ((lane & 3u) == 0u) {
@@ -790,11 +846,44 @@ kernel void exl3_shared_decode_dot(
     exl3_shared_dot_impl<8>(x, weights, p, logit_weight, dots, rotated, at, sg, lane);
 }
 
+// Shared down uses two 16-column tiles per SIMDgroup, reusing them across
+// rows when running batched prefill.
+template <uint Rate, uint Rows>
+inline void exl3_shared_down_acc(device const uchar* packed, threadgroup const float (*x)[512],
+    uint part, uint tile, uint lane, uint rate, thread float2 (&low)[Rows], thread float2 (&high)[Rows]) {
+    constexpr uint k = 2048u, chunk = 128u, tile_groups = 4u;
+    const uint bytes = (Rate ? Rate : rate) * 16u, stride = k / 16u * bytes;
+    device const uchar* ring = packed + part * (chunk / 16u) * stride + tile * bytes;
+    const uint col = part * chunk + 2u * (lane & 3u);
+    #pragma unroll
+    for (uint j = 0u; j < chunk / 16u; ++j, ring += stride) {
+        const half2x4 wl = exl3_aligned_tile<Rate>(ring, lane, rate);
+        const half2x4 wh = exl3_aligned_tile<Rate>(ring + tile_groups * bytes, lane, rate);
+        #pragma unroll
+        for (uint r = 0u; r < Rows; ++r) {
+            const float4 v = exl3_dot_input(x[r] + col + j * 16u);
+            low[r] = exl3_dot_value(wl, v, low[r]);
+            high[r] = exl3_dot_value(wh, v, high[r]);
+        }
+    }
+}
+
+template <uint Rows>
+inline void exl3_shared_down_acc_rate(device const uchar* packed, threadgroup const float (*x)[512],
+    uint part, uint tile, uint lane, uint rate, thread float2 (&low)[Rows], thread float2 (&high)[Rows]) {
+    switch (rate) {
+        case 8u: return exl3_shared_down_acc<8>(packed, x, part, tile, lane, rate, low, high);
+        case 10u: return exl3_shared_down_acc<10>(packed, x, part, tile, lane, rate, low, high);
+        default: return exl3_shared_down_acc<0>(packed, x, part, tile, lane, rate, low, high);
+    }
+}
+
 template <bool Lookup>
 inline void exl3_shared_down_impl(device const float* dots, device const uchar* weights,
     constant Exl3SharedParams& p, device float* y, device const ushort* table,
-    threadgroup float* scratch, uint2 group, uint sg, uint lane) {
+    threadgroup float (*rows)[512], uint2 group, uint sg, uint lane) {
     constexpr uint k = 2048u, i = 512u, gate_parts = 8u, parts = 4u, tile_groups = 4u;
+    threadgroup float* scratch = rows[0];
     const uint base = group.x * 128u;
     dots += group.y * (gate_parts * 2u * i + 1u);
     y += group.y * k;
@@ -830,21 +919,11 @@ inline void exl3_shared_down_impl(device const float* dots, device const uchar* 
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint part = sg / tile_groups, t = sg % tile_groups;
-    constexpr uint bytes = 128u, stride = k / 16u * bytes;
-    constexpr uint chunk = i / parts;
-    const uint first = part * chunk / 16u;
-    device const uchar* ring = weights + down.trellis + first * stride + (base / 16u + t) * bytes;
-    threadgroup const float* x = scratch + part * chunk + 2u * (lane & 3u);
-    float2 low(0.0f), high(0.0f);
-    #pragma unroll
-    for (uint j = 0u; j < chunk / 16u; ++j, ring += stride, x += 16u) {
-        const float4 v = exl3_dot_input(x);
-        low = exl3_dot_value(exl3_tile_specialized<8, 4>(ring, lane), v, low);
-        high = exl3_dot_value(exl3_tile_specialized<8, 4>(ring + tile_groups * bytes, lane), v, high);
-    }
+    float2 low[1] = {}, high[1] = {};
+    exl3_shared_down_acc_rate(weights + down.trellis, rows, part, base / 16u + t, lane, down.rate_x2, low, high);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    exl3_publish(low, scratch + part * 128u + t * 16u, lane);
-    exl3_publish(high, scratch + part * 128u + (t + tile_groups) * 16u, lane);
+    exl3_publish(low[0], scratch + part * 128u + t * 16u, lane);
+    exl3_publish(high[0], scratch + part * 128u + (t + tile_groups) * 16u, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
         float4 v(0.0f);
@@ -865,7 +944,7 @@ kernel void exl3_shared_down(
     constant Exl3SharedParams& p [[buffer(2)]], device float* y [[buffer(3)]],
     uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float scratch[512];
+    threadgroup float scratch[1][512];
     exl3_shared_down_impl<false>(dots, weights, p, y, nullptr, scratch, group, sg, lane);
 }
 
@@ -875,7 +954,7 @@ kernel void exl3_shared_decode_down(
     device const ushort* table [[buffer(4)]],
     uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float scratch[512];
+    threadgroup float scratch[1][512];
     exl3_shared_down_impl<true>(dots, weights, p, y, table, scratch, group, sg, lane);
 }
 
@@ -885,6 +964,20 @@ kernel void exl3_shared_decode_down(
 // Matches shared_rows_per_group in encodeRowsMoe; the dot/output layout is
 // still row-major, including the scalar sigmoid at the end of each dot row.
 constant constexpr uint exl3_shared_rows = 4u;
+
+template <uint Rate, uint Chunk>
+inline void exl3_shared_rows_acc(device const uchar* packed, threadgroup const float (*rotated)[Chunk],
+    uint first, uint t, uint lane, uint rate, thread float2 (&v)[exl3_shared_rows]) {
+    const uint bytes = (Rate ? Rate : rate) * 16u, stride = 512u / 16u * bytes;
+    device const uchar* ring = packed + first * 8u * stride + t * bytes;
+    #pragma clang loop unroll_count(2)
+    for (uint j = 0u; j < Chunk / 16u; ++j, ring += stride) {
+        const half2x4 w = exl3_aligned_tile<Rate>(ring, lane, rate);
+        const uint col = j * 16u + 2u * (lane & 3u);
+        #pragma unroll
+        for (uint r = 0u; r < exl3_shared_rows; ++r) v[r] = exl3_dot(w, rotated[r] + col, v[r]);
+    }
+}
 
 kernel void exl3_shared_rows_dot(
     device const ushort* x [[buffer(0)]],
@@ -899,7 +992,6 @@ kernel void exl3_shared_rows_dot(
     constexpr uint k = 2048u, i = 512u, parts = 8u, groups = 4u;
     constexpr uint per_part = 2u * i / (groups * 16u), scalar_at = parts * 2u * i;
     constexpr uint blocks = k / (128u * parts), chunk = blocks * 128u;
-    constexpr uint bytes = 128u, stride = i / 16u * bytes;
     const uint row = at.y * exl3_shared_rows;
     const uint live = min(rows - row, exl3_shared_rows);
     x += row * k;
@@ -936,14 +1028,13 @@ kernel void exl3_shared_rows_dot(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device const uchar* ring = weights + m.trellis + first * 8u * stride + (t % (i / 16u)) * bytes;
+    device const uchar* packed = weights + m.trellis;
+    const uint tile = t % (i / 16u), rate = m.rate_x2;
     float2 v[exl3_shared_rows] = {};
-    #pragma clang loop unroll_count(2)
-    for (uint j = 0u; j < chunk / 16u; ++j, ring += stride) {
-        const half2x4 w = exl3_tile_specialized<8, 4>(ring, lane);
-        const uint col = j * 16u + 2u * (lane & 3u);
-        #pragma unroll
-        for (uint r = 0u; r < exl3_shared_rows; ++r) v[r] = exl3_dot(w, rotated[r] + col, v[r]);
+    switch (rate) {
+        case 8u: exl3_shared_rows_acc<8>(packed, rotated, first, tile, lane, rate, v); break;
+        case 10u: exl3_shared_rows_acc<10>(packed, rotated, first, tile, lane, rate, v); break;
+        default: exl3_shared_rows_acc<0>(packed, rotated, first, tile, lane, rate, v); break;
     }
     #pragma unroll
     for (uint r = 0u; r < exl3_shared_rows; ++r) {
@@ -1008,22 +1099,8 @@ kernel void exl3_shared_rows_down(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint part = sg / tile_groups, t = sg % tile_groups;
-    constexpr uint bytes = 128u, stride = k / 16u * bytes, chunk = i / parts;
-    const uint first = part * chunk / 16u;
-    device const uchar* ring = weights + down.trellis + first * stride + (base / 16u + t) * bytes;
     float2 low[exl3_shared_rows] = {}, high[exl3_shared_rows] = {};
-    #pragma unroll
-    for (uint j = 0u; j < chunk / 16u; ++j, ring += stride) {
-        const uint col = part * chunk + j * 16u + 2u * (lane & 3u);
-        const half2x4 wl = exl3_tile_specialized<8, 4>(ring, lane);
-        const half2x4 wh = exl3_tile_specialized<8, 4>(ring + tile_groups * bytes, lane);
-        #pragma unroll
-        for (uint r = 0u; r < exl3_shared_rows; ++r) {
-            const float4 v = exl3_dot_input(scratch[r] + col);
-            low[r] = exl3_dot_value(wl, v, low[r]);
-            high[r] = exl3_dot_value(wh, v, high[r]);
-        }
-    }
+    exl3_shared_down_acc_rate(weights + down.trellis, scratch, part, base / 16u + t, lane, down.rate_x2, low, high);
     // Reuse each row's input scratch for that row's four K-slice sums.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
@@ -1256,6 +1333,8 @@ inline void exl3_moe_group_rate(device const uchar* packed, threadgroup const fl
         case 4u: return exl3_moe_group_range<4, Alignment, N, Count>(packed, x, t, k0, lane, rate, count, acc);
         case 5u: return exl3_moe_group_range<5, Alignment, N, Count>(packed, x, t, k0, lane, rate, count, acc);
         case 6u: return exl3_moe_group_range<6, Alignment, N, Count>(packed, x, t, k0, lane, rate, count, acc);
+        case 7u: return exl3_moe_group_range<7, Alignment, N, Count>(packed, x, t, k0, lane, rate, count, acc);
+        case 8u: return exl3_moe_group_range<8, Alignment, N, Count>(packed, x, t, k0, lane, rate, count, acc);
         default: return exl3_moe_group_range<0, Alignment, N, Count>(packed, x, t, k0, lane, rate, count, acc);
     }
 }

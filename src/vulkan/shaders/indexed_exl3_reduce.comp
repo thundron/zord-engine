@@ -1,22 +1,80 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#define INDEXED_EXL3
+#ifdef INDEXED_EXL3_SHARED_DOT
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_dense_had.glsl"
+#endif
 #define INDEXED_EXL3_REDUCE
-#include "indexed_moe.glsl"
+#include "indexed_exl3.glsl"
 
-layout(local_size_x = 128) in;
 layout(std430, binding = 0) readonly buffer Routes { float rows[]; };
 layout(std430, binding = 1) writeonly buffer Output { float y[]; };
+#ifdef INDEXED_EXL3_SHARED
+#include "activation_round.glsl"
+layout(std430, binding = 2) readonly buffer SharedOutput { float shared_out[]; };
+layout(std430, binding = 3) readonly buffer RouterAndGate { float logits[]; };
 
-void main() {
-    uint col = gl_GlobalInvocationID.x;
-    uint valid = pc.top_k * pc.N;
+float round_activation(float x) { return round_bf16_activation(x, 1u); }
+float shared_gate(uint row) {
+    float s = round_activation(logits[row * (pc.experts + 1u) + pc.experts]);
+    float r = round_activation(1.0 / round_activation(1.0 + round_activation(exp(abs(s)))));
+    return round_activation(s < 0.0 ? r : 1.0 - r);
+}
+#endif
+
+#ifdef INDEXED_EXL3_SHARED_DOT
+layout(std430, binding = 4) readonly buffer DownSigns { float signs[]; };
+layout(std430, binding = 5) readonly buffer DownScales { float scales[]; };
+#endif
+
+float routed_sum(uint row, uint col) {
+    uint first = row * pc.top_k;
+    uint valid = route_count() * pc.N + first;
+    uint at = first * pc.N + col;
     // Do not seed a valid rank 0 with +0 or add to the sum for an
     // invalid rank: the serial recorder assigned rank 0 and skipped
     // all subsequent invalid ranks. Products have already landed in FP32.
-    precise float sum = rows[valid] != 0.0 ? rows[col] : 0.0;
+    precise float sum = rows[valid] != 0.0 ? rows[at] : 0.0;
     for (uint rank = 1u; rank < pc.top_k; ++rank) {
-        if (rows[valid + rank] != 0.0) sum += rows[rank * pc.N + col];
+        if (rows[valid + rank] != 0.0) sum += rows[at + rank * pc.N];
     }
-    y[col] = sum;
+    return sum;
+}
+
+#ifdef INDEXED_EXL3_SHARED
+float combine(float routed, float shared_value, float gate) {
+    precise float gated = shared_value * gate;
+    precise float sum = routed + round_activation(gated);
+    return round_activation(sum);
+}
+#endif
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+#ifdef INDEXED_EXL3_SHARED_DOT
+    uint lane = gl_SubgroupInvocationID;
+    uvec4 col = gl_WorkGroupID.x * 128u + lane + uvec4(0u, 32u, 64u, 96u);
+    // The recorder only chooses this variant for exactly two dense K slices.
+    uvec4 at = row * (2u * pc.N) + col;
+    precise vec4 d0 = vec4(shared_out[at.x], shared_out[at.y], shared_out[at.z], shared_out[at.w]);
+    at += pc.N;
+    precise vec4 dots = d0 + vec4(shared_out[at.x], shared_out[at.y], shared_out[at.z], shared_out[at.w]);
+    vec4 projected = dense_had(dots, lane);
+    float gate = shared_gate(row);
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        uint c = col[j];
+        float value = round_activation(projected[j] * signs[c] * scales[c]);
+        y[row * pc.N + c] = combine(routed_sum(row, c), value, gate);
+    }
+#else
+    uint col = gl_GlobalInvocationID.x;
+    uint i = row * pc.N + col;
+#ifdef INDEXED_EXL3_SHARED
+    y[i] = combine(routed_sum(row, col), shared_out[i], shared_gate(row));
+#else
+    y[i] = routed_sum(row, col);
+#endif
+#endif
 }

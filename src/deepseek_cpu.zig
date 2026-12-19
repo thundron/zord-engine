@@ -1,4 +1,4 @@
-//! Portable executor for the native Flash host graph. The generated fixture
+//! Portable executor for the native Flash graph. The generated fixture
 //! deliberately uses byte tokens and small matrices; it is not a checkpoint.
 const std = @import("std");
 const forward = @import("deepseek_forward.zig");
@@ -16,6 +16,7 @@ pub const Lane = struct {
     state: forward.State,
     logits: []f32,
     hidden: []f32,
+    greedy: [1]u32 = undefined,
     taps: ?TapState = null,
 };
 
@@ -115,11 +116,32 @@ pub const Engine = struct {
         a.destroy(self);
     }
 
+    /// Bind the native attention and graph executors together. No live lane
+    /// is switched until the backend and its resident-weight plan are valid.
     pub fn enableAttention(self: *Engine, a: Allocator, kind: accel.Kind) !void {
         std.debug.assert(self.acceleration == null);
-        const ctx = try accel.Context.init(a, self.graph.config, self.lanes[0].state.capacity, kind);
+        const head = if (self.runner) |r| r.head_config else null;
+        const draft_rows = if (head) |h| h.block_size else 0;
+        const draft_width = if (head) |h| @max(try h.taps.width(), h.taps.hidden + h.markov_rank) else 0;
+        const ctx = try accel.Context.initWithDraft(a, self.graph.config, self.lanes[0].state.capacity, kind, draft_rows);
+        errdefer ctx.deinit();
+        try ctx.enableCompute(self.graph.config, draft_width);
+        if (self.model != null) try ctx.compute_ops.?.checkCapacity(
+            self.graph,
+            if (self.runner) |r| r.stages else &.{},
+            if (self.proposer) |p| p.head else null,
+        );
         self.acceleration = ctx;
-        for (self.lanes) |*lane| lane.state.setAttentionExecutor(ctx.executor());
+        const executor = ctx.graphExecutor();
+        for (self.lanes) |*lane| {
+            lane.state.setAttentionExecutor(ctx.executor());
+            lane.state.setExecutor(executor);
+        }
+        if (self.runner) |*runner| {
+            runner.executor = executor;
+            runner.attention_executor = ctx.executor();
+        }
+        if (self.proposer) |*proposer| proposer.executor = ctx.draftExecutor();
     }
 
     pub fn reset(self: *Engine, lane: usize) void {
@@ -169,6 +191,12 @@ pub const Engine = struct {
         const dest: forward.Output = .{
             .hidden = if (output == .hidden) slot.hidden else null,
             .logits = if (produces_logits) slot.logits else null,
+            .greedy = if (output == .greedy) .{
+                .ids = &slot.greedy,
+                .first = if (self.synthetic) 32 else 0,
+                .end = if (self.synthetic) 127 else @intCast(self.graph.config.vocab_size),
+                .exclude = self.graph.config.image_token_id,
+            } else null,
             .taps = if (slot.taps) |taps| taps.views else &.{},
         };
         if (embed_override) |row| try slot.state.stepImage(id, row, dest) else try slot.state.step(id, dest);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const model = @import("deepseek_model.zig");
 const checkpoint = @import("deepseek_checkpoint.zig");
 const moe = @import("deepseek_moe.zig");
@@ -90,7 +91,7 @@ const config_json =
     \\"dspark_markov_rank":4,"dspark_n_routed_experts":2,"dspark_num_experts_per_tok":1,"eos_token_id":1}}
 ;
 
-fn shardFixture(tmp: *const t.TmpDir, defect: enum { none, missing_head, wrong_native_dtype, missing_expert, duplicate_group }) !void {
+fn shardFixture(tmp: *const t.TmpDir, defect: enum { none, missing_head, incomplete_head, wrong_native_dtype, missing_expert, duplicate_group }) !void {
     const dir = tmp.dir;
     try dir.writeFile(t.io, .{ .sub_path = "config.json", .data = config_json });
     var natives: ShardFile = .{};
@@ -102,7 +103,10 @@ fn shardFixture(tmp: *const t.TmpDir, defect: enum { none, missing_head, wrong_n
     std.mem.writeInt(u16, embedding[0..2], 0x3f80, .little);
     std.mem.writeInt(u16, embedding[32..34], 0xbf80, .little);
     try natives.bf16("norm", "weight", &.{16}, 0x3f80);
-    if (defect != .missing_head) {
+    if (defect == .incomplete_head) {
+        const code = try packed_fixture.add("head", "mul1", "I32", 4, &.{});
+        std.mem.writeInt(u32, code[0..4], checkpoint.mul1_multiplier, .little);
+    } else if (defect != .missing_head) {
         const head = try natives.add("head", "weight", "BF16", 2, &.{ 128, 16 });
         std.mem.writeInt(u16, head[0..2], 0x3f80, .little);
         std.mem.writeInt(u16, head[32..34], 0xbf80, .little);
@@ -252,7 +256,7 @@ test "file-backed mixed target binds all three DSpark stages and proposes withou
 }
 
 test "adapter rejects missing target head, malformed native dtype, missing late expert and ambiguous grouped layout" {
-    inline for (.{ .{ .missing_head, error.MissingTargetHead }, .{ .wrong_native_dtype, error.InvalidWeightDType }, .{ .missing_expert, error.TensorNotFound }, .{ .duplicate_group, error.AmbiguousProjection } }) |test_case| {
+    inline for (.{ .{ .missing_head, error.MissingTargetHead }, .{ .incomplete_head, error.IncompleteTargetHead }, .{ .wrong_native_dtype, error.InvalidWeightDType }, .{ .missing_expert, error.TensorNotFound }, .{ .duplicate_group, error.AmbiguousProjection } }) |test_case| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
         try shardFixture(&tmp, test_case[0]);
@@ -412,4 +416,235 @@ test "V4.1 HPLE stores direct 256-wide local rows, no second hash; checks layer,
     try t.expectApproxEqAbs(-128 * 0.4528 * norm * 0.5, values[128], 0.00001);
     for (values, 0..) |x, i| if (i % 128 != 0) try t.expectEqual(@as(f32, 0), x);
     try t.expectError(error.InvalidShape, view.read(3, &values));
+}
+
+pub fn deviceWeightsParity(kind: @import("deepseek_v41_accel.zig").Kind) !void {
+    const accel = @import("deepseek_v41_accel.zig");
+    const cfg = @import("deepseek_fixture.zig").cfg;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var file: ShardFile = .{};
+    defer file.deinit();
+    const width = 128;
+    const rates = [_]u32{ 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16 };
+    for (rates) |rate| {
+        var name: [8]u8 = undefined;
+        try file.packedMatrix(try std.fmt.bufPrint(&name, "p{d}", .{rate}), width, 2 * width, rate, -0.125, true);
+        try file.packedMatrix(try std.fmt.bufPrint(&name, "g{d}", .{rate}), width, width, rate, 0.125, true);
+    }
+    const values = try file.add("projection", "weight", "BF16", 2, &.{ 3, 5 });
+    for (0..15) |i| std.mem.writeInt(u16, values[i * 2 ..][0..2], 0x3e00 + @as(u16, @intCast(i * 19)), .little);
+    const fp8 = try file.add("main", "weight", "F8_E4M3", 1, &.{ 2, 3 });
+    @memcpy(fp8, &[_]u8{ 0x38, 0xb0, 0x40, 0x00, 0x01, 0x7e });
+    (try file.add("main", "scale", "F8_E8M0", 1, &.{ 1, 1 }))[0] = 126;
+    try file.save(tmp.dir, "routed-00.safetensors");
+    const root = try pathOf(&tmp);
+    defer t.allocator.free(root);
+    var cp = try checkpoint.Checkpoint.openFiles(t.allocator, root, &.{"routed-00.safetensors"});
+    defer cp.deinit();
+    var c = cfg;
+    c.hidden_size = width;
+    c.vocab_size = 512;
+    c.moe_intermediate_size = width;
+    c.n_routed_experts = 384;
+    c.num_experts_per_tok = 6;
+    const ctx = try accel.Context.init(t.allocator, c, 32, kind);
+    defer ctx.deinit();
+    try ctx.enableCompute(c, 3 * width);
+    const dev = &ctx.compute_ops.?;
+    dev.slab_limit = 512 * 1024;
+    var x: [width]f32 = undefined;
+    for (&x, 0..) |*val, i| val.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) / 32;
+    var storage: [rates.len]model.ScalarProjection = undefined;
+    for (rates, &storage) |rate, *store| {
+        var name: [8]u8 = undefined;
+        const w = try cp.exl3Weight(try std.fmt.bufPrint(&name, "p{d}", .{rate}), width, 2 * width);
+        const cpu = try model.ScalarProjection.init(w);
+        const lin = cpu.linear();
+        var expected: [2 * width]f32 = undefined;
+        var actual: [2 * width]f32 = undefined;
+        lin.project(&x, &expected);
+        try dev.project(.f32, lin, 0, &x, &actual);
+        for (expected, actual) |want, got| try t.expectApproxEqAbs(want, got, 1e-4);
+        // Force two output chunks and exercise nonzero first rows.
+        dev.slab_limit = 40 * 1024;
+        if (rate == 16) {
+            try dev.project(.f32, lin, 0, &x, &actual);
+            for (expected, actual) |want, got| try t.expectApproxEqAbs(want, got, 1e-4);
+        }
+        dev.slab_limit = 512 * 1024;
+        try dev.project(.bf16, lin, width, &x, actual[0..width]);
+        for (expected[width..], actual[0..width]) |want, got| try t.expectEqual(math.roundBF16(want), got);
+        store.* = try model.ScalarProjection.init(try cp.exl3Weight(try std.fmt.bufPrint(&name, "g{d}", .{rate}), width, width));
+    }
+
+    const bf16 = cp.find("projection.weight").?;
+    const dense: math.Linear = .{ .rows = 3, .cols = 5, .storage = .{ .bf16_le = bf16.tensor.bytes } };
+    var expected_bf16: [3]f32 = undefined;
+    var actual_bf16: [3]f32 = undefined;
+    math.Precision.bf16.project(dense, x[0..5], &expected_bf16);
+    try dev.project(.bf16, dense, 0, x[0..5], &actual_bf16);
+    try t.expectEqualSlices(f32, &expected_bf16, &actual_bf16);
+    try t.expectEqual(@as(u32, 1), try dev.head(dense, .bf16, x[0..5], 1, 3, 2, null));
+    try dev.draftMain(.{ .fp8 = .{ .weight = cp.find("main.weight").?, .scale = cp.find("main.scale").? } }, &.{ 1, 1, 1 }, actual_bf16[0..2]);
+    try t.expectEqualSlices(f32, &.{ 1.25, 224.0009765625 }, actual_bf16[0..2]);
+
+    const experts = try t.allocator.alloc(moe.V41Expert, c.n_routed_experts);
+    defer t.allocator.free(experts);
+    const bias = try t.allocator.alloc(f32, experts.len);
+    defer t.allocator.free(bias);
+    @memset(bias, 0);
+    const router = try t.allocator.alloc(f32, experts.len * width);
+    defer t.allocator.free(router);
+    @memset(router, 0);
+    for (experts, 0..) |*e, i| e.* = .{
+        .gate = storage[i % rates.len].linear(),
+        .up = storage[(i + 1) % rates.len].linear(),
+        .down = storage[(i + 3) % rates.len].linear(),
+    };
+    // Select across slab boundaries; equal scores must retain lower IDs.
+    for ([_]usize{ 1, 19, 57, 91, 225, 333, 370 }) |i| bias[i] = 2;
+    const ff: moe.V41Weights = .{
+        .router = math.Linear.dense(experts.len, width, router),
+        .selection_bias = bias,
+        .experts = experts,
+        .shared = experts[3],
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const scratch = try moe.V41Weights.Scratch.init(arena.allocator(), c);
+    var expected_moe: [width]f32 = undefined;
+    var actual_moe: [width]f32 = undefined;
+    try ff.forward(c, .f32, &x, &expected_moe, scratch);
+    try dev.mixture(ff, c, .f32, &x, &actual_moe);
+    for (expected_moe, actual_moe) |want, got| try t.expectApproxEqAbs(want, got, 1e-4);
+    try ff.forward(c, .bf16, &x, &expected_moe, scratch);
+    try dev.mixture(ff, c, .bf16, &x, &actual_moe);
+    for (expected_moe, actual_moe) |want, got| try t.expectApproxEqAbs(want, got, 1e-3);
+    try packedGraphParity(arena.allocator(), kind, ff, &storage);
+}
+
+fn packedGraphParity(a: std.mem.Allocator, kind: @import("deepseek_v41_accel.zig").Kind, ff: moe.V41Weights, packed_weights: []const model.ScalarProjection) !void {
+    const f = @import("deepseek_forward.zig");
+    const accel = @import("deepseek_v41_accel.zig");
+    const h = 128;
+    var c = @import("deepseek_fixture.zig").cfg;
+    c.hidden_size = h;
+    c.vocab_size = h;
+    c.head_dim = 32;
+    c.index_head_dim = 32;
+    c.q_lora_rank = h;
+    c.o_groups = 1;
+    c.o_lora_rank = h;
+    c.moe_intermediate_size = h;
+    c.n_routed_experts = ff.experts.len;
+    c.num_experts_per_tok = 6;
+    c.engram = null;
+
+    const data = try a.alloc(f32, h * h);
+    for (data, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + i / h) % 17)) - 8)) / 256;
+    const fn_data = try a.alloc(f32, 24 * 4 * h);
+    @memcpy(fn_data, data[0..fn_data.len]);
+    const one: *const [h]f32 = &@as([h]f32, @splat(1));
+    const sink: []const f32 = &.{ 0.33, -0.5, 0.0625, -0.125 };
+    const hc: f.HyperConnection = .{ .function = f.Linear.dense(24, 4 * h, fn_data), .base = @splat(0.125), .scale = .{ 0.25, 1.0, 0.5 } };
+    const layers = try a.alloc(f.LayerWeights, c.num_hidden_layers);
+    for (layers, 0..) |*l, i| {
+        const layout = c.layerLayout(i);
+        l.* = .{
+            .attn_hc = hc,
+            .ffn_hc = hc,
+            .attn_norm = one,
+            .ffn_norm = one,
+            .attention = .{
+                .q_a = packed_weights[i].linear(),
+                .q_norm = one,
+                .q_b = packed_weights[i + 1].linear(),
+                .kv = f.Linear.dense(32, h, data[0 .. 32 * h]),
+                .kv_norm = one[0..32],
+                .sink = sink,
+                .o_a = packed_weights[i + 2].linear(),
+                .o_b = packed_weights[i + 3].linear(),
+                .compressor = if (layout.kv_source == i) .{
+                    .kv = f.Linear.dense(32, h, data[0 .. 32 * h]),
+                    .gate = if (layout.ratio == 2) f.Linear.dense(32, h, data[0 .. 32 * h]) else null,
+                    .norm = one[0..32],
+                    .index_key = f.Linear.dense(32, 32, data[0 .. 32 * 32]),
+                    .index_norm = one[0..32],
+                } else null,
+                .indexer = if (layout.index_source == i) .{
+                    .q_b = f.Linear.dense(64, h, data[0 .. 64 * h]),
+                    .weight = f.Linear.dense(2, h, data[0 .. 2 * h]),
+                } else null,
+            },
+            .moe = ff,
+        };
+    }
+    const graph = try f.Graph.init(c, .{ .layers = layers, .embed = f.Rows.dense(h, h, data), .head = packed_weights[8].linear(), .norm = one });
+    const ctx = try accel.Context.init(a, c, 8, kind);
+    defer ctx.deinit();
+    try ctx.enableCompute(c, 0);
+    try ctx.compute_ops.?.checkCapacity(graph, &.{}, null);
+    var cpu = try graph.newState(a, 8, .bf16_attention_quantized);
+    defer cpu.deinit();
+    var gpu = try graph.newState(a, 8, .bf16_attention_quantized);
+    defer gpu.deinit();
+    gpu.setExecutor(ctx.graphExecutor());
+    gpu.setAttentionExecutor(ctx.executor());
+    var expected: [3 * h]f32 = undefined;
+    var actual: [3 * h]f32 = undefined;
+    var cpu_ids: [3]u32 = undefined;
+    var gpu_ids: [3]u32 = undefined;
+    const inputs = &[_]u32{ 3, 77, 12 };
+    try cpu.forward(inputs, .{ .logits = &expected, .greedy = .{ .ids = &cpu_ids } });
+    try gpu.forward(inputs, .{ .logits = &actual, .greedy = .{ .ids = &gpu_ids } });
+    var worst: f32 = 0;
+    for (expected, actual) |want, got| {
+        try t.expectApproxEqAbs(want, got, 1e-3);
+        worst = @max(worst, @abs(want - got));
+    }
+    try t.expectEqualSlices(u32, &cpu_ids, &gpu_ids);
+    if (builtin.mode == .fast) {
+        const continuation = &[_]u32{ 19, 53, 56, 90, 7 };
+        var ref: [continuation.len]u32 = undefined;
+        var got: [continuation.len]u32 = undefined;
+        const clock = std.Io.Clock.Timestamp;
+        const start_cpu = clock.now(t.io, .awake);
+        try cpu.forward(continuation, .{ .greedy = .{ .ids = &ref } });
+        const cpu_ns: f64 = @floatFromInt(start_cpu.untilNow(t.io).raw.toNanoseconds());
+        const start_gpu = clock.now(t.io, .awake);
+        try gpu.forward(continuation, .{ .greedy = .{ .ids = &got } });
+        const gpu_ns: f64 = @floatFromInt(start_gpu.untilNow(t.io).raw.toNanoseconds());
+        try t.expectEqualSlices(u32, &ref, &got);
+        const divisor = continuation.len * std.time.ns_per_ms;
+        std.debug.print("deepseek packed flash-1214 {s}: max |logit diff|={e:.3}, greedy={d}/{d}, warm CPU={d:.3} ms/token GPU={d:.3} ms/token ({d:.3}x)\n", .{
+            @tagName(kind), worst, inputs.len + continuation.len, inputs.len + continuation.len, cpu_ns / divisor, gpu_ns / divisor, cpu_ns / gpu_ns,
+        });
+    }
+}
+
+test "deepseek Flash-1214 Metal target and SAM to DSpark parity" {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    try @import("deepseek_cpu_test.zig").cascadeParity(.metal);
+}
+
+test "deepseek Flash-1214 Vulkan target and SAM to DSpark parity" {
+    if (!@import("vulkan.zig").enabled) return error.SkipZigTest;
+    @import("deepseek_cpu_test.zig").cascadeParity(.vulkan) catch |err| switch (err) {
+        error.VulkanUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+}
+
+test "deepseek Metal BF16 and mixed-bit EXL3 sharded device weights" {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    try deviceWeightsParity(.metal);
+}
+
+test "deepseek Vulkan BF16 and mixed-bit EXL3 sharded device weights" {
+    if (!@import("vulkan.zig").enabled) return error.SkipZigTest;
+    deviceWeightsParity(.vulkan) catch |err| switch (err) {
+        error.VulkanUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
 }

@@ -297,6 +297,15 @@ pub const V41AttentionInput = struct {
     scale: f32,
     precision: math.Precision,
 };
+/// Optional batching of the input and grouped output projections across
+/// their normalization/cast boundaries. Position-dependent work stays
+/// separate because target and draft use different cache visibility.
+pub const V41ProjectionExecutor = struct {
+    context: *anyopaque,
+    input: *const fn (*anyopaque, V41Weights, []const f32, []f32, []f32, []f32, f32, math.Precision) anyerror!void,
+    output: *const fn (*anyopaque, V41Weights, usize, usize, []const f32, []f32, math.Precision) anyerror!void,
+};
+
 pub const V41AttentionExecutor = struct {
     context: *anyopaque,
     run: *const fn (*anyopaque, V41AttentionInput, []f32) anyerror!void,
@@ -336,26 +345,30 @@ pub const V41Cache = struct {
         const cache = caches[layer];
         const nl = c.rms_norm_eps;
         const hd = c.head_dim;
-        p.project(w.q_a, x, s.qr);
-        p.norm(s.qr, w.q_norm, s.qr, nl);
-        p.project(w.q_b, s.qr, s.q);
-        for (0..c.num_attention_heads) |h| rope.apply(s.q[h * hd ..][0..hd], pos, false, p);
         const raw = cache.rawRow(pos, hd);
-        p.project(w.kv, x, raw);
-        p.norm(raw, w.kv_norm, raw, nl);
+        if (s.projections) |exec| {
+            try exec.input(exec.context, w, x, s.qr, s.q, raw, nl, p);
+        } else {
+            try math.Projector.project(s.projector, p, w.q_a, 0, x, s.qr);
+            p.norm(s.qr, w.q_norm, s.qr, nl);
+            try math.Projector.project(s.projector, p, w.q_b, 0, s.qr, s.q);
+            try math.Projector.project(s.projector, p, w.kv, 0, x, raw);
+            p.norm(raw, w.kv_norm, raw, nl);
+        }
+        for (0..c.num_attention_heads) |h| rope.apply(s.q[h * hd ..][0..hd], pos, false, p);
         rope.apply(raw, pos, false, p);
         if (p.quantizesAttention()) math.quantizeActivation(.fp8, raw, p);
 
         if (w.compressor) |comp| {
             if (layout.ratio == 1) {
-                p.project(comp.kv, x, s.comp);
-                cache.compress(c, comp, s.comp, pos, pos, rope, p);
+                try math.Projector.project(s.projector, p, comp.kv, 0, x, s.comp);
+                try cache.compress(c, comp, s.comp, pos, pos, rope, p, s.projector);
             } else if (pos % 2 == 0) {
-                comp.kv.project(x, cache.pending_kv);
-                comp.gate.?.project(x, cache.pending_gate);
+                try math.Projector.project(s.projector, .f32, comp.kv, 0, x, cache.pending_kv);
+                try math.Projector.project(s.projector, .f32, comp.gate.?, 0, x, cache.pending_gate);
             } else {
-                comp.kv.project(x, s.comp);
-                comp.gate.?.project(x, s.comp_gate);
+                try math.Projector.project(s.projector, .f32, comp.kv, 0, x, s.comp);
+                try math.Projector.project(s.projector, .f32, comp.gate.?, 0, x, s.comp_gate);
                 for (s.comp, s.comp_gate, cache.pending_kv, cache.pending_gate) |*v, g, prev_v, prev_g| {
                     const max = @max(g, prev_g);
                     const prev = @exp(prev_g - max);
@@ -364,7 +377,7 @@ pub const V41Cache = struct {
                     v.* = (prev / denom) * prev_v + (current / denom) * v.*;
                 }
                 p.cast(s.comp);
-                cache.compress(c, comp, s.comp, pos / 2, pos - 1, rope, p);
+                try cache.compress(c, comp, s.comp, pos / 2, pos - 1, rope, p, s.projector);
             }
         }
 
@@ -372,7 +385,7 @@ pub const V41Cache = struct {
         const visible = if (source != null) (pos + 1) / layout.ratio else 0;
         if (w.indexer) |idx| {
             s.selected_len = 0;
-            if (visible > 0) select(c, idx, layout, source.?, visible, pos, x, rope, p, s);
+            if (visible > 0) try select(c, idx, layout, source.?, visible, pos, x, rope, p, s);
         }
         const selected = if (source != null) s.selected[0..s.selected_len] else &.{};
         const comp = if (source) |src| src.compressed else &.{};
@@ -406,19 +419,23 @@ pub const V41Cache = struct {
         for (0..w.sink.len) |h| rope.apply(s.attn[h * hd ..][0..hd], pos, true, p);
         const group_width = s.attn.len / c.o_groups;
         if (p.quantizesAttention()) math.quantizeActivation(.fp8, s.attn, p); // groups end on 32-element boundaries
-        for (0..c.o_groups) |group| {
-            const first = group * c.o_lora_rank;
-            w.o_a.projectRows(first, s.attn[group * group_width ..][0..group_width], s.grouped[first..][0..c.o_lora_rank]);
+        if (s.projections) |exec| {
+            try exec.output(exec.context, w, c.o_groups, c.o_lora_rank, s.attn, out, p);
+        } else {
+            for (0..c.o_groups) |group| {
+                const first = group * c.o_lora_rank;
+                w.o_a.projectRows(first, s.attn[group * group_width ..][0..group_width], s.grouped[first..][0..c.o_lora_rank]);
+            }
+            p.cast(s.grouped);
+            p.project(w.o_b, s.grouped, out);
         }
-        p.cast(s.grouped);
-        p.project(w.o_b, s.grouped, out);
     }
 
-    fn compress(self: V41Cache, c: config.V41Config, w: V41Weights.Compressor, latent: []f32, row: usize, position: usize, rope: V41Rope, p: math.Precision) void {
+    fn compress(self: V41Cache, c: config.V41Config, w: V41Weights.Compressor, latent: []f32, row: usize, position: usize, rope: V41Rope, p: math.Precision, projector: ?math.Projector) !void {
         p.norm(latent, w.norm, latent, c.rms_norm_eps);
         // The index key is projected from the *unrotated* normalized latent.
         const key = self.index_keys[row * c.index_head_dim ..][0..c.index_head_dim];
-        p.project(w.index_key, latent, key);
+        try math.Projector.project(projector, p, w.index_key, 0, latent, key);
         p.norm(key, w.index_norm, key, c.rms_norm_eps);
         rope.apply(key, position, false, p);
         rope.apply(latent, position, false, p);
@@ -471,6 +488,8 @@ pub const V41Scratch = struct {
     selected: []usize,
     selected_len: usize = 0,
     executor: ?V41AttentionExecutor = null,
+    projector: ?math.Projector = null,
+    projections: ?V41ProjectionExecutor = null,
 
     pub fn init(a: Allocator, c: config.V41Config, capacity: usize) !V41Scratch {
         // Allocations are owned by the sequence arena.
@@ -497,11 +516,11 @@ pub const V41Scratch = struct {
     }
 };
 
-fn select(c: config.V41Config, idx: V41Weights.Indexer, l: config.LayerLayout, source: V41Cache, visible: usize, pos: usize, x: []const f32, rope: V41Rope, p: math.Precision, s: *V41Scratch) void {
+fn select(c: config.V41Config, idx: V41Weights.Indexer, l: config.LayerLayout, source: V41Cache, visible: usize, pos: usize, x: []const f32, rope: V41Rope, p: math.Precision, s: *V41Scratch) !void {
     const dim = c.index_head_dim;
     const heads = c.index_n_heads;
-    p.project(idx.q_b, s.qr, s.iq);
-    p.project(idx.weight, x, s.iw);
+    try math.Projector.project(s.projector, p, idx.q_b, 0, s.qr, s.iq);
+    try math.Projector.project(s.projector, p, idx.weight, 0, x, s.iw);
     for (0..heads) |h| rope.apply(s.iq[h * dim ..][0..dim], pos, false, p);
     if (p.quantizesAttention()) math.quantizeActivation(.fp4_e8m0, s.iq, p);
     const dim_scale: f32 = 1 / @sqrt(@as(f32, @floatFromInt(dim)));

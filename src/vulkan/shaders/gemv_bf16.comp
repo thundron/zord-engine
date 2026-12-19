@@ -2,6 +2,12 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
+#ifdef GEMV_ROWS
+#extension GL_EXT_control_flow_attributes : require
+#if GEMV_ROWS != 4
+#error The grouped BF16 projection uses four-component row vectors
+#endif
+#endif
 #include "activation_round.glsl"
 
 layout(local_size_x = 64) in;
@@ -12,8 +18,104 @@ layout(std430, set = 0, binding = 0) readonly buffer Input4 { vec4 x4[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Weight { uint w[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Weight4 { uvec4 w4[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
-layout(push_constant, std430) uniform Params { uint N; uint K; uint scalar_weights; uint round_bf16; } pc;
+layout(push_constant, std430) uniform Params {
+    uint N;
+    uint K;
+    uint scalar_weights;
+    uint round_bf16;
+#ifdef GEMV_ROWS
+    uint rows;
+#endif
+} pc;
 
+#ifdef GEMV_ROWS
+shared vec4 partial[64];
+
+void addWord(uint j, uvec4 xBase, uint wBase, inout vec4 lo, inout vec4 hi) {
+    uint packed = w[wBase + j];
+    uint k = j * 2u;
+    uvec4 i = xBase + k;
+    lo = fma(vec4(x[i.x], x[i.y], x[i.z], x[i.w]), vec4(uintBitsToFloat(packed << 16u)), lo);
+    // Do not read the last high half or the activation beyond an odd K.
+    if (k + 1u < pc.K) {
+        i += 1u;
+        hi = fma(vec4(x[i.x], x[i.y], x[i.z], x[i.w]), vec4(uintBitsToFloat(packed & 0xffff0000u)), hi);
+    }
+}
+
+void main() {
+    uint first_row = gl_WorkGroupID.y * uint(GEMV_ROWS);
+    uint col = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+    if (col >= pc.N || first_row >= pc.rows) return;
+    uint local = gl_LocalInvocationIndex;
+    uint lane = gl_NumSubgroups * gl_SubgroupSize == gl_WorkGroupSize.x
+        ? gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID : local;
+    uint words = (pc.K + 1u) >> 1u;
+    // Duplicate the last row in a partial group so no padded row is read.
+    uvec4 xBase = min(first_row + uvec4(0u, 1u, 2u, 3u), uvec4(pc.rows - 1u)) * pc.K;
+    uint wBase = col * words;
+    vec4 lo = vec4(0.0), hi = vec4(0.0);
+    if (pc.K < 128u || pc.scalar_weights != 0u) {
+        for (uint j = lane; j < words; j += gl_WorkGroupSize.x)
+            addWord(j, xBase, wBase, lo, hi);
+    } else {
+        uint head = (4u - (wBase & 3u)) & 3u;
+        uint vectors = ((pc.K >> 1u) - head) >> 2u;
+        uint wVec = (wBase + head) >> 2u;
+        uvec4 xStart = xBase + 2u * head;
+        bvec4 alignedX = equal(xStart & 3u, uvec4(0u));
+        vec4 even[GEMV_ROWS], odd[GEMV_ROWS];
+        [[unroll]] for (uint r = 0u; r < uint(GEMV_ROWS); ++r) {
+            even[r] = vec4(0.0);
+            odd[r] = vec4(0.0);
+        }
+        // Decode one vector of weights per lane and reuse it across rows.
+        // Keep the legacy four-way even/odd accumulators within each row.
+        for (uint j = lane; j < vectors; j += gl_WorkGroupSize.x) {
+            uvec4 packed = w4[wVec + j];
+            vec4 weightEven = uintBitsToFloat(packed << 16u);
+            vec4 weightOdd = uintBitsToFloat(packed & 0xffff0000u);
+            [[unroll]] for (uint r = 0u; r < uint(GEMV_ROWS); ++r) {
+                uint k = xStart[r] + j * 8u;
+                vec4 a, b;
+                if (alignedX[r]) {
+                    a = x4[k >> 2u];
+                    b = x4[(k >> 2u) + 1u];
+                } else {
+                    a = vec4(x[k], x[k + 1u], x[k + 2u], x[k + 3u]);
+                    b = vec4(x[k + 4u], x[k + 5u], x[k + 6u], x[k + 7u]);
+                }
+                even[r] = fma(vec4(a.xz, b.xz), weightEven, even[r]);
+                odd[r] = fma(vec4(a.yw, b.yw), weightOdd, odd[r]);
+            }
+        }
+        if (lane < head) addWord(lane, xBase, wBase, lo, hi);
+        uint tail = head + vectors * 4u + lane;
+        if (tail < words) addWord(tail, xBase, wBase, lo, hi);
+        [[unroll]] for (uint r = 0u; r < uint(GEMV_ROWS); ++r) {
+            lo[r] += dot(even[r], vec4(1.0));
+            hi[r] += dot(odd[r], vec4(1.0));
+        }
+    }
+    vec4 sum;
+    [[unroll]] for (uint r = 0u; r < uint(GEMV_ROWS); ++r)
+        sum[r] = subgroupAdd(lo[r] + hi[r]);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) partial[gl_SubgroupID] = sum;
+        barrier();
+        if (local == 0u) {
+            sum = partial[0];
+            for (uint s = 1u; s < gl_NumSubgroups; ++s) sum += partial[s];
+        }
+    }
+    if (local == 0u) {
+        uint valid = min(pc.rows - first_row, uint(GEMV_ROWS));
+        [[unroll]] for (uint r = 0u; r < uint(GEMV_ROWS); ++r) {
+            if (r < valid) y[(first_row + r) * pc.N + col] = round_bf16_activation(sum[r], pc.round_bf16);
+        }
+    }
+}
+#else
 shared float partial[64];
 
 void addWord(uint j, uint xBase, uint wBase, inout vec2 acc) {
@@ -82,3 +184,4 @@ void main() {
     }
     if (local == 0u) y[row * pc.N + col] = round_bf16_activation(sum, pc.round_bf16);
 }
+#endif

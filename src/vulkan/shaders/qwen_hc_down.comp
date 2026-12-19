@@ -4,30 +4,93 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #include "qwen_hc.glsl"
 
+#ifdef QWEN_HC_SIMD32
+layout(local_size_x = 128) in;
+#else
 layout(local_size_x = 64) in;
+#endif
 layout(std430, set = 0, binding = 0) readonly buffer Normed { uvec4 normed[]; };
 // The optional four inject rows are appended to the rank rows at load time.
 layout(std430, set = 0, binding = 1) readonly buffer Weight { uvec4 w[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer Mid { float mid[]; };
 layout(std430, set = 0, binding = 3) writeonly buffer Inject { float inject[]; };
 
-shared float partial[64];
+// Grid (R or R+S, ceil(M/4), 1); normed, mid, and inject are row-major.
+layout(push_constant) uniform Params { uint m; } pc;
 
+shared vec4 partial[64];
+
+void accumulate(uint at, vec4 aEven, vec4 aOdd, inout vec4 even, inout vec4 odd) {
+    uvec4 x = normed[at];
+    even = fma(bf16Even(x), aEven, even);
+    odd = fma(bf16Odd(x), aOdd, odd);
+}
+
+void storeResult(uint row, uint col, float sum) {
+    float scaled = roundBf16(sum) * (1.0 / float(S));
+    // Preserve the separate FP32 SiLU multiply from vec_ops. On
+    // MoltenVK this also prevents reassociation with sigmoid's divide.
+    if (col < R) {
+        precise float activated = scaled * sigmoid(scaled);
+        mid[row * R + col] = activated;
+    } else {
+        inject[row * S + col - R] = 2.0 * sigmoid(scaled);
+    }
+}
+
+#ifdef QWEN_HC_SIMD32
 void main() {
-    uint row = gl_WorkGroupID.x;
+    // One wave per rank/injection column. Keep the two original 32-lane
+    // FMA chains separate, but combine them without workgroup memory.
+    uint col = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    const uint stride = W / 8u;
+    uint base = col * stride;
+    vec4 lo_e = vec4(0.0), lo_o = vec4(0.0);
+    vec4 hi_e = vec4(0.0), hi_o = vec4(0.0);
+    for (uint j = lane; j < stride; j += 64u) {
+        uvec4 a = w[base + j];
+        uvec4 b = w[base + j + 32u];
+        accumulate(j, bf16Even(a), bf16Odd(a), lo_e, lo_o);
+        accumulate(j + 32u, bf16Even(b), bf16Odd(b), hi_e, hi_o);
+    }
+    vec2 totals = subgroupAdd(vec2(dotPart(lo_e, lo_o), dotPart(hi_e, hi_o)));
+    if (lane == 0u) storeResult(0u, col, totals.x + totals.y);
+}
+#else
+void main() {
+    uint col = gl_WorkGroupID.x;
+#ifdef QWEN_HC_SINGLE
+    const uint row = 0u, count = 1u;
+#else
+    uint row = gl_WorkGroupID.y * ROW_TILE;
+    uint count = min(pc.m - row, ROW_TILE);
+#endif
     uint local = gl_LocalInvocationIndex;
     uint lane = gl_NumSubgroups * gl_SubgroupSize == 64u
         ? gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID : local;
     const uint stride = W / 8u;
-    uint base = row * stride;
-    vec4 even = vec4(0.0), odd = vec4(0.0);
+    uint base = col * stride;
+    vec4 e0 = vec4(0.0), o0 = vec4(0.0);
+    vec4 e1 = vec4(0.0), o1 = vec4(0.0);
+    vec4 e2 = vec4(0.0), o2 = vec4(0.0);
+    vec4 e3 = vec4(0.0), o3 = vec4(0.0);
+    // Reuse each packed weight load across rows without changing any row's
+    // lane-strided FMA chains or subsequent subgroup reduction.
     for (uint j = lane; j < stride; j += 64u) {
-        uvec4 x = normed[j];
         uvec4 a = w[base + j];
-        even = fma(bf16Even(x), bf16Even(a), even);
-        odd = fma(bf16Odd(x), bf16Odd(a), odd);
+        vec4 aEven = bf16Even(a), aOdd = bf16Odd(a);
+        uint at = row * stride + j;
+        accumulate(at, aEven, aOdd, e0, o0);
+        if (count > 1u) accumulate(at + stride, aEven, aOdd, e1, o1);
+        if (count > 2u) accumulate(at + 2u * stride, aEven, aOdd, e2, o2);
+        if (count > 3u) accumulate(at + 3u * stride, aEven, aOdd, e3, o3);
     }
-    float sum = subgroupAdd(dotPart(even, odd));
+    vec4 sum = vec4(0.0);
+    sum[0] = subgroupAdd(dotPart(e0, o0));
+    if (count > 1u) sum[1] = subgroupAdd(dotPart(e1, o1));
+    if (count > 2u) sum[2] = subgroupAdd(dotPart(e2, o2));
+    if (count > 3u) sum[3] = subgroupAdd(dotPart(e3, o3));
     if (gl_NumSubgroups > 1u) {
         if (subgroupElect()) partial[gl_SubgroupID] = sum;
         barrier();
@@ -37,14 +100,7 @@ void main() {
         }
     }
     if (local == 0u) {
-        float scaled = roundBf16(sum) * (1.0 / float(S));
-        // Preserve the separate FP32 SiLU multiply from vec_ops. On
-        // MoltenVK this also prevents reassociation with sigmoid's divide.
-        if (row < R) {
-            precise float activated = scaled * sigmoid(scaled);
-            mid[row] = activated;
-        } else {
-            inject[row - R] = 2.0 * sigmoid(scaled);
-        }
+        for (uint r = 0u; r < count; ++r) storeResult(row + r, col, sum[r]);
     }
 }
+#endif
