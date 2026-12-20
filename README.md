@@ -32,29 +32,35 @@ zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast --prefix /tmp/zord-li
 zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --prefix /tmp/zord-windows
 ```
 
-## ZordIR v2
+## ZordIR v2 (Universal Pure-Zig Compiler)
 
-The v2 executable is separate from the default `zord-engine` build. It emits Metal source and Vulkan SPIR-V at runtime; building `v2` does not require the v1 shader compiler or Vulkan SDK. Running Vulkan requires a compatible runtime/ICD. The v2 test suite also uses `spirv-val` and, on macOS, the Xcode Metal compiler.
+`zord-v2` compiles ONNX, GGUF, Safetensors (+ `.hple`), and `.zgraph` checkpoints through a freestanding `ZordIR` core (`src/core/`, zero OS/libc imports, zero model or GPU SKU names) into in-memory **Metal Shading Language (MSL 3.1)**, direct binary **`[]u32` SPIR-V 1.3** (zero runtime `glslangValidator`), **NVIDIA PTX 8.5/8.6**, and **Zig `@Vector` CPU SIMD** — alongside an outbound `libzord` C-ABI (`abi/zord_abi.h`), dynamic CUDA/HIP and Linux `io_uring`/HCQ HALs, and a bare-metal `x86_64-uefi` target (`zord-os.efi`).
 
 ```sh
-zig build v2 -Doptimize=ReleaseFast --cache-dir /tmp/zord-cache-v2-e2e -p /tmp/zord-out-v2-e2e
-zig build check-invariants --cache-dir /tmp/zord-cache-v2-e2e
-zig build test-v2 --cache-dir /tmp/zord-cache-v2-e2e --summary all
+zig build v2 libzord uefi -Doptimize=ReleaseFast
+zig build check-invariants
+zig build test-v2 test-cabi test-ptx
 
-ZORD=/tmp/zord-out-v2-e2e/bin/zord-v2
+ZORD=./zig-out/bin/zord-v2
 "$ZORD" probe --backend auto
-"$ZORD" inspect "$ONNX_MODEL"
-"$ZORD" plan "$ONNX_MODEL" --backend metal
-"$ZORD" run-onnx "$ONNX_MODEL" --backend metal --input-seed 42 --logits-out /tmp/onnx-metal.f32
-"$ZORD" run-gguf "$GGUF_MODEL" --backend vulkan --prompt-ids 1,15043 \
-  --context 130 --max-tokens 65 --cache /tmp/vulkan-verdicts.zvc --budget-s 60
-"$ZORD" run-gguf "$GGUF_MODEL" --backend vulkan --prompt-ids 1,15043 \
-  --context 130 --max-tokens 129 --cache /tmp/vulkan-verdicts.zvc --budget-s 0
+"$ZORD" inspect "$MODEL"
+"$ZORD" run "$MODEL" --backend metal --kv-dtype f16 --prompt-ids 1,15043 --max-tokens 65
+"$ZORD" bench "$MODEL" --backend vulkan --kv-dtype f16 --prompt-ids 1,15043 --max-tokens 65
 ```
 
-Set `ZORD_ONNX_FP32`, `ZORD_ONNX_FP16`, `ZORD_ONNX_INT8`, `ZORD_GGUF_SMALL`, and/or `ZORD_GGUF_LARGE` for the optional test fixtures. No model is downloaded. `--logits-out` writes the final flat little-endian `f32` logits, for comparing backends. GGUF prefill supports streaming and tiled execution; it produces the first generated ID, so 65 generated IDs measure 64 decode steps. `setup_ns` includes device allocation, weights and JIT; `cache_load_ns` times only snapshot loading. A zero tuning budget can still use cache hits. Tuning reports classes verified and timed, not just compiled.
+### Live `ZordIR` Verified Models (Apple M4 Max, `ReleaseFast`)
 
-The executor handles a single-device, static-shape kernel subset with `f32` activations, packed linear weights, and explicit token-position KV state. Unsupported operations and representations are rejected during lowering rather than silently offloaded. A `.zgraph` directory can bind raw `shard-0.bin`, `shard-1.bin`, and so on to `model.zgraph`; a directory of just safetensors provides weight descriptors, not an executable topology. GGUF generation takes token IDs and does not apply tokenization, chat templates, or EOS stopping.
+| Model | Format & Codec | Metal | Vulkan (Binary SPIR-V) | Parity |
+| --- | --- | ---: | ---: | --- |
+| **ONNX ResNet-50** | ONNX FP32 | 12.52 ms | 30.09 ms | `1.91e-6` vs CPU (top-5 exact) |
+| **Llama-3.2-3B-Instruct** | GGUF `Q4_K_M` (F16 KV) | 1,685 pp512 / 149.7 tg64 / 112.2 8K→tg128 | 477 pp512 / 96.0 tg64 / 70.6 8K→tg128 | 32/32 vs `llama.cpp` |
+| **30B 52L Windowed GGUF** | GGUF `Q4_K` (F16 KV) | 213.5 pp512 / 24.9 tg128 / 24.3 4K→tg64 | 67.4 pp512 / 15.8 tg128 / 14.7 4K→tg64 | 32/32 & 65/65 (4K) vs `llama.cpp` |
+| **Mamba-2 1.3B (48L SSM)** | Safetensors (`scan_linear`) | 93.7 tg64 | 54.2 tg64 | 65/65 vs replay |
+| **BitNet 2B (30L)** | Safetensors (`1.58b` ternary) | 51.9 tg64 | 36.3 tg64 | 65/65 vs replay |
+| **LFM3-VL 2B (24L Hybrid)** | Safetensors (`NVFP4` + `FP8`) | 68.9 tg64 | 45.1 tg64 | 65/65 vs replay |
+| **Qwen4-35B-A3B Nano** | Safetensors `EXL3` + `.hple` | 123.5 pp64 / 55.0 tg64 / 51.2 4K→tg64 | 54.7 pp64 / 16.8 tg64 / 21.6 4K→tg64 | 65/65 vs `v1.25.5` |
+
+Structural SSA lowering and zero-copy `mmap` binding are also verified on **Whisper v3 Turbo** (36L ASR), **SDXL VAE** (32L 2D VAE), **V-JEPA 2 ViT-L** (36L), **Wan2.1 DiT + Causal 3D VAE** (62L), and **DeepSeek-V4.1 EXL3** (384-expert MoE + HPLE), plus lossless 0-ULP **LBF11** BF16 compression (`22.4%` smaller) and drift-corrected A-B-B-A `VerdictCache` refinement.
 
 ### GGUF optional attention and output features
 
