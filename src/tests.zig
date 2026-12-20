@@ -24,6 +24,7 @@ test {
     _ = @import("qwen4_config.zig");
     _ = @import("hple.zig");
     _ = @import("pack_hple.zig");
+    _ = @import("kld.zig");
     _ = @import("tokenizer.zig");
     _ = @import("qwen4_model.zig");
     _ = @import("qwen4_metal.zig");

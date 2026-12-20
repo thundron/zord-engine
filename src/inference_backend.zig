@@ -368,6 +368,42 @@ pub const Backend = struct {
         }
     }
 
+    /// Evaluate a causal chunk on lane 0 (caller resets lane 0 first) and invoke
+    /// `on_row(ctx, pos_in_ids, logits)` for every position in `ids`.
+    pub fn evalChunkLogits(
+        self: *Backend,
+        ids: []const u32,
+        ctx: anytype,
+        comptime on_row: fn (@TypeOf(ctx), usize, []const f32) anyerror!void,
+    ) !void {
+        switch (self.data) {
+            .metal => |r| if (comptime has_metal) {
+                try r.engines[0].evalChunkLogits(&r.hple, ids, ctx, on_row);
+            },
+            .vulkan => |r| if (comptime vulkan.enabled) {
+                for (ids, 0..) |id, pos| {
+                    try r.engine.stepLane(&r.hple, 0, id, .logits);
+                    const seq = try r.engine.sequence(0);
+                    try on_row(ctx, pos, seq.logits());
+                }
+            },
+            .flash_cpu => |r| {
+                for (ids, 0..) |id, pos| {
+                    try r.step(0, id, .logits);
+                    try on_row(ctx, pos, r.lanes[0].logits);
+                }
+            },
+            .synthetic => |*s| {
+                var synthetic_logits: [256]f32 = undefined;
+                for (ids, 0..) |id, pos| {
+                    try self.step(0, id, .logits);
+                    s.fillLogits(0, &synthetic_logits);
+                    try on_row(ctx, pos, &synthetic_logits);
+                }
+            },
+        }
+    }
+
     pub fn select(self: *Backend, lane: usize, work: sampling.Work, opt: sampling.Options, rng: std.Random, counts: ?*const sampling.TokenCounts, require_thought: bool) !u32 {
         if (!require_thought and opt.gpuGreedy()) switch (self.data) {
             .metal => |r| if (comptime has_metal) {

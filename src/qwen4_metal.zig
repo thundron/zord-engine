@@ -831,6 +831,91 @@ pub const Engine = struct {
         return self.prefillLane(hple, 0, ids, output);
     }
 
+    /// Run a causal token sequence on lane 0 at full prefill throughput and
+    /// invoke `on_row(ctx, pos_in_ids, logits)` for every position in `ids`.
+    pub fn evalChunkLogits(
+        self: *Engine,
+        hple: *Hple,
+        ids: []const u32,
+        ctx: anytype,
+        comptime on_row: fn (@TypeOf(ctx), usize, []const f32) anyerror!void,
+    ) !void {
+        if (ids.len == 0) return error.EmptyPrompt;
+        try self.checkTokens(0, ids);
+        const state = &self.state[0];
+        self.discardPending();
+        const batch_k: usize = 8;
+        const head_buf = try self.device.newBuffer(batch_k * vocab * @sizeOf(f32));
+        defer head_buf.deinit();
+        const head_bind = head_buf.binding();
+        const head_slice = asSlice(f32, head_bind);
+
+        const chunk_max = std.math.clamp(self.prefill_chunk, 1, max_prefill_chunk);
+        var start: usize = 0;
+        while (start < ids.len) {
+            const end = @min(start + chunk_max, ids.len);
+            const slice = ids[start..end];
+            const m: u32 = @intCast(slice.len);
+            const open = state.position;
+            try self.ensureKv(0, open + slice.len);
+            errdefer state.valid = false;
+            if (slice.len == 1) {
+                try prepareRow(state, hple, slice[0], open, self.scratch.embed_token, self.scratch.ple_in, null);
+                const pool = metal.Pool.init();
+                defer pool.deinit();
+                const cmd = try self.queue.commandBuffer();
+                const enc = try cmd.encoder();
+                var graph: SerialGraph = .{ .enc = enc };
+                try self.encodeSingle(&graph, 0, open, .hidden, false);
+                self.encodeHeadFrom(enc, self.scratch.x, .{ .logits = head_bind });
+                enc.end();
+                _ = try cmd.submitAndWait();
+                state.position = open + 1;
+                state.valid = true;
+                self.last_lane = 0;
+                try on_row(ctx, start, head_slice[0..vocab]);
+            } else {
+                for (slice, 0..) |id, slot| {
+                    try prepareRow(state, hple, id, open + slot, sub(self.rows.tokens, u32, slot), sub(self.rows.ple_in, f32, slot * ple_width), null);
+                }
+                const plan: RowPlan = .{ .count = slice.len, .stream = 0, .start = open, .prefill = true };
+                {
+                    const pool = metal.Pool.init();
+                    defer pool.deinit();
+                    const cmd = try self.queue.commandBuffer();
+                    const enc = try cmd.encoder();
+                    self.encodeRows(enc, plan, .none);
+                    self.encodeRowsHc(enc, m, self.final_hc, self.rows.h[layers % 2], self.rows.inject, null, false);
+                    enc.end();
+                    _ = try cmd.submitAndWait();
+                }
+                state.position = open + slice.len;
+                state.valid = true;
+                self.last_lane = 0;
+                var row: usize = 0;
+                while (row < slice.len) {
+                    const count = @min(batch_k, slice.len - row);
+                    {
+                        const pool = metal.Pool.init();
+                        defer pool.deinit();
+                        const cmd = try self.queue.commandBuffer();
+                        const enc = try cmd.encoder();
+                        for (0..count) |j| {
+                            self.encodeHeadFrom(enc, sub(self.rows.x, u16, (row + j) * hidden), .{ .logits = sub(head_bind, f32, j * vocab) });
+                        }
+                        enc.end();
+                        _ = try cmd.submitAndWait();
+                    }
+                    for (0..count) |j| {
+                        try on_row(ctx, start + row + j, head_slice[j * vocab ..][0..vocab]);
+                    }
+                    row += count;
+                }
+            }
+            start = end;
+        }
+    }
+
     /// Prefill an individual stream, leaving the last result in winner()/logits().
     pub fn prefillLane(self: *Engine, hple: *Hple, lane: usize, ids: []const u32, output: Output) !f64 {
         if (lane >= self.lane_count) return error.InvalidLane;
