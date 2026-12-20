@@ -454,9 +454,51 @@ fn matrixSize(k: usize, n: usize) !usize {
 /// feedback as the Python EXL3 quantizer; it does not minimize the full Gram
 /// objective globally. Metal accelerates the trellis search; basis changes,
 /// LDLQ and per-channel FP16 scale refit use the same CPU workers as CPU encoding.
+/// Reusable GPU/CPU encoder session for `quantize-batch`: initializes the
+/// device, Metal/Vulkan pipeline, trace scratch, and worker pool once across
+/// any number of projections.
+pub const BatchSession = struct {
+    allocator: Allocator,
+    backend: Backend,
+    threads: usize,
+    workers: Workers,
+    encoder: Encoder,
+    capacity_tiles: usize,
+
+    /// Initialize in-place so `self.workers` keeps a stable address for worker threads.
+    pub fn init(self: *BatchSession, a: Allocator, backend: Backend, threads: usize, max_tiles: usize) !void {
+        try validateBackend(backend);
+        const cap = @max(@as(usize, 1), @min(max_tiles, 16384));
+        self.* = .{
+            .allocator = a,
+            .backend = backend,
+            .threads = threads,
+            .workers = undefined,
+            .encoder = undefined,
+            .capacity_tiles = cap,
+        };
+        try self.workers.init(a, threads, cap);
+        errdefer self.workers.deinit(a);
+        self.encoder = try Encoder.init(a, backend, cap, self.workers.size());
+    }
+
+    pub fn deinit(self: *BatchSession) void {
+        self.encoder.deinit(self.allocator);
+        self.workers.deinit(self.allocator);
+    }
+
+    pub fn quantizeMatrix(self: *BatchSession, weights: []const f32, k: usize, n: usize, options: MatrixOptions) !Matrix {
+        const words = try wordsPerTile(options.rate_x2);
+        var opt = options;
+        opt.backend = self.backend;
+        opt.threads = self.threads;
+        return quantizeMatrixWithSession(self.allocator, weights, k, n, opt, words, .{ .guarded = matrixGain(options.rate_x2) }, self);
+    }
+};
+
 pub fn quantizeMatrix(a: Allocator, weights: []const f32, k: usize, n: usize, options: MatrixOptions) !Matrix {
     const words = try wordsPerTile(options.rate_x2);
-    return quantizeMatrixWith(a, weights, k, n, options, words, .{ .guarded = matrixGain(options.rate_x2) });
+    return quantizeMatrixWithSession(a, weights, k, n, options, words, .{ .guarded = matrixGain(options.rate_x2) }, null);
 }
 
 const MatrixSearch = union(enum) { legacy, tuned: f32, guarded: f32 };
@@ -506,6 +548,10 @@ fn allocMatrix(a: Allocator, k: usize, n: usize, words: usize, options: MatrixOp
 }
 
 fn quantizeMatrixWith(a: Allocator, weights: []const f32, k: usize, n: usize, options: MatrixOptions, words: usize, search: MatrixSearch) !Matrix {
+    return quantizeMatrixWithSession(a, weights, k, n, options, words, search, null);
+}
+
+fn quantizeMatrixWithSession(a: Allocator, weights: []const f32, k: usize, n: usize, options: MatrixOptions, words: usize, search: MatrixSearch, session: ?*BatchSession) !Matrix {
     try validateBackend(options.backend);
     const len = try matrixSize(k, n);
     if (weights.len != len) return error.InvalidMatrixShape;
@@ -515,12 +561,20 @@ fn quantizeMatrixWith(a: Allocator, weights: []const f32, k: usize, n: usize, op
     var result = try allocMatrix(a, k, n, words, options);
     errdefer result.deinit();
     const stripe_tiles = n / tile_edge;
-    var workers: Workers = undefined;
-    try workers.init(a, options.threads, stripe_tiles);
-    defer workers.deinit(a);
     const batch_tiles: usize = if (options.hessian == null) @min(len / tile_values, 16384) else stripe_tiles;
-    var encoder = try Encoder.init(a, options.backend, batch_tiles, workers.size());
-    defer encoder.deinit(a);
+    var owned_workers: Workers = undefined;
+    var owned_encoder: Encoder = undefined;
+    const reuse = if (session) |s| s.capacity_tiles >= batch_tiles else false;
+    const workers_ptr: *Workers = if (reuse) &session.?.workers else blk: {
+        try owned_workers.init(a, options.threads, stripe_tiles);
+        break :blk &owned_workers;
+    };
+    defer if (!reuse) owned_workers.deinit(a);
+    const encoder_ptr: *Encoder = if (reuse) &session.?.encoder else blk: {
+        owned_encoder = try Encoder.init(a, options.backend, batch_tiles, workers_ptr.size());
+        break :blk &owned_encoder;
+    };
+    defer if (!reuse) owned_encoder.deinit(a);
     const transformed = try a.alloc(f32, len);
     defer a.free(transformed);
     const base = try a.alloc(f32, len);
@@ -529,7 +583,7 @@ fn quantizeMatrixWith(a: Allocator, weights: []const f32, k: usize, n: usize, op
     defer a.free(samples);
     const row_rms = if (options.apply_out_scales) try a.alloc(f64, k) else null;
     defer if (row_rms) |rows| a.free(rows);
-    const stats = if (row_rms) |rows| RowStats.measure(weights, n, rows, &workers) else null;
+    const stats = if (row_rms) |rows| RowStats.measure(weights, n, rows, workers_ptr) else null;
     var gram: ?Gram = null;
     defer if (gram) |g| g.deinit(a);
     const work: MatrixWork = .{
@@ -537,8 +591,8 @@ fn quantizeMatrixWith(a: Allocator, weights: []const f32, k: usize, n: usize, op
         .transformed = transformed,
         .base = base,
         .samples = samples,
-        .encoder = &encoder,
-        .workers = &workers,
+        .encoder = encoder_ptr,
+        .workers = workers_ptr,
         .stats = stats,
         .hessian = options.hessian,
         .gram = &gram,

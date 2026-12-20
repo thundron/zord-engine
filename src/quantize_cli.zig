@@ -13,11 +13,13 @@ pub const usage =
     \\  zord-engine quantize --input F32LE --output FILE --rate 1|1.5|2|2.5|3|3.5|4|5|6
     \\                       [--backend auto|cpu|metal|vulkan] [--threads N]
     \\                       [--in-features K --out-features N [--hessian F32LE] [--prefix NAME] [--fold-svh]]
+    \\  zord-engine quantize-batch --manifest JOBS.jsonl [--backend auto|cpu|metal|vulkan] [--threads N]
     \\    No dimensions: encode 256 ring-order samples per tile as ZEXL3T01.
     \\    With dimensions: encode an input-major K×N projection as safetensors.
     \\    --hessian supplies the optional K×K input Gram matrix for LDLQ.
     \\    --fold-svh folds out_scales into svh and emits standard ExLlamaV3 mul1 metadata.
     \\    --threads N caps CPU projection workers (positive integer; default: CPU count).
+    \\    quantize-batch reuses one GPU/CPU session and caches shared Hessians across JSONL jobs.
     \\
 ;
 
@@ -109,6 +111,195 @@ fn dimension(text: []const u8) !usize {
     const n = try positiveInt(text);
     if (n % 128 != 0) return error.InvalidArguments;
     return n;
+}
+
+const BatchFlag = enum { manifest, backend, threads };
+const BatchOptions = struct {
+    manifest: []const u8 = "",
+    backend: Backend = .auto,
+    threads: usize = 0,
+
+    fn parse(args: []const [:0]const u8) !BatchOptions {
+        var self: BatchOptions = .{};
+        var seen: std.EnumSet(BatchFlag) = .empty;
+        var i: usize = 0;
+        while (i < args.len) {
+            if (!std.mem.startsWith(u8, args[i], "--")) return error.InvalidArguments;
+            const key = std.meta.stringToEnum(BatchFlag, args[i][2..]) orelse return error.InvalidArguments;
+            if (seen.contains(key) or i + 1 >= args.len) return error.InvalidArguments;
+            seen.insert(key);
+            const v = args[i + 1];
+            if (v.len == 0) return error.InvalidArguments;
+            i += 2;
+            switch (key) {
+                .manifest => self.manifest = v,
+                .backend => self.backend = std.meta.stringToEnum(Backend, v) orelse return error.InvalidArguments,
+                .threads => self.threads = try positiveInt(v),
+            }
+        }
+        if (self.manifest.len == 0) return error.InvalidArguments;
+        return self;
+    }
+};
+
+const BatchJob = struct {
+    input: []u8,
+    output: []u8,
+    rate_x2: u32,
+    k: usize,
+    n: usize,
+    hessian: ?[]u8 = null,
+    prefix: []u8,
+    fold_svh: bool = false,
+
+    fn deinit(self: BatchJob, a: Allocator) void {
+        a.free(self.input);
+        a.free(self.output);
+        if (self.hessian) |h| a.free(h);
+        a.free(self.prefix);
+    }
+};
+
+fn parseRateValue(val: std.json.Value) !u32 {
+    const bpw: f64 = switch (val) {
+        .float => |f| f,
+        .integer => |n| @floatFromInt(n),
+        .string => |s| std.fmt.parseFloat(f64, s) catch return error.InvalidArguments,
+        else => return error.InvalidArguments,
+    };
+    if (!std.math.isFinite(bpw) or bpw < 1 or bpw > 6 or bpw * 2 != @floor(bpw * 2)) return error.UnsupportedRate;
+    const rate_x2: u32 = @intFromFloat(bpw * 2);
+    _ = try quantize.wordsPerTile(rate_x2);
+    return rate_x2;
+}
+
+fn parseDimValue(val: std.json.Value) !usize {
+    if (val != .integer or val.integer <= 0) return error.InvalidArguments;
+    const n: usize = std.math.cast(usize, val.integer) orelse return error.InvalidArguments;
+    if (n % 128 != 0) return error.InvalidArguments;
+    return n;
+}
+
+fn parseBatchManifest(a: Allocator, bytes: []const u8) ![]BatchJob {
+    var jobs: std.ArrayList(BatchJob) = .empty;
+    errdefer {
+        for (jobs.items) |job| job.deinit(a);
+        jobs.deinit(a);
+    }
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidArguments;
+        const obj = parsed.value.object;
+        const inp = obj.get("input") orelse return error.InvalidArguments;
+        const outp = obj.get("output") orelse return error.InvalidArguments;
+        const rate_v = obj.get("rate") orelse return error.InvalidArguments;
+        const k_v = obj.get("in_features") orelse return error.InvalidArguments;
+        const n_v = obj.get("out_features") orelse return error.InvalidArguments;
+        if (inp != .string or outp != .string or inp.string.len == 0 or outp.string.len == 0) return error.InvalidArguments;
+        const prefix_s: []const u8 = if (obj.get("prefix")) |pv| blk: {
+            if (pv != .string or pv.string.len == 0 or pv.string.len > max_prefix_len) return error.InvalidArguments;
+            for (pv.string) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '.' and c != '-') return error.InvalidArguments;
+            break :blk pv.string;
+        } else "weight";
+        const hess_s: ?[]const u8 = if (obj.get("hessian")) |hv| switch (hv) {
+            .null => null,
+            .string => |s| if (s.len == 0) null else s,
+            else => return error.InvalidArguments,
+        } else null;
+        const fold_svh = if (obj.get("fold_svh")) |fv| switch (fv) {
+            .bool => |b| b,
+            else => return error.InvalidArguments,
+        } else false;
+
+        try jobs.append(a, .{
+            .input = try a.dupe(u8, inp.string),
+            .output = try a.dupe(u8, outp.string),
+            .rate_x2 = try parseRateValue(rate_v),
+            .k = try parseDimValue(k_v),
+            .n = try parseDimValue(n_v),
+            .hessian = if (hess_s) |hs| try a.dupe(u8, hs) else null,
+            .prefix = try a.dupe(u8, prefix_s),
+            .fold_svh = fold_svh,
+        });
+    }
+    if (jobs.items.len == 0) return error.InvalidArguments;
+    return jobs.toOwnedSlice(a);
+}
+
+pub fn executeBatch(a: Allocator, io: std.Io, out: *Writer, args: []const [:0]const u8) !void {
+    const opt = try BatchOptions.parse(args);
+    const backend = opt.backend.resolve();
+    try quantize.validateBackend(backend);
+
+    const manifest_bytes = try Dir.cwd().readFileAlloc(io, opt.manifest, a, .limited(64 * 1024 * 1024));
+    defer a.free(manifest_bytes);
+    const jobs = try parseBatchManifest(a, manifest_bytes);
+    defer {
+        for (jobs) |job| job.deinit(a);
+        a.free(jobs);
+    }
+
+    var max_tiles: usize = 1;
+    for (jobs) |job| {
+        const tiles: usize = if (job.hessian == null) @min(job.k * job.n / quantize.tile_values, 16384) else job.n / 16;
+        if (tiles > max_tiles) max_tiles = tiles;
+    }
+
+    var session: quantize.BatchSession = undefined;
+    try session.init(a, backend, opt.threads, max_tiles);
+    defer session.deinit();
+
+    var cached_h_path: ?[]u8 = null;
+    var cached_h_k: usize = 0;
+    var cached_h: ?Samples = null;
+    defer {
+        if (cached_h) |h| h.deinit(a);
+        if (cached_h_path) |p| a.free(p);
+    }
+
+    for (jobs, 0..) |job, idx| {
+        const sample_count = try std.math.mul(usize, job.k, job.n);
+        const samples = try readSamples(a, job.input, sample_count);
+        defer samples.deinit(a);
+
+        var h_slice: ?[]const f32 = null;
+        if (job.hessian) |hp| {
+            const hit = cached_h != null and cached_h_path != null and cached_h_k == job.k and std.mem.eql(u8, cached_h_path.?, hp);
+            if (!hit) {
+                if (cached_h) |old| old.deinit(a);
+                cached_h = null;
+                if (cached_h_path) |old_p| a.free(old_p);
+                cached_h_path = null;
+                cached_h = try readSamples(a, hp, try std.math.mul(usize, job.k, job.k));
+                cached_h_path = try a.dupe(u8, hp);
+                cached_h_k = job.k;
+            }
+            h_slice = cached_h.?.values;
+        }
+
+        var matrix = try session.quantizeMatrix(samples.values, job.k, job.n, .{
+            .rate_x2 = job.rate_x2,
+            .backend = backend,
+            .threads = opt.threads,
+            .hessian = h_slice,
+        });
+        defer matrix.deinit();
+
+        var dest = try Dir.cwd().createFileAtomic(io, job.output, .{ .replace = true });
+        defer dest.deinit(io);
+        var file = dest.file.writerStreaming(io, &.{});
+        try writeProjection(a, &file.interface, job.prefix, matrix, job.fold_svh);
+        try file.interface.flush();
+        try dest.replace(io);
+        try out.print("[{d}/{d}] {s}: {d}×{d} {d:.1} bpw SQNR {d:.3} dB (LDLQ={any})\n", .{
+            idx + 1, jobs.len, job.prefix, matrix.k, matrix.n, rate(matrix.rate_x2), matrix.sqnr_db, h_slice != null,
+        });
+        try out.flush();
+    }
 }
 
 pub fn execute(a: Allocator, io: std.Io, out: *Writer, args: []const [:0]const u8) !void {
@@ -357,4 +548,78 @@ test "projection artifact round-trips through the native safetensors mmap loader
     try t.expectEqualSlices(usize, &.{ 8, 8, 16 }, tr.shape);
     const scales_tensor = try mapped.get(prefix ++ ".out_scales");
     try t.expectEqual(.f16, scales_tensor.dtype);
+}
+
+test "quantize-batch matches single-shot quantize bit-for-bit with shared Hessian" {
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const k: usize = 128;
+    const n: usize = 128;
+    var prng = std.Random.DefaultPrng.init(2026);
+    const rng = prng.random();
+
+    var w1: [k * n]f32 = undefined;
+    var w2: [k * n]f32 = undefined;
+    for (&w1) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+    for (&w2) |*v| v.* = (rng.float(f32) - 0.5) * 0.2;
+
+    var h: [k * k]f32 = @splat(0);
+    for (0..k) |i| h[i * k + i] = 1.0 + @as(f32, @floatFromInt(i % 7)) * 0.05;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "w1.f32le", .data = std.mem.sliceAsBytes(&w1) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "w2.f32le", .data = std.mem.sliceAsBytes(&w2) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "H.f32le", .data = std.mem.sliceAsBytes(&h) });
+
+    const dir_path = try Dir.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer a.free(dir_path);
+    const w1_p = try Dir.path.join(a, &.{ dir_path, "w1.f32le" });
+    defer a.free(w1_p);
+    const w2_p = try Dir.path.join(a, &.{ dir_path, "w2.f32le" });
+    defer a.free(w2_p);
+    const h_p = try Dir.path.join(a, &.{ dir_path, "H.f32le" });
+    defer a.free(h_p);
+    const out1_p = try Dir.path.join(a, &.{ dir_path, "out1.safetensors" });
+    defer a.free(out1_p);
+    const out2_p = try Dir.path.join(a, &.{ dir_path, "out2.safetensors" });
+    defer a.free(out2_p);
+    const ref1_p = try Dir.path.join(a, &.{ dir_path, "ref1.safetensors" });
+    defer a.free(ref1_p);
+    const manifest_p = try Dir.path.join(a, &.{ dir_path, "jobs.jsonl" });
+    defer a.free(manifest_p);
+
+    const manifest_data = try std.fmt.allocPrint(a,
+        "{{\"input\":\"{s}\",\"output\":\"{s}\",\"rate\":\"4\",\"in_features\":128,\"out_features\":128,\"hessian\":\"{s}\",\"prefix\":\"l0.q\"}}\n" ++
+            "{{\"input\":\"{s}\",\"output\":\"{s}\",\"rate\":\"3\",\"in_features\":128,\"out_features\":128,\"hessian\":\"{s}\",\"prefix\":\"l0.k\",\"fold_svh\":true}}\n",
+        .{ w1_p, out1_p, h_p, w2_p, out2_p, h_p },
+    );
+    defer a.free(manifest_data);
+    try tmp.dir.writeFile(io, .{ .sub_path = "jobs.jsonl", .data = manifest_data });
+
+    var log: Writer.Allocating = .init(a);
+    defer log.deinit();
+    const manifest_z = try a.dupeSentinel(u8, manifest_p, 0);
+    defer a.free(manifest_z);
+    try executeBatch(a, io, &log.writer, &.{ "--manifest", manifest_z, "--backend", "cpu", "--threads", "2" });
+
+    const w1_z = try a.dupeSentinel(u8, w1_p, 0);
+    defer a.free(w1_z);
+    const ref1_z = try a.dupeSentinel(u8, ref1_p, 0);
+    defer a.free(ref1_z);
+    const h_z = try a.dupeSentinel(u8, h_p, 0);
+    defer a.free(h_z);
+    try execute(a, io, &log.writer, &.{ "--input", w1_z, "--output", ref1_z, "--rate", "4", "--backend", "cpu", "--threads", "2", "--in-features", "128", "--out-features", "128", "--hessian", h_z, "--prefix", "l0.q" });
+
+    const b1 = try tmp.dir.readFileAlloc(io, "out1.safetensors", a, .limited(1024 * 1024));
+    defer a.free(b1);
+    const r1 = try tmp.dir.readFileAlloc(io, "ref1.safetensors", a, .limited(1024 * 1024));
+    defer a.free(r1);
+    try t.expectEqualSlices(u8, r1, b1);
+
+    var mapped2 = try safetensors.File.open(a, out2_p);
+    defer mapped2.deinit();
+    _ = try mapped2.get("l0.k.mul1");
 }
