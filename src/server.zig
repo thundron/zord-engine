@@ -194,6 +194,8 @@ const RequestLog = struct {
             .max_tokens = obs.inference.max_tokens,
             .stream = obs.stream,
             .tools = obs.tools,
+            .thinking = obs.thinking,
+            .reasoning_effort = obs.reasoning_effort,
         });
     }
 };
