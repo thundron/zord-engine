@@ -3,6 +3,7 @@
 //! borrowed from the process environment map.
 const std = @import("std");
 const backend = @import("inference_backend.zig");
+const sampling = @import("sampling.zig");
 const qwen4_config = @import("qwen4_config.zig");
 const Allocator = std.mem.Allocator;
 const Env = std.process.Environ.Map;
@@ -28,6 +29,21 @@ pub const Settings = struct {
     max_queue_depth: ?usize = null,
     prefix_cache_size: ?usize = null,
     prefix_cache_mb: ?usize = null,
+    temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    top_k: ?usize = null,
+    min_p: ?f32 = null,
+    presence_penalty: ?f32 = null,
+    frequency_penalty: ?f32 = null,
+    repetition_penalty: ?f32 = null,
+
+    pub fn samplingOverrides(settings: Settings) sampling.Overrides {
+        var overrides: sampling.Overrides = .{};
+        inline for (@typeInfo(sampling.Overrides).@"struct".field_names) |name| {
+            @field(overrides, name) = @field(settings, name);
+        }
+        return overrides;
+    }
 
     pub fn overlay(lower: Settings, higher: Settings) Settings {
         var merged = lower;
@@ -39,6 +55,10 @@ pub const Settings = struct {
 
     pub fn setText(self: *Settings, comptime field: Field, text: []const u8) error{InvalidSetting}!void {
         const T = ValueType(field);
+        if (@typeInfo(T) == .float) {
+            const n = std.fmt.parseFloat(f64, text) catch return error.InvalidSetting;
+            return self.setNumber(field, n);
+        }
         const value: T = switch (@typeInfo(T)) {
             .pointer => text,
             .int => std.fmt.parseInt(T, text, 10) catch return error.InvalidSetting,
@@ -62,6 +82,11 @@ pub const Settings = struct {
                 .integer => |value| std.math.cast(T, value) orelse return error.InvalidSetting,
                 else => return error.InvalidSetting,
             }),
+            .float => try self.setNumber(field, switch (json) {
+                .integer => |value| @floatFromInt(value),
+                .float => |value| value,
+                else => return error.InvalidSetting,
+            }),
             .bool => try self.set(field, switch (json) {
                 .bool => |value| value,
                 else => return error.InvalidSetting,
@@ -72,6 +97,11 @@ pub const Settings = struct {
             }),
             else => unreachable,
         }
+    }
+
+    fn setNumber(self: *Settings, comptime field: Field, value: f64) error{InvalidSetting}!void {
+        if (!@field(sampling.float_ranges, @tagName(field)).contains(value)) return error.InvalidSetting;
+        @field(self, @tagName(field)) = @floatCast(value);
     }
 
     fn set(self: *Settings, comptime field: Field, value: ValueType(field)) error{InvalidSetting}!void {
@@ -86,7 +116,8 @@ pub const Settings = struct {
             .max_queue_depth => value <= 4096,
             .prefix_cache_size => value <= 64,
             .prefix_cache_mb => value >= backend.min_prefix_cache_mb and value <= backend.max_prefix_cache_mb,
-            .port, .backend, .speculative, .vision, .quiet => true,
+            .port, .backend, .speculative, .vision, .quiet, .top_k => true, // top_k is bounded by the loaded vocabulary.
+            .temperature, .top_p, .min_p, .presence_penalty, .frequency_penalty, .repetition_penalty => unreachable,
         };
         if (!valid) return error.InvalidSetting;
         @field(self, @tagName(field)) = value;
@@ -165,6 +196,13 @@ fn envName(comptime field: Field) ?[]const u8 {
         .prefill_chunk => "ZORD_PREFILL_CHUNK",
         .quiet => "ZORD_QUIET",
         .prefix_cache_mb => "ZORD_PREFIX_CACHE_MB",
+        .temperature => "ZORD_TEMPERATURE",
+        .top_p => "ZORD_TOP_P",
+        .top_k => "ZORD_TOP_K",
+        .min_p => "ZORD_MIN_P",
+        .presence_penalty => "ZORD_PRESENCE_PENALTY",
+        .frequency_penalty => "ZORD_FREQUENCY_PENALTY",
+        .repetition_penalty => "ZORD_REPETITION_PENALTY",
         .workers, .max_queue_depth, .prefix_cache_size => null,
     };
 }
@@ -177,7 +215,7 @@ pub fn loadEnv(env: *const Env, cli: Settings, serving: bool, synthetic: bool, d
         if (comptime envName(field)) |key| {
             const applies = switch (field) {
                 .model, .tokenizer, .hple => !synthetic,
-                .host, .port, .max_batch_size, .quiet, .prefix_cache_mb => serving,
+                .host, .port, .max_batch_size, .quiet, .prefix_cache_mb, .temperature, .top_p, .top_k, .min_p, .presence_penalty, .frequency_penalty, .repetition_penalty => serving,
                 else => true,
             };
             if (applies and @field(cli, name) == null) {

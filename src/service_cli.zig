@@ -10,6 +10,8 @@ pub const usage =
     \\  zord-engine serve [--host 127.0.0.1] [--port 8000] [--workers 64] [--quiet|--no-quiet]
     \\                    [--max-queue-depth 32] [--max-batch-size 1..16] [--prefix-cache-size 0]
     \\                    [--prefix-cache-mb 64..131072] (MiB, default 4096)
+    \\                    [--temperature N] [--top-p N] [--top-k K] [--min-p N]
+    \\                    [--presence-penalty N] [--frequency-penalty N] [--repetition-penalty N]
     \\  zord-engine chat [--prompt TEXT] [--max-tokens 4096] [--thinking]
     \\  Both: [--model DIR] [--tokenizer DIR|FILE] [--hple FILE] [--vision|--no-vision]
     \\        [--backend auto|metal|vulkan] [--lm-head-bits 16|8|6] [--kv-bits 16|8|4]
@@ -76,6 +78,7 @@ fn resolve(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
         .chat => opt.model.slots = 1,
         .serve => {
             opt.model.slots = settings.max_batch_size orelse opt.model.slots;
+            opt.model.sampling_overrides = settings.samplingOverrides();
             opt.model.prefix_cache_size = settings.prefix_cache_size orelse opt.model.prefix_cache_size;
             opt.model.prefix_cache_mb = settings.prefix_cache_mb orelse opt.model.prefix_cache_mb;
             opt.server_options.host = settings.host orelse opt.server_options.host;
@@ -121,6 +124,13 @@ const Arguments = struct {
         @"prefill-chunk",
         quiet,
         @"no-quiet",
+        temperature,
+        @"top-p",
+        @"top-k",
+        @"min-p",
+        @"presence-penalty",
+        @"frequency-penalty",
+        @"repetition-penalty",
 
         fn setting(comptime flag: Flag) user_config.Field {
             return switch (flag) {
@@ -133,6 +143,13 @@ const Arguments = struct {
                 .@"prefix-cache-size" => .prefix_cache_size,
                 .@"prefix-cache-mb" => .prefix_cache_mb,
                 .@"prefill-chunk" => .prefill_chunk,
+                .temperature => .temperature,
+                .@"top-p" => .top_p,
+                .@"top-k" => .top_k,
+                .@"min-p" => .min_p,
+                .@"presence-penalty" => .presence_penalty,
+                .@"frequency-penalty" => .frequency_penalty,
+                .@"repetition-penalty" => .repetition_penalty,
                 else => unreachable,
             };
         }
@@ -150,7 +167,7 @@ const Arguments = struct {
             seen.insert(flag);
             switch (flag) {
                 .prompt, .@"max-tokens", .thinking => if (mode != .chat) return error.InvalidArguments,
-                .host, .port, .workers, .@"max-queue-depth", .@"max-batch-size", .@"prefix-cache-size", .@"prefix-cache-mb", .quiet, .@"no-quiet" => if (mode != .serve) return error.InvalidArguments,
+                .host, .port, .workers, .@"max-queue-depth", .@"max-batch-size", .@"prefix-cache-size", .@"prefix-cache-mb", .quiet, .@"no-quiet", .temperature, .@"top-p", .@"top-k", .@"min-p", .@"presence-penalty", .@"frequency-penalty", .@"repetition-penalty" => if (mode != .serve) return error.InvalidArguments,
                 else => {},
             }
             switch (flag) {
@@ -259,7 +276,8 @@ test "server precedence is CLI over environment over the persistent file over de
         \\ "backend":"vulkan", "host":"127.0.0.2", "port":8100, "max_context":256,
         \\ "max_batch_size":4, "lm_head_bits":8, "kv_bits":8, "speculative":"tree", "vision":true,
         \\ "prefill_chunk":24, "quiet":true, "workers":7, "max_queue_depth":3,
-        \\ "prefix_cache_size":2, "prefix_cache_mb":64}
+        \\ "prefix_cache_size":2, "prefix_cache_mb":64, "temperature":1, "top_p":0.95,
+        \\ "top_k":20, "min_p":0.05, "presence_penalty":0.5, "frequency_penalty":-0.25, "repetition_penalty":1.1}
         ,
     });
     var diag: std.Io.Writer.Allocating = .init(t.allocator);
@@ -283,6 +301,8 @@ test "server precedence is CLI over environment over the persistent file over de
     try t.expectEqual(3, f.max_queue);
     try t.expectEqual(2, f.model.prefix_cache_size);
     try t.expectEqual(64, f.model.prefix_cache_mb);
+    const Overrides = @TypeOf(f.model.sampling_overrides);
+    try t.expectEqual(Overrides{ .temperature = 1, .top_p = 0.95, .top_k = 20, .min_p = 0.05, .presence_penalty = 0.5, .frequency_penalty = -0.25, .repetition_penalty = 1.1 }, f.model.sampling_overrides);
     const path = try std.fs.path.join(a, &.{ root, "zord-engine", "config.json" });
     try t.expectEqualStrings(path, f.server_options.config_source);
 
@@ -302,6 +322,13 @@ test "server precedence is CLI over environment over the persistent file over de
         .{ "ZORD_PREFILL_CHUNK", "64" },
         .{ "ZORD_QUIET", "0" },
         .{ "ZORD_PREFIX_CACHE_MB", "8192" },
+        .{ "ZORD_TEMPERATURE", "0.7" },
+        .{ "ZORD_TOP_P", "0.9" },
+        .{ "ZORD_TOP_K", "50" },
+        .{ "ZORD_MIN_P", "0.1" },
+        .{ "ZORD_PRESENCE_PENALTY", "-0.25" },
+        .{ "ZORD_FREQUENCY_PENALTY", "1" },
+        .{ "ZORD_REPETITION_PENALTY", "2" },
     }) |pair| try env.put(pair[0], pair[1]);
     const e = try resolve(t.io, a, &env, &diag.writer, .serve, &.{});
     try t.expectEqualStrings("env/model", e.model.root.?);
@@ -320,13 +347,15 @@ test "server precedence is CLI over environment over the persistent file over de
     try t.expect(!e.server_options.quiet);
     try t.expectEqual(7, e.server_options.workers);
     try t.expectEqual(8192, e.model.prefix_cache_mb);
+    try t.expectEqual(Overrides{ .temperature = 0.7, .top_p = 0.9, .top_k = 50, .min_p = 0.1, .presence_penalty = -0.25, .frequency_penalty = 1, .repetition_penalty = 2 }, e.model.sampling_overrides);
 
     try env.put("ZORD_VISION", "true");
     try env.put("ZORD_QUIET", "1");
     try env.put("ZORD_PORT", "not-a-port");
     const c = try resolve(t.io, a, &env, &diag.writer, .serve, &.{
-        "--model",           "cli/model", "--port", "0", "--no-vision", "--no-quiet", "--prefill-chunk", "256",
-        "--prefix-cache-mb", "16384",
+        "--model",           "cli/model", "--port",             "0",  "--no-vision",         "--no-quiet", "--prefill-chunk",      "256",
+        "--prefix-cache-mb", "16384",     "--temperature",      "0",  "--top-p",             "1",          "--top-k",              "0",
+        "--min-p",           "0",         "--presence-penalty", "-2", "--frequency-penalty", "0",          "--repetition-penalty", "1",
     });
     try t.expectEqualStrings("cli/model", c.model.root.?);
     try t.expectEqualStrings("env/tokenizer", c.model.tokenizer.?);
@@ -335,6 +364,7 @@ test "server precedence is CLI over environment over the persistent file over de
     try t.expect(!c.server_options.quiet);
     try t.expectEqual(256, c.prefill_chunk);
     try t.expectEqual(16384, c.model.prefix_cache_mb);
+    try t.expectEqual(Overrides{ .temperature = 0, .top_p = 1, .top_k = 0, .min_p = 0, .presence_penalty = -2, .frequency_penalty = 0, .repetition_penalty = 1 }, c.model.sampling_overrides);
     try t.expectEqual(0, diag.written().len);
 
     // Chat still receives shared settings but never consumes server-only values.
@@ -344,6 +374,10 @@ test "server precedence is CLI over environment over the persistent file over de
     try t.expectEqual(512, ch.model.context);
     try t.expectEqual(0, ch.model.prefix_cache_size);
     try t.expectEqual(4096, ch.model.prefix_cache_mb);
+    try t.expectEqual(Overrides{}, ch.model.sampling_overrides);
+    try t.expectError(error.InvalidArguments, Arguments.parse(.chat, &.{ "--temperature", "0.5" }));
+    try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{ "--top-p", "0" }));
+    try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{ "--min-p", "NaN" }));
     const synth = try resolve(t.io, a, &env, &diag.writer, .serve, &.{ "--synthetic", "--port", "0" });
     try t.expect(synth.model.synthetic);
     try t.expectEqual(null, synth.model.root);

@@ -16,7 +16,10 @@ const StandIn = struct {
     model_id: []const u8 = "test-model",
     backend: []const u8 = "test-backend",
     model_family: []const u8 = "qwen4",
+    default_sampling: sampling.Options = .{},
+    expected_sampling: ?sampling.Options = null,
 
+    const sampling = @import("sampling.zig");
     const Request = serving.Request;
     const Sink = serving.Sink;
     const Result = struct {
@@ -27,8 +30,21 @@ const StandIn = struct {
         stats: serving.Stats = .{},
     };
 
-    pub fn generate(_: StandIn, a: Allocator, r: Request, sink: ?Sink) !Result {
+    pub fn defaultSampling(self: StandIn) sampling.Options {
+        return self.default_sampling;
+    }
+
+    pub fn vocabSize(_: StandIn) usize {
+        return 256;
+    }
+
+    pub fn generate(self: StandIn, a: Allocator, r: Request, sink: ?Sink) !Result {
+        if (self.expected_sampling) |expected| try testing.expectEqual(expected, r.samplingOptions());
         const last = r.messages[r.messages.len - 1];
+        if (std.mem.eql(u8, last.content, "think loop")) return .{
+            .text = "plan 😀</think>answer",
+            .stats = .{ .think_loop_broken = true },
+        };
         if (std.mem.eql(u8, last.content, "verify replay")) {
             const formatted = try prompt.formatWithEffort(a, .qwen4, r.messages, r.thinking, r.reasoning_effort, r.tools, r.json_object);
             defer a.free(formatted);
@@ -259,6 +275,68 @@ test "server chat request mapping and JSON completion" {
     try testing.expectEqualStrings("hello 😀", field(field(first, "message"), "content").string);
     try testing.expectEqualStrings("stop", field(first, "finish_reason").string);
     try testing.expectEqual(@as(i64, 9), field(field(obj, "usage"), "total_tokens").integer);
+}
+
+test "all generation routes inherit each sampling setting and validate explicit overrides" {
+    const defaults: StandIn.sampling.Options = .{
+        .temperature = 1,
+        .top_k = 20,
+        .top_p = 0.95,
+        .min_p = 0.02,
+        .presence_penalty = 0.5,
+        .frequency_penalty = -0.5,
+        .repetition_penalty = 1.1,
+    };
+    const cases = .{
+        .{ chat_path, "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]" },
+        .{ responses_path, "{\"input\":\"hello\"" },
+        .{ anthropic_path, "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":4" },
+    };
+    inline for (cases) |case| {
+        var fake: StandIn = .{ .default_sampling = defaults, .expected_sampling = defaults };
+        const omitted = try postWith(fake, case[0], case[1] ++ "}");
+        defer omitted.deinit();
+        try omitted.status("200");
+
+        fake.expected_sampling.?.temperature = 0;
+        const greedy = try postWith(fake, case[0], case[1] ++ ",\"temperature\":0}");
+        defer greedy.deinit();
+        try greedy.status("200");
+
+        fake.expected_sampling = .{ .temperature = 100, .top_k = 256, .min_p = 1, .presence_penalty = -2, .frequency_penalty = 2, .repetition_penalty = 0.01 };
+        const explicit = try postWith(fake, case[0], case[1] ++ ",\"temperature\":100,\"top_k\":256,\"top_p\":1,\"min_p\":1,\"presence_penalty\":-2,\"frequency_penalty\":2,\"repetition_penalty\":0.01}");
+        defer explicit.deinit();
+        try explicit.status("200");
+
+        for ([_][]const u8{
+            "\"temperature\":-0.01",      "\"temperature\":100.1",    "\"top_k\":257",               "\"top_k\":2.5",              "\"top_p\":0",
+            "\"min_p\":-0.01",            "\"min_p\":1.01",           "\"presence_penalty\":2.01",   "\"presence_penalty\":\"1\"", "\"frequency_penalty\":-2.01",
+            "\"frequency_penalty\":true", "\"repetition_penalty\":0", "\"repetition_penalty\":2.01",
+        }) |invalid| {
+            const body = try std.fmt.allocPrint(testing.allocator, "{s},{s}}}", .{ case[1], invalid });
+            defer testing.allocator.free(body);
+            const e = try postWith(fake, case[0], body);
+            defer e.deinit();
+            try e.status("400");
+        }
+    }
+}
+
+test "server complete log surfaces a broken think loop without exposing the delimiter" {
+    var log: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer log.deinit();
+    const req = try postRequest(testing.allocator, chat_path,
+        \\{"messages":[{"role":"user","content":"think loop"}],"enable_thinking":true}
+    );
+    defer testing.allocator.free(req);
+    const response = try rawWithLog(StandIn{}, req, &log.writer);
+    defer response.deinit();
+    try response.status("200");
+    try contains(response.wire, "\"reasoning_content\":\"plan 😀\"");
+    try contains(response.wire, "\"content\":\"answer\"");
+    try no(response.wire, "</think>");
+    try contains(log.written(), "zord-engine complete ");
+    try contains(log.written(), "\"think_loop_broken\":true");
 }
 
 test "server response and Anthropic nonstreaming schemas" {

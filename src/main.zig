@@ -11,6 +11,7 @@ const vision_cli = @import("vision_cli.zig");
 const spec_cli = @import("spec_cli.zig");
 const service_cli = @import("service_cli.zig");
 const serving = @import("service.zig");
+const sampling = @import("sampling.zig");
 const vk_engine = @import("qwen4_vulkan.zig");
 const engine_mod = if (has_metal) @import("qwen4_metal.zig") else struct {};
 const Engine = if (has_metal) engine_mod.Engine else opaque {};
@@ -36,6 +37,7 @@ const usage = "zord-engine " ++ version ++ " (pure-zig)\n" ++
     \\  zord-engine bench --model DIR --hple FILE [--lm-head-bits 16|8|6] [--backend auto|metal|vulkan]
     \\                    [--prompt-tokens 64 | --prompt-ids ID,ID,... | --prompt TEXT [--tokenizer DIR]]
     \\                    [--decode-tokens 64] [--warmup 1] [--runs 3] [--seed 42] [--no-lookahead] [--serial] [--fused-router] [--prefill-chunk 1..64] [--vector-prefill]
+    \\                    [--temperature 0] [--top-p 1] (sampling: single lane, no profile/speculation)
     \\                    [--profile [--verify-router]] [--batch-size 1|4] [--speculative sam|tree [--draft-tokens 4]]
     \\
 ++ service_cli.usage ++ quantize_cli.usage;
@@ -148,7 +150,6 @@ fn identifyModel(io: std.Io, a: Allocator, dir: []const u8) !model_family.Info {
 fn runDeepSeek(init: std.process.Init, out: *Writer, opt: Options) !void {
     if (opt.attachment != null or opt.metal_tuning or opt.bits == 8) return error.UnsupportedDeepSeekBackendOption;
     const a = init.gpa;
-    const sampling = @import("sampling.zig");
     const text_bound = if (opt.prompt) |prompt| prompt.len else opt.prompt_ids.?.len;
     const context = @max(2, @min(262144, text_bound +| opt.max_tokens));
     const spec: @import("inference_backend.zig").Speculation = if (opt.speculative_mode) |mode| switch (mode) {
@@ -186,7 +187,8 @@ fn runDeepSeek(init: std.process.Init, out: *Writer, opt: Options) !void {
     const options: sampling.Options = .{ .temperature = opt.temperature, .top_p = opt.top_p };
     const output: @import("inference_backend.zig").Backend.Output = if (opt.temperature == 0) .greedy else .logits;
     try model.prefill(0, ids, output);
-    var next = try model.select(0, candidates, options, rng.random());
+    const sample_work: sampling.Work = .{ .candidates = candidates, .adjusted = &.{} };
+    var next = try model.select(0, sample_work, options, rng.random(), null, false);
     var drafter: ?spec_cli.Drafter = if (opt.speculative_mode != null) try spec_cli.Drafter.init(a, @intCast(context), spec_cli.min_match) else null;
     defer if (drafter) |*d| d.deinit();
     if (drafter) |*d| try d.start(ids);
@@ -210,7 +212,7 @@ fn runDeepSeek(init: std.process.Init, out: *Writer, opt: Options) !void {
         if (model.isEos(next) or count == chosen.len) break;
         if (drafter) |*d| try d.commit(&.{next});
         try model.step(0, next, output);
-        next = try model.select(0, candidates, options, rng.random());
+        next = try model.select(0, sample_work, options, rng.random(), null, false);
     }
     return printGeneration(out, a, opt, if (model.tok) |*t| t else null, chosen[0..count]);
 }
@@ -286,6 +288,8 @@ fn runMetal(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !voi
             try out.print("zord-engine {s}; {s}; lm_head={d} bits; batch={d}; lookahead={any}; concurrent={any}\nmodel load {d:.4} s; total ready {d:.4} s\n", .{ version, device.name(), opt.bits, opt.batch_size, engine.lookahead, engine.concurrent, load_s, ready_s });
             if (opt.speculative_mode) |draft| {
                 try benchSpeculative(out, init.io, a, opt, ids, &engine, &hple, draft);
+            } else if (opt.temperature != 0) {
+                try benchSampled(out, init.io, a, opt, ids, cfg.vocab_size, &engine, &hple);
             } else if (opt.batch_size == 1) {
                 try bench(out, init.io, opt, ids, &engine, &hple);
             } else {
@@ -330,6 +334,8 @@ fn runVulkan(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !vo
         try out.print("zord-engine {s}; Vulkan {s}; lm_head={d} bits; batch={d}\nmodel and graph load {d:.4} s; total ready {d:.4} s\n", .{ version, device.name(), opt.bits, opt.batch_size, elapsed(init.io, model_start), elapsed(init.io, before) });
         if (opt.speculative_mode) |draft| {
             try benchSpeculative(out, init.io, a, opt, prompt.ids, &engine, &hple, draft);
+        } else if (opt.temperature != 0) {
+            try benchSampled(out, init.io, a, opt, prompt.ids, cfg.vocab_size, &engine, &hple);
         } else if (opt.batch_size == 1) {
             try benchVulkan(out, init.io, opt, prompt.ids, &engine, &hple);
         } else {
@@ -540,6 +546,7 @@ const Options = struct {
             .tokenize => if (self.tokenizer == null or self.prompt == null) return error.InvalidArguments,
             .run => if (self.model == null or (self.prompt == null) == (self.prompt_ids == null)) return error.InvalidArguments,
             .bench => {
+                if (self.temperature != 0 and (self.profile or self.batch_size != 1)) return error.InvalidArguments;
                 const provided = @as(u8, @intFromBool(self.prompt != null)) +
                     @as(u8, @intFromBool(self.prompt_ids != null)) +
                     @as(u8, @intFromBool(used.contains(.@"prompt-tokens")));
@@ -562,7 +569,8 @@ fn supports(mode: Mode, flag: Flag) bool {
         .model, .hple, .@"lm-head-bits", .@"prompt-ids", .seed, .lookahead, .@"no-lookahead", .concurrent, .serial, .@"fused-router", .@"vector-prefill" => mode != .tokenize,
         .tokenizer, .prompt => true,
         .@"prompt-tokens", .@"decode-tokens", .warmup, .runs, .profile, .@"batch-size", .@"verify-router", .@"prefill-chunk" => mode == .bench,
-        .@"max-tokens", .@"print-ids", .@"ignore-eos", .temperature, .@"top-p", .image, .video => mode == .run,
+        .temperature, .@"top-p" => mode == .run or mode == .bench,
+        .@"max-tokens", .@"print-ids", .@"ignore-eos", .image, .video => mode == .run,
         .speculative, .@"draft-tokens" => mode != .tokenize,
     };
 }
@@ -646,45 +654,8 @@ fn infoVulkan(out: *Writer) !void {
     });
 }
 
-const Choice = struct { id: u32, weight: f64 };
-
-fn choiceOrder(_: void, a: Choice, b: Choice) bool {
-    return if (a.weight == b.weight) a.id < b.id else a.weight > b.weight;
-}
-
-fn sample(choices: []Choice, logits: []const f32, opt: Options, rng: std.Random) !u32 {
-    var max: f32 = -std.math.inf(f32);
-    for (logits) |v| if (std.math.isFinite(v)) {
-        max = @max(max, v);
-    };
-    if (!std.math.isFinite(max)) return error.InvalidLogits;
-    var mass: f64 = 0;
-    for (choices, logits, 0..) |*c, v, i| {
-        const w = if (std.math.isFinite(v)) @exp((@as(f64, v) - max) / opt.temperature) else 0;
-        c.* = .{ .id = @intCast(i), .weight = w };
-        mass += w;
-    }
-    var kept = choices;
-    if (opt.top_p < 1) {
-        std.mem.sort(Choice, choices, {}, choiceOrder);
-        const limit = mass * opt.top_p;
-        mass = 0;
-        for (choices, 0..) |c, i| {
-            mass += c.weight;
-            if (mass >= limit) {
-                kept = choices[0 .. i + 1];
-                break;
-            }
-        }
-    }
-    var mark = rng.float(f64) * mass;
-    var last_positive: u32 = kept[0].id;
-    for (kept) |c| if (c.weight > 0) {
-        if (mark < c.weight) return c.id;
-        mark -= c.weight;
-        last_positive = c.id;
-    };
-    return last_positive;
+fn sample(choices: []sampling.Candidate, logits: []const f32, opt: Options, rng: std.Random) !u32 {
+    return sampling.pick(logits, choices, .{ .temperature = opt.temperature, .top_p = opt.top_p }, rng);
 }
 
 /// The backend has already prefetched the prompt and produced a winner/logits.
@@ -692,7 +663,7 @@ fn generate(out: *Writer, a: Allocator, opt: Options, cfg: *const config.Config,
     const result = try a.alloc(u32, opt.max_tokens);
     defer a.free(result);
     const greedy = opt.temperature == 0;
-    const scratch = try a.alloc(Choice, if (greedy) 0 else cfg.vocab_size);
+    const scratch = try a.alloc(sampling.Candidate, if (greedy) 0 else cfg.vocab_size);
     defer a.free(scratch);
     var n: usize = 0;
     for (result) |*slot| {
@@ -772,6 +743,36 @@ fn benchSpeculative(out: *Writer, io: std.Io, a: Allocator, opt: Options, ids: [
     if (target.reports_gpu_seconds) try out.print(", {d:.3} ms/token GPU", .{decode_gpu * 1000 / tokens});
     try out.writeByte('\n');
     try spec_cli.report(out, mode, opt.draft_tokens, stats);
+}
+
+fn benchSampled(out: *Writer, io: std.Io, a: Allocator, opt: Options, ids: []const u32, vocab: usize, engine: anytype, hple: *Hple) !void {
+    const scratch = try a.alloc(sampling.Candidate, vocab);
+    defer a.free(scratch);
+    var prefill_sum: f64 = 0;
+    var decode_sum: f64 = 0;
+    for (0..opt.warmup + opt.runs) |i| {
+        const warm = i < opt.warmup;
+        var rng = std.Random.DefaultPrng.init(opt.seed);
+        engine.reset();
+        const start = Clock.now(io, .awake);
+        _ = try engine.prefill(hple, if (warm) ids[0..@min(ids.len, 8)] else ids, .logits);
+        const prefill_s = elapsed(io, start);
+        const decode_start = Clock.now(io, .awake);
+        const steps = if (warm) @min(opt.decode_tokens, 2) else opt.decode_tokens;
+        for (0..steps) |_| {
+            const token = try sample(scratch, engine.logits(), opt, rng.random());
+            _ = try engine.step(hple, token, .logits);
+        }
+        if (warm) continue;
+        const prefill_rate = @as(f64, @floatFromInt(ids.len)) / prefill_s;
+        const decode_rate = @as(f64, @floatFromInt(steps)) / elapsed(io, decode_start);
+        prefill_sum += prefill_rate;
+        decode_sum += decode_rate;
+        try out.print("run {d}: {d:.2} prefill tok/s; {d:.2} sampled decode tok/s (wall)\n", .{ i - opt.warmup + 1, prefill_rate, decode_rate });
+        try out.flush();
+    }
+    const runs: f64 = @floatFromInt(opt.runs);
+    try out.print("mean ({d} prompt, {d} decode): {d:.2} prefill tok/s; {d:.2} sampled decode tok/s (wall)\n", .{ ids.len, opt.decode_tokens, prefill_sum / runs, decode_sum / runs });
 }
 
 fn benchVulkan(out: *Writer, io: std.Io, opt: Options, ids: []const u32, engine: *vk_engine.Engine, hple: *Hple) !void {
@@ -1077,8 +1078,16 @@ test "backend selection has platform defaults and never rewrites explicit reques
     try t.expectError(error.InvalidArguments, Options.parse(.tokenize, &.{ "--tokenizer", "t", "--prompt", "hi", "--backend", "auto" }));
 }
 
+test "run and bench retain greedy defaults and single-lane bench can opt into sampling" {
+    const t = std.testing;
+    try t.expectEqual(0, (try Options.parse(.run, &.{ "--model", "m", "--prompt-ids", "1" })).temperature);
+    try t.expectEqual(0, (try Options.parse(.bench, &.{ "--model", "m" })).temperature);
+    try t.expectEqual(0.5, (try Options.parse(.bench, &.{ "--model", "m", "--temperature", "0.5" })).temperature);
+    try t.expectError(error.InvalidArguments, Options.parse(.bench, &.{ "--model", "m", "--temperature", "1", "--profile" }));
+}
+
 test "nucleus sampler retains the highest probability tie in token order" {
-    var choices: [3]Choice = undefined;
+    var choices: [3]sampling.Candidate = undefined;
     var rng = std.Random.DefaultPrng.init(42);
     const id = try sample(&choices, &.{ 99, 99, -42 }, .{ .temperature = 1, .top_p = 0.1 }, rng.random());
     try std.testing.expectEqual(@as(u32, 0), id);

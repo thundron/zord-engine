@@ -41,6 +41,7 @@ pub const Options = struct {
     prefix_cache_size: usize = 0,
     /// Total Metal prefix snapshot and key budget in MiB (64..131072).
     prefix_cache_mb: usize = 4096,
+    sampling_overrides: sampling.Overrides = .{},
 };
 
 const mib = 1024 * 1024;
@@ -71,12 +72,28 @@ pub const Backend = struct {
     vocab: usize,
     tok: ?tokenizer.Tokenizer = null,
     close_think_token: ?u32 = null,
+    default_sampling: sampling.Options = .{},
     data: union(enum) {
         synthetic: Synthetic,
         flash_cpu: *flash.Engine,
         metal: if (has_metal) *Metal else noreturn,
         vulkan: if (vulkan.enabled) *Vulkan else noreturn,
     },
+
+    fn resolveSampling(options: Options, defaults: sampling.Options, vocab: usize) !sampling.Options {
+        const resolved = options.sampling_overrides.resolve(defaults);
+        try sampling.validate(resolved);
+        if (resolved.top_k > vocab) return error.InvalidSamplingParameters;
+        return resolved;
+    }
+
+    fn loadGeneration(self: *Backend, io: std.Io, root: []const u8, fallback_eos: []const usize) !void {
+        const cfg = try GenerationConfig.load(io, self.a, root, self.vocab);
+        errdefer if (cfg.eos) |ids| self.a.free(ids);
+        self.default_sampling = try resolveSampling(self.options, cfg.sampling, self.vocab);
+        self.eos = cfg.eos orelse fallback_eos;
+        self.eos_allocated = cfg.eos != null;
+    }
 
     pub fn init(io: std.Io, a: Allocator, requested: Options) !Backend {
         var opt = requested;
@@ -92,13 +109,13 @@ pub const Backend = struct {
             const instance = try flash.Engine.fromFixture(a, n, opt.context, opt.speculation == .cascade);
             errdefer instance.deinit(a);
             const name = try flashBackend(instance, a, opt.backend);
-            return .{ .a = a, .options = opt, .model_id = "synthetic-deepseek", .model_family = .deepseek_v4, .name = name, .slots = n, .vocab = instance.graph.config.vocab_size, .eos = &.{}, .data = .{ .flash_cpu = instance } };
+            return .{ .a = a, .options = opt, .model_id = "synthetic-deepseek", .model_family = .deepseek_v4, .name = name, .slots = n, .vocab = instance.graph.config.vocab_size, .eos = &.{}, .default_sampling = try resolveSampling(opt, .{}, instance.graph.config.vocab_size), .data = .{ .flash_cpu = instance } };
         }
         if (opt.synthetic) {
             if (opt.root != null or opt.hple != null or opt.tokenizer != null or opt.backend != .auto or opt.vision_enabled or
                 opt.speculation != .off or opt.bits != 16 or opt.kv_bits != 16 or opt.prefix_cache_size != 0) return error.InvalidSyntheticOptions;
             opt.context = try resolveContext(opt.context, legacy_context_limit, legacy_context_default);
-            return .{ .a = a, .options = opt, .model_id = "synthetic", .model_family = .qwen4_moe, .name = "cpu", .slots = opt.slots orelse 16, .vocab = 256, .eos = &.{}, .data = .{ .synthetic = .{} } };
+            return .{ .a = a, .options = opt, .model_id = "synthetic", .model_family = .qwen4_moe, .name = "cpu", .slots = opt.slots orelse 16, .vocab = 256, .eos = &.{}, .default_sampling = try resolveSampling(opt, .{}, 256), .data = .{ .synthetic = .{} } };
         }
         const root = opt.root orelse return error.InvalidArguments;
         const info = try identify(io, a, root);
@@ -114,21 +131,21 @@ pub const Backend = struct {
             errdefer instance.deinit(a);
             const vocab = instance.graph.config.vocab_size;
             const name = try flashBackend(instance, a, opt.backend);
-            const eos = try generationEos(io, a, root, vocab);
-            return .{
+            var self: Backend = .{
                 .a = a,
                 .options = opt,
                 .model_id = std.fs.path.basename(root),
                 .model_family = .deepseek_v4,
                 .name = name,
                 .slots = n,
-                .eos = eos orelse &.{1},
-                .eos_allocated = eos != null,
+                .eos = undefined,
                 .vocab = vocab,
                 .tok = tok,
                 .close_think_token = if (close_think != null and close_think.? < vocab) close_think else null,
                 .data = .{ .flash_cpu = instance },
             };
+            try self.loadGeneration(io, root, &.{1});
+            return self;
         }
         const n: usize = opt.slots orelse (if (opt.speculation != .off or opt.vision_enabled or opt.backend == .vulkan or !has_metal) @as(usize, 1) else 4);
         var self: Backend = .{ .a = a, .options = opt, .model_id = std.fs.path.basename(root), .model_family = info.family, .name = undefined, .slots = n, .vocab = undefined, .eos = undefined, .data = undefined };
@@ -146,10 +163,7 @@ pub const Backend = struct {
             errdefer resources.close(a);
             self.options.context = resources.engines[0].capacity;
             self.vocab = resources.cfg.vocab_size;
-            if (try generationEos(io, a, root, self.vocab)) |ids| {
-                self.eos = ids;
-                self.eos_allocated = true;
-            } else self.eos = resources.cfg.eos_token_ids;
+            try self.loadGeneration(io, root, resources.cfg.eos_token_ids);
         } else {
             if (!vulkan.enabled) return error.VulkanDisabledAtBuildTime;
             if (opt.vision_enabled or opt.prefix_cache_size != 0 or opt.kv_bits != 16) return error.UnsupportedVulkanOption;
@@ -161,10 +175,7 @@ pub const Backend = struct {
             errdefer resources.close(a);
             self.options.context = resources.engine.capacity;
             self.vocab = resources.cfg.vocab_size;
-            if (try generationEos(io, a, root, self.vocab)) |ids| {
-                self.eos = ids;
-                self.eos_allocated = true;
-            } else self.eos = resources.cfg.eos_token_ids;
+            try self.loadGeneration(io, root, resources.cfg.eos_token_ids);
         }
         if (close_think) |id| if (id < self.vocab) {
             self.close_think_token = id;
@@ -212,7 +223,10 @@ pub const Backend = struct {
 
     pub fn reset(self: *Backend, lane: usize) !void {
         switch (self.data) {
-            .synthetic => |*s| s.rows[lane] = @splat(0),
+            .synthetic => |*s| {
+                s.rows[lane] = @splat(0);
+                if (builtin.is_test) s.test_decode_step[lane] = 0;
+            },
             .flash_cpu => |r| r.reset(lane),
             .metal => |resources| if (comptime has_metal) {
                 const target = resources.lane(lane);
@@ -276,7 +290,10 @@ pub const Backend = struct {
 
     pub fn step(self: *Backend, lane: usize, token: u32, output: Output) !void {
         switch (self.data) {
-            .synthetic => |*s| s.step(lane, token),
+            .synthetic => |*s| {
+                s.step(lane, token);
+                if (builtin.is_test) s.test_decode_step[lane] += 1;
+            },
             .flash_cpu => |r| try r.step(lane, token, output),
             .metal => |resources| if (comptime has_metal) {
                 const target = resources.lane(lane);
@@ -330,24 +347,16 @@ pub const Backend = struct {
         }
     }
 
-    pub fn select(self: *Backend, lane: usize, work: []sampling.Candidate, opt: sampling.Options, rng: std.Random) !u32 {
-        return switch (self.data) {
-            .synthetic => |*s| s.select(lane, work, opt, rng),
-            .flash_cpu => |r| sampling.pick(r.lanes[lane].logits, work, opt, rng),
-            .metal => |r| if (comptime has_metal) blk: {
+    pub fn select(self: *Backend, lane: usize, work: sampling.Work, opt: sampling.Options, rng: std.Random, counts: ?*const sampling.TokenCounts, require_thought: bool) !u32 {
+        if (!require_thought and opt.gpuGreedy()) switch (self.data) {
+            .metal => |r| if (comptime has_metal) {
                 const target = r.lane(lane);
-                break :blk if (opt.temperature == 0 or opt.top_k == 1) target.engine.winnerLane(target.index) orelse error.InvalidLogits else sampling.pick(target.engine.logitsLane(target.index) orelse return error.InvalidLogits, work, opt, rng);
-            } else unreachable,
-            .vulkan => |r| if (comptime vulkan.enabled) blk: {
-                const target = try r.engine.sequence(lane);
-                break :blk if (opt.temperature == 0 or opt.top_k == 1) target.winner() else sampling.pick(target.logits(), work, opt, rng);
-            } else unreachable,
+                return target.engine.winnerLane(target.index) orelse error.InvalidLogits;
+            },
+            .vulkan => |r| if (comptime vulkan.enabled) return (try r.engine.sequence(lane)).winner(),
+            else => {},
         };
-    }
-
-    /// Requires a .logits output, even for greedy sampling. Keep the backend's
-    /// raw logits intact for other consumers (including prefix snapshots).
-    pub fn selectMasked(self: *Backend, lane: usize, work: []sampling.Candidate, opt: sampling.Options, rng: std.Random) !u32 {
+        const mask: ?sampling.Mask = if (require_thought) .{ .close_think = self.close_think_token.?, .eos = self.eos } else null;
         var synthetic_logits: [256]f32 = undefined;
         const raw: []const f32 = switch (self.data) {
             .synthetic => |*s| blk: {
@@ -361,11 +370,7 @@ pub const Backend = struct {
             } else unreachable,
             .vulkan => |r| if (comptime vulkan.enabled) (try r.engine.sequence(lane)).logits() else unreachable,
         };
-        const logits = try self.a.dupe(f32, raw);
-        defer self.a.free(logits);
-        logits[self.close_think_token.?] = -std.math.inf(f32);
-        for (self.eos) |id| logits[id] = -std.math.inf(f32);
-        return sampling.pick(logits, work, opt, rng);
+        return work.pickAdjusted(raw, opt, rng, counts, mask);
     }
 
     pub fn hidden(self: *Backend, a: Allocator, lane: usize) ![]f32 {
@@ -477,28 +482,96 @@ fn openTokenizer(io: std.Io, a: Allocator, path_or_dir: []const u8) !tokenizer.T
     return tokenizer.Tokenizer.init(a, input);
 }
 
-fn generationEos(io: std.Io, a: Allocator, root: []const u8, vocab: usize) !?[]usize {
-    const path = try std.fs.path.join(a, &.{ root, "generation_config.json" });
-    defer a.free(path);
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(config.max_config_len)) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    defer a.free(data);
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, data, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidGenerationConfig;
-    const value = parsed.value.object.get("eos_token_id") orelse return null;
-    if (value == .null) return null;
-    const values: []const std.json.Value = if (value == .array) value.array.items else &.{value};
-    if (values.len == 0 or values.len > 64) return error.InvalidGenerationConfig;
-    const ids = try a.alloc(usize, values.len);
-    errdefer a.free(ids);
-    for (values, ids) |val, *id| {
-        if (val != .integer or val.integer < 0 or val.integer >= vocab) return error.InvalidGenerationConfig;
-        id.* = @intCast(val.integer);
+const GenerationConfig = struct {
+    sampling: sampling.Options = .{},
+    eos: ?[]usize = null,
+
+    fn load(io: std.Io, a: Allocator, root: []const u8, vocab: usize) !GenerationConfig {
+        const path = try std.fs.path.join(a, &.{ root, "generation_config.json" });
+        defer a.free(path);
+        const data = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(config.max_config_len)) catch |err| switch (err) {
+            error.FileNotFound => return .{},
+            else => return err,
+        };
+        defer a.free(data);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, data, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidGenerationConfig;
+        const fields = parsed.value.object;
+        const do_sample = switch (fields.get("do_sample") orelse .null) {
+            .null => false,
+            .bool => |enabled| enabled,
+            else => return error.InvalidGenerationConfig,
+        };
+        var cfg: GenerationConfig = .{};
+        cfg.sampling.temperature = if (do_sample) 1 else 0;
+        inline for (@typeInfo(@TypeOf(sampling.float_ranges)).@"struct".field_names) |key| {
+            if (fields.get(key)) |val| if (val != .null) {
+                const n: f64 = switch (val) {
+                    .integer => |x| @floatFromInt(x),
+                    .float => |x| x,
+                    else => return error.InvalidGenerationConfig,
+                };
+                if (!@field(sampling.float_ranges, key).contains(n)) return error.InvalidGenerationConfig;
+                @field(cfg.sampling, key) = @floatCast(n);
+            };
+        }
+        if (!do_sample) cfg.sampling.temperature = 0;
+        cfg.sampling.top_k = switch (fields.get("top_k") orelse .null) {
+            .null => 0,
+            .integer => |n| if (n >= 0 and n <= vocab) @intCast(n) else return error.InvalidGenerationConfig,
+            else => return error.InvalidGenerationConfig,
+        };
+        const value = fields.get("eos_token_id") orelse return cfg;
+        if (value == .null) return cfg;
+        const values: []const std.json.Value = if (value == .array) value.array.items else &.{value};
+        if (values.len == 0 or values.len > 64) return error.InvalidGenerationConfig;
+        const ids = try a.alloc(usize, values.len);
+        errdefer a.free(ids);
+        for (values, ids) |val, *id| {
+            if (val != .integer or val.integer < 0 or val.integer >= vocab) return error.InvalidGenerationConfig;
+            id.* = @intCast(val.integer);
+        }
+        cfg.eos = ids;
+        return cfg;
     }
-    return ids;
+};
+
+test "generation configuration loads sampling defaults with EOS and overlays server settings" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const file = "generation_config.json";
+    const vocab = 248_320;
+    try t.expectEqual(GenerationConfig{}, try GenerationConfig.load(t.io, t.allocator, root, vocab));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "{\"eos_token_id\":17}" });
+    {
+        const eos_only = try GenerationConfig.load(t.io, t.allocator, root, vocab);
+        defer t.allocator.free(eos_only.eos.?);
+        try t.expectEqualSlices(usize, &.{17}, eos_only.eos.?);
+        try t.expectEqual(sampling.Options{}, eos_only.sampling);
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data =
+        \\{"do_sample":true,"temperature":1.0,"top_k":20,"top_p":0.95,"min_p":0.05,
+        \\ "presence_penalty":0.5,"frequency_penalty":-0.25,"repetition_penalty":1.2,"eos_token_id":[248046,248044]}
+    });
+    const cfg = try GenerationConfig.load(t.io, t.allocator, root, vocab);
+    defer t.allocator.free(cfg.eos.?);
+    try t.expectEqualSlices(usize, &.{ 248046, 248044 }, cfg.eos.?);
+    var expected: sampling.Options = .{ .temperature = 1, .top_k = 20, .top_p = 0.95, .min_p = 0.05, .presence_penalty = 0.5, .frequency_penalty = -0.25, .repetition_penalty = 1.2 };
+    try t.expectEqual(expected, cfg.sampling);
+    expected.temperature = 0;
+    expected.top_p = 1;
+    expected.presence_penalty = 0;
+    const opt: Options = .{ .sampling_overrides = .{ .temperature = 0, .top_p = 1, .presence_penalty = 0 } };
+    try t.expectEqual(expected, try Backend.resolveSampling(opt, cfg.sampling, vocab));
+    try t.expectError(error.InvalidSamplingParameters, Backend.resolveSampling(.{ .sampling_overrides = .{ .top_k = vocab + 1 } }, cfg.sampling, vocab));
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "{\"do_sample\":false,\"temperature\":1.0,\"top_k\":20,\"top_p\":0.95}" });
+    const greedy = try GenerationConfig.load(t.io, t.allocator, root, vocab);
+    try t.expectEqual(sampling.Options{ .top_k = 20, .top_p = 0.95 }, greedy.sampling);
 }
 
 fn openHple(io: std.Io, a: Allocator, opt: Options) !Hple {
@@ -892,6 +965,8 @@ test "prefix cache byte budget evicts LRU and accepts snapshots above 256 MiB" {
 const Synthetic = struct {
     rows: [16][16]f32 = @splat(@splat(0)),
     test_logits: if (builtin.is_test) ?*const [256]f32 else void = if (builtin.is_test) null else {},
+    test_tokens: if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {},
+    test_decode_step: if (builtin.is_test) [16]usize else void = if (builtin.is_test) @splat(0) else {},
 
     fn weight(i: usize, j: usize) f32 {
         const seed = std.hash.int(@as(u32, @intCast(i * 257 + j)));
@@ -906,20 +981,22 @@ const Synthetic = struct {
         }
     }
     fn fillLogits(self: *const Synthetic, lane: usize, logits: *[256]f32) void {
-        if (builtin.is_test) if (self.test_logits) |fixed| {
-            logits.* = fixed.*;
-            return;
-        };
+        if (builtin.is_test) {
+            if (self.test_logits) |fixed| {
+                logits.* = fixed.*;
+                return;
+            }
+            if (self.test_tokens) |script| {
+                logits.* = @splat(-std.math.inf(f32));
+                logits[script[@min(self.test_decode_step[lane], script.len - 1)]] = 1;
+                return;
+            }
+        }
         logits.* = @splat(-std.math.inf(f32));
         for (32..127) |id| {
             var v: f32 = 0;
             for (self.rows[lane], 0..) |x, j| v += x * weight(id + 256, j);
             logits[id] = v;
         }
-    }
-    fn select(self: *const Synthetic, lane: usize, work: []sampling.Candidate, opt: sampling.Options, rng: std.Random) !u32 {
-        var logits: [256]f32 = undefined;
-        self.fillLogits(lane, &logits);
-        return sampling.pick(&logits, work, opt, rng);
     }
 };

@@ -9,6 +9,7 @@ const Part = chat_prompt.Part;
 const ReasoningEffort = chat_prompt.ReasoningEffort;
 const release = @import("version.zig");
 const inference = @import("service.zig");
+const sampling = @import("sampling.zig");
 const HttpRequest = std.http.Server.Request;
 const Writer = std.Io.Writer;
 const eql = std.mem.eql;
@@ -39,6 +40,7 @@ pub const Observation = struct {
     generated: usize = 0,
     decode_tps: f64 = 0,
     tool_calls: usize = 0,
+    think_loop_broken: bool = false,
     failure: ?[]const u8 = null,
     on_start: ?StartObserver = null,
 
@@ -48,6 +50,7 @@ pub const Observation = struct {
         tools: bool,
         thinking: bool,
         reasoning_effort: ?[]const u8,
+        sampling: sampling.Options,
     };
     pub const StartObserver = struct {
         context: *const anyopaque,
@@ -284,6 +287,8 @@ const Validator = struct {
     a: Allocator,
     issue: Failure = .invalid_json,
     media_count: usize = 0,
+    sampling_defaults: sampling.Options = .{},
+    vocab: usize = 524288,
 
     fn fail(v: *Validator, param: []const u8, message: []const u8) error{InvalidRequest} {
         v.issue = .{ .status = .bad_request, .code = "invalid_request", .message = message, .param = param };
@@ -311,14 +316,14 @@ const Validator = struct {
         return v.fail(key, "Expected an integer within the supported range.");
     }
 
-    fn number(v: *Validator, req: Value, key: []const u8, default: f32, lo: f32, hi: f32) !f32 {
+    fn samplingNumber(v: *Validator, req: Value, comptime key: []const u8) !f32 {
         const n: f64 = switch (field(req, key)) {
-            .null => return default,
+            .null => return @field(v.sampling_defaults, key),
             .integer => |i| @floatFromInt(i),
             .float => |f| f,
             else => return v.fail(key, "Expected a number."),
         };
-        if (!(n >= lo and n <= hi)) return v.fail(key, "Number outside the supported range.");
+        if (!@field(sampling.float_ranges, key).contains(n)) return v.fail(key, "Number outside the supported range.");
         return @floatCast(n);
     }
 
@@ -745,8 +750,6 @@ const Validator = struct {
             if (try v.flag(data, "store", false)) return v.unsupported("store");
             for ([_][]const u8{ "seed", "logit_bias", "functions", "function_call", "modalities", "audio" }) |option|
                 if (field(data, option) != .null) return v.unsupported(option);
-            for ([_][]const u8{ "presence_penalty", "frequency_penalty" }) |option|
-                if (try v.number(data, option, 0, 0, 0) != 0) unreachable;
         }
         if (route == .responses) {
             for ([_][]const u8{ "previous_response_id", "conversation", "prompt" }) |option|
@@ -773,15 +776,17 @@ const Validator = struct {
             @memcpy(extended[1..], messages);
             messages = extended;
         }
-        const top_p = try v.number(data, "top_p", 1, 0, 1);
-        if (top_p <= 0) return v.fail("top_p", "top_p must be greater than zero.");
         return .{
             .request = .{
                 .messages = messages,
                 .max_tokens = n,
-                .temperature = try v.number(data, "temperature", 0, 0, if (route == .messages) 1 else 2),
-                .top_p = top_p,
-                .top_k = try v.count(data, "top_k", 0, 0, 524288),
+                .temperature = try v.samplingNumber(data, "temperature"),
+                .top_p = try v.samplingNumber(data, "top_p"),
+                .top_k = try v.count(data, "top_k", v.sampling_defaults.top_k, 0, v.vocab),
+                .min_p = try v.samplingNumber(data, "min_p"),
+                .presence_penalty = try v.samplingNumber(data, "presence_penalty"),
+                .frequency_penalty = try v.samplingNumber(data, "frequency_penalty"),
+                .repetition_penalty = try v.samplingNumber(data, "repetition_penalty"),
                 .stop = try v.stopList(data, if (route == .messages) "stop_sequences" else "stop"),
                 .tools = spec.raw,
                 .json_object = json_mode,
@@ -1931,6 +1936,7 @@ fn observeGeneration(obs: *Observation, prompt: usize, generated: usize, stats: 
     obs.prefix_cache_skipped = stats.prefix_cache_skipped;
     obs.visual_cache_hits = stats.visual_cache_hits;
     obs.visual_cache_misses = stats.visual_cache_misses;
+    obs.think_loop_broken = stats.think_loop_broken;
     obs.prefill_elapsed = stats.prefill_elapsed;
     obs.prefill_tok_per_s = if (stats.prefill_elapsed > 0) @as(f64, @floatFromInt(stats.prefilled_tokens)) / stats.prefill_elapsed else 0;
     obs.finish_reason = if (finish) |f| @tagName(f) else null;
@@ -1946,6 +1952,7 @@ const GenerationStart = struct {
     tools: bool,
     thinking: bool,
     reasoning_effort: ?[]const u8,
+    sampling: sampling.Options,
 
     fn notify(ctx: *const anyopaque, start: inference.Start) void {
         const self: *const GenerationStart = @ptrCast(@alignCast(ctx));
@@ -1955,6 +1962,7 @@ const GenerationStart = struct {
             .tools = self.tools,
             .thinking = self.thinking,
             .reasoning_effort = self.reasoning_effort,
+            .sampling = self.sampling,
         });
     }
 };
@@ -1977,6 +1985,7 @@ fn serveGeneration(io: std.Io, a: Allocator, service: anytype, req: *HttpRequest
         .stream = opts.stream,
         .tools = r.tools != null,
         .thinking = r.thinking,
+        .sampling = r.samplingOptions(),
         .reasoning_effort = if (!r.thinking and r.reasoning_effort == null) null else if (starts(service.model_family, "qwen4")) effective_effort.qwenEffort() else @tagName(effective_effort),
     } else null;
     if (start) |*event| request.on_start = .{ .context = event, .notify = GenerationStart.notify };
@@ -2116,6 +2125,9 @@ fn handleRequest(io: std.Io, a: Allocator, service: anytype, req: *HttpRequest, 
             else => err,
         };
     }
+    const Service = ServiceType(@TypeOf(service));
+    if (comptime @hasDecl(Service, "defaultSampling")) v.sampling_defaults = service.defaultSampling();
+    if (comptime @hasDecl(Service, "vocabSize")) v.vocab = service.vocabSize();
     const opts = v.generation(data, route) catch |err| return obs.reject(req, style, if (err == error.OutOfMemory) .internal else v.issue);
     try serveGeneration(io, a, service, req, route, opts, control, obs);
 }

@@ -89,11 +89,13 @@ HPLE="$MODEL/layer_1_ple_3.0bpw.hple"
 
 Supports OpenAI Chat Completions (JSON & SSE with streaming `tools`, `reasoning_effort`/`reasoning_content`, `json_object`, prefill keepalives, peer-disconnect cancellation, auto-clamped `max_tokens`, and inline image/video data URLs), OpenAI Responses, OpenAI Embeddings, Anthropic Messages (JSON & SSE), `/health`, and `/metrics`. Defaults can be stored in `$XDG_CONFIG_HOME/zord-engine/config.json` (`~/.config/zord-engine/config.json`) or `ZORD_*` environment variables. Overload returns `503` with `Retry-After`.
 
+Since v1.25.5, omitted HTTP sampling parameters inherit server defaults, then the model's `generation_config.json`. `do_sample: true` enables sampling; missing config or `do_sample: false` defaults to greedy. All three generation endpoints accept `temperature` (0–100), `top_p` (0–1, exclusive of zero), `top_k` (0–vocabulary size), `min_p` (0–1), `presence_penalty` and `frequency_penalty` (−2–2), and `repetition_penalty` (0–2, exclusive of zero). The matching `serve` flags use hyphens (e.g. `--presence-penalty`), environment variables use uppercase (`ZORD_PRESENCE_PENALTY`), and config keys use snake_case. Precedence is request > CLI > env > server config > model config. An explicit `temperature: 0` selects argmax; penalties, if enabled, adjust only previously generated tokens. Small top-k requests normalize only the retained logits. `run` and single-lane `bench` remain greedy unless `--temperature` is supplied.
+
 With `--vision` on Qwen4 Metal, a request can contain up to 32 ordered images or videos across user turns and tool results. The server caches visual embeddings by media content (up to 64 entries or 128 MiB); `--prefix-cache-size` also enables KV reuse across multimodal turns. Request logs show `visual_cache_hits`, `visual_cache_misses`, and `prefix_matched_tokens`. DeepSeek Flash supports one still image per request.
 
 For multi-turn tool use, replay the assistant's `reasoning_content` alongside its text and tool calls (or replay Anthropic `thinking` blocks). Qwen4 native efforts are `xhigh`, `high`, `low`, and `off`; `medium` maps to `high`, `minimal` to `low`, and `none` is an alias for `off`. Chat Completions reports the model-tokenized reasoning count in `usage.completion_tokens_details.reasoning_tokens`. Set `stream_options.include_usage` to receive it in the final SSE usage chunk.
 
-Since v1.25.4, thinking requests briefly mask `</think>` and end-of-sequence tokens when `</think>` is a single model token, so switching thinking on mid-conversation no longer lets greedy decoding end it immediately.
+When `</think>` is a single model token, thinking requests briefly mask it and end-of-sequence tokens at the start. If thought tokens fall into a sustained repetition loop, the server injects `</think>` and continues answering, logging `think_loop_broken: true`. Repetitions in the final answer are not affected. For greedy requests with speculation enabled, verification resumes after `</think>` so the loop breaker can check each thought token before the next one is committed.
 
 ```sh
 curl -N http://127.0.0.1:8000/v1/chat/completions \
@@ -127,6 +129,8 @@ Apple M4 Max (128 GiB), `Qwen4-35B-A3B-Megazord-Nano-EXL3` and its `3.0 bpw` HPL
 | 1M-context startup RSS / initial BF16 KV (4 slots, grow-on-demand) | 1.06 GB / 15 MiB | — |
 
 Both backends use weight-sharing multi-row kernels for continuous batching, SAM/Tree verification, and prefill slabs up to 64 rows, accept 83.02% of SAM drafts and 67.69% of tree drafts on the pinned coding prompt, and match 64/64 exact greedy tokens in B=1, on each of four concurrent lanes, and with SAM and Tree. All six Qwen4-35B-A3B EXL3 configurations (including 5.0 bpw dense/shared Ultra, Mini, and Nano variants) are supported natively.
+
+On the same Metal Nano-EXL3 checkpoint, HTTP sampling (`temperature: 1`, `top_k: 20`, `top_p: 0.95`, `presence_penalty: 0.5`) decoded at 72.92 tok/s with a 64-token prompt and 73.64 tok/s with a 4,096-token prompt (B=1, BF16, 192 generated tokens, mean of three runs without prefix caching or speculation).
 
 `bench --backend vulkan --profile` replays greedy steps with GPU timestamp queries when the device and queue support them. It reports per-stage GPU timings separately from host input, encoding, descriptor handling, submission, and readback. The GPU timing run isolates some normally overlapping stages. On this model, the profiled B=1 decode uses one queue submission per token and no descriptor allocations or updates.
 
