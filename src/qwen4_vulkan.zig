@@ -1,17 +1,20 @@
-//! Nano-EXL3 text inference on Vulkan. Transformer commands operate on
-//! resident buffers; immutable weights are shared by all sequence lanes.
+//! Nano-EXL3 text and multimodal inference on Vulkan. Transformer commands
+//! operate on resident buffers; immutable weights are shared by all lanes.
 const std = @import("std");
 const vk = @import("vulkan.zig");
 const safetensors = @import("safetensors.zig");
 const Config = @import("qwen4_config.zig").Config;
 const Hple = @import("hple.zig").Hple;
 const speculative = @import("speculative.zig");
+const native_shape = @import("qwen4_native.zig");
+const mrope = @import("vision_mrope.zig");
 const Allocator = std.mem.Allocator;
 const File = safetensors.File;
 const DType = safetensors.DType;
 const Id = u64;
 
 pub const Output = @import("inference_types.zig").Output;
+pub const VisionPrompt = native_shape.VisionPrompt;
 const hidden = 2048;
 pub const hidden_size = hidden;
 const vocab = 248_320;
@@ -76,13 +79,25 @@ pub const QsaBindings = struct {
     out: Id,
 };
 
-/// Qwen4 Nano's actual post-projection QSA graph; bindings are resident FP32
-/// words with BF16 rounding at the model's activation boundaries.
+/// Qwen4 Nano's post-projection QSA graph using the default KV cache.
 pub fn recordQsa(state: anytype, b: QsaBindings, position: u32) !void {
-    try state.batchQwenNanoQsaPrepare(.{ b.qg, b.key, b.value, b.norms, b.phase, b.q_rot, b.k_cache, b.v_cache }, position);
+    try recordQsaWithKv(state, b, position, .bf16);
+}
+
+/// Activations are BF16-rounded FP32 words; only the cache uses packed storage.
+pub fn recordQsaWithKv(state: anytype, b: QsaBindings, position: u32, kv: vk.NanoKv) !void {
+    try state.batchQwenNanoQsaPrepareRowsWithKv(.{ b.qg, b.key, b.value, b.norms, b.phase, b.q_rot, b.k_cache, b.v_cache }, position, 1, rotary / 2 + 1, kv);
     try state.batchBarrier();
-    try state.batchQwenNanoQsaDecode(.{ b.q_rot, b.k_cache, b.v_cache, b.qg, b.out, b.phase }, position);
+    try state.batchQwenNanoQsaDecodeRowsWithKv(.{ b.q_rot, b.k_cache, b.v_cache, b.qg, b.out, b.phase }, position, 1, rotary / 2 + 1, kv);
     try state.batchBarrier();
+}
+
+fn kvCacheBytes(capacity: usize, kv: vk.NanoKv) usize {
+    return capacity * kv.tokenBytes();
+}
+
+fn checkKvStorageRange(capacity: usize, kv: vk.NanoKv, range: u32) !void {
+    if (kvCacheBytes(capacity, kv) > range) return error.VulkanContextExceedsStorageRange;
 }
 
 const Projection = struct { trellis: Id, suh: Id, svh: Id, scales: Id, k: u32, n: u32, rate: u32 };
@@ -125,7 +140,7 @@ const scratch_widths = .{
     .ple_gv = hc_width,
     .ple_nv = hc_width,
     .ple_conv = hc_width,
-    .phase = rotary / 2 + 1,
+    .phase = @sizeOf(Phase) / @sizeOf(f32),
     .r_logits = experts + 1,
     .r_ids = top_k,
     .r_weights = top_k,
@@ -136,11 +151,84 @@ const scratch_widths = .{
     .winner = 1,
 };
 const prefill_chunk = 64;
+// QSA consumes one effective angle per rotary pair, independent of how
+// those angles were computed. The final word is the physical KV position.
+const Phase = [rotary / 2 + 1]f32;
 const TokenInput = extern struct {
     embedding: [hc_width]f32,
     ple: [hidden]f32,
-    phase: [rotary / 2 + 1]f32, // RoPE angles followed by bitwise uint position
+    phase: Phase,
 };
+
+const VisionRow = struct { position: mrope.Position, feature: ?*const [hidden]f32 };
+const VisionRows = struct {
+    prompt: VisionPrompt,
+    delta: i32,
+    token_index: usize = 0,
+    feature_index: usize = 0,
+
+    fn init(prompt: VisionPrompt, count: usize, physical_start: u32, rope_delta: i32) !VisionRows {
+        if (prompt.positions.len != count or prompt.rows.len > count or
+            prompt.features.len != try std.math.mul(usize, prompt.rows.len, hidden)) return error.InvalidVisionPrompt;
+        for (prompt.rows, 0..) |row, i| {
+            if (row >= count or (i != 0 and row <= prompt.rows[i - 1])) return error.InvalidVisionPrompt;
+        }
+        // A slice may end inside a visual span, and its maximum may be
+        // earlier in the prefix. Keep the highest logical next position.
+        var logical_next = @as(i32, @intCast(physical_start)) + rope_delta;
+        for (prompt.positions) |axes| for (axes) |p| {
+            if (p < 0 or p >= native_shape.context_limit) return error.InvalidVisionPosition;
+            logical_next = @max(logical_next, @as(i32, @intCast(p)) + 1);
+        };
+        for (prompt.features) |value| if (!std.math.isFinite(value)) return error.InvalidVisionFeature;
+        return .{ .prompt = prompt, .delta = logical_next - @as(i32, @intCast(physical_start + count)) };
+    }
+
+    fn next(self: *VisionRows) VisionRow {
+        const i = self.token_index;
+        self.token_index += 1;
+        const feature = if (self.feature_index < self.prompt.rows.len and self.prompt.rows[self.feature_index] == i) blk: {
+            const offset = self.feature_index * hidden;
+            self.feature_index += 1;
+            break :blk self.prompt.features[offset..][0..hidden];
+        } else null;
+        return .{ .position = self.prompt.positions[i], .feature = feature };
+    }
+};
+
+inline fn rotaryFrequency(i: usize) f32 {
+    return @floatCast(std.math.pow(f64, theta, -2.0 * @as(f64, @floatFromInt(i)) / rotary));
+}
+
+fn scalarPhase(phase: *Phase, physical_pos: u32, delta: i32) void {
+    const logical: f32 = @floatFromInt(@as(i32, @intCast(physical_pos)) + delta);
+    for (phase[0 .. rotary / 2], 0..) |*angle, i| angle.* = logical * rotaryFrequency(i);
+    phase[rotary / 2] = @bitCast(physical_pos);
+}
+
+/// Pack the QSA phase row used for vision prefill, including its physical KV index.
+pub fn axialPhase(phase: *Phase, physical_pos: u32, position: mrope.Position) void {
+    comptime std.debug.assert(rotary == mrope.rotary_dim and theta == mrope.theta);
+    for (phase[0 .. rotary / 2], mrope.axes, 0..) |*angle, axis, i| {
+        angle.* = @as(f32, @floatFromInt(position[@backingInt(axis)])) * rotaryFrequency(i);
+    }
+    phase[rotary / 2] = @bitCast(physical_pos);
+}
+
+inline fn roundBf16(value: f32) f32 {
+    const bits: u32 = @bitCast(value);
+    return @bitCast((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000);
+}
+
+fn repeatEmbedding(h: *[hc_width]f32) void {
+    for (1..streams) |i| @memcpy(h[i * hidden ..][0..hidden], h[0..hidden]);
+}
+
+fn visionEmbedding(h: *[hc_width]f32, feature: *const [hidden]f32) void {
+    // Match Metal's replacement at the BF16 input boundary, before HC/PLE.
+    for (h[0..hidden], feature) |*v, f| v.* = roundBf16(f);
+    repeatEmbedding(h);
+}
 
 const scratch_names = @typeInfo(@TypeOf(scratch_widths)).@"struct".field_names;
 const Scratch = @Struct(.auto, null, scratch_names, &@splat(Id), &@splat(.{}));
@@ -198,11 +286,95 @@ pub const Profile = struct {
     submits: u64 = 0,
 };
 
+/// Exact in-memory checkpoint for any lane of its originating engine.
+/// The cache owns the payload; no GPU buffers or descriptors are retained.
+pub const PrefixSnapshot = struct {
+    allocator: Allocator,
+    owner: u64,
+    data: []u8,
+    position: u32,
+    rope_delta: i32,
+    kv: vk.NanoKv,
+    output: Output,
+    winner: u32,
+
+    pub fn byteSize(self: *const PrefixSnapshot) usize {
+        return self.data.len;
+    }
+
+    pub fn tokenCount(self: *const PrefixSnapshot) usize {
+        return self.position;
+    }
+
+    pub fn deinit(self: *PrefixSnapshot) void {
+        self.allocator.free(self.data);
+        self.* = undefined;
+    }
+};
+
+var next_snapshot_owner: std.atomic.Value(u64) = .init(1);
+
+fn snapshotOwner() !u64 {
+    var id = next_snapshot_owner.load(.monotonic);
+    while (id != std.math.maxInt(u64)) {
+        id = next_snapshot_owner.cmpxchgWeak(id, id + 1, .monotonic, .monotonic) orelse return id;
+    }
+    return error.SnapshotOwnerExhausted;
+}
+
+const ple_tail_words = hc_width * (taps - 1) * ple_dilation;
+const gdn_tail_words = gdn_qkv * (taps - 1);
+const gdn_state_words = gdn_out * gdn_dim;
+
+const PrefixLayout = struct {
+    const Region = struct { id: Id, bytes: usize };
+    buffers: [1 + 2 * layers]Region,
+    history_end: usize,
+    hidden_end: usize,
+    logits_end: usize,
+    bytes: usize,
+
+    fn init(lane: *const Engine, position: u32, output: Output) !PrefixLayout {
+        const history_end = @as(usize, position) * @sizeOf(u32);
+        const hidden_end = history_end + if (output != .none) hidden * @sizeOf(f32) else @as(usize, 0);
+        const logits_end = hidden_end + if (output == .logits) lane.results.len * @sizeOf(f32) else @as(usize, 0);
+        // Only the last written tail is live; the next token overwrites
+        // the other parity before anything can read it.
+        const parity = (position - 1) % 2;
+        const kv_bytes = kvCacheBytes(position, lane.kv);
+        var layout: PrefixLayout = .{
+            .buffers = undefined,
+            .history_end = history_end,
+            .hidden_end = hidden_end,
+            .logits_end = logits_end,
+            .bytes = logits_end + ple_tail_words * @sizeOf(f32),
+        };
+        layout.buffers[0] = .{ .id = lane.ple.tail[parity], .bytes = ple_tail_words * @sizeOf(f32) };
+        for (lane.entries, 0..) |*entry, i| {
+            const pair: [2]Region = switch (entry.attention) {
+                .gdn => |g| .{
+                    .{ .id = g.tail[parity], .bytes = gdn_tail_words * @sizeOf(f32) },
+                    .{ .id = g.recurrent, .bytes = gdn_state_words * @sizeOf(f32) },
+                },
+                .qsa => |q| .{
+                    .{ .id = q.k_cache, .bytes = kv_bytes },
+                    .{ .id = q.v_cache, .bytes = kv_bytes },
+                },
+            };
+            layout.buffers[1 + 2 * i ..][0..2].* = pair;
+            layout.bytes = try std.math.add(usize, layout.bytes, pair[0].bytes + pair[1].bytes);
+        }
+        return layout;
+    }
+};
+
 pub const Engine = struct {
     allocator: Allocator,
+    snapshot_owner: u64,
     gpu: *vk.Device,
     owned: std.ArrayList(Id) = .empty,
     capacity: u32,
+    kv: vk.NanoKv, // Fixed layout shared by all sequence and verification lanes.
     embedding: File,
     entries: *[layers]Layer,
     ple: Ple,
@@ -213,6 +385,8 @@ pub const Engine = struct {
     scratch: Scratch,
     history: []u32,
     position: u32 = 0,
+    /// Logical next M-RoPE position minus the physical token count.
+    rope_delta: i32 = 0,
     selected: u32 = 0,
     current_output: Output = .none,
     hidden_state: [hidden]f32 = undefined,
@@ -231,16 +405,23 @@ pub const Engine = struct {
     /// Retain the on-disk BF16 head, or quantize it to group-64 affine Q8/Q6
     /// on the GPU. A failed init does not publish partially loaded weights.
     pub fn init(a: Allocator, gpu: *vk.Device, root: []const u8, config: *const Config, capacity: usize, bits: u8) !Engine {
+        return initWithKv(a, gpu, root, config, capacity, bits, 16);
+    }
+
+    fn initWithKv(a: Allocator, gpu: *vk.Device, root: []const u8, config: *const Config, capacity: usize, bits: u8, kv_bits: u8) !Engine {
         if (comptime !vk.enabled) return error.VulkanDisabledAtBuildTime;
+        const kv = try vk.NanoKv.fromBits(kv_bits);
         try validateConfig(config);
         if (bits != 16 and bits != 8 and bits != 6) return error.VulkanUnsupportedHeadBits;
         if (capacity == 0 or capacity > config.max_position_embeddings or capacity > 262_144) return error.InvalidContextLength;
         if (!gpu.state.supportsIndexedMoe(true)) return error.VulkanIndexedExl3Unavailable;
-        if (capacity * kv_width * @sizeOf(f32) > gpu.state.storageBufferRange()) return error.VulkanContextExceedsStorageRange;
+        try checkKvStorageRange(capacity, kv, gpu.state.storageBufferRange());
         var self: Engine = .{
             .allocator = a,
+            .snapshot_owner = try snapshotOwner(),
             .gpu = gpu,
             .capacity = @intCast(capacity),
+            .kv = kv,
             .embedding = try openShard(a, root, "dense.safetensors", null),
             .entries = undefined,
             .ple = undefined,
@@ -328,8 +509,12 @@ pub const Engine = struct {
     }
 
     pub fn initBatch(a: Allocator, gpu: *vk.Device, root: []const u8, config: *const Config, capacity: usize, bits: u8, lane_count: usize) !Engine {
+        return initBatchWithKv(a, gpu, root, config, capacity, bits, lane_count, 16);
+    }
+
+    pub fn initBatchWithKv(a: Allocator, gpu: *vk.Device, root: []const u8, config: *const Config, capacity: usize, bits: u8, lane_count: usize, kv_bits: u8) !Engine {
         if (lane_count == 0 or lane_count > max_lanes) return error.InvalidBatchSize;
-        var self = try init(a, gpu, root, config, capacity, bits);
+        var self = try initWithKv(a, gpu, root, config, capacity, bits, kv_bits);
         errdefer self.deinit();
         if (lane_count == 1) return self;
         self.other_lanes = try self.createLanes(lane_count - 1);
@@ -360,8 +545,10 @@ pub const Engine = struct {
         const entries = try a.create([layers]Layer);
         var lane: Engine = .{
             .allocator = a,
+            .snapshot_owner = self.snapshot_owner,
             .gpu = self.gpu,
             .capacity = self.capacity,
+            .kv = self.kv,
             .embedding = self.embedding,
             .entries = entries,
             .ple = self.ple,
@@ -381,15 +568,15 @@ pub const Engine = struct {
         lane.score_buffers = try a.alloc(Id, lane.heads.len);
         for (lane.heads, lane.score_buffers) |part, *scores| scores.* = try lane.mappedBuffer(part.out);
         lane.scratch = try lane.allocateScratch();
-        lane.ple.tail = .{ try lane.buffer(hc_width * (taps - 1) * ple_dilation), try lane.buffer(hc_width * (taps - 1) * ple_dilation) };
+        lane.ple.tail = .{ try lane.buffer(ple_tail_words), try lane.buffer(ple_tail_words) };
         for (lane.entries) |*entry| switch (entry.attention) {
             .gdn => |*g| {
-                g.tail = .{ try lane.buffer(gdn_qkv * (taps - 1)), try lane.buffer(gdn_qkv * (taps - 1)) };
-                g.recurrent = try lane.buffer(gdn_out * gdn_dim);
+                g.tail = .{ try lane.buffer(gdn_tail_words), try lane.buffer(gdn_tail_words) };
+                g.recurrent = try lane.buffer(gdn_state_words);
             },
             .qsa => |*q| {
-                q.k_cache = try lane.buffer(@as(usize, lane.capacity) * kv_width);
-                q.v_cache = try lane.buffer(@as(usize, lane.capacity) * kv_width);
+                q.k_cache = try lane.allocKvCache();
+                q.v_cache = try lane.allocKvCache();
             },
         };
         try lane.prepareBindings();
@@ -455,6 +642,10 @@ pub const Engine = struct {
         return id;
     }
 
+    fn allocKvCache(self: *Engine) !Id {
+        return self.buffer(@divExact(kvCacheBytes(self.capacity, self.kv), @sizeOf(u32)));
+    }
+
     fn mappedBuffer(self: *Engine, words: usize) !Id {
         try self.owned.ensureUnusedCapacity(self.allocator, 1);
         const id = try self.gpu.allocateMapped(words * @sizeOf(f32));
@@ -481,6 +672,7 @@ pub const Engine = struct {
         // Position 0 clears GDN state in-command and ignores convolution
         // history. QSA writes index 0 and sees only the live causal prefix.
         self.position = 0;
+        self.rope_delta = 0;
         self.current_output = .none;
         self.needs_reset = false;
     }
@@ -493,6 +685,101 @@ pub const Engine = struct {
 
     pub fn resetLane(self: *Engine, index: usize) !void {
         (try self.sequence(index)).resetSequence();
+    }
+
+    pub fn snapshotBytes(self: *Engine, index: usize) !usize {
+        const lane = try self.sequence(index);
+        return (try lane.snapshotLayout()).bytes;
+    }
+
+    fn snapshotLayout(self: *const Engine) !PrefixLayout {
+        if (self.needs_reset) return error.VulkanSequenceRequiresReset;
+        if (self.position == 0) return error.EmptyPrefix;
+        return PrefixLayout.init(self, self.position, self.current_output);
+    }
+
+    pub fn snapshotLane(self: *Engine, index: usize, max_bytes: usize) !PrefixSnapshot {
+        return (try self.sequence(index)).capturePrefix(self.gpu.state, max_bytes);
+    }
+
+    fn capturePrefix(self: *const Engine, state: anytype, max_bytes: usize) !PrefixSnapshot {
+        const layout = try self.snapshotLayout();
+        if (layout.bytes > max_bytes) return error.SnapshotBudgetExceeded;
+        const data = try self.allocator.alloc(u8, layout.bytes);
+        errdefer self.allocator.free(data);
+        @memcpy(data[0..layout.history_end], std.mem.sliceAsBytes(self.history[0..self.position]));
+        if (self.current_output != .none) @memcpy(data[layout.history_end..layout.hidden_end], std.mem.asBytes(&self.hidden_state));
+        if (self.current_output == .logits) @memcpy(data[layout.hidden_end..layout.logits_end], std.mem.sliceAsBytes(self.results));
+
+        // Inference submissions are synchronous. readResident uses an
+        // existing mapping when possible and stages only this range otherwise.
+        var cursor = layout.logits_end;
+        for (layout.buffers) |region| {
+            try state.readResident(region.id, data[cursor..].ptr, region.bytes, 0);
+            cursor += region.bytes;
+        }
+        std.debug.assert(cursor == data.len);
+        return .{
+            .allocator = self.allocator,
+            .owner = self.snapshot_owner,
+            .data = data,
+            .position = self.position,
+            .rope_delta = self.rope_delta,
+            .kv = self.kv,
+            .output = self.current_output,
+            .winner = self.selected,
+        };
+    }
+
+    pub fn restoreLane(self: *Engine, index: usize, snapshot: *const PrefixSnapshot) !void {
+        return (try self.sequence(index)).installPrefix(self.gpu.state, snapshot);
+    }
+
+    fn installPrefix(self: *Engine, state: anytype, snapshot: *const PrefixSnapshot) !void {
+        if (snapshot.owner != self.snapshot_owner or snapshot.kv != self.kv or
+            snapshot.position == 0 or snapshot.position > self.capacity) return error.InvalidPrefixSnapshot;
+        const layout = try PrefixLayout.init(self, snapshot.position, snapshot.output);
+        if (snapshot.data.len != layout.bytes) return error.InvalidPrefixSnapshot;
+
+        // Do not publish host state if a transfer leaves a partial restore.
+        errdefer {
+            self.current_output = .none;
+            self.needs_reset = true;
+        }
+        const data = snapshot.data;
+        var cursor = layout.logits_end;
+        for (layout.buffers) |region| {
+            try state.writeResident(region.id, data[cursor..].ptr, region.bytes, 0);
+            cursor += region.bytes;
+        }
+        std.debug.assert(cursor == data.len);
+        @memcpy(std.mem.sliceAsBytes(self.history[0..snapshot.position]), data[0..layout.history_end]);
+        if (snapshot.output != .none) @memcpy(std.mem.asBytes(&self.hidden_state), data[layout.history_end..layout.hidden_end]);
+        if (snapshot.output == .logits) @memcpy(std.mem.sliceAsBytes(self.results), data[layout.hidden_end..layout.logits_end]);
+        self.position = snapshot.position;
+        self.rope_delta = snapshot.rope_delta;
+        self.current_output = snapshot.output;
+        self.selected = snapshot.winner;
+        self.needs_reset = false;
+    }
+
+    /// Greedy and logits entries retain the same LM-head input. Use the
+    /// pre-bound head graph to switch output modes without replaying tokens.
+    pub fn projectRestoredHead(self: *Engine, index: usize, output: Output) !void {
+        const lane = try self.sequence(index);
+        std.debug.assert(lane.current_output == .greedy or lane.current_output == .logits);
+        std.debug.assert(output == .greedy or output == .logits);
+        const state = self.gpu.state;
+        const hidden_bytes = std.mem.asBytes(&lane.hidden_state);
+        try state.writeResident(lane.scratch.mix, hidden_bytes.ptr, hidden_bytes.len, 0);
+        try state.batchBeginBound(&lane.bindings);
+        errdefer state.batchAbort() catch {};
+        try lane.encodeHead(output);
+        try state.batchSubmit();
+        // readOutput can fail after modifying the host output buffers.
+        lane.current_output = .none;
+        try lane.readOutput(output);
+        lane.current_output = output;
     }
 
     pub fn winner(self: *const Engine) u32 {
@@ -522,25 +809,55 @@ pub const Engine = struct {
         return self.prefillSequence(self, hple, ids, output);
     }
 
-    fn prefillSequence(self: *Engine, lane: *Engine, hple: *Hple, ids: []const u32, output: Output) !void {
+    /// Append a suffix of the expanded request. Coordinates are absolute;
+    /// replacement rows are relative to ids. KV, HPLE and recurrence still
+    /// use physical token order and the original (placeholder) token IDs.
+    pub fn prefillVisionLane(self: *Engine, hple: *Hple, index: usize, ids: []const u32, prompt: VisionPrompt, output: Output) !void {
+        const lane = try self.sequence(index);
+        try lane.validatePrefill(ids);
+        const start = lane.position;
+        var vision = try VisionRows.init(prompt, ids.len, start, lane.rope_delta);
+        errdefer if (lane.position != start) {
+            // Some slabs committed, but the suffix's final delta did not.
+            lane.needs_reset = true;
+            lane.current_output = .none;
+        };
+        try self.prefillValidated(lane, hple, ids, &vision, output);
+        lane.rope_delta = vision.delta;
+    }
+
+    fn validatePrefill(lane: *const Engine, ids: []const u32) !void {
         if (ids.len == 0) return error.EmptyPrompt;
         if (lane.needs_reset) return error.VulkanSequenceRequiresReset;
         if (ids.len > lane.capacity - lane.position) return error.InvalidContextLength;
         for (ids) |id| if (id >= vocab) return error.TokenOutOfRange;
+    }
+
+    fn prefillSequence(self: *Engine, lane: *Engine, hple: *Hple, ids: []const u32, output: Output) !void {
+        try lane.validatePrefill(ids);
+        try self.prefillValidated(lane, hple, ids, null, output);
+    }
+
+    // Specialize the text path so it never allocates or walks visual rows.
+    fn prefillValidated(self: *Engine, lane: *Engine, hple: *Hple, ids: []const u32, vision: anytype, output: Output) !void {
         const work = self.row_matrix orelse {
-            for (ids, 1..) |id, i| try lane.step(hple, id, if (i == ids.len) output else .none);
+            for (ids, 1..) |id, i| try lane.advance(hple, id, nextVisionRow(vision), if (i == ids.len) output else .none);
             return;
         };
         var first: usize = 0;
         while (first < ids.len) {
             const end = @min(first + prefill_chunk, ids.len);
-            try self.prefillSlab(work, lane, hple, ids[first..end], if (end == ids.len) output else .none);
+            try self.prefillSlab(work, lane, hple, ids[first..end], vision, if (end == ids.len) output else .none);
             first = end;
         }
     }
 
-    fn prefillSlab(self: *Engine, work: *Matrix, lane: *Engine, hple: *Hple, ids: []const u32, output: Output) !void {
-        if (ids.len == 1) return lane.step(hple, ids[0], output);
+    inline fn nextVisionRow(vision: anytype) if (@TypeOf(vision) == @TypeOf(null)) @TypeOf(null) else VisionRow {
+        return if (@TypeOf(vision) == @TypeOf(null)) null else vision.next();
+    }
+
+    fn prefillSlab(self: *Engine, work: *Matrix, lane: *Engine, hple: *Hple, ids: []const u32, vision: anytype, output: Output) !void {
+        if (ids.len == 1) return lane.advance(hple, ids[0], nextVisionRow(vision), output);
         const state = self.gpu.state;
         const start = lane.position;
         var contexts: [prefill_chunk]MatrixRow = undefined;
@@ -549,7 +866,7 @@ pub const Engine = struct {
         defer self.allocator.free(inputs);
         for (ids, inputs, rows, 0..) |id, *input, *row, i| {
             row.* = .{ .lane = lane, .position = start + @as(u32, @intCast(i)) };
-            try lane.prepareInput(hple, id, row.position, input);
+            try lane.prepareInput(hple, id, row.position, nextVisionRow(vision), input);
         }
         try self.writeMatrixInputs(inputs);
         try state.batchBeginBound(&work.bindings);
@@ -584,7 +901,7 @@ pub const Engine = struct {
             copies[3 * i ..][0..3].* = .{
                 .{ .source = self.prefill_input, .target = row.h, .source_offset = offset + @offsetOf(TokenInput, "embedding"), .bytes = hc_width * 4 },
                 .{ .source = self.prefill_input, .target = row.ple_in, .source_offset = offset + @offsetOf(TokenInput, "ple"), .bytes = hidden * 4 },
-                .{ .source = self.prefill_input, .target = row.phase, .source_offset = offset + @offsetOf(TokenInput, "phase"), .bytes = (rotary / 2 + 1) * 4 },
+                .{ .source = self.prefill_input, .target = row.phase, .source_offset = offset + @offsetOf(TokenInput, "phase"), .bytes = @sizeOf(Phase) },
             };
         }
         try state.batchCopyResidents(copies[0 .. 3 * count]);
@@ -616,7 +933,7 @@ pub const Engine = struct {
         var outputs: [max_lanes]Output = undefined;
         for (rows, targets[0..rows.len], contexts[0..rows.len], inputs[0..rows.len], outputs[0..rows.len]) |row, target, *ctx, *input, *out| {
             ctx.* = .{ .lane = target, .position = target.position };
-            try target.prepareInput(hple, row.token, ctx.position, input);
+            try target.prepareInput(hple, row.token, ctx.position, null, input);
             out.* = row.output;
         }
         try self.writeMatrixInputs(inputs[0..rows.len]);
@@ -661,10 +978,11 @@ pub const Engine = struct {
             const src = if (node.parent) |parent| &lanes[parent] else self;
             const pos = if (node.parent != null) src.position + 1 else self.position;
             dst.position = pos;
+            dst.rope_delta = src.rope_delta;
             ctx.* = .{ .lane = dst, .position = pos, .parent = src };
             const first = pos -| (ple_dilation - 1);
             @memcpy(dst.history[first..pos], src.history[first..pos]);
-            try dst.prepareInput(hple, node.token, pos, input);
+            try dst.prepareInput(hple, node.token, pos, null, input);
         }
         try self.writeMatrixInputs(inputs[0..lanes.len]);
         const state = self.gpu.state;
@@ -684,9 +1002,13 @@ pub const Engine = struct {
         const path = choice.path.nodes();
         const last = path[path.len - 1];
         try self.readMatrixHidden(work, last);
+        const start = self.position;
         self.adoptSequence(&lanes[last], choice.next);
         var result: speculative.Verification = .{ .retained = path.len, .processed = lanes.len, .next = choice.next };
         for (path, result.tokens[0..path.len]) |index, *token| token.* = bounded.nodes()[index].token;
+        // Branch lanes only store the HPLE window. Keep the full committed
+        // history in the live lane so a later prefix capture can copy it.
+        @memcpy(self.history[start..self.position], result.tokens[0..path.len]);
         return result;
     }
 
@@ -698,9 +1020,9 @@ pub const Engine = struct {
         std.mem.swap(vk.BatchBindings, &self.bindings, &accepted.bindings);
         std.mem.swap([3]vk.RecordedBatch, &self.commands, &accepted.commands);
         std.mem.swap([]Id, &self.score_buffers, &accepted.score_buffers);
-        std.mem.swap([]u32, &self.history, &accepted.history);
         std.mem.swap([2]Id, &self.ple.tail, &accepted.ple.tail);
         self.position = accepted.position + 1;
+        self.rope_delta = accepted.rope_delta;
         self.current_output = .greedy;
         self.selected = next;
     }
@@ -726,7 +1048,10 @@ pub const Engine = struct {
                 @field(row, name) = try self.tensorView(base, bytes, i * pitch);
             };
         }
-        // Reserve the largest split-K bundle before static descriptors bind the arena.
+        // Reserve before any static descriptors retain the scratch buffer.
+        // Bound the widest GDN bundle with 256-wide K slices. Individual
+        // split-K dots (including non-4-bpw projections), portable K rotations,
+        // and the indexed route stages fit in the same rate-independent span.
         try state.reserveBatchScratch(prefill_chunk * (gdn_qkv + gdn_out) * (hidden / 256) * 4);
     }
 
@@ -740,7 +1065,8 @@ pub const Engine = struct {
 
     fn prepareBindings(self: *Engine) !void {
         const state = self.gpu.state;
-        // Provision scratch before any descriptor retains a buffer handle.
+        // Probe the same loaded-rate graph used by cached greedy commands,
+        // including standalone projections when the 4-bpw bundle declines.
         try state.batchBeginProbe();
         {
             errdefer state.batchAbort() catch {};
@@ -838,30 +1164,30 @@ pub const Engine = struct {
         if (token >= vocab) return error.TokenOutOfRange;
     }
 
-    fn prepareInput(self: *Engine, hple: *Hple, token: u32, pos: u32, input: *TokenInput) !void {
+    fn prepareInput(self: *Engine, hple: *Hple, token: u32, pos: u32, vision: anytype, input: *TokenInput) !void {
         self.history[pos] = token;
-        const embedding = try self.embedding.get("model.language_model.embed_tokens.weight");
         const h = &input.embedding;
-        for (h[0..hidden], 0..) |*v, col| v.* = bf16At(embedding.bytes, @as(usize, token) * hidden + col);
-        for (1..streams) |i| @memcpy(h[i * hidden ..][0..hidden], h[0..hidden]);
+        const feature: ?*const [hidden]f32 = if (@TypeOf(vision) == @TypeOf(null)) null else vision.feature;
+        if (feature) |row| {
+            visionEmbedding(h, row);
+        } else {
+            const embedding = try self.embedding.get("model.language_model.embed_tokens.weight");
+            for (h[0..hidden], 0..) |*v, col| v.* = bf16At(embedding.bytes, @as(usize, token) * hidden + col);
+            repeatEmbedding(h);
+        }
         if (hple.outputWidth() != hidden) return error.InvalidHpleOutputWidth;
         // Only the current token and two preceding tokens contribute to HPLE.
         try hple.lookup(self.history[pos -| (ple_dilation - 1)..][0..@min(pos + 1, ple_dilation)], &input.ple);
         for (&input.ple) |*value| {
             if (!std.math.isFinite(value.*)) continue;
-            const bits: u32 = @bitCast(value.*);
-            value.* = @bitCast((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000);
+            value.* = roundBf16(value.*);
         }
-        for (input.phase[0 .. rotary / 2], 0..) |*angle, i| {
-            const frequency: f32 = @floatCast(std.math.pow(f64, theta, -2.0 * @as(f64, @floatFromInt(i)) / rotary));
-            angle.* = @as(f32, @floatFromInt(pos)) * frequency;
-        }
-        input.phase[rotary / 2] = @bitCast(pos);
+        if (@TypeOf(vision) == @TypeOf(null)) scalarPhase(&input.phase, pos, self.rope_delta) else axialPhase(&input.phase, pos, vision.position);
     }
 
-    fn writeInputs(self: *Engine, hple: *Hple, token: u32) !void {
+    fn writeInputs(self: *Engine, hple: *Hple, token: u32, vision: anytype) !void {
         var input: TokenInput = undefined;
-        try self.prepareInput(hple, token, self.position, &input);
+        try self.prepareInput(hple, token, self.position, vision, &input);
         const state = self.gpu.state;
         try state.writeResident(self.scratch.h, std.mem.asBytes(&input.embedding).ptr, @sizeOf(@TypeOf(input.embedding)), 0);
         try state.writeResident(self.scratch.ple_in, std.mem.asBytes(&input.ple).ptr, @sizeOf(@TypeOf(input.ple)), 0);
@@ -873,13 +1199,17 @@ pub const Engine = struct {
     }
 
     pub fn step(self: *Engine, hple: *Hple, token: u32, output: Output) !void {
+        return self.advance(hple, token, null, output);
+    }
+
+    fn advance(self: *Engine, hple: *Hple, token: u32, vision: anytype, output: Output) !void {
         try self.validateStep(token);
         const state = self.gpu.state;
         const prof = self.active_profile;
         const io = if (prof) |p| p.timing.io else undefined;
         const start = if (prof != null) std.Io.Clock.Timestamp.now(io, .awake) else undefined;
         self.current_output = .none;
-        try self.writeInputs(hple, token);
+        try self.writeInputs(hple, token, vision);
         const command = self.commands[commandVariant(self.position)];
         if (prof == null and output == .greedy and command.command != null) {
             errdefer self.needs_reset = true;
@@ -944,19 +1274,22 @@ pub const Engine = struct {
     }
 
     fn encodeOutput(self: *Engine, output: Output) !void {
+        if (output == .none) return;
+        try self.encodeHcRows(self.scratch, self.final_mix, 1, false, false);
+        try self.mark(.final_mix);
+        try self.encodeHead(output);
+        if (output != .hidden) try self.mark(.head);
+    }
+
+    fn encodeHead(self: *Engine, output: Output) !void {
         const s = &self.scratch;
         const state = self.gpu.state;
-        if (output != .none) {
-            try self.encodeHcRows(s.*, self.final_mix, 1, false, false);
-            try self.mark(.final_mix);
-            if (output == .greedy) {
-                try state.batchLmHeadArgmax(s.mix, s.winner, hidden, bf16, self.heads);
-            } else if (output == .logits) {
-                for (self.heads, self.score_buffers) |part, scores| {
-                    try state.batchLmHeadLogits(s.mix, scores, hidden, bf16, part);
-                }
-            }
-            if (output != .hidden) try self.mark(.head);
+        switch (output) {
+            .greedy => try state.batchLmHeadArgmax(s.mix, s.winner, hidden, bf16, self.heads),
+            .logits => for (self.heads, self.score_buffers) |part, scores| {
+                try state.batchLmHeadLogits(s.mix, scores, hidden, bf16, part);
+            },
+            .none, .hidden => {},
         }
     }
 
@@ -1030,29 +1363,29 @@ pub const Engine = struct {
                     if (order == .sequence) {
                         const dst = rows[0].lane.entries[l].attention.qsa;
                         const last = rows[rows.len - 1].position;
-                        const phase_words: u32 = @intCast(std.mem.alignForward(usize, (rotary / 2 + 1) * 4, state.storageBufferAlignment()) / 4);
+                        const phase_words: u32 = @intCast(std.mem.alignForward(usize, @sizeOf(Phase), state.storageBufferAlignment()) / @sizeOf(f32));
                         // Each row publishes disjoint KV positions. All rows
                         // can then attend in parallel against their own prefix.
-                        try state.batchQwenNanoQsaPrepareRows(.{ s.raw, s.k, s.v, dst.norms, s.phase, s.q_rot, dst.k_cache, dst.v_cache }, last, m, phase_words);
+                        try state.batchQwenNanoQsaPrepareRowsWithKv(.{ s.raw, s.k, s.v, dst.norms, s.phase, s.q_rot, dst.k_cache, dst.v_cache }, last, m, phase_words, self.kv);
                         try self.barrier();
-                        try state.batchQwenNanoQsaDecodeRows(.{ s.q_rot, dst.k_cache, dst.v_cache, s.raw, s.ctx, s.phase }, last, m, phase_words);
+                        try state.batchQwenNanoQsaDecodeRowsWithKv(.{ s.q_rot, dst.k_cache, dst.v_cache, s.raw, s.ctx, s.phase }, last, m, phase_words, self.kv);
                     } else {
                         for (rows, work.rows[0..rows.len]) |row, slot| {
                             const dst = row.lane.entries[l].attention.qsa;
                             if (row.parent) |src| if (row.position != 0) {
                                 const prev = src.entries[l].attention.qsa;
-                                const bytes = @as(usize, row.position) * kv_width * 4;
+                                const bytes = kvCacheBytes(row.position, self.kv);
                                 try state.batchCopyResidents(&.{
                                     .{ .source = prev.k_cache, .target = dst.k_cache, .bytes = bytes },
                                     .{ .source = prev.v_cache, .target = dst.v_cache, .bytes = bytes },
                                 });
                             };
-                            try state.batchQwenNanoQsaPrepare(.{ slot.raw, slot.k, slot.v, dst.norms, slot.phase, slot.q_rot, dst.k_cache, dst.v_cache }, row.position);
+                            try state.batchQwenNanoQsaPrepareRowsWithKv(.{ slot.raw, slot.k, slot.v, dst.norms, slot.phase, slot.q_rot, dst.k_cache, dst.v_cache }, row.position, 1, rotary / 2 + 1, self.kv);
                         }
                         try self.barrier();
                         for (rows, work.rows[0..rows.len]) |row, slot| {
                             const dst = row.lane.entries[l].attention.qsa;
-                            try state.batchQwenNanoQsaDecode(.{ slot.q_rot, dst.k_cache, dst.v_cache, slot.raw, slot.ctx, slot.phase }, row.position);
+                            try state.batchQwenNanoQsaDecodeRowsWithKv(.{ slot.q_rot, dst.k_cache, dst.v_cache, slot.raw, slot.ctx, slot.phase }, row.position, 1, rotary / 2 + 1, self.kv);
                         }
                     }
                     try self.barrier();
@@ -1234,7 +1567,7 @@ pub const Engine = struct {
     }
 
     fn encodeQsaStateRow(self: *Engine, s: Scratch, w: Qsa, position: u32) !void {
-        try recordQsa(self.gpu.state, .{
+        try recordQsaWithKv(self.gpu.state, .{
             .qg = s.raw,
             .key = s.k,
             .value = s.v,
@@ -1244,7 +1577,7 @@ pub const Engine = struct {
             .k_cache = w.k_cache,
             .v_cache = w.v_cache,
             .out = s.ctx,
-        }, position);
+        }, position, self.kv);
         try self.mark(.qsa_attention);
     }
 
@@ -1376,7 +1709,7 @@ pub const Engine = struct {
             .norm_query = try self.f32Weight(try withSuffix(file, stem, ".norm_query.weight", .bf16, &.{hc_width})),
             .norm_conv = try self.f32Weight(try withSuffix(file, stem, ".norm_conv.weight", .bf16, &.{hc_width})),
             .conv = try self.transposedConv(file, stem, ".conv1d.weight", hc_width),
-            .tail = .{ try self.buffer(hc_width * (taps - 1) * ple_dilation), try self.buffer(hc_width * (taps - 1) * ple_dilation) },
+            .tail = .{ try self.buffer(ple_tail_words), try self.buffer(ple_tail_words) },
         };
     }
 
@@ -1401,8 +1734,8 @@ pub const Engine = struct {
                 .v = try self.loadProjection(file, i, "self_attn.v_proj", hidden, kv_width),
                 .out = try self.loadProjection(file, i, "self_attn.o_proj", q_width, hidden),
                 .norms = try self.loadQsaNorms(file, layer),
-                .k_cache = try self.buffer(@as(usize, self.capacity) * kv_width),
-                .v_cache = try self.buffer(@as(usize, self.capacity) * kv_width),
+                .k_cache = try self.allocKvCache(),
+                .v_cache = try self.allocKvCache(),
             } } else .{ .gdn = .{
                 .qkv = try self.loadProjection(file, i, "linear_attn.in_proj_qkv", hidden, gdn_qkv),
                 .z = try self.loadProjection(file, i, "linear_attn.in_proj_z", hidden, gdn_out),
@@ -1411,8 +1744,8 @@ pub const Engine = struct {
                 .conv = try self.transposedConv(file, layer, ".linear_attn.conv1d.weight", gdn_qkv),
                 .params = try self.gdnParams(file, layer),
                 .norm = try self.f32Weight(try withSuffix(file, layer, ".linear_attn.norm.weight", .bf16, &.{gdn_dim})),
-                .tail = .{ try self.buffer(gdn_qkv * (taps - 1)), try self.buffer(gdn_qkv * (taps - 1)) },
-                .recurrent = try self.buffer(gdn_out * gdn_dim),
+                .tail = .{ try self.buffer(gdn_tail_words), try self.buffer(gdn_tail_words) },
+                .recurrent = try self.buffer(gdn_state_words),
             } },
             .mlp_hc = try self.loadHc(file, mhc, true),
             .router = try self.loadRouter(file, layer),
@@ -1472,18 +1805,180 @@ pub const Engine = struct {
         defer gate.bytes.deinit(self.allocator);
         var down: Slab = .{ .limit = range, .allocator = self.allocator };
         defer down.bytes.deinit(self.allocator);
-        var lookup: [experts][3][8]u32 = undefined;
-        for (&lookup, 0..) |*entry, expert| {
+        // Check the two descriptor ranges independently, including the
+        // expanded FP32 vectors, before allocating either large CPU slab.
+        const packed_pairs = try self.allocator.alloc([2]Packed, experts);
+        defer self.allocator.free(packed_pairs);
+        var gate_bytes: usize = 0;
+        var down_bytes: usize = 0;
+        for (packed_pairs, 0..) |*pair, expert| {
             var storage: [96]u8 = undefined;
             const gu = try std.fmt.bufPrint(&storage, "layers.{d}.experts.{d}.gate_up", .{ i, expert });
-            entry[0] = try gate.append(try readPacked(&file, gu, hidden, 2 * intermediate, true));
+            pair[0] = try readPacked(&file, gu, hidden, 2 * intermediate, true);
+            gate_bytes = try pair[0].slabEnd(gate_bytes, range);
             const dn = try std.fmt.bufPrint(&storage, "layers.{d}.experts.{d}.down", .{ i, expert });
-            entry[1] = try down.append(try readPacked(&file, dn, intermediate, hidden, true));
+            pair[1] = try readPacked(&file, dn, intermediate, hidden, true);
+            down_bytes = try pair[1].slabEnd(down_bytes, range);
+        }
+        try gate.bytes.ensureTotalCapacityPrecise(self.allocator, gate_bytes);
+        try down.bytes.ensureTotalCapacityPrecise(self.allocator, down_bytes);
+        var lookup: [experts][3][8]u32 = undefined;
+        for (&lookup, packed_pairs) |*entry, pair| {
+            entry[0] = try gate.append(pair[0]);
+            entry[1] = try down.append(pair[1]);
             entry[2] = @splat(std.math.maxInt(u32));
         }
         return .{ .gate = try self.upload(gate.bytes.items), .down = try self.upload(down.bytes.items), .lut = try self.upload(std.mem.asBytes(&lookup)) };
     }
 };
+
+test "Vulkan prefix snapshots account for packed KV and preserve M-RoPE state without a GPU" {
+    if (comptime !vk.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    const Transfer = struct {
+        regions: []const PrefixLayout.Region,
+        count: usize = 0,
+        fail_at: ?usize = null,
+
+        fn check(self: *@This(), id: Id, bytes: usize, offset: usize) !u8 {
+            if (self.fail_at == self.count) return error.TestTransferFailed;
+            const region = self.regions[self.count];
+            try t.expectEqual(region.id, id);
+            try t.expectEqual(region.bytes, bytes);
+            try t.expectEqual(@as(usize, 0), offset);
+            self.count += 1;
+            return @intCast(self.count);
+        }
+
+        fn readResident(self: *@This(), id: Id, out: [*]u8, bytes: usize, offset: usize) !void {
+            @memset(out[0..bytes], try self.check(id, bytes, offset));
+        }
+
+        fn writeResident(self: *@This(), id: Id, in: [*]const u8, bytes: usize, offset: usize) !void {
+            try t.expect(std.mem.allEqual(u8, in[0..bytes], try self.check(id, bytes, offset)));
+        }
+    };
+    var src: Engine = undefined;
+    var dst: Engine = undefined;
+    var src_layers: [layers]Layer = undefined;
+    var dst_layers: [layers]Layer = undefined;
+    var src_ids = [_]u32{ 17, 26, 42, 99 };
+    var dst_ids: [4]u32 = undefined;
+    var src_scores = [_]f32{ -1, 3, 0.25 };
+    var dst_scores: [3]f32 = undefined;
+    for ([_]*Engine{ &src, &dst }, [_]*[layers]Layer{ &src_layers, &dst_layers }, [_][]u32{ &src_ids, &dst_ids }, [_][]f32{ &src_scores, &dst_scores }, [_]Id{ 0, 1000 }) |lane, entries, history, results, base| {
+        lane.allocator = t.allocator;
+        lane.snapshot_owner = 7;
+        lane.capacity = @intCast(history.len);
+        lane.history = history;
+        lane.results = results;
+        lane.entries = entries;
+        lane.ple.tail = .{ base + 1, base + 2 };
+        lane.other_lanes = &.{};
+        for (entries, 0..) |*entry, i| {
+            var q: Qsa = undefined;
+            q.k_cache = base + 10 + 2 * i;
+            q.v_cache = q.k_cache + 1;
+            entry.attention = .{ .qsa = q };
+        }
+        var g: Gdn = undefined;
+        g.tail = .{ base + 3, base + 4 };
+        g.recurrent = base + 5;
+        entries[0].attention = .{ .gdn = g };
+        lane.resetSequence();
+    }
+    try t.expectError(error.InvalidLane, src.snapshotBytes(1));
+    try t.expectError(error.EmptyPrefix, src.snapshotBytes(0));
+    src.needs_reset = true;
+    try t.expectError(error.VulkanSequenceRequiresReset, src.snapshotBytes(0));
+    src.needs_reset = false;
+    src.selected = 1;
+    src.hidden_state = @splat(1.25);
+
+    for ([_]vk.NanoKv{ .bf16, .q8, .q4 }, [_]usize{ 2048, 544, 288 }) |kv, stride| {
+        src.kv = kv;
+        dst.kv = kv;
+        for ([_]Output{ .none, .hidden, .greedy, .logits }, [_]u32{ 1, 2, 3, 4 }) |output, position| {
+            src.position = position;
+            src.rope_delta = if (position == 1) 3 else -1;
+            src.current_output = output;
+            const layout = try src.snapshotLayout();
+            const parity = (position - 1) % 2;
+            const kv_bytes = @as(usize, position) * stride;
+            try t.expectEqual(PrefixLayout.Region{ .id = 1 + parity, .bytes = hc_width * (taps - 1) * ple_dilation * 4 }, layout.buffers[0]);
+            try t.expectEqual(PrefixLayout.Region{ .id = 3 + parity, .bytes = gdn_qkv * (taps - 1) * 4 }, layout.buffers[1]);
+            try t.expectEqual(PrefixLayout.Region{ .id = 5, .bytes = gdn_out * gdn_dim * 4 }, layout.buffers[2]);
+            try t.expectEqual(PrefixLayout.Region{ .id = 12, .bytes = kv_bytes }, layout.buffers[3]);
+            try t.expectEqual(PrefixLayout.Region{ .id = 13, .bytes = kv_bytes }, layout.buffers[4]);
+            const output_bytes: usize = switch (output) {
+                .none => 0,
+                .hidden, .greedy => hidden * 4,
+                .logits => (hidden + src_scores.len) * 4,
+            };
+            const required = try src.snapshotBytes(0);
+            try t.expectEqual(@as(usize, position) * 4 + output_bytes + (ple_tail_words + gdn_tail_words + gdn_state_words) * 4 + (layers - 1) * 2 * kv_bytes, required);
+
+            var read: Transfer = .{ .regions = &layout.buffers };
+            try t.expectError(error.SnapshotBudgetExceeded, src.capturePrefix(&read, required - 1));
+            try t.expectEqual(@as(usize, 0), read.count);
+            read.fail_at = 1;
+            try t.expectError(error.TestTransferFailed, src.capturePrefix(&read, required));
+            read.count = 0;
+            read.fail_at = null;
+            var snap = try src.capturePrefix(&read, required);
+            defer snap.deinit();
+            try t.expectEqual(@as(usize, position), snap.tokenCount());
+            try t.expectEqual(required, snap.byteSize());
+            try t.expectEqual(kv, snap.kv);
+            try t.expectEqual(src.rope_delta, snap.rope_delta);
+            try t.expectEqual(layout.buffers.len, read.count);
+
+            const dest_layout = try PrefixLayout.init(&dst, position, output);
+            var write: Transfer = .{ .regions = &dest_layout.buffers };
+            dst.resetSequence();
+            @memset(&dst_ids, 0);
+            dst.snapshot_owner = 8;
+            try t.expectError(error.InvalidPrefixSnapshot, dst.installPrefix(&write, &snap));
+            dst.snapshot_owner = src.snapshot_owner;
+            var wrong_kv = snap;
+            wrong_kv.kv = if (kv == .bf16) .q8 else .bf16;
+            try t.expectError(error.InvalidPrefixSnapshot, dst.installPrefix(&write, &wrong_kv));
+            var truncated = snap;
+            truncated.data.len -= 1;
+            try t.expectError(error.InvalidPrefixSnapshot, dst.installPrefix(&write, &truncated));
+            try t.expectEqual(@as(usize, 0), write.count);
+            try t.expect(!dst.needs_reset);
+
+            write.fail_at = 1;
+            try t.expectError(error.TestTransferFailed, dst.installPrefix(&write, &snap));
+            try t.expect(dst.needs_reset);
+            try t.expectEqual(@as(u32, 0), dst.position);
+            try t.expectEqual(@as(i32, 0), dst.rope_delta);
+            write.count = 0;
+            write.fail_at = null;
+            try dst.installPrefix(&write, &snap);
+            try t.expectEqual(dest_layout.buffers.len, write.count);
+            try t.expectEqual(position, dst.position);
+            // The next text token uses the same logical angle after the restore.
+            var source_phase: Phase = undefined;
+            var restored_phase: Phase = undefined;
+            scalarPhase(&source_phase, src.position, src.rope_delta);
+            scalarPhase(&restored_phase, dst.position, dst.rope_delta);
+            try t.expectEqualSlices(f32, &source_phase, &restored_phase);
+            try t.expectEqual(output, dst.current_output);
+            try t.expectEqualSlices(u32, src_ids[0..position], dst_ids[0..position]);
+            try t.expect(std.mem.allEqual(u32, dst_ids[position..], 0));
+            try t.expect(!dst.needs_reset);
+            if (output == .none) {
+                try t.expectEqual(null, dst.hiddenState());
+            } else {
+                try t.expectEqualSlices(f32, &src.hidden_state, dst.hiddenState().?);
+            }
+            if (output == .greedy or output == .logits) try t.expectEqual(src.selected, dst.winner());
+            if (output == .logits) try t.expectEqualSlices(f32, &src_scores, dst.logits());
+        }
+    }
+}
 
 fn openShard(a: Allocator, root: []const u8, filename: []const u8, layer: ?usize) !File {
     const path = try std.Io.Dir.path.join(a, &.{ root, filename });
@@ -1525,63 +2020,366 @@ fn f16At(bytes: []const u8, i: usize) f32 {
     return @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little))));
 }
 
-const Packed = struct { trellis: []const u8, suh: safetensors.Tensor, svh: safetensors.Tensor, scales: safetensors.Tensor, rate: u32 };
+const Packed = struct {
+    trellis: []const u8,
+    suh: safetensors.Tensor,
+    svh: safetensors.Tensor,
+    scales: safetensors.Tensor,
+    rate: u32,
+
+    fn slabEnd(p: Packed, offset: usize, limit: u32) !usize {
+        return expertSlabEnd(offset, limit, p.trellis.len, .{ p.suh.bytes.len, p.svh.bytes.len, p.scales.bytes.len });
+    }
+};
+
+fn packedRate(t: safetensors.Tensor, k: u32, n: u32, routed: bool) ?u32 {
+    if (t.dtype != .i16 or k == 0 or n == 0 or k % 16 != 0 or n % 16 != 0 or
+        t.shape.len != 3 or t.shape[0] != k / 16 or t.shape[1] != n / 16) return null;
+    const words = t.shape[2];
+    // A 16x16 tile stores 16 I16 words per bit/weight; shaders use rate_x2.
+    switch (words) {
+        16, 24, 32, 40, 56 => if (!routed) return null,
+        48, 64 => {},
+        80, 96 => if (routed) return null,
+        else => return null,
+    }
+    return @intCast(words / 8);
+}
+
 fn readPacked(file: *const File, stem: []const u8, k: u32, n: u32, routed: bool) !Packed {
     var name: [256]u8 = undefined;
     const key = try std.fmt.bufPrint(&name, "{s}.trellis", .{stem});
     const t = try file.get(key);
-    if (t.dtype != .i16 or t.shape.len != 3 or t.shape[0] != k / 16 or t.shape[1] != n / 16 or
-        !(if (routed) switch (t.shape[2]) {
-            24, 32, 40, 48 => true,
-            else => false,
-        } else t.shape[2] == 64))
-    {
-        std.log.err("{s}: invalid Nano-EXL3 trellis {s} {any}", .{ key, @tagName(t.dtype), t.shape });
+    const rate = packedRate(t, k, n, routed) orelse {
+        std.log.err("{s}: invalid EXL3 trellis {s} {any}", .{ key, @tagName(t.dtype), t.shape });
         return error.InvalidTensorShape;
-    }
+    };
     return .{
         .trellis = t.bytes,
         .suh = try withSuffix(file, stem, ".suh", .f16, &.{k}),
         .svh = try withSuffix(file, stem, ".svh", .f16, &.{n}),
         .scales = try withSuffix(file, stem, ".out_scales", .f16, &.{n}),
-        .rate = @intCast(t.shape[2] / 8),
+        .rate = rate,
     };
+}
+
+fn expertSlabEnd(offset: usize, limit: u32, trellis_bytes: usize, f16_bytes: [3]usize) !usize {
+    const invalid = error.VulkanExpertSlabExceedsStorageRange;
+    if ((offset | trellis_bytes) % 4 != 0 or offset > limit or trellis_bytes > limit - offset) return invalid;
+    var end = offset + trellis_bytes;
+    for (f16_bytes) |len| {
+        if (len % 2 != 0 or len > (limit - end) / 2) return invalid;
+        end += len * 2;
+    }
+    return end;
 }
 
 const Slab = struct {
     bytes: std.ArrayList(u8) = .empty,
-    limit: usize,
+    limit: u32,
     allocator: Allocator,
 
-    fn reserve(self: *Slab, bytes: usize) !struct { offset: u32, dst: []u8 } {
-        const offset = self.bytes.items.len;
-        if (bytes % 4 != 0 or offset > self.limit or bytes > self.limit - offset) return error.VulkanExpertSlabExceedsStorageRange;
-        return .{ .offset = @intCast(offset / 4), .dst = try self.bytes.addManyAsSlice(self.allocator, bytes) };
-    }
-
-    fn vector(self: *Slab, input: safetensors.Tensor) !u32 {
-        const buf = try self.reserve(input.bytes.len * 2);
-        for (0..input.bytes.len / 2) |i| {
-            std.mem.writeInt(u32, buf.dst[i * 4 ..][0..4], @bitCast(f16At(input.bytes, i)), .little);
-        }
-        return buf.offset;
-    }
-
     fn append(self: *Slab, p: Packed) ![8]u32 {
-        const t = try self.reserve(p.trellis.len);
-        @memcpy(t.dst, p.trellis);
-        return .{ t.offset, try self.vector(p.suh), try self.vector(p.svh), try self.vector(p.scales), p.rate, 0xffffffff, 0xffffffff, 0 };
+        const start = self.bytes.items.len;
+        const end = try p.slabEnd(start, self.limit);
+        const dst = try self.bytes.addManyAsSlice(self.allocator, end - start);
+        @memcpy(dst[0..p.trellis.len], p.trellis);
+        var pos = p.trellis.len;
+        var entry: [8]u32 = .{ @intCast(start / 4), 0, 0, 0, p.rate, 0xffffffff, 0xffffffff, 0 };
+        for ([_]safetensors.Tensor{ p.suh, p.svh, p.scales }, entry[1..4]) |input, *offset| {
+            offset.* = @intCast((start + pos) / 4);
+            for (0..input.bytes.len / 2) |i| {
+                std.mem.writeInt(u32, dst[pos..][0..4], @bitCast(f16At(input.bytes, i)), .little);
+                pos += 4;
+            }
+        }
+        return entry;
     }
 };
 
-test "indexed Nano slab offsets are word units and F16 vectors become FP32" {
+test "Vulkan checkpoint EXL3 trellis shape accepts exactly the routed and dense rates" {
+    const expect = std.testing.expectEqual;
+    var t: safetensors.Tensor = .{ .dtype = .i16, .shape = undefined, .bytes = &.{}, .offset = 0 };
+    for (0..145) |words| {
+        t.shape = &.{ 8, 24, words };
+        const routed: ?u32 = switch (words) {
+            16 => 2,
+            24 => 3,
+            32 => 4,
+            40 => 5,
+            48 => 6,
+            56 => 7,
+            64 => 8,
+            else => null,
+        };
+        const dense: ?u32 = switch (words) {
+            48 => 6,
+            64 => 8,
+            80 => 10,
+            96 => 12,
+            else => null,
+        };
+        try expect(routed, packedRate(t, 128, 384, true));
+        try expect(dense, packedRate(t, 128, 384, false));
+    }
+    for ([_][]const usize{ &.{}, &.{8}, &.{ 8, 24 }, &.{ 8, 24, 64, 1 }, &.{ 24, 8, 64 }, &.{ 8, 23, 64 }, &.{ 9, 24, 64 } }) |shape| {
+        t.shape = shape;
+        try expect(null, packedRate(t, 128, 384, true));
+        try expect(null, packedRate(t, 128, 384, false));
+    }
+    t.shape = &.{ 8, 24, 64 };
+    try expect(null, packedRate(t, 129, 384, true));
+    try expect(null, packedRate(t, 128, 385, false));
+    t.shape = &.{ 0, 0, 64 };
+    try expect(null, packedRate(t, 0, 0, true));
+    t.shape = &.{ 8, 24, 64 };
+    for ([_]DType{ .f16, .u16, .i32 }) |dtype| {
+        t.dtype = dtype;
+        try expect(null, packedRate(t, 128, 384, true));
+        try expect(null, packedRate(t, 128, 384, false));
+    }
+}
+
+test "Vulkan checkpoint EXL3 loads mixed routed and dense rates from safetensors" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.Io.Dir.path.join(a, &.{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path, "projection" });
+    defer a.free(path);
+    for ([_]usize{ 16, 24, 32, 40, 48, 56, 64, 80, 96 }) |words| {
+        const k = 128;
+        const n = 256;
+        const trellis_end = (k / 16) * (n / 16) * words * 2;
+        const suh_end = trellis_end + k * 2;
+        const svh_end = suh_end + n * 2;
+        const end = svh_end + n * 2;
+        const header = try std.fmt.allocPrint(a,
+            \\{{"proj.trellis":{{"dtype":"I16","data_offsets":[0,{d}],"shape":[8,16,{d}]}},
+            \\"proj.suh":{{"dtype":"F16","data_offsets":[{d},{d}],"shape":[128]}},
+            \\"proj.svh":{{"dtype":"F16","data_offsets":[{d},{d}],"shape":[256]}},
+            \\"proj.out_scales":{{"dtype":"F16","data_offsets":[{d},{d}],"shape":[256]}}}}
+        , .{ trellis_end, words, trellis_end, suh_end, suh_end, svh_end, svh_end, end });
+        defer a.free(header);
+        // Odd header lengths deliberately exercise unaligned data offsets.
+        const header_len = header.len | 1;
+        const contents = try a.alloc(u8, 8 + header_len + end);
+        defer a.free(contents);
+        std.mem.writeInt(u64, contents[0..8], header_len, .little);
+        @memcpy(contents[8..][0..header.len], header);
+        @memset(contents[8 + header.len .. 8 + header_len], ' ');
+        const data = contents[8 + header_len ..];
+        @memset(data[0..trellis_end], @intCast(words));
+        @memset(data[trellis_end..suh_end], 0x11);
+        @memset(data[suh_end..svh_end], 0x22);
+        @memset(data[svh_end..end], 0x33);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "projection", .data = contents });
+        {
+            var file = try File.open(a, path);
+            defer file.deinit();
+            for ([_]bool{ true, false }) |routed| {
+                if (if (routed) words > 64 else words < 48 or words == 56) continue;
+                const p = try readPacked(&file, "proj", k, n, routed);
+                try std.testing.expectEqual(words / 8, p.rate);
+                try std.testing.expectEqualSlices(u8, data[0..trellis_end], p.trellis);
+                try std.testing.expectEqualSlices(u8, data[trellis_end..suh_end], p.suh.bytes);
+                try std.testing.expectEqualSlices(u8, data[suh_end..svh_end], p.svh.bytes);
+                try std.testing.expectEqualSlices(u8, data[svh_end..end], p.scales.bytes);
+            }
+            try std.testing.expectError(error.TensorNotFound, readPacked(&file, "absent", k, n, true));
+        }
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "projection", .data = contents[0 .. contents.len - 1] });
+        try std.testing.expectError(error.InvalidOffsets, File.open(a, path));
+    }
+}
+
+test "Vulkan checkpoint EXL3 expert slabs size mixed rates independently" {
+    const MiB = 1024 * 1024;
+    // Synthetic 2.8125 bpw Ultra-style layer. Disk payload uses FP16
+    // vectors; Vulkan descriptors must fit the larger FP32 upload spans.
+    var gate: usize = 0;
+    var down: usize = 0;
+    for (0..experts) |expert| {
+        const rate: usize = if (expert < 128) 4 else if (expert < 224) 7 else 8;
+        gate = try expertSlabEnd(gate, 256 * MiB, hidden * (2 * intermediate) * rate / 16, .{ 2 * hidden, 4 * intermediate, 4 * intermediate });
+        down = try expertSlabEnd(down, 256 * MiB, intermediate * hidden * rate / 16, .{ 2 * intermediate, 2 * hidden, 2 * hidden });
+    }
+    try std.testing.expectEqual(184 * MiB, gate);
+    try std.testing.expectEqual(94 * MiB + MiB / 2, down);
+    try std.testing.expect(gate + down > 256 * MiB);
+    try std.testing.expectError(error.VulkanExpertSlabExceedsStorageRange, expertSlabEnd(0, 128 * MiB, gate, .{ 0, 0, 0 }));
+    // A bank can also contain all 4-bpw gate/up records. Even a 256-MiB
+    // device range would then be too small once the FP32 vectors are added.
+    const gate_4bpw = experts * hidden * (2 * intermediate) / 2;
+    const gate_vectors_f16 = experts * 2 * (hidden + 4 * intermediate);
+    try std.testing.expectEqual(260 * MiB, try expertSlabEnd(0, 260 * MiB, gate_4bpw, .{ gate_vectors_f16, 0, 0 }));
+    try std.testing.expectError(error.VulkanExpertSlabExceedsStorageRange, expertSlabEnd(0, 256 * MiB, gate_4bpw, .{ gate_vectors_f16, 0, 0 }));
+    try std.testing.expectEqual(gate, try expertSlabEnd(0, @intCast(gate), gate - 8, .{ 2, 0, 2 }));
+    try std.testing.expectError(error.VulkanExpertSlabExceedsStorageRange, expertSlabEnd(0, @intCast(gate - 1), gate - 8, .{ 2, 0, 2 }));
+    try std.testing.expectError(error.VulkanExpertSlabExceedsStorageRange, expertSlabEnd(3, 32, 4, .{ 2, 2, 2 }));
+    try std.testing.expectError(error.VulkanExpertSlabExceedsStorageRange, expertSlabEnd(0, 32, 3, .{ 2, 2, 2 }));
+    try std.testing.expectError(error.VulkanExpertSlabExceedsStorageRange, expertSlabEnd(0, 32, 4, .{ 3, 2, 2 }));
+    try std.testing.expectError(error.VulkanExpertSlabExceedsStorageRange, expertSlabEnd(0, 32, 4, .{ std.math.maxInt(usize) - 1, 2, 2 }));
+    try std.testing.expectError(error.VulkanExpertSlabExceedsStorageRange, expertSlabEnd(36, 32, 4, .{ 2, 2, 2 }));
+}
+
+test "Vulkan QSA KV formats validate and account for storage-buffer range" {
+    if (!vk.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    for (0..256) |n| switch (n) {
+        16, 8, 4 => try t.expectEqual(n, @backingInt(try vk.NanoKv.fromBits(@intCast(n)))),
+        else => try t.expectError(error.InvalidKvBits, vk.NanoKv.fromBits(@intCast(n))),
+    };
+    for ([_]vk.NanoKv{ .bf16, .q8, .q4 }, [_]usize{ 2048, 544, 288 }) |kv, stride| {
+        const bytes = 4096 * stride;
+        try t.expectEqual(stride, kvCacheBytes(1, kv));
+        try t.expectEqual(bytes, kvCacheBytes(4096, kv));
+        try checkKvStorageRange(4096, kv, @intCast(bytes));
+        try t.expectError(error.VulkanContextExceedsStorageRange, checkKvStorageRange(4096, kv, @intCast(bytes - 1)));
+    }
+    const range = 128 * 1024 * 1024;
+    try t.expectError(error.VulkanContextExceedsStorageRange, checkKvStorageRange(131_072, .bf16, range));
+    try checkKvStorageRange(131_072, .q8, range);
+    try t.expectError(error.VulkanContextExceedsStorageRange, checkKvStorageRange(262_144, .q8, range));
+    try checkKvStorageRange(262_144, .q4, range);
+}
+
+test "Vulkan vision packs interleaved M-RoPE angles into the existing physical QSA row" {
+    const t = std.testing;
+    var packed_phase: Phase = undefined;
+    const coords: mrope.Position = .{ 13, 29, 47 };
+    const physical: u32 = 91;
+    axialPhase(&packed_phase, physical, coords);
+    const ref = try mrope.phase(coords);
+    for (packed_phase[0..32], ref, 0..) |angle, expected, i| {
+        // Compare both the actual angles and the rotation used by the shader.
+        const frequency = std.math.pow(f64, 10_000_000, -@as(f64, @floatFromInt(i)) / 32.0);
+        const expected_angle: f32 = @floatCast(@as(f64, @floatFromInt(coords[i % 3])) * frequency);
+        try t.expectApproxEqRel(expected_angle, angle, 2e-7);
+        try t.expectApproxEqAbs(expected.cos, @cos(angle), 2e-6);
+        try t.expectApproxEqAbs(expected.sin, @sin(angle), 2e-6);
+    }
+    try t.expectEqual(physical, @as(u32, @bitCast(packed_phase[32])));
+    try t.expectEqual(33 * 4, @sizeOf(Phase));
+
+    var scalar: Phase = undefined;
+    scalarPhase(&scalar, physical, 0);
+    axialPhase(&packed_phase, physical, @splat(physical));
+    try t.expectEqualSlices(f32, &scalar, &packed_phase);
+    for (scalar[0..32], 0..) |angle, i| {
+        const old_angle = @as(f32, @floatFromInt(physical)) * @as(f32, @floatCast(std.math.pow(f64, theta, -2.0 * @as(f64, @floatFromInt(i)) / rotary)));
+        try t.expectEqual(old_angle, angle);
+    }
+}
+
+test "Vulkan vision embedding rows retain feature offsets across slabs and fill all HC streams" {
+    const t = std.testing;
+    const count = prefill_chunk + 2;
+    const positions: [count]mrope.Position = @splat(.{ 3, 5, 6 });
+    const rows = [_]usize{ 1, prefill_chunk - 1, prefill_chunk, count - 1 };
+    var features: [rows.len * hidden]f32 = @splat(0);
+    for (0..rows.len) |i| {
+        // BF16 midpoint with odd low BF16 bit rounds up (ties to even).
+        features[i * hidden] = @bitCast(@as(u32, 0x3f818000));
+        features[(i + 1) * hidden - 1] = @floatFromInt(i + 2);
+    }
+    var it = try VisionRows.init(.{ .positions = &positions, .rows = &rows, .features = &features }, count, 10, 0);
+    var n: usize = 0;
+    for (0..count) |i| {
+        const row = it.next();
+        try t.expectEqual(positions[i], row.position);
+        if (row.feature) |feature| {
+            try t.expectEqual(rows[n], i);
+            try t.expectEqual(&features[n * hidden], &feature[0]);
+            var h: [hc_width]f32 = @splat(-1);
+            visionEmbedding(&h, feature);
+            try t.expectEqual(@as(u32, 0x3f820000), @as(u32, @bitCast(h[0])));
+            try t.expectEqual(@as(f32, 0), h[1]);
+            try t.expectEqual(@as(f32, @floatFromInt(n + 2)), h[hidden - 1]);
+            for (1..streams) |s| try t.expectEqualSlices(f32, h[0..hidden], h[s * hidden ..][0..hidden]);
+            n += 1;
+        } else try t.expect(std.mem.indexOfScalar(usize, &rows, i) == null);
+    }
+    try t.expectEqual(rows.len, n);
+}
+
+test "Vulkan vision decode offset matches CPU prompt expansion across slices and clears on reset" {
+    const t = std.testing;
+    const tokens = [_]u32{ 9, 1, 2, 2, 2, 2, 8, 1, 3, 3, 3, 3, 7 };
+    var positions = try mrope.positionIds(t.allocator, &tokens, &.{.{ .t = 1, .h = 4, .w = 4 }}, &.{.{ .t = 2, .h = 2, .w = 4 }}, 2, .{ .start = 1, .image = 2, .video = 3 });
+    defer positions.deinit(t.allocator);
+    const rows = [_]usize{ 2, 3, 4, 5, 8, 9, 10, 11 };
+    const features: [rows.len * hidden]f32 = @splat(0);
+    const prompt: VisionPrompt = .{ .positions = positions.values, .rows = &rows, .features = &features };
+    const whole = try VisionRows.init(prompt, tokens.len, 0, 0);
+    try t.expectEqual(positions.delta, whole.delta);
+    // Split the real expanded prompt inside a video and end on text alone.
+    const head = try VisionRows.init(.{ .positions = positions.values[0..9], .rows = rows[0..5], .features = features[0 .. 5 * hidden] }, 9, 0, 0);
+    const body = try VisionRows.init(.{ .positions = positions.values[9..12], .rows = &.{ 0, 1, 2 }, .features = features[5 * hidden ..] }, 3, 9, head.delta);
+    const tail = try VisionRows.init(.{ .positions = positions.values[12..], .rows = &.{}, .features = &.{} }, 1, 12, body.delta);
+    try t.expectEqual(whole.delta, tail.delta);
+
+    // Slice immediately after a high W coordinate, then continue with a
+    // smaller current maximum: do not rewind the next logical position.
+    const first = try VisionRows.init(.{ .positions = &.{.{ 2, 2, 6 }}, .rows = &.{0}, .features = features[0..hidden] }, 1, 3, 0);
+    const second = try VisionRows.init(.{ .positions = &.{.{ 2, 3, 2 }}, .rows = &.{0}, .features = features[hidden..][0..hidden] }, 1, 4, first.delta);
+    try t.expectEqual(@as(i32, 7), 5 + second.delta);
+
+    var phase: Phase = undefined;
+    scalarPhase(&phase, tokens.len, whole.delta);
+    try t.expectEqual(@as(f32, 9), phase[0]);
+    try t.expectEqual(@as(u32, tokens.len), @as(u32, @bitCast(phase[32])));
+    scalarPhase(&phase, tokens.len + 1, whole.delta);
+    try t.expectEqual(@as(f32, 10), phase[0]);
+    var lane: Engine = undefined;
+    lane.rope_delta = whole.delta;
+    lane.position = tokens.len;
+    lane.resetSequence();
+    try t.expectEqual(@as(i32, 0), lane.rope_delta);
+    try t.expectEqual(@as(u32, 0), lane.position);
+}
+
+test "Vulkan vision validates sparse slice shape before consuming rows" {
+    const t = std.testing;
+    var prompt: VisionPrompt = .{ .positions = &.{ .{ 1, 1, 2 }, .{ 3, 3, 3 } }, .rows = &.{1}, .features = &.{} };
+    try t.expectError(error.InvalidVisionPrompt, VisionRows.init(prompt, 1, 0, 0));
+    try t.expectError(error.InvalidVisionPrompt, VisionRows.init(prompt, 2, 0, 0));
+    const features: [2 * hidden]f32 = @splat(0);
+    prompt.features = features[0..hidden];
+    prompt.rows = &.{2};
+    try t.expectError(error.InvalidVisionPrompt, VisionRows.init(prompt, 2, 0, 0));
+    prompt.features = &features;
+    prompt.rows = &.{ 1, 1 };
+    try t.expectError(error.InvalidVisionPrompt, VisionRows.init(prompt, 2, 0, 0));
+    prompt.rows = &.{ 1, 0 };
+    try t.expectError(error.InvalidVisionPrompt, VisionRows.init(prompt, 2, 0, 0));
+
+    prompt.rows = &.{1};
+    var nonfinite: [hidden]f32 = @splat(0);
+    nonfinite[hidden - 1] = std.math.nan(f32);
+    prompt.features = &nonfinite;
+    try t.expectError(error.InvalidVisionFeature, VisionRows.init(prompt, 2, 0, 0));
+    prompt.rows = &.{};
+    prompt.features = &.{};
+    _ = try VisionRows.init(prompt, 2, 0, 0); // text-only suffix of a media request
+    for ([_]i64{ -1, native_shape.context_limit }) |invalid| {
+        prompt.positions = &.{ .{ 1, invalid, 2 }, .{ 3, 3, 3 } };
+        try t.expectError(error.InvalidVisionPosition, VisionRows.init(prompt, 2, 0, 0));
+    }
+}
+
+test "Vulkan checkpoint EXL3 expert LUT stores word offsets, per-entry rates and FP32 vectors" {
     const Tensor = safetensors.Tensor;
     const a = std.testing.allocator;
-    var slab: Slab = .{ .limit = 16, .allocator = a };
+    var slab: Slab = .{ .limit = 36, .allocator = a };
     defer slab.bytes.deinit(a);
     const scalar: Tensor = .{ .dtype = .f16, .shape = &.{1}, .bytes = &.{ 0, 0x3c }, .offset = 0 };
-    const p: Packed = .{ .trellis = &.{ 1, 2, 3, 4 }, .suh = scalar, .svh = scalar, .scales = scalar, .rate = 3 };
+    var p: Packed = .{ .trellis = &.{ 1, 2, 3, 4 }, .suh = scalar, .svh = scalar, .scales = scalar, .rate = 3 };
     try std.testing.expectEqual([8]u32{ 0, 1, 2, 3, 3, 0xffffffff, 0xffffffff, 0 }, try slab.append(p));
-    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 0, 0, 0x80, 0x3f, 0, 0, 0x80, 0x3f, 0, 0, 0x80, 0x3f }, slab.bytes.items);
+    p.rate = 7;
+    try std.testing.expectEqual([8]u32{ 4, 5, 6, 7, 7, 0xffffffff, 0xffffffff, 0 }, try slab.append(p));
+    // The trellis alone would fit; failure must not append a partial record.
     try std.testing.expectError(error.VulkanExpertSlabExceedsStorageRange, slab.append(p));
+    const one = &.{ 1, 2, 3, 4, 0, 0, 0x80, 0x3f, 0, 0, 0x80, 0x3f, 0, 0, 0x80, 0x3f };
+    try std.testing.expectEqualSlices(u8, one, slab.bytes.items[0..16]);
+    try std.testing.expectEqualSlices(u8, one, slab.bytes.items[16..]);
 }

@@ -129,6 +129,10 @@ pub const Kernel = enum {
     qwen_hc_residual,
     qwen_nano_qsa_prepare,
     qwen_nano_qsa_decode,
+    qwen_nano_qsa_prepare_q8,
+    qwen_nano_qsa_decode_q8,
+    qwen_nano_qsa_prepare_q4,
+    qwen_nano_qsa_decode_q4,
     qwen_nano_gdn_prepare,
     qwen_nano_gdn_recur,
     qwen_nano_gdn_rms,
@@ -162,6 +166,22 @@ pub const Kernel = enum {
     indexed_exl3_dot_single,
     indexed_exl3_dot_had_single,
     indexed_exl3_down_single,
+    exl3_dense_dot_r2,
+    exl3_dense_dot_r12,
+    exl3_dense_dot_rows_r2,
+    exl3_dense_dot_rows_r12,
+    exl3_fused1_r2,
+    exl3_fused1_r12,
+    exl3_fused4_r2,
+    exl3_fused4_r12,
+    exl3_fused8_r2,
+    exl3_fused8_r12,
+    exl3_fused1_bias_r2,
+    exl3_fused1_bias_r12,
+    exl3_fused4_bias_r2,
+    exl3_fused4_bias_r12,
+    exl3_fused8_bias_r2,
+    exl3_fused8_bias_r12,
 };
 pub const deepseek_v41_push_bytes = 8 * @sizeOf(u32);
 const deepseek_v41_lanes = 32;
@@ -191,6 +211,47 @@ const Nano = struct {
     const gdn_qkv = 2 * 16 * gdn_dim + gdn_y;
     const gdn_packed = gdn_qkv + 2 * gdn_heads;
 };
+
+pub const NanoKv = enum(u8) {
+    bf16 = 16, // Keep the original cache: one BF16-rounded FP32 word per value.
+    q8 = 8,
+    q4 = 4,
+
+    pub fn fromBits(bits: u8) error{InvalidKvBits}!NanoKv {
+        return switch (bits) {
+            16 => .bf16,
+            8 => .q8,
+            4 => .q4,
+            else => error.InvalidKvBits,
+        };
+    }
+
+    /// Bytes per token in one K or V buffer. Packed heads match Metal:
+    /// one BF16 scale per 32 values, followed by Q8 bytes or Q4 nibbles.
+    pub fn tokenBytes(self: NanoKv) usize {
+        return switch (self) {
+            .bf16 => Nano.kv_width * @sizeOf(f32),
+            .q8, .q4 => Nano.kv_width * (@as(usize, @backingInt(self))) / 8 + Nano.kv_width / 32 * @sizeOf(u16),
+        };
+    }
+
+    fn prepareKernel(self: NanoKv) Kernel {
+        return switch (self) {
+            .bf16 => .qwen_nano_qsa_prepare,
+            .q8 => .qwen_nano_qsa_prepare_q8,
+            .q4 => .qwen_nano_qsa_prepare_q4,
+        };
+    }
+
+    fn decodeKernel(self: NanoKv) Kernel {
+        return switch (self) {
+            .bf16 => .qwen_nano_qsa_decode,
+            .q8 => .qwen_nano_qsa_decode_q8,
+            .q4 => .qwen_nano_qsa_decode_q4,
+        };
+    }
+};
+
 const SpecTable = std.enums.EnumArray(Kernel, Spec);
 const fixed_exl3_rates = @import("build_options").exl3_fixed_rates;
 const fused_exl3_kernels = [_]Kernel{ .exl3_fused1, .exl3_fused4, .exl3_fused8, .exl3_fused1_bias, .exl3_fused4_bias, .exl3_fused8_bias };
@@ -301,6 +362,10 @@ const specs = addFixedExl3Specs(SpecTable.initDefault(.{ .filename = "", .bindin
     .qwen_hc_residual = .{ .filename = "qwen_hc_residual.spv", .bindings = 3, .push_bytes = 0 },
     .qwen_nano_qsa_prepare = .{ .filename = "qwen_nano_qsa_prepare.spv", .bindings = 8, .push_bytes = @sizeOf(u32) },
     .qwen_nano_qsa_decode = .{ .filename = "qwen_nano_qsa_decode.spv", .bindings = 6, .push_bytes = @sizeOf(u32) },
+    .qwen_nano_qsa_prepare_q8 = .{ .filename = "qwen_nano_qsa_prepare_q8.spv", .bindings = 8, .push_bytes = @sizeOf(u32) },
+    .qwen_nano_qsa_decode_q8 = .{ .filename = "qwen_nano_qsa_decode_q8.spv", .bindings = 6, .push_bytes = @sizeOf(u32) },
+    .qwen_nano_qsa_prepare_q4 = .{ .filename = "qwen_nano_qsa_prepare_q4.spv", .bindings = 8, .push_bytes = @sizeOf(u32) },
+    .qwen_nano_qsa_decode_q4 = .{ .filename = "qwen_nano_qsa_decode_q4.spv", .bindings = 6, .push_bytes = @sizeOf(u32) },
     .qwen_nano_gdn_prepare = .{ .filename = "qwen_nano_gdn_prepare.spv", .bindings = 8, .push_bytes = @sizeOf(u32) },
     .qwen_nano_gdn_recur = .{ .filename = "qwen_nano_gdn_recur.spv", .bindings = 3, .push_bytes = @sizeOf(u32) },
     .qwen_nano_gdn_rms = .{ .filename = "qwen_nano_gdn_rms.spv", .bindings = 4, .push_bytes = @sizeOf(common.RmsPush) },
@@ -2977,6 +3042,30 @@ pub const State = struct {
         }
     }
 
+    const IndexedExl3Scratch = struct {
+        rotated: usize,
+        mid: usize,
+        dots: usize,
+        rows: usize,
+        offset: usize,
+        bytes: usize,
+
+        fn layout(config: common.IndexedMoePush, m: u32, planes: u32, parts: u32, alignment: usize) !IndexedExl3Scratch {
+            // Scratch is FP32, independent of the per-expert trellis rates.
+            const routes = m * config.top_k;
+            const rotated_size = try common.tensorBytes(&.{ routes, planes, config.in });
+            const mid_size = try common.tensorBytes(&.{ routes, config.intermediate });
+            const route_map = if (m == 1) 0 else @max(rotated_size, mid_size) + try common.tensorBytes(&.{ routes, 4 });
+            const rotated = @max(rotated_size, route_map);
+            const mid = @max(mid_size, route_map);
+            const dots = try common.tensorBytes(&.{ routes, parts, 2, config.intermediate });
+            const rows = try common.tensorBytes(&.{ routes, config.out + 1 });
+            // Alternate two non-overlapping scratch spans across stages.
+            const offset = std.mem.alignForward(usize, @max(rotated, mid), alignment);
+            return .{ .rotated = rotated, .mid = mid, .dots = dots, .rows = rows, .offset = offset, .bytes = offset + @max(dots, rows) };
+        }
+    };
+
     fn batchIndexedExl3(self: *State, bindings: [9]vk.VkDescriptorBufferInfo, config: common.IndexedMoePush, split: bool, m: u32, shared: ?SharedMoeBindings) !void {
         if (5 > batch_max_dispatches - self.batch_dispatches) return report("Too many indexed EXL3 dispatches in batch", .{});
         const block = common.exl3_block;
@@ -2986,25 +3075,15 @@ pub const State = struct {
         var push = IndexedExl3Push{ .moe = config, .parts = parts };
         if (m > 1) push.moe.rank = m;
         const routes = m * config.top_k;
-        const rotated_size = try common.tensorBytes(&.{ routes, planes, config.in });
-        const mid_size = try common.tensorBytes(&.{ routes, config.intermediate });
-        const route_map = if (m == 1) 0 else @max(rotated_size, mid_size) + try common.tensorBytes(&.{ routes, 4 });
-        const rotated_bytes = @max(rotated_size, route_map);
-        const mid_bytes = @max(mid_size, route_map);
-        const dots_bytes = try common.tensorBytes(&.{ routes, parts, 2, config.intermediate });
-        const rows_bytes = try common.tensorBytes(&.{ routes, config.out + 1 });
-        // Alternate two non-overlapping scratch spans across stages. The
-        // same batch scratch allocator keeps a grown buffer alive until submit.
-        const offset = std.mem.alignForward(usize, @max(rotated_bytes, mid_bytes), @intCast(self.properties.limits.minStorageBufferOffsetAlignment));
-        const bytes = offset + @max(dots_bytes, rows_bytes);
-        try self.checkRange(bytes);
-        try self.ensureBatchRotated(bytes);
-        const rotated = self.batch_rotated.bind(rotated_bytes);
-        const mid = self.batch_rotated.bind(mid_bytes);
-        var dots = self.batch_rotated.bind(dots_bytes);
-        var rows = self.batch_rotated.bind(rows_bytes);
-        dots.offset = offset;
-        rows.offset = offset;
+        const scratch = try IndexedExl3Scratch.layout(config, m, planes, parts, self.storageBufferAlignment());
+        try self.checkRange(scratch.bytes);
+        try self.ensureBatchRotated(scratch.bytes);
+        const rotated = self.batch_rotated.bind(scratch.rotated);
+        const mid = self.batch_rotated.bind(scratch.mid);
+        var dots = self.batch_rotated.bind(scratch.dots);
+        var rows = self.batch_rotated.bind(scratch.rows);
+        dots.offset = scratch.offset;
+        rows.offset = scratch.offset;
         const weights = bindings[1..6].*;
         // The deferred shared dot writes its own buffer, independent of this
         // Hadamard. Its entry barrier already made inputs and scratch ready.
@@ -3138,6 +3217,9 @@ pub const State = struct {
         const lanes = 128;
         const columns = 64;
         const max_slice = 512;
+        // Unlike standalone dot kernels, the bundle uses a binding-selecting
+        // load followed by a SIMD32 shuffle of one whole word per lane.
+        const bundle_rate = 8;
 
         fn slice(k: u32) u32 {
             // Wide K has enough independent column tiles with four Had
@@ -3207,7 +3289,8 @@ pub const State = struct {
     /// Record a bundle of 4-bpw EXL3 projections in two dispatches.
     /// The caller orders input/scratch reuse before this group; unrelated
     /// dispatches can run between that barrier and the initial dot.
-    /// A false return leaves the command stream untouched for the portable path.
+    /// A false return leaves the command stream untouched so the caller can
+    /// record each projection at its actual rate (including on Apple SIMD32).
     pub fn batchExl3Group(self: *State, x: u64, projections: anytype, outputs: []const u64, b: u32, swiglu: bool) !bool {
         return self.batchExl3GroupSide(x, projections, outputs, b, swiglu, null);
     }
@@ -3223,10 +3306,10 @@ pub const State = struct {
         if (swiglu and (projections.len != 2 or projections[0].n != projections[1].n)) return false;
         var n: u32 = 0;
         for (projections) |p| {
-            if (p.k != k or p.rate != 8 or p.n % common.exl3_block != 0) return false;
+            if (p.k != k or p.rate != DenseExl3.bundle_rate or p.n % common.exl3_block != 0) return false;
             n = std.math.add(u32, n, p.n) catch return false;
         }
-        const shape = try common.Exl3.shape(b, n, k, 8, true);
+        const shape = try common.Exl3.shape(b, n, k, DenseExl3.bundle_rate, true);
         const plan = self.denseExl3Plan(shape, b, false) orelse return false;
         const input = try self.bindTensor(x, shape.x_bytes);
         var dot: [10]vk.VkDescriptorBufferInfo = @splat(input);
@@ -3556,8 +3639,8 @@ pub const State = struct {
         }, grid.x, grid.y, 1, &push);
     }
 
-    fn bindNanoCache(self: *State, id: u64, pos: u32) !vk.VkDescriptorBufferInfo {
-        const live_bytes = try common.wordBytes((@as(u64, pos) + 1) * Nano.kv_width);
+    fn bindNanoCache(self: *State, id: u64, pos: u32, kv: NanoKv) !vk.VkDescriptorBufferInfo {
+        const live_bytes = try common.wordBytes((@as(u64, pos) + 1) * @divExact(kv.tokenBytes(), @sizeOf(u32)));
         // Cache descriptors must stay identical as the causal prefix grows.
         const entry = try self.lookup(id, live_bytes);
         return self.residentBinding(id, live_bytes, entry.bytes);
@@ -3575,22 +3658,27 @@ pub const State = struct {
         try self.batchQwenNanoQsaPrepareRows(ids, pos, 1, qsa_phase_words);
     }
 
-    /// Rows share one cache but must write distinct positions no greater than
-    /// `last_pos`. Each phase slot carries that row's actual causal position.
     pub fn batchQwenNanoQsaPrepareRows(self: *State, ids: [8]u64, last_pos: u32, m: u32, phase_words: u32) !void {
+        return self.batchQwenNanoQsaPrepareRowsWithKv(ids, last_pos, m, phase_words, .bf16);
+    }
+
+    /// Rows share one cache but must write distinct positions no greater than
+    /// `last_pos`. Each phase slot holds effective scalar or M-RoPE angles
+    /// followed by that row's physical causal position (encoded as uint bits).
+    pub fn batchQwenNanoQsaPrepareRowsWithKv(self: *State, ids: [8]u64, last_pos: u32, m: u32, phase_words: u32, kv: NanoKv) !void {
         try self.requireBatch();
         const phase_bytes = try qsaPhaseBytes(m, phase_words);
         for (ids[5..], 5..) |id, i| try rejectAlias(id, ids[0..i]);
         const row_words = m * @sizeOf(f32);
-        try self.batchRecord(.qwen_nano_qsa_prepare, &.{
+        try self.batchRecord(kv.prepareKernel(), &.{
             try self.bindTensor(ids[0], 2 * Nano.q_width * row_words),
             try self.bindTensor(ids[1], Nano.kv_width * row_words),
             try self.bindTensor(ids[2], Nano.kv_width * row_words),
             try self.weightBinding(ids[3], 2 * Nano.qsa_dim * @sizeOf(f32)),
             try self.bindTensor(ids[4], phase_bytes),
             try self.bindTensor(ids[5], Nano.q_width * row_words),
-            try self.bindNanoCache(ids[6], last_pos),
-            try self.bindNanoCache(ids[7], last_pos),
+            try self.bindNanoCache(ids[6], last_pos, kv),
+            try self.bindNanoCache(ids[7], last_pos, kv),
         }, Nano.q_heads + Nano.kv_heads, m, 1, &phase_words);
     }
 
@@ -3600,14 +3688,18 @@ pub const State = struct {
     }
 
     pub fn batchQwenNanoQsaDecodeRows(self: *State, ids: [6]u64, last_pos: u32, m: u32, phase_words: u32) !void {
+        return self.batchQwenNanoQsaDecodeRowsWithKv(ids, last_pos, m, phase_words, .bf16);
+    }
+
+    pub fn batchQwenNanoQsaDecodeRowsWithKv(self: *State, ids: [6]u64, last_pos: u32, m: u32, phase_words: u32, kv: NanoKv) !void {
         try self.requireBatch();
         const phase_bytes = try qsaPhaseBytes(m, phase_words);
         try rejectAlias(ids[4], ids[0..4]);
         try rejectAlias(ids[4], ids[5..]);
         const q_bytes = m * Nano.q_width * @sizeOf(f32);
-        const keys = try self.bindNanoCache(ids[1], last_pos);
-        const values = try self.bindNanoCache(ids[2], last_pos);
-        try self.batchRecord(.qwen_nano_qsa_decode, &.{
+        const keys = try self.bindNanoCache(ids[1], last_pos, kv);
+        const values = try self.bindNanoCache(ids[2], last_pos, kv);
+        try self.batchRecord(kv.decodeKernel(), &.{
             try self.bindTensor(ids[0], q_bytes),     keys,                                 values,
             try self.bindTensor(ids[3], 2 * q_bytes), try self.bindTensor(ids[4], q_bytes), try self.bindTensor(ids[5], phase_bytes),
         }, Nano.q_heads, m, 1, &phase_words);
@@ -3906,6 +3998,22 @@ pub const State = struct {
     }
 };
 
+test "Nano QSA cache formats have distinct compiled prepare and decode shaders" {
+    if (!@import("build_options").embed_shaders) return error.SkipZigTest;
+    inline for (.{ NanoKv.prepareKernel, NanoKv.decodeKernel }) |kernelFor| {
+        var variants: [3]ShaderCode = undefined;
+        var loaded: usize = 0;
+        defer for (variants[0..loaded]) |data| alloc.free(data);
+        for ([_]NanoKv{ .bf16, .q8, .q4 }, &variants) |kv, *data| {
+            data.* = try readShader(null, specs.get(kernelFor(kv)).filename);
+            loaded += 1;
+        }
+        try std.testing.expect(!std.mem.eql(u8, variants[0], variants[1]));
+        try std.testing.expect(!std.mem.eql(u8, variants[0], variants[2]));
+        try std.testing.expect(!std.mem.eql(u8, variants[1], variants[2]));
+    }
+}
+
 test "EXL3 dense split-K plan checks Apple SIMD32, tail slices and limits" {
     var state: State = undefined;
     state.properties = std.mem.zeroes(vk.VkPhysicalDeviceProperties);
@@ -3937,7 +4045,7 @@ test "EXL3 dense split-K plan checks Apple SIMD32, tail slices and limits" {
     limits.maxStorageBufferRange /= 2;
     const small = try common.Exl3.shape(1, 512, 512, 8, true);
     try std.testing.expectEqual(null, state.denseExl3Plan(small, 1, true));
-    const dynamic = try common.Exl3.shape(1, 2048, 640, 12, true);
+    const dynamic = try common.Exl3.shape(1, 2048, 640, 14, true);
     try std.testing.expectEqual(null, state.denseExl3Plan(dynamic, 1, true));
 
     limits.maxPerStageDescriptorStorageBuffers = 4;
@@ -3983,6 +4091,189 @@ test "EXL3 fixed-rate plans retain the legacy rate and capability fallbacks" {
     try expect(@as(?Kernel, .exl3_fused8_r8), state.exl3FusedKernel(8, 8, 0, false));
     limits.maxComputeSharedMemorySize -= 1;
     try expect(null, state.exl3FusedKernel(8, 8, 0, false));
+}
+
+test "Vulkan checkpoint EXL3 standalone routes and scratch still work when the dense bundle declines" {
+    defer common.clearError();
+    var cache: BatchBindings = .{ .sealed = true };
+    var state: State = .{
+        .directory = null,
+        .properties = std.mem.zeroes(vk.VkPhysicalDeviceProperties),
+        .subgroup_size = 32,
+        .batch_recording = true,
+        .batch_bindings = &cache,
+    };
+    state.properties.vendorID = 0x106b;
+    const limits = &state.properties.limits;
+    limits.maxComputeWorkGroupInvocations = 128;
+    limits.maxComputeWorkGroupSize[0] = 128;
+    limits.maxComputeWorkGroupCount = .{ 65535, 65535, 65535 };
+    limits.maxComputeSharedMemorySize = 14 * 1024;
+    limits.maxPerStageDescriptorStorageBuffers = 10;
+    limits.maxDescriptorSetStorageBuffers = 10;
+    limits.maxStorageBufferRange = 256 * 1024 * 1024;
+    limits.minStorageBufferOffsetAlignment = 256;
+    // Same upper bound prepared by Engine before sealing any bindings.
+    const reserve = 64 * (8192 + 4096) * (2048 / 256) * 4;
+    state.batch_rotated.capacity = reserve;
+    const config: common.IndexedMoePush = .{
+        .in = 2048,
+        .out = 2048,
+        .intermediate = 512,
+        .experts = 256,
+        .top_k = 8,
+        .flags = 0,
+        .modes = 0,
+    };
+    const expect = std.testing.expectEqual;
+    const Projection = struct { k: u32 = 2048, n: u32 = 512, rate: u32, trellis: u64 = 0, suh: u64 = 0, svh: u64 = 0, scales: u64 = 0 };
+    for ([_]u32{ 1, 64 }) |rows| {
+        const scratch = try State.IndexedExl3Scratch.layout(config, rows, 1, 4, state.storageBufferAlignment());
+        try expect(0, scratch.offset % state.storageBufferAlignment());
+        try expect(@as(usize, rows) * 8 * (2048 + 1) * 4, scratch.rows);
+        try expect(@as(usize, rows) * 8 * 4 * 2 * 512 * 4, scratch.dots);
+        try expect(if (rows == 1) @as(usize, 8 * 512 * 4) else scratch.rotated, scratch.mid);
+        try expect(@as(usize, rows) * 8 * (2048 + @as(usize, if (rows == 1) 0 else 4)) * 4, scratch.rotated);
+        try state.ensureBatchRotated(scratch.bytes);
+        for ([_]u32{ 6, 8, 10, 12 }) |rate| {
+            // Weight bytes depend on rate; activation and split-K scratch do not.
+            for ([_][2]u32{ .{ 2048, 8192 }, .{ 4096, 2048 }, .{ 512, 2048 } }) |dims| {
+                const k, const n = dims;
+                const shape = try common.Exl3.shape(rows, n, k, rate, true);
+                try expect(@as(usize, k) * n * rate / 16, shape.weights_bytes[0]);
+                try expect([3]usize{ @as(usize, k) * 4, @as(usize, n) * 4, @as(usize, n) * 4 }, shape.weights_bytes[1..4].*);
+                try expect(rate, shape.push.rate_x2);
+                try state.ensureBatchRotated(shape.x_bytes); // Portable Hadamard fallback.
+                if (state.denseExl3Plan(shape, rows, false)) |plan| {
+                    const parts: u32 = if (k == 512) 2 else k / 512;
+                    try expect(parts, plan.parts);
+                    try expect(@as(usize, rows) * n * parts * 4, plan.dots_bytes);
+                    try state.ensureBatchRotated(plan.dots_bytes);
+                    if (k == 512) try expect(@as(usize, rows) * 2 * config.out * 4, plan.dots_bytes); // Shared-down merge.
+                } else try expect(false, builtin.os.tag == .macos);
+            }
+            if (rate == 8) continue; // Only the 4-bpw bundle may bind tensors.
+            // Invalid handles prove that mixed-rate and uniform non-4-bpw
+            // bundles decline before binding anything, also with a side GEMV.
+            const p: Projection = .{ .rate = rate };
+            const p8: Projection = .{ .rate = 8 };
+            try expect(false, try state.batchExl3Group(1, &[_]Projection{ p, p }, &.{ 2, 0 }, rows, true));
+            try expect(false, try state.batchExl3GroupSide(1, &[_]Projection{ p8, p }, &.{ 2, 3 }, rows, false, .{ .weight = 4, .out = 5, .cols = 64 }));
+        }
+    }
+    try expect(0, state.batch_dispatches);
+    try expect(0, state.batch_barriers);
+    try expect(0, cache.sets.count());
+    try expect(reserve, state.batch_rotated.capacity);
+    try std.testing.expectError(error.OperationFailed, state.ensureBatchRotated(reserve + 1));
+}
+
+test "Vulkan checkpoint EXL3 indexed descriptors check gate and down ranges separately" {
+    defer common.clearError();
+    const a = std.testing.allocator;
+    var state: State = .{ .directory = null, .properties = std.mem.zeroes(vk.VkPhysicalDeviceProperties) };
+    defer state.resident.deinit(a);
+    const MiB = 1024 * 1024;
+    const gate = 184 * MiB;
+    const down = 94 * MiB + MiB / 2;
+    const limits = &state.properties.limits;
+    limits.maxStorageBufferRange = gate;
+    // CPU-only stand-ins: descriptor construction uses sizes and does not
+    // dereference the device handles or have to allocate this much memory.
+    try state.resident.put(a, 1, .{ .storage = .{}, .bytes = gate });
+    try state.resident.put(a, 2, .{ .storage = .{}, .bytes = down });
+    try state.resident.put(a, 3, .{ .storage = .{}, .bytes = 7 });
+    try std.testing.expectEqual(gate, (try state.wordSlab(1)).range);
+    try std.testing.expectEqual(down, (try state.wordSlab(2)).range);
+    try std.testing.expectError(error.OperationFailed, state.wordSlab(3));
+    limits.maxStorageBufferRange -= 1;
+    try std.testing.expectError(error.OperationFailed, state.wordSlab(1));
+    try std.testing.expectEqual(down, (try state.wordSlab(2)).range);
+}
+
+test "Vulkan checkpoint EXL3 fixed-rate kernel specs match the new shader variants" {
+    var state: State = .{ .directory = null, .subgroup_size = 32, .properties = std.mem.zeroes(vk.VkPhysicalDeviceProperties) };
+    state.properties.vendorID = 0x106b;
+    const limits = &state.properties.limits;
+    limits.maxComputeWorkGroupInvocations = 128;
+    limits.maxComputeWorkGroupSize[0] = 128;
+    limits.maxComputeWorkGroupCount = .{ 256, 256, 64 };
+    limits.maxComputeSharedMemorySize = 12 * 1024;
+    limits.maxPerStageDescriptorStorageBuffers = 7;
+    limits.maxDescriptorSetStorageBuffers = 7;
+    limits.maxStorageBufferRange = 256 * 1024 * 1024;
+    const expect = std.testing.expectEqual;
+    try expect(Kernel.exl3_fused1_r2, state.exl3FusedKernel(1, 2, 0, false).?);
+    try expect(Kernel.exl3_fused4_r10, state.exl3FusedKernel(3, 10, 0, false).?);
+    try expect(Kernel.exl3_fused8_bias_r12, state.exl3FusedKernel(5, 12, 16, true).?);
+    limits.maxComputeSharedMemorySize -= 1;
+    try expect(null, state.exl3FusedKernel(5, 12, 16, true));
+    try expect(Kernel.exl3_fused8_r10, state.exl3FusedKernel(8, 10, 0, false).?);
+    try expect(null, state.exl3FusedKernel(3, 12, 12, false));
+    try expect(Kernel.exl3_qmm_rows4, State.exl3FallbackPlan(64, false).kernel);
+    try expect(16, State.exl3FallbackPlan(64, false).row_groups);
+    for ([_]u32{ 2, 10, 12 }, [_]Kernel{ .exl3_dense_dot_r2, .exl3_dense_dot_r10, .exl3_dense_dot_r12 }, [_]Kernel{ .exl3_dense_dot_rows_r2, .exl3_dense_dot_rows_r10, .exl3_dense_dot_rows_r12 }) |rate, one, many| {
+        const shape = try common.Exl3.shape(64, 2048, 512, rate, true);
+        if (builtin.os.tag == .macos) {
+            try expect(one, state.denseExl3Plan(shape, 1, false).?.dot);
+            try expect(many, state.denseExl3Plan(shape, 64, false).?.dot);
+        }
+        if (@import("build_options").embed_shaders) for ([_]Kernel{ one, many }) |kernel| {
+            const code = try readShader(null, specs.get(kernel).filename);
+            alloc.free(code);
+        };
+    }
+}
+
+test "Vulkan checkpoint EXL3 fragment windows match circular MSB-first trellis states" {
+    // CPU model of the indexed and fixed dense GLSL word-selection formulas,
+    // checked against an independent bit-by-bit walk. Cover every fragment,
+    // including the initial history wrap and the new 6-bpw third-word loads.
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    var storage: [64]u32 = undefined;
+    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16 }) |rate| {
+        const ring = storage[0 .. 4 * rate];
+        const bits = ring.len * 32;
+        for (0..8) |_| {
+            for (ring) |*w| w.* = prng.random().int(u32);
+            for (0..32) |lane| {
+                const start = lane * ring.len;
+                const first = start + (if (start < 16) bits else 0) - 16;
+                const word = first / 32;
+                const shift: u5 = @intCast(first % 32);
+                const hi = ring[word];
+                const lo = ring[(word + 1) % ring.len];
+                const need_third = @as(usize, shift) + ring.len > 48;
+                const third = if (need_third) ring[(word + 2) % ring.len] else 0;
+                const a = (hi << shift) | ((lo >> 1) >> (31 - shift));
+                const b = (lo << shift) | ((third >> 1) >> (31 - shift));
+                const c = third << shift;
+                if (need_third and rate <= 12) try std.testing.expect(rate == 7 or rate > 8);
+                if (rate == 8) {
+                    try std.testing.expectEqual((ring[(lane + 31) % 32] << 16) | (ring[lane] >> 16), a);
+                    try std.testing.expectEqual(ring[lane] << 16, b);
+                }
+                for (1..9) |i| {
+                    const end = i * rate / 2;
+                    const got: u16 = @truncate(if (end <= 16)
+                        a >> @as(u5, @intCast(16 - end))
+                    else if (end < 48)
+                        (a << @as(u5, @intCast(end - 16))) | (b >> @as(u5, @intCast(48 - end)))
+                    else if (end == 48)
+                        b
+                    else
+                        (b << @as(u5, @intCast(end - 48))) | (c >> @as(u5, @intCast(80 - end))));
+                    const expected_start = ((8 * lane + i) * rate / 2 + bits - 16) % bits;
+                    var expected: u16 = 0;
+                    for (0..16) |j| {
+                        const bit = (expected_start + j) % bits;
+                        expected = (expected << 1) | @as(u1, @truncate(ring[bit / 32] >> @as(u5, @intCast(31 - bit % 32))));
+                    }
+                    try std.testing.expectEqual(expected, got);
+                }
+            }
+        }
+    }
 }
 
 test "staging spans encompass unaligned byte ranges without crossing padded storage" {

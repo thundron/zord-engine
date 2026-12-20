@@ -6,6 +6,7 @@ pub const common = if (enabled) native.common else struct {};
 pub const BatchTiming = if (enabled) native.runtime.BatchTiming else struct {};
 pub const BatchBindings = if (enabled) native.runtime.BatchBindings else struct {};
 pub const RecordedBatch = if (enabled) native.runtime.RecordedBatch else struct {};
+pub const NanoKv = if (enabled) native.runtime.NanoKv else struct {};
 
 pub const Device = if (enabled) struct {
     state: *native.runtime.State,

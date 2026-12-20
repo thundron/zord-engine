@@ -302,7 +302,7 @@ fn runMetal(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !voi
 }
 
 fn runVulkan(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !void {
-    if (opt.metal_tuning or opt.attachment != null) return error.UnsupportedVulkanOption;
+    if (opt.metal_tuning) return error.UnsupportedVulkanOption;
     const a = init.gpa;
     const before = Clock.now(init.io, .awake);
     var cfg = try config.Config.load(a, opt.model.?);
@@ -314,8 +314,16 @@ fn runVulkan(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !vo
     var prompt = try Prompt.init(init, opt, &cfg, prng.random());
     defer prompt.deinit(a);
     const count = if (mode == .run) opt.max_tokens else opt.decode_tokens;
-    const capacity = try std.math.add(usize, prompt.ids.len, count);
-    if (capacity > cfg.max_position_embeddings or capacity > 262144) return error.InvalidContextLength;
+    const max_context = @min(cfg.max_position_embeddings, shape.context_limit);
+    var visual: ?vision_cli.Prepared = if (opt.attachment) |attachment| blk: {
+        if (count >= max_context) return error.InvalidContextLength;
+        try serving.checkVisionPath(init.io, a, opt.model.?);
+        break :blk try vision_cli.prepare(a, opt.model.?, &cfg, attachment, prompt.ids, max_context - count);
+    } else null;
+    defer if (visual) |*p| p.deinit(a);
+    const ids = if (visual) |p| p.tokens else prompt.ids;
+    const capacity = try std.math.add(usize, ids.len, count);
+    if (capacity > max_context) return error.InvalidContextLength;
 
     var device = try vulkan.Device.init();
     defer device.deinit();
@@ -327,7 +335,12 @@ fn runVulkan(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !vo
         if (opt.speculative_mode) |draft| {
             try runSpeculative(out, a, opt, prompt.ids, &cfg, prompt.tokenizerPtr(), &engine, &hple, draft);
         } else {
-            try engine.prefill(&hple, prompt.ids, if (opt.temperature == 0) .greedy else .logits);
+            const output: vk_engine.Output = if (opt.temperature == 0) .greedy else .logits;
+            if (visual) |p| {
+                try engine.prefillVisionLane(&hple, 0, ids, p.prompt(), output);
+            } else {
+                try engine.prefill(&hple, ids, output);
+            }
             try generate(out, a, opt, &cfg, prompt.tokenizerPtr(), &engine, &hple, prng.random());
         }
     } else {

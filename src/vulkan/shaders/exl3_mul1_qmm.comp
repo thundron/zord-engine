@@ -147,7 +147,8 @@ uint align_window(uint a, uint b, uint shift) {
 
 uint state_code(uint a, uint b, uint end) {
     if (end <= 16u) return a >> (16u - end);
-    // The fixed-rate variants end at or before bit 40.
+    // The last 6-bpw state ends at bit 48; shifting a by 32 is undefined.
+    if (end == 48u) return b;
     return (a << (end - 16u)) | (b >> (48u - end));
 }
 
@@ -172,9 +173,9 @@ DenseDotAcc dot_fragment(uint base, uint lane,
     b <<= 16u;
 #else
     uint hi = rings[base + word], lo = rings[base + next];
-    // A window can straddle a third word at 3.5 or 5 bpw.
+    // A window can straddle a third source word at 3.5, 5 or 6 bpw.
     uint c = 0u;
-#if EXL3_RATE_X2 == 7 || EXL3_RATE_X2 == 10
+#if EXL3_RATE_X2 == 7 || EXL3_RATE_X2 > 8
     if (shift + words > 48u) c = rings[base + third];
 #endif
     uint a = align_window(hi, lo, shift), b = align_window(lo, c, shift);
@@ -511,10 +512,10 @@ layout(std430, binding = 6) readonly buffer Bias { float bias[]; };
 
 // Eight N tiles form one aligned output Had128 block. Stage four K tiles
 // at a time. Fixed-rate variants reserve just 512 bytes per unit of rate_x2
-// (1.5–5 KiB of packed staging, versus 8 KiB for the generic variant).
+// (1–6 KiB of packed staging, versus 8 KiB for the generic variant).
 #ifdef EXL3_RATE_X2
-#if EXL3_RATE_X2 < 3 || EXL3_RATE_X2 > 10
-#error Fixed-rate fragment alignment is defined only for 1.5–5 bpw
+#if EXL3_RATE_X2 < 2 || EXL3_RATE_X2 > 12
+#error Fixed-rate fragment alignment is defined only for 1–6 bpw
 #endif
 const uint staged_rate = EXL3_RATE_X2;
 #else
@@ -584,7 +585,7 @@ Fragment load_fragment(uint vec_base, uint lane, uint rate) {
     uint lo = ring_word(vec_base, next);
     uint third = 0u;
 #if EXL3_RATE_X2 == 7 || EXL3_RATE_X2 > 8
-    // A window can straddle a third word at 3.5 or 5 bpw.
+    // A window can straddle a third source word at 3.5, 5 or 6 bpw.
     if (shift + words > 48u) {
         uint last = word + 2u;
         third = ring_word(vec_base, last < words ? last : last - words);

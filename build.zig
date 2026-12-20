@@ -44,8 +44,12 @@ pub fn build(b: *std.Build) void {
     const unit = b.addTest(.{ .root_module = modules.create(b, if (enable_metal) "src/tests.zig" else "src/platform_test.zig"), .filters = filters });
     const compile_tests = b.step("test-compile", "Compile native unit tests without running them");
     compile_tests.dependOn(&unit.step);
-    b.step("test", "Run native unit tests").dependOn(runTests(b, unit));
-    if (enable_vulkan) {
+    const unit_tests = b.step("test", "Run native unit tests");
+    unit_tests.dependOn(runTests(b, unit));
+    if (runtime) |vk_module| {
+        const vk_unit = b.addTest(.{ .root_module = vk_module, .filters = filters });
+        compile_tests.dependOn(&vk_unit.step);
+        unit_tests.dependOn(runTests(b, vk_unit));
         var gpu_modules = modules;
         gpu_modules.metal = null;
         const gpu = b.addTest(.{ .root_module = gpu_modules.create(b, "src/vulkan_test.zig"), .filters = filters });

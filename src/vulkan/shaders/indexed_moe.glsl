@@ -45,6 +45,8 @@ float rounded(float v, uint mode) {
 }
 
 bool valid_exl3(Projection p, uint k, uint n, uint size) {
+    // p.p is rate_x2, not bpw. Keep the full indexed runtime range; the
+    // Qwen checkpoint loader validates its own narrower routed format.
     uint r = p.p;
     if (!((r >= 2u && r <= 8u) || (r >= 10u && r <= 16u && r % 2u == 0u))) return false;
     return span(size, p.w, (k / 16u) * (n / 16u) * r * 4u) && span(size, p.a, k) && span(size, p.b, n) &&
