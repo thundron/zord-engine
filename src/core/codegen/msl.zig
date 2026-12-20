@@ -24,6 +24,9 @@ pub const Matvec = struct {
     codec_id: CodecId,
     rows_per_wg: u32 = 1,
     split_k: u32 = 1,
+    /// Packed Q4_K Metal schedule. Zero uses the backend's default.
+    q4k_rows_per_simdgroup: u8 = 0,
+    q4k_lanes: Q4KLanes = .strips,
     epilogue: EpilogueChain = .{},
 };
 pub const Matmul = struct {
@@ -2038,12 +2041,18 @@ fn emitMatmul(s: *Source, p: Matmul) !void {
     try finish(s, p.epilogue, b, "i", "n");
 }
 
-/// A SIMDgroup consumes four K blocks in parallel. Each lane owns one
-/// pair of packed words from two strips in its block, and shares the
-/// activation vectors and their sums across adjacent output channels.
+/// The strip schedule pipelines four blocks in parallel; the block schedule
+/// maps a whole 256-weight block to 32 adjacent lanes (one word per lane).
+/// Both reuse their activation vectors across adjacent output channels.
 pub fn emitQ4KMatvec(allocator: std.mem.Allocator, p: Matvec, rows: u32) (Error || std.mem.Allocator.Error)![]u8 {
+    return emitQ4KMatvecScheduled(allocator, p, rows, .strips);
+}
+
+pub const Q4KLanes = enum { strips, block };
+
+pub fn emitQ4KMatvecScheduled(allocator: std.mem.Allocator, p: Matvec, rows: u32, lanes: Q4KLanes) (Error || std.mem.Allocator.Error)![]u8 {
     _ = (CodegenSpec{ .matvec_quant = p }).outputLen() catch return error.InvalidShape;
-    if (p.codec_id != .gguf_q4_k or p.split_k != 1 or rows == 0 or rows > 4) return error.UnsupportedKernel;
+    if (p.codec_id != .gguf_q4_k or p.split_k != 1 or rows == 0 or rows > 8) return error.UnsupportedKernel;
     var s: Source = .{ .allocator = allocator };
     defer s.bytes.deinit(allocator);
     try s.write(prelude);
@@ -2061,8 +2070,11 @@ pub fn emitQ4KMatvec(allocator: std.mem.Allocator, p: Matvec, rows: u32) (Error 
         \\    const uint row = (group*GROUPS + sg)*ROWS;
         \\    if (row >= N) return;
         \\    const uint live = N%ROWS == 0u ? ROWS : min(ROWS, N-row);
-        \\    const uint word = (lane%4u)*2u, pair = (lane/4u)%2u;
         \\    float acc[ROWS] = {};
+        \\
+    );
+    try s.write(if (lanes == .block) q4k_matvec_block else
+        \\    const uint word = (lane%4u)*2u, pair = (lane/4u)%2u;
         \\    for (uint block = lane/8u; block < BLOCKS; block += 4u) {
         \\        const device packed_float4* xp = reinterpret_cast<const device packed_float4*>(x + block*256u) + pair*16u + word;
         \\        float4 low[2][2], high[2][2];
@@ -2089,17 +2101,25 @@ pub fn emitQ4KMatvec(allocator: std.mem.Allocator, p: Matvec, rows: u32) (Error 
         \\            for (uint stripe = 0u; stripe < 2u; ++stripe) {
         \\                const uint2 stats = stripe == 0u ? header & 0x3f3fu : ((header >> 2u) & 0x3030u) | (uint2(mix, mix >> 4u) & 0x0f0fu);
         \\                const uint2 packed = *reinterpret_cast<device const uint2*>(b+4u+(pair+stripe*2u)*8u+word);
-        \\                float2 xy = 0.0f;
+        \\                // Leave each nibble in place until the FP32 dot. Powers
+        \\                // of two restore its value without extra integer shifts.
+        \\                float4 pl = 0.0f, ph = 0.0f;
         \\                #pragma unroll
         \\                for (uint j = 0; j < 2; ++j) {
-        \\                    const uint4 code = uint4(packed[j]) >> uint4(0u,8u,16u,24u);
-        \\                    xy += float2(dot(low[stripe][j], float4(code & 15u)), dot(high[stripe][j], float4((code >> 4u) & 15u)));
+        \\                    const ushort2 q = as_type<ushort2>(packed[j]);
+        \\                    const float4 a = low[stripe][j], b = high[stripe][j];
+        \\                    pl = fma(float4(float2(q & 0x000fu), float2(q & 0x0f00u)), float4(a.xz, a.yw), pl);
+        \\                    ph = fma(float4(float2(q & 0x00f0u), float2(q & 0xf000u)), float4(b.xz, b.yw), ph);
         \\                }
+        \\                const float2 xy = float2(dot(pl, float4(1, 1, 1.f/256, 1.f/256)), dot(ph, float4(1.f/16, 1.f/16, 1.f/4096, 1.f/4096)));
         \\                sum += float2(dot(float2(stats.x & 63u, stats.x >> 8u), xy), dot(float2(stats.y & 63u, stats.y >> 8u), xs[stripe]));
         \\            }
         \\            acc[r] += dx.x*sum.x - dx.y*sum.y;
         \\        }
         \\    }
+        \\
+    );
+    try s.write(
         \\    #pragma unroll
         \\    for (uint r = 0u; r < ROWS; ++r) {
         \\        if (r >= live) break;
@@ -2113,20 +2133,54 @@ pub fn emitQ4KMatvec(allocator: std.mem.Allocator, p: Matvec, rows: u32) (Error 
     return s.bytes.toOwnedSlice(allocator);
 }
 
-/// Four SIMDgroups cooperate on a 32×64 or 64×32 output slab. Each
-/// packed weight is decoded once per slab; FP32 accumulators are not spilled
-/// between K tiles. A separate launch lets the caller retain the exact
-/// fallback when matrix instructions or the larger workgroup are unavailable.
+const q4k_matvec_block =
+    \\    const uint strip = lane / 8u, shift = (strip % 2u) * 16u;
+    \\    const uint xoff = strip * 16u + lane % 8u;
+    \\    for (uint block = 0u; block < BLOCKS; ++block) {
+    \\        const device packed_float4* xp = reinterpret_cast<const device packed_float4*>(x + block*256u) + xoff;
+    \\        const float4 lo = xp[0], hi = xp[8];
+    \\        const float4 l = float4(lo.xz, lo.yw*(1.f/256)), hsc = float4(hi.xz*(1.f/16), hi.yw*(1.f/4096));
+    \\        const float2 xs = float2(dot(lo, float4(1)), dot(hi, float4(1)));
+    \\        #pragma unroll
+    \\        for (uint r = 0u; r < ROWS; ++r) {
+    \\            if (r >= live) break;
+    \\            const device uint* b = w + ((row+r)*BLOCKS+block)*36u;
+    \\            const uint4 h = *(reinterpret_cast<const device uint4*>(b));
+    \\            const float2 dx = float2(as_type<half2>(h.x));
+    \\            const uint2 header = uint2(h.y, h.z) >> shift;
+    \\            const uint mix = h.w >> shift;
+    \\            const uint2 stats = strip < 2u ? header & 0x3f3fu : ((header >> 2u) & 0x3030u) | (uint2(mix, mix >> 4u) & 0x0f0fu);
+    \\            const ushort2 q = as_type<ushort2>(b[4u+lane]);
+    \\            const float2 xy = float2(dot(l, float4(float2(q & 0x000fu), float2(q & 0x0f00u))),
+    \\                                     dot(hsc, float4(float2(q & 0x00f0u), float2(q & 0xf000u))));
+    \\            const float2 sc = float2(stats.x & 63u, stats.x >> 8u);
+    \\            const float2 mn = float2(stats.y & 63u, stats.y >> 8u);
+    \\            acc[r] = fma(dx.x, dot(sc, xy), fma(-dx.y, dot(mn, xs), acc[r]));
+    \\        }
+    \\    }
+    \\
+;
+
+/// Cooperative matrix tiles. Each packed weight is decoded once per slab;
+/// FP32 accumulators stay in registers across the entire contraction.
 pub const WideMatmul = struct {
-    const tk = 32;
-    pub const threads = 128;
+    const Tile = struct {
+        m: u32,
+        n: u32,
+        k: u32 = 32,
+        threads: u32 = 128,
+        groups_n: u32 = 2,
+        pingpong: bool = false,
+    };
 
-    fn tileRows(p: Matmul) u32 {
-        return if (p.m >= 48) 64 else 32;
-    }
-
-    fn tileCols(p: Matmul) u32 {
-        return if (tileRows(p) == 64) 32 else 64;
+    fn tile(p: Matmul) Tile {
+        if (p.codec_id == .gguf_q4_k and p.k % 64 == 0) {
+            // Decode the low/high nibble planes into one depth-64 stage.
+            // Use wider output tiles only with enough independent columns.
+            if (p.m >= 48 and p.n >= 64 * 256) return .{ .m = 64, .n = 64, .k = 64, .threads = 256, .groups_n = 4 };
+            if (p.m >= 32 and p.n <= 32 * 256 and p.k >= p.n) return .{ .m = 32, .n = 32, .k = 64, .pingpong = true };
+        }
+        return if (p.m >= 48) .{ .m = 64, .n = 32 } else .{ .m = 32, .n = 64 };
     }
 
     fn stageType(p: Matmul) []const u8 {
@@ -2136,17 +2190,20 @@ pub const WideMatmul = struct {
     pub fn sharedBytes(p: Matmul) u32 {
         // Tail/epilogue output aliases the two operand tiles. The allocation
         // is large enough for a full FP32 result tile in either case.
-        return @max((tileRows(p) + tileCols(p)) * tk * @as(u32, if (p.codec_id == .bf16) 4 else 2), tileRows(p) * tileCols(p) * 4);
+        const t = tile(p);
+        const stages: u32 = if (t.pingpong) 2 else 1;
+        return @max(stages * (t.m + t.n) * t.k * @as(u32, if (p.codec_id == .bf16) 4 else 2), t.m * t.n * 4);
     }
 
     pub fn dispatch(p: Matmul) ?Dispatch {
-        if (!p.prefill or p.m < 16 or p.m > 64 or p.k % tk != 0 or p.n < 64 or p.use_mma != true) return null;
+        const t = tile(p);
+        if (!p.prefill or p.m < 16 or p.k % t.k != 0 or p.n < 64 or p.use_mma != true) return null;
         switch (p.codec_id) {
             .gguf_q4_k, .gguf_q6_k, .gguf_q4_0, .f16, .bf16 => {},
             else => return null,
         }
         _ = (CodegenSpec{ .matmul_tiled = p }).outputLen() catch return null;
-        return .{ .groups = .{ ceilDiv(p.n, tileCols(p)), ceilDiv(p.m, tileRows(p)), 1 }, .local = .{ threads, 1, 1 } };
+        return .{ .groups = .{ ceilDiv(p.n, t.n), ceilDiv(p.m, t.m), 1 }, .local = .{ t.threads, 1, 1 } };
     }
 
     pub fn emit(allocator: std.mem.Allocator, p: Matmul) (Error || std.mem.Allocator.Error)![]u8 {
@@ -2158,11 +2215,15 @@ pub const WideMatmul = struct {
         try s.print("typedef {s} Stage;\ntypedef {s}4 Stage4;\ntypedef simdgroup_{s}8x8 Matrix;\n", .{ ty, ty, ty });
         try s.constant("M", p.m);
         try s.constant("N", p.n);
-        const tm = tileRows(p);
-        const tn = tileCols(p);
-        try s.constant("TM", tm);
-        try s.constant("TN", tn);
-        try s.constant("TK", tk);
+        const t = tile(p);
+        try s.constant("TM", t.m);
+        try s.constant("TN", t.n);
+        try s.constant("TK", t.k);
+        try s.constant("THREADS", t.threads);
+        try s.constant("GROUPS_N", t.groups_n);
+        try s.constant("PINGPONG", @intFromBool(t.pingpong));
+        try s.constant("CHECK_M", @intFromBool(p.m % t.m != 0));
+        try s.constant("CHECK_N", @intFromBool(p.n % t.n != 0));
         try s.constant("SCRATCH_FLOATS", sharedBytes(p) / 4);
         if (p.codec_id == .gguf_q4_k or p.codec_id == .gguf_q6_k or p.codec_id == .gguf_q4_0) {
             const g = try geometry(p.codec_id);
@@ -2171,7 +2232,7 @@ pub const WideMatmul = struct {
             try s.constant("BLOCK_ELEMS", g.block_elems);
             try s.write(wide_packed_header);
             try s.write(switch (p.codec_id) {
-                .gguf_q4_k => wide_packed_q4k,
+                .gguf_q4_k => if (t.k == 64) wide_packed_q4k_pair else wide_packed_q4k,
                 .gguf_q6_k => wide_packed_q6k,
                 .gguf_q4_0 => wide_packed_q4_0,
                 else => unreachable,
@@ -2193,13 +2254,9 @@ pub const WideMatmul = struct {
             \\, uint2 group [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
             \\    // Keep every lane active for both barriers, even on a partial slab.
             \\    const uint row = group.y*TM, col = group.x*TN;
-            \\    const uint nc = col + t/2u;
-            \\    const uint mx = (t%4u)*8u, wx = (t%2u)*16u;
-            \\    constexpr uint RM = TM/16u, RN = TN/16u;
-            \\    const uint sm = (sg/2u)*RM*8u, sn = (sg%2u)*RN*8u;
+            \\    constexpr uint RM = TM/(8u*(THREADS/32u/GROUPS_N)), RN = TN/(8u*GROUPS_N);
+            \\    const uint sm = (sg/GROUPS_N)*RM*8u, sn = (sg%GROUPS_N)*RN*8u;
             \\    threadgroup float scratch[SCRATCH_FLOATS];
-            \\    threadgroup Stage* at = reinterpret_cast<threadgroup Stage*>(scratch);
-            \\    threadgroup Stage* bt = at + TM*TK;
             \\    simdgroup_float8x8 c[RM][RN];
             \\    #pragma unroll
             \\    for (uint i = 0; i < RM; ++i) {
@@ -2207,13 +2264,16 @@ pub const WideMatmul = struct {
             \\        for (uint j = 0; j < RN; ++j) c[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
             \\    }
             \\    for (uint k = 0u; k < K; k += TK) {
-            \\        // Staging is a sequence of disjoint 8x8 matrix fragments.
-            \\        // Adjacent rows no longer start an entire depth slab apart.
+            \\        const uint stage = PINGPONG ? ((k/TK)%2u)*(TM+TN)*TK : 0u;
+            \\        threadgroup Stage* at = reinterpret_cast<threadgroup Stage*>(scratch) + stage;
+            \\        threadgroup Stage* bt = at + TM*TK;
+            \\        // Stage disjoint 8x8 matrix fragments. Each activation fragment
+            \\        // is loaded once and shared across all N fragments in the slab.
             \\        #pragma unroll
-            \\        for (uint slab = 0; slab < TM; slab += 32u) {
-            \\            const uint ar = t/4u + slab, mr = row + ar;
+            \\        for (uint ai = t; ai < TM*TK/8u; ai += THREADS) {
+            \\            const uint ar = ai/(TK/8u), mx = (ai%(TK/8u))*8u, mr = row + ar;
             \\            threadgroup Stage4* av = reinterpret_cast<threadgroup Stage4*>(at + ((mx/8u)*TM + ar)*8u);
-            \\            if (mr < M) {
+            \\            if (!CHECK_M || mr < M) {
             \\                device const packed_float4* src = reinterpret_cast<device const packed_float4*>(x + mr*K + k + mx);
             \\                av[0] = Stage4(src[0]);
             \\                av[1] = Stage4(src[1]);
@@ -2222,12 +2282,18 @@ pub const WideMatmul = struct {
             \\                av[1] = Stage4(0);
             \\            }
             \\        }
-            \\        if (t < TN*2u) {
-            \\            threadgroup Stage* weight_dst = bt + (wx/8u)*TN*8u + (t/16u)*64u + (t/2u)%8u;
-            \\            if (nc < N) unpack16(w, nc, k + wx, weight_dst);
+            \\        #pragma unroll
+            \\        for (uint wi = t; wi < TN*2u; wi += THREADS) {
+            \\            const uint nr = wi/2u, wx = (wi%2u)*16u, nc = col + nr;
+            \\            threadgroup Stage* weight_dst = bt + (wx/8u)*TN*8u + (nr/8u)*64u + nr%8u;
+            \\            if (!CHECK_N || nc < N) unpack16(w, nc, k + wx, weight_dst);
             \\            else {
             \\                #pragma unroll
-            \\                for (uint j = 0; j < 16; ++j) weight_dst[(j/8u)*TN*8u + (j%8u)*8u] = Stage(0);
+            \\                for (uint j = 0; j < 16; ++j) {
+            \\                    const uint addr = (j/8u)*TN*8u + (j%8u)*8u;
+            \\                    weight_dst[addr] = Stage(0);
+            \\                    if (TK == 64u) weight_dst[addr+TN*32u] = Stage(0);
+            \\                }
             \\            }
             \\        }
             \\        threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2244,11 +2310,13 @@ pub const WideMatmul = struct {
             \\                for (uint j = 0; j < RN; ++j) simdgroup_multiply_accumulate(c[i][j], a[i], b[j], c[i][j]);
             \\            }
             \\        }
-            \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\        // The next stage can be uploaded before the other groups finish
+            \\        // their MMAs only when it uses a disjoint buffer.
+            \\        if (!PINGPONG) threadgroup_barrier(mem_flags::mem_threadgroup);
             \\    }
             \\
         );
-        if (p.epilogue.len == 0 and p.m % tm == 0 and p.n % tn == 0) {
+        if (p.epilogue.len == 0 and p.m % t.m == 0 and p.n % t.n == 0) {
             try s.write(
                 \\    #pragma unroll
                 \\    for (uint i = 0; i < RM; ++i) {
@@ -2260,13 +2328,15 @@ pub const WideMatmul = struct {
             );
         } else {
             try s.write(
+                \\    // Tail/epilogue output aliases the operand stage allocation.
+                \\    if (PINGPONG) threadgroup_barrier(mem_flags::mem_threadgroup);
                 \\    #pragma unroll
                 \\    for (uint i = 0; i < RM; ++i) {
                 \\        #pragma unroll
                 \\        for (uint j = 0; j < RN; ++j) simdgroup_store(c[i][j], scratch + (sm+i*8u)*TN + sn+j*8u, TN);
                 \\    }
                 \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-                \\    for (uint entry = t; entry < TM*TN; entry += 128u) {
+                \\    for (uint entry = t; entry < TM*TN; entry += THREADS) {
                 \\        const uint m = row + entry/TN, n = col + entry%TN;
                 \\        if (m >= M || n >= N) continue;
                 \\        const uint i = m*N + n;
@@ -2308,6 +2378,27 @@ const wide_packed_q4k =
     \\    for (uint j = 0u; j < 4u; ++j) {
     \\        const uint4 bits = uint4(as_type<uchar4>(q[j]));
     \\        write_transposed4(dst, j, Stage4(d*float4((bits >> ((g%2u)*4u)) & 15u)-m));
+    \\    }
+    \\}
+    \\
+;
+
+const wide_packed_q4k_pair =
+    \\inline void unpack16(device const uchar* w, uint row, uint k, threadgroup Stage* dst) {
+    \\    device const uchar* b = block_at(w, row, k);
+    \\    const uint pair = (k/64u)%4u, shift = (pair%2u)*16u;
+    \\    const uint4 h = *(device const uint4*)b;
+    \\    const uint2 lo = h.yz >> shift;
+    \\    const uint mid = h.w >> shift;
+    \\    const uint2 bits = pair < 2u ? lo & 0x3f3fu : ((lo >> 2u) & 0x3030u) | (uint2(mid, mid >> 4u) & 0x0f0fu);
+    \\    const float2 dm = float2(as_type<half2>(h.x));
+    \\    const float2 d = dm.x*float2(bits.x & 63u, bits.x >> 8u), m = dm.y*float2(bits.y & 63u, bits.y >> 8u);
+    \\    const uint4 q = *(device const uint4*)(b + 16u + pair*32u + k%32u);
+    \\    #pragma unroll
+    \\    for (uint j = 0u; j < 4u; ++j) {
+    \\        const uint4 code = uint4(as_type<uchar4>(q[j]));
+    \\        write_transposed4(dst, j, Stage4(d.x*float4(code & 15u)-m.x));
+    \\        write_transposed4(dst+TN*32u, j, Stage4(d.y*float4(code >> 4u)-m.y));
     \\    }
     \\}
     \\
@@ -3239,6 +3330,170 @@ fn emitScan(s: *Source, p: ScanLinear) !void {
         \\
     );
     try s.write("        if (lane == 0u) out[base] = y;\n    }\n}\n");
+}
+
+/// Partitions one causal decode query per head. Heads sharing a KV head are
+/// tiled together so each packed half4 load serves all their FP32 softmaxes.
+/// The result uses the portable Attention.combine partials ABI.
+pub fn emitSplitDecodeF16(allocator: std.mem.Allocator, p: Sdpa, splits: u32, heads_per_group: u32) (Error || std.mem.Allocator.Error)![]u8 {
+    _ = try (CodegenSpec{ .sdpa_decode = p }).outputLen();
+    if (!p.position_slot or p.kv_dtype != .f16 or p.head_dim % 128 != 0 or p.head_dim > 256 or p.valueWidth() != p.head_dim or
+        splits < 2 or splits > 128 or heads_per_group == 0 or heads_per_group > 4 or p.q_heads / p.kv_heads % heads_per_group != 0 or
+        @as(u64, p.q_heads) * splits * (p.head_dim + 2) > std.math.maxInt(u32)) return error.InvalidShape;
+    var s: Source = .{ .allocator = allocator };
+    defer s.bytes.deinit(allocator);
+    try s.write(prelude);
+    try s.constant("D", p.head_dim);
+    try s.constant("KEYS", p.tokens);
+    try s.constant("KV", p.kv_heads);
+    try s.constant("GQA", p.q_heads / p.kv_heads);
+    try s.constant("HEADS", heads_per_group);
+    try s.constant("WINDOW", p.sliding_window);
+    try s.constant("SPLITS", splits);
+    try s.print("constant float SCALE = {e}f;\n", .{p.factor()});
+    try s.write(
+        \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float4* q [[buffer(1)]],
+        \\                        device const half4* k [[buffer(2)]], device const half4* v [[buffer(3)]],
+        \\                        device const uint* pos [[buffer(4)]],
+        \\                        uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+        \\    constexpr uint C = D/128u, STRIDE = KV*D/4u;
+        \\    const uint head = group.x*HEADS, kv = head/GQA;
+        \\    const uint prefix = min(pos[0], KEYS-1u)+1u;
+        \\    const uint visible = WINDOW == 0u ? prefix : min(prefix, WINDOW);
+        \\    const uint span = max(32u, ((visible+4u*SPLITS-1u)/(4u*SPLITS))*4u);
+        \\    const uint start = min(visible, group.y*span);
+        \\    const uint len = min(span, visible-start);
+        \\    const uint dst = (head*SPLITS+group.y)*(D+2u);
+        \\    if (len == 0u) {
+        \\        if (lane == 0u) for (uint h = 0u; h < HEADS; ++h) {
+        \\            out[dst+h*SPLITS*(D+2u)+D] = -INFINITY;
+        \\            out[dst+h*SPLITS*(D+2u)+D+1u] = 0.f;
+        \\        }
+        \\        return;
+        \\    }
+        \\    float4 query[HEADS][C], acc[HEADS][C] = {};
+        \\    float top[HEADS], den[HEADS] = {};
+        \\    #pragma unroll
+        \\    for (uint h = 0u; h < HEADS; ++h) {
+        \\        top[h] = -INFINITY;
+        \\        #pragma unroll
+        \\        for (uint c = 0u; c < C; ++c) query[h][c] = q[(head+h)*D/4u+c*32u+lane];
+        \\    }
+        \\    const uint base = (prefix-visible+start)*STRIDE + kv*D/4u+lane;
+        \\    for (uint t = 0u; t < len; t += 4u) {
+        \\        const uint live = min(4u, len-t), i = base+t*STRIDE;
+        \\        float4 dots[HEADS] = {};
+        \\        #pragma unroll
+        \\        for (uint c = 0u; c < C; ++c) {
+        \\            const uint j = i+c*32u;
+        \\            const float4 k0 = float4(k[j]);
+        \\            const float4 k1 = float4(k[j+(live > 1u ? STRIDE : 0u)]);
+        \\            const float4 k2 = float4(k[j+(live > 2u ? 2u*STRIDE : 0u)]);
+        \\            const float4 k3 = float4(k[j+(live > 3u ? 3u*STRIDE : 0u)]);
+        \\            #pragma unroll
+        \\            for (uint h = 0u; h < HEADS; ++h) {
+        \\                const float4 x = query[h][c];
+        \\                dots[h] += float4(dot(x,k0), dot(x,k1), dot(x,k2), dot(x,k3));
+        \\            }
+        \\        }
+        \\        float4 weights[HEADS];
+        \\        float decay[HEADS];
+        \\        #pragma unroll
+        \\        for (uint h = 0u; h < HEADS; ++h) {
+        \\            const float4 d = dots[h];
+        \\            const float4 score = float4(simd_sum(d.x), simd_sum(d.y), simd_sum(d.z), simd_sum(d.w))*SCALE;
+        \\            // Inactive scores duplicate a live score, so cannot change max.
+        \\            const float next = max(top[h], max(max(score.x,score.y),max(score.z,score.w)));
+        \\            decay[h] = t == 0u ? 0.f : exp(top[h]-next);
+        \\            weights[h] = select(float4(0.f), exp(score-next), uint4(0,1,2,3) < live);
+        \\            den[h] = fma(den[h], decay[h], dot(weights[h], float4(1.f)));
+        \\            top[h] = next;
+        \\        }
+        \\        #pragma unroll
+        \\        for (uint c = 0u; c < C; ++c) {
+        \\            const uint j = i+c*32u;
+        \\            const float4 v0 = float4(v[j]);
+        \\            const float4 v1 = float4(v[j+(live > 1u ? STRIDE : 0u)]);
+        \\            const float4 v2 = float4(v[j+(live > 2u ? 2u*STRIDE : 0u)]);
+        \\            const float4 v3 = float4(v[j+(live > 3u ? 3u*STRIDE : 0u)]);
+        \\            #pragma unroll
+        \\            for (uint h = 0u; h < HEADS; ++h) {
+        \\                const float4 w = weights[h];
+        \\                acc[h][c] = fma(w.w, v3, fma(w.z, v2, fma(w.y, v1, fma(w.x, v0, decay[h]*acc[h][c]))));
+        \\            }
+        \\        }
+        \\    }
+        \\    #pragma unroll
+        \\    for (uint h = 0u; h < HEADS; ++h) {
+        \\        device float* part = out+dst+h*SPLITS*(D+2u);
+        \\        #pragma unroll
+        \\        for (uint c = 0u; c < C; ++c) reinterpret_cast<device packed_float4*>(part)[c*32u+lane] = acc[h][c];
+        \\        if (lane == 0u) { part[D] = top[h]; part[D+1u] = den[h]; }
+        \\    }
+        \\}
+        \\
+    );
+    return s.bytes.toOwnedSlice(allocator);
+}
+
+/// SIMDgroups merge disjoint subsets of the partial rows in parallel. Each
+/// lane loads one subset statistic, exposing the memory-level parallelism
+/// that the portable single-SIMDgroup combine lacks.
+pub fn emitSplitDecodeCombine(allocator: std.mem.Allocator, p: Attention, groups: u32) (Error || std.mem.Allocator.Error)![]u8 {
+    _ = try (CodegenSpec{ .sdpa = p }).outputLen();
+    if (p.pass != .combine or p.head_dim % 128 != 0 or p.head_dim > 256 or groups == 0 or groups > 8 or
+        p.splits % groups != 0 or p.splits / groups > 32) return error.InvalidShape;
+    var s: Source = .{ .allocator = allocator };
+    defer s.bytes.deinit(allocator);
+    try s.write(prelude);
+    try s.constant("D", p.head_dim);
+    try s.constant("SPLITS", p.splits);
+    try s.constant("GROUPS", groups);
+    try s.write(
+        \\inline float zord_shifted_exp(float x, float top) { return exp(x == top ? 0.f : x-top); }
+        \\kernel void zord_kernel(device float4* out [[buffer(0)]], device const float* parts [[buffer(1)]],
+        \\                        uint head [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+        \\                        uint sg [[simdgroup_index_in_threadgroup]]) {
+        \\    constexpr uint P = SPLITS/GROUPS, C = D/128u;
+        \\    threadgroup float tops[GROUPS], dens[GROUPS];
+        \\    threadgroup float4 partial[GROUPS][C*32u];
+        \\    const device float* p = parts+(head*SPLITS+sg*P)*(D+2u);
+        \\    const uint m = min(lane,P-1u)*(D+2u)+D;
+        \\    const float l = lane < P ? p[m+1u] : 0.f;
+        \\    const float top = simd_max(l > 0.f ? p[m] : -INFINITY);
+        \\    const float factor = l > 0.f ? zord_shifted_exp(p[m],top) : 0.f;
+        \\    const float den = simd_sum(factor*l);
+        \\    float4 val[C] = {};
+        \\    #pragma unroll
+        \\    for (uint i = 0u; i < P; ++i) {
+        \\        const float w = simd_shuffle(factor, ushort(i));
+        \\        if (w > 0.f) {
+        \\            const device packed_float4* row = (device const packed_float4*)(p+i*(D+2u));
+        \\            #pragma unroll
+        \\            for (uint c = 0u; c < C; ++c) val[c] = fma(float4(row[c*32u+lane]), w, val[c]);
+        \\        }
+        \\    }
+        \\    #pragma unroll
+        \\    for (uint c = 0u; c < C; ++c) partial[sg][c*32u+lane] = val[c];
+        \\    if (lane == 0u) { tops[sg] = top; dens[sg] = den; }
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (sg != 0u) return;
+        \\    const float local_top = lane < GROUPS ? tops[lane] : -INFINITY;
+        \\    const float global_top = simd_max(local_top);
+        \\    const float local_den = lane < GROUPS ? dens[lane] : 0.f;
+        \\    const float a = local_den > 0.f ? zord_shifted_exp(local_top, global_top) : 0.f;
+        \\    const float total = simd_sum(local_den*a);
+        \\    #pragma unroll
+        \\    for (uint c = 0u; c < C; ++c) {
+        \\        float4 result = 0.f;
+        \\        #pragma unroll
+        \\        for (uint i = 0u; i < GROUPS; ++i) result = fma(partial[i][c*32u+lane], simd_shuffle(a, ushort(i)), result);
+        \\        out[(head*C+c)*32u+lane] = total > 0.f ? result/total : float4(0.f);
+        \\    }
+        \\}
+        \\
+    );
+    return s.bytes.toOwnedSlice(allocator);
 }
 
 fn emitAttention(s: *Source, p: Attention) !void {

@@ -2205,7 +2205,7 @@ pub const WideMatmul = struct {
     pub const shared_bytes = (tm + tn) * tk * 4;
 
     pub fn dispatch(p: contract.Matmul) ?contract.Dispatch {
-        if (!p.prefill or p.m < 16 or p.m > 64 or p.k % tk != 0 or p.n < tn) return null;
+        if (!p.prefill or p.m < 16 or p.k % tk != 0 or p.n < tn) return null;
         switch (p.codec_id) {
             .gguf_q4_k, .gguf_q6_k, .gguf_q4_0, .f16, .bf16 => {},
             else => return null,

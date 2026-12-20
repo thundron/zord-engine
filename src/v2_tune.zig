@@ -914,6 +914,7 @@ pub fn compileKernel(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, re
                 return .{ .id = id, .launch = .{ .grid = d.groups, .block = d.local }, .spec = spec };
             }
             if (try metalTrellis(a, dev, device_caps, spec)) |compiled| return compiled;
+            setDefaultMetalQ4KGroups(&spec, device_caps);
             const rows = metalKGemvRows(spec, device_caps);
             const d = try metalDispatchRows(spec, device_caps, rows);
             const source = if (rows != 0) try emitMetalKGemv(a, spec.matvec_quant, rows) else try msl.emit(a, spec);
@@ -969,15 +970,26 @@ pub fn compileKernel(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, re
 
 fn metalWideGemmDispatch(spec: msl.KernelSpec, c: caps.DeviceCaps) ?msl.Dispatch {
     if (spec != .matmul_tiled or c.fingerprint.backend != .metal or c.warp_size.value != 32 or
-        !c.supports_subgroups.value or !c.supports_fp16.value or c.max_workgroup_threads.value < msl.WideMatmul.threads or
-        c.shared_mem_bytes.value < msl.WideMatmul.sharedBytes(spec.matmul_tiled)) return null;
-    return msl.WideMatmul.dispatch(spec.matmul_tiled);
+        !c.supports_subgroups.value or !c.supports_fp16.value) return null;
+    const launch = msl.WideMatmul.dispatch(spec.matmul_tiled) orelse return null;
+    if (c.max_workgroup_threads.value < launch.local[0] or c.shared_mem_bytes.value < msl.WideMatmul.sharedBytes(spec.matmul_tiled)) return null;
+    return launch;
 }
 
 fn metalDispatch(spec: msl.KernelSpec, device_caps: caps.DeviceCaps) !msl.Dispatch {
     if (metalWideGemmDispatch(spec, device_caps)) |d| return d;
     if (try metalKGemmDispatch(spec, device_caps)) |d| return d;
-    return metalDispatchRows(spec, device_caps, metalKGemvRows(spec, device_caps));
+    var selected = spec;
+    setDefaultMetalQ4KGroups(&selected, device_caps);
+    return metalDispatchRows(selected, device_caps, metalKGemvRows(selected, device_caps));
+}
+
+fn setDefaultMetalQ4KGroups(spec: *msl.KernelSpec, c: caps.DeviceCaps) void {
+    if (spec.* != .matvec_quant) return;
+    const p = &spec.matvec_quant;
+    if (p.codec_id == .gguf_q4_k and p.rows_per_wg == 1 and p.q4k_rows_per_simdgroup == 0 and
+        p.n >= 8192 and c.max_workgroup_threads.value >= 64 and metalKGemvRows(spec.*, c) != 0)
+        p.rows_per_wg = 2;
 }
 
 fn metalDispatchRows(spec: msl.KernelSpec, device_caps: caps.DeviceCaps, rows: u32) !msl.Dispatch {
@@ -1007,7 +1019,10 @@ fn metalDispatchRows(spec: msl.KernelSpec, device_caps: caps.DeviceCaps, rows: u
 // Split-K and less common fused epilogues stay on the generic MSL emitter.
 fn metalKGemvRows(spec: msl.KernelSpec, device_caps: caps.DeviceCaps) u32 {
     if (device_caps.fingerprint.backend != .metal or device_caps.warp_size.value != 32 or spec != .matvec_quant) return 0;
-    return if (spec.matvec_quant.split_k == 1) metalKGemvFamilyRows(spec.matvec_quant) else 0;
+    const p = spec.matvec_quant;
+    if (p.split_k != 1) return 0;
+    if (p.codec_id == .gguf_q4_k and p.q4k_rows_per_simdgroup != 0) return p.q4k_rows_per_simdgroup;
+    return metalKGemvFamilyRows(p);
 }
 
 fn metalKGemvFamilyRows(p: msl.Matvec) u32 {
@@ -1017,17 +1032,19 @@ fn metalKGemvFamilyRows(p: msl.Matvec) u32 {
         .add_residual, .add_bias, .mul_scale => {},
         else => return 0,
     };
-    // 0 selects scalar MSL for bisect; 1, 2 and 4 select rows/SIMDgroup.
-    if (std.c.getenv("ZORD_METAL_K_GEMV_ROWS")) |value| {
-        const text = std.mem.span(value);
-        if (text.len == 1) switch (text[0]) {
-            '0' => return 0,
-            '2' => return @min(2, p.n),
-            '4' => return @min(4, p.n),
-            else => {},
-        };
-    }
-    return if (p.codec_id == .gguf_q4_k and p.k >= 4096 and p.n >= 1024) 4 else 1;
+    if (metalKGemvOverride(p)) |rows| return rows;
+    return if (p.codec_id == .gguf_q4_k and p.n >= 4096) 2 else 1;
+}
+
+fn metalKGemvOverride(p: msl.Matvec) ?u32 {
+    const text = std.mem.span(std.c.getenv("ZORD_METAL_K_GEMV_ROWS") orelse return null);
+    if (text.len != 1) return null;
+    return switch (text[0]) {
+        '0' => 0,
+        '1', '2', '4' => @min(p.n, text[0] - '0'),
+        '8' => if (p.codec_id == .gguf_q4_k) @min(p.n, 8) else null,
+        else => null,
+    };
 }
 
 const metal_k_preamble =
@@ -1088,7 +1105,7 @@ const metal_k_gemv_q6 =
 ;
 
 fn emitMetalKGemv(a: Alloc, p: msl.Matvec, rows: u32) ![]u8 {
-    if (p.codec_id == .gguf_q4_k) return msl.emitQ4KMatvec(a, p, rows);
+    if (p.codec_id == .gguf_q4_k) return msl.emitQ4KMatvecScheduled(a, p, rows, p.q4k_lanes);
     const geom = try msl.geometry(p.codec_id);
     const bindings = try msl.epilogueBindings(p.epilogue);
     var source: std.ArrayList(u8) = .empty;
@@ -1302,17 +1319,33 @@ pub const SplitDecode = struct {
     merge: msl.CodegenSpec,
     grid_y: u32,
     vk_plan: ?VulkanSdpaPlan = null,
+    metal_f16_heads: u32 = 0,
 
     pub fn scratchBytes(self: SplitDecode) !usize {
         return (try codegenBindingBytes(self.merge))[1];
     }
 };
 
+fn metalF16Heads(p: msl.Sdpa, c: caps.DeviceCaps) u32 {
+    if (c.fingerprint.backend != .metal or c.warp_size.value != 32 or !c.supports_subgroups.value or c.max_workgroup_threads.value < 32 or
+        p.kv_dtype != .f16 or p.head_dim == 0 or p.head_dim % 128 != 0 or p.head_dim > 256 or p.kv_heads == 0 or
+        p.valueWidth() != p.head_dim) return 0;
+    const gqa = p.q_heads / p.kv_heads;
+    for ([_]u32{ 4, 3, 2 }) |h| if (gqa % h == 0) return h;
+    return 1;
+}
+
 pub fn splitDecodePlan(p: msl.Sdpa, c: caps.DeviceCaps) ?SplitDecode {
     if (!p.position_slot or !p.causal or p.runtime_visible or p.tokens < 2048 or p.q_heads > 65535 or
         p.valueWidth() != p.head_dim or !c.supports_subgroups.value) return null;
+    const metal_f16_heads = metalF16Heads(p, c);
     const splits: u32 = switch (c.fingerprint.backend) {
-        .metal => if (p.tokens >= 8192) 64 else 32,
+        .metal => if (metal_f16_heads != 0) blk: {
+            const keys = if (p.sliding_window != 0) @min(p.tokens, p.sliding_window) else p.tokens;
+            const keys_per_split: u32 = if (p.q_heads / p.kv_heads > 4) 32 else 64;
+            const partitions = std.math.clamp(std.math.divCeil(u32, keys, keys_per_split) catch unreachable, 16, 128);
+            break :blk std.math.ceilPowerOfTwo(u32, partitions) catch unreachable;
+        } else if (p.tokens >= 8192) 64 else 32,
         .vulkan => if (p.tokens >= 8192) 32 else 16,
         else => return null,
     };
@@ -1330,7 +1363,7 @@ pub fn splitDecodePlan(p: msl.Sdpa, c: caps.DeviceCaps) ?SplitDecode {
     switch (c.fingerprint.backend) {
         .metal => {
             if (c.warp_size.value != 32 or c.max_workgroup_threads.value < 32 or p.head_dim == 0 or p.head_dim > 256 or p.head_dim % 32 != 0) return null;
-            return .{ .merge = merge, .grid_y = splits };
+            return .{ .merge = merge, .grid_y = splits, .metal_f16_heads = metal_f16_heads };
         },
         .vulkan => {
             var vk = vulkanSdpaPlan(.{ .sdpa_decode = p }, c) orelse return null;
@@ -1352,7 +1385,10 @@ pub fn compileSplitDecode(a: Alloc, dev: hal.Device, c: caps.DeviceCaps, p: msl.
         launch.block = vk.dispatch(p).local;
         break :blk try dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } });
     } else blk: {
-        const source = try emitMetalSdpa(a, p, 1, plan.grid_y);
+        const source = if (plan.metal_f16_heads != 0) src: {
+            launch.grid[0] /= plan.metal_f16_heads;
+            break :src try msl.emitSplitDecodeF16(a, p, plan.grid_y, plan.metal_f16_heads);
+        } else try emitMetalSdpa(a, p, 1, plan.grid_y);
         defer a.free(source);
         break :blk try dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } });
     };
@@ -1366,6 +1402,18 @@ pub fn compileSplitDecode(a: Alloc, dev: hal.Device, c: caps.DeviceCaps, p: msl.
         break :blk CodegenCompiled{
             .id = try dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } }),
             .launch = .{ .grid = .{ p.q_heads, 1, 1 }, .block = .{ local, 1, 1 } },
+            .spec = plan.merge,
+        };
+    } else if (plan.metal_f16_heads != 0 and c.max_workgroup_threads.value >= 128 and
+        c.shared_mem_bytes.value >= 4 * (p.head_dim + 2) * @sizeOf(f32))
+    blk: {
+        const groups: u32 = if (plan.grid_y >= 128 and c.max_workgroup_threads.value >= 256 and
+            c.shared_mem_bytes.value >= 8 * (p.head_dim + 2) * @sizeOf(f32)) 8 else 4;
+        const src = try msl.emitSplitDecodeCombine(a, plan.merge.sdpa, groups);
+        defer a.free(src);
+        break :blk CodegenCompiled{
+            .id = try dev.compileKernel(.{ .msl_source = .{ .source = src, .entry = msl.entry_point } }),
+            .launch = .{ .grid = .{ p.q_heads, 1, 1 }, .block = .{ groups * 32, 1, 1 } },
             .spec = plan.merge,
         };
     } else try compileCodegen(a, dev, c, plan.merge);
@@ -1405,8 +1453,8 @@ fn compileMetalSdpa(a: Alloc, dev: hal.Device, spec: msl.KernelSpec, groups: u32
     };
 }
 
-/// Independent prompt queries sharing the already-published K/V slots.
-/// Strides are measured in 32-bit elements, not in cache storage units.
+/// Independent prompt queries sharing already-published K/V slots. Strides
+/// are in 32-bit elements, not the storage type of the key/value cache.
 pub const PrefillQueries = struct { rows: u32, query: u32, out: u32, position: u32 };
 
 pub fn compilePrefillQueries(a: Alloc, dev: hal.Device, c: caps.DeviceCaps, spec: msl.CodegenSpec, batch: PrefillQueries) !?CodegenCompiled {
@@ -1414,7 +1462,7 @@ pub fn compilePrefillQueries(a: Alloc, dev: hal.Device, c: caps.DeviceCaps, spec
     const p = spec.sdpa_decode;
     const values = try spec.outputLen();
     const query_values = p.q_heads * p.head_dim;
-    if (!p.position_slot or batch.rows < 2 or batch.rows > 64 or batch.query < query_values or
+    if (!p.position_slot or batch.rows < 2 or batch.rows > 65535 or batch.query < query_values or
         batch.out < values or batch.position == 0) return null;
     const tail: u64 = batch.rows - 1;
     if (tail * batch.query + query_values > std.math.maxInt(u32) or
@@ -1960,7 +2008,7 @@ pub const Tuner = struct {
             // produce non-split candidates. A scalar verdict or a different
             // ROWS override cannot certify them. The ShapeKey is unchanged.
             const rows = metalKGemvFamilyRows(baseline.matvec_quant);
-            if (rows != 0) fingerprint.compiler_hash = std.hash.Wyhash.hash(fingerprint.compiler_hash, &.{ 'K', 1, @intCast(rows) });
+            if (rows != 0) fingerprint.compiler_hash = std.hash.Wyhash.hash(fingerprint.compiler_hash, &.{ 'K', 2, @intCast(rows) });
             if (@import("core/quant_codec.zig").exl3Rate(baseline.matvec_quant.codec_id) != null)
                 fingerprint.compiler_hash = std.hash.Wyhash.hash(fingerprint.compiler_hash, "metal-trellis-gemv-v2");
         } else if (self.dev.kind() == .metal and (try metalKGemmDispatch(baseline, self.device_caps)) != null) {
@@ -2009,11 +2057,29 @@ pub const Tuner = struct {
         const search = matchesShape(baseline.spec, key) and (self.dev.kind() == .metal or self.dev.kind() == .vulkan);
         const finalists = if (search) try schedule.generate(self.a, &self.device_caps, key, shortlist_len) else &.{};
         defer if (search) self.a.free(finalists);
-        var options: [max_alternatives]struct { spec: msl.KernelSpec, plan: schedule.ScheduleCandidate } = undefined;
+        const packed_search = search and metalQ4KSearch(baseline.spec, self.device_caps);
+        var options: [16]struct { spec: msl.KernelSpec, plan: schedule.ScheduleCandidate } = undefined;
         const baseline_is_generic_vk = self.dev.kind() == .vulkan and (try VkKGemv.select(baseline.spec, self.device_caps)) == null;
         var count: usize = 0;
-        for (finalists) |f| {
-            if (count == options.len) break;
+        if (packed_search) {
+            // Subgroup tile choices are not a scalar split-K schedule. Put the
+            // measured packed family ahead of the generic roofline shortlist.
+            for ([_]u32{ 2, 1, 4, 8 }) |rows| for ([_]u32{ 1, 4 }) |blocks| for ([_]u32{ 1, 2 }) |groups| {
+                const candidate: schedule.ScheduleCandidate = .{
+                    .template = .matvec_quant,
+                    .tile_n = rows * groups,
+                    .tile_k = blocks * 256,
+                    .warps_per_workgroup = groups,
+                    .lanes_per_warp = 32,
+                };
+                if (!candidate.fitsShape(key)) continue;
+                const spec = candidateSpec(baseline.spec, candidate, self.device_caps) orelse continue;
+                options[count] = .{ .spec = spec, .plan = candidate };
+                count += 1;
+            };
+        }
+        if (!packed_search) for (finalists) |f| {
+            if (count == max_alternatives) break;
             if (std.meta.eql(f.candidate, baselineCandidate(key))) continue;
             const spec = candidateSpec(baseline.spec, f.candidate, self.device_caps) orelse continue;
             const d = (if (self.dev.kind() == .metal) metalDispatch(spec, self.device_caps) else spirv.dispatch(spec)) catch continue;
@@ -2029,7 +2095,7 @@ pub const Tuner = struct {
                 options[count] = .{ .spec = spec, .plan = f.candidate };
                 count += 1;
             }
-        }
+        };
         if (self.remaining() < min_trial_ns) return null;
         var fixture = try Fixture.init(self, baseline.spec, key);
         defer fixture.deinit();
@@ -2103,10 +2169,16 @@ fn affordable(spec: msl.KernelSpec, key: schedule.ShapeKey, launch: hal.LaunchCo
 
 fn sameSchedule(a: msl.KernelSpec, b: msl.KernelSpec) bool {
     return switch (a) {
-        .matvec_quant => |p| b == .matvec_quant and p.rows_per_wg == b.matvec_quant.rows_per_wg and p.split_k == b.matvec_quant.split_k,
+        .matvec_quant => |p| b == .matvec_quant and p.rows_per_wg == b.matvec_quant.rows_per_wg and p.split_k == b.matvec_quant.split_k and
+            p.q4k_rows_per_simdgroup == b.matvec_quant.q4k_rows_per_simdgroup and p.q4k_lanes == b.matvec_quant.q4k_lanes,
         .matmul_tiled => |p| b == .matmul_tiled and p.tile_m == b.matmul_tiled.tile_m and p.tile_n == b.matmul_tiled.tile_n and p.tile_k == b.matmul_tiled.tile_k,
         else => false,
     };
+}
+
+fn metalQ4KSearch(spec: msl.KernelSpec, c: caps.DeviceCaps) bool {
+    return spec == .matvec_quant and c.fingerprint.backend == .metal and c.warp_size.value == 32 and
+        spec.matvec_quant.codec_id == .gguf_q4_k and spec.matvec_quant.split_k == 1 and metalKGemvOverride(spec.matvec_quant) == null;
 }
 
 fn candidateSpec(baseline: msl.KernelSpec, c: schedule.ScheduleCandidate, device_caps: caps.DeviceCaps) ?msl.KernelSpec {
@@ -2128,8 +2200,19 @@ fn candidateSpec(baseline: msl.KernelSpec, c: schedule.ScheduleCandidate, device
             if (lanes == 0 or c.split_k == 0) return null;
             const groups = @min(1024, device_caps.max_workgroup_threads.value) / lanes;
             if (groups == 0) return null;
-            p.split_k = @min(c.split_k, p.k, groups, 8);
-            p.rows_per_wg = @min(c.tile_n, c.warps_per_workgroup, p.n, 16, groups / p.split_k);
+            if (metalQ4KSearch(baseline, device_caps)) {
+                if (c.template != .matvec_quant or c.lanes_per_warp != 32 or c.split_k != 1 or c.staging != .direct or c.tile_m != 1 or
+                    (c.tile_k != 256 and c.tile_k != 1024) or c.warps_per_workgroup == 0 or c.warps_per_workgroup > @min(2, groups) or
+                    c.tile_n % c.warps_per_workgroup != 0) return null;
+                const rows = c.tile_n / c.warps_per_workgroup;
+                if (rows == 0 or rows > 8 or !std.math.isPowerOfTwo(rows)) return null;
+                p.rows_per_wg = c.warps_per_workgroup;
+                p.q4k_rows_per_simdgroup = @intCast(rows);
+                p.q4k_lanes = if (c.tile_k == 256) .block else .strips;
+            } else {
+                p.split_k = @min(c.split_k, p.k, groups, 8);
+                p.rows_per_wg = @min(c.tile_n, c.warps_per_workgroup, p.n, 16, groups / p.split_k);
+            }
         },
         .matmul_tiled => |*p| {
             p.tile_m = c.tile_m;
@@ -2152,7 +2235,6 @@ const Fixture = struct {
     readback: []align(4) u8,
     output_words: bool,
     preserves_output: bool,
-
     fn init(tuner: *const Tuner, spec: msl.KernelSpec, key: schedule.ShapeKey) !Fixture {
         const a = tuner.a;
         const dev = tuner.dev;
@@ -2504,7 +2586,7 @@ fn checkWidePrefill(dev: hal.Device) !void {
     const c = testCaps(dev.kind());
     const tuner = Tuner.init(a, dev, c, null, 10);
     for ([_]msl.CodecId{ .gguf_q4_k, .gguf_q6_k, .gguf_q4_0, .f16, .bf16 }) |codec| {
-        const p: msl.Matmul = .{ .m = if (codec == .gguf_q4_k) 63 else 19, .n = 67, .k = 256, .codec_id = codec, .prefill = true, .epilogue = try vulkanPrefillTestEpilogue() };
+        const p: msl.Matmul = .{ .m = if (codec == .gguf_q4_k) 127 else 19, .n = 67, .k = 256, .codec_id = codec, .prefill = true, .epilogue = try vulkanPrefillTestEpilogue() };
         const spec: msl.KernelSpec = .{ .matmul_tiled = p };
         const geom = try msl.geometry(codec);
         const key: schedule.ShapeKey = .{
@@ -3072,20 +3154,22 @@ test "Metal K-GEMV checks packed metadata, odd row tails and fused epilogues" {
         };
         var fixture = try Fixture.init(&tuner, spec, key);
         defer fixture.deinit();
-        for ([_]u32{ 0, 1, 2, 4 }) |rows| {
-            const compiled = if (rows == 0) try compileKernel(a, dev, device_caps, spec) else blk: {
-                p.rows_per_wg = rows;
+        for ([_]msl.Q4KLanes{ .strips, .block }) |lanes| {
+            if (codec == .gguf_q6_k and lanes == .block) continue;
+            const rows_to_test: []const u32 = if (codec == .gguf_q4_k) &.{ 1, 2, 4, 8 } else &.{ 1, 2, 4 };
+            for (rows_to_test) |rows| {
+                p.rows_per_wg = 2;
+                p.q4k_lanes = lanes;
                 const trial: msl.KernelSpec = .{ .matvec_quant = p };
                 const d = try metalDispatchRows(trial, device_caps, rows);
                 const source = try emitMetalKGemv(a, p, rows);
                 defer a.free(source);
                 const id = try dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } });
-                break :blk Compiled{ .id = id, .spec = trial, .launch = .{ .grid = d.groups, .block = d.local } };
-            };
-            defer dev.destroyKernel(compiled.id);
-            _ = try fixture.bench(&tuner, compiled);
-            for (std.mem.bytesAsSlice(f32, fixture.reference), std.mem.bytesAsSlice(f32, fixture.readback)) |ref, got| {
-                try testing.expectApproxEqAbs(ref, got, 1e-5);
+                defer dev.destroyKernel(id);
+                _ = try fixture.bench(&tuner, .{ .id = id, .spec = trial, .launch = .{ .grid = d.groups, .block = d.local } });
+                for (std.mem.bytesAsSlice(f32, fixture.reference), std.mem.bytesAsSlice(f32, fixture.readback)) |ref, got| {
+                    try testing.expectApproxEqAbs(ref, got, 1e-5);
+                }
             }
         }
     }
@@ -3146,6 +3230,37 @@ test "Metal K-GEMM FP32 matrices match CPU for packed weights, tails and epilogu
                 try testing.expectApproxEqAbs(ref, got, 1e-6);
             }
         }
+    }
+}
+
+test "Metal paired Q4_K MMA stages handle partial tiles and a residual" {
+    const a = testing.allocator;
+    const dev = @import("hal/metal.zig").init(a, host.clock) catch return error.SkipZigTest;
+    defer dev.deinit();
+    const c = try dev.queryCaps();
+    if (!(try dev.cooperativeCaps()).allowsSimdgroupMma()) return error.SkipZigTest;
+    var p: msl.Matmul = .{ .m = 63, .n = 67, .k = 256, .codec_id = .gguf_q4_k, .prefill = true, .use_mma = true };
+    try p.epilogue.append(.{ .add_residual = 11 });
+    const spec: msl.KernelSpec = .{ .matmul_tiled = p };
+    const key: schedule.ShapeKey = .{
+        .template = .matmul_tiled,
+        .m = p.m,
+        .n = p.n,
+        .k = p.k,
+        .rhs_codec_id = @backingInt(p.codec_id),
+        .rhs_block_elems = 256,
+        .rhs_block_bytes = 144,
+    };
+    const launch = metalWideGemmDispatch(spec, c) orelse return error.SkipZigTest;
+    try testing.expectEqual([3]u32{ 3, 2, 1 }, launch.groups);
+    const tuner = Tuner.init(a, dev, c, null, 10);
+    var fixture = try Fixture.init(&tuner, spec, key);
+    defer fixture.deinit();
+    const item = try compileKernel(a, dev, c, spec);
+    defer dev.destroyKernel(item.id);
+    _ = try fixture.bench(&tuner, item);
+    for (std.mem.bytesAsSlice(f32, fixture.reference), std.mem.bytesAsSlice(f32, fixture.readback)) |ref, got| {
+        try testing.expectApproxEqAbs(ref, got, 4e-4);
     }
 }
 
@@ -3613,6 +3728,12 @@ const SdpaShader = struct {
         return b.result(.extract, b.f32_t, &.{ half2, 0 });
     }
 
+    fn readKvPair(s: SdpaShader, b: *SdpaSpv, buffer: SdpaSpv.Array, even_index: SdpaSpv.Id) ![2]SdpaSpv.Id {
+        const word = try b.read(buffer, try b.imm(.shr, even_index, 1));
+        const pair = try b.result(.ext_inst, s.vk_half_pair, &.{ b.ext, @backingInt(SdpaSpv.Ext.unpack_half2), word });
+        return .{ try b.result(.extract, b.f32_t, &.{ pair, 0 }), try b.result(.extract, b.f32_t, &.{ pair, 1 }) };
+    }
+
     fn tokenBase(s: SdpaShader, b: *SdpaSpv, token: SdpaSpv.Id) !SdpaSpv.Id {
         return b.ui(.iadd, s.kvb, try b.imm(.imul, token, s.p.kv_heads * s.p.head_dim));
     }
@@ -3626,10 +3747,17 @@ const SdpaShader = struct {
         const neg_inf = try b.f(-std.math.inf(f32));
         const aliased_tail = s.p.position_slot or s.p.runtime_visible or s.p.sliding_window != 0 or s.p.keyCount() % tile != 0;
 
+        // Match the physical half2 words in the long-context partial pass.
+        // Four adjacent components need only two reads and two unpacks.
+        // Keep the existing lane/reduction order in short decode and prefill.
+        const paired = s.spill != null and s.p.kv_dtype == .f16 and chunks % 2 == 0;
+        const lane_base = if (paired) try b.imm(.imul, lane, 2) else lane;
         var lane_dims: [8]SdpaSpv.Id = undefined;
         var query: [8]SdpaSpv.Id = undefined;
         for (lane_dims[0..chunks], query[0..chunks], 0..) |*d, *q, j| {
-            d.* = try b.imm(.iadd, lane, @as(u32, @intCast(j)) * plan.width);
+            const ix: u32 = @intCast(j);
+            const offset = if (paired) ix / 2 * plan.width * 2 + ix % 2 else ix * plan.width;
+            d.* = try b.imm(.iadd, lane_base, offset);
             q.* = try b.read(s.q, try b.ui(.iadd, s.qb, d.*));
         }
 
@@ -3655,9 +3783,14 @@ const SdpaShader = struct {
             const safe = if (mask.*) |valid| try b.select(b.u32_t, valid, token, tiles.i) else token;
             base.* = try s.tokenBase(b, safe);
             var dot = zero;
-            for (lane_dims[0..chunks], query[0..chunks]) |d, q| {
-                const k = try s.readKv(b, s.k, try b.ui(.iadd, base.*, d));
-                dot = try b.xf(.fma, &.{ q, k, dot });
+            var j: usize = 0;
+            while (j < chunks) : (j += if (paired) @as(usize, 2) else 1) {
+                const at = try b.ui(.iadd, base.*, lane_dims[j]);
+                if (paired) {
+                    const pair = try s.readKvPair(b, s.k, at);
+                    dot = try b.xf(.fma, &.{ query[j], pair[0], dot });
+                    dot = try b.xf(.fma, &.{ query[j + 1], pair[1], dot });
+                } else dot = try b.xf(.fma, &.{ query[j], try s.readKv(b, s.k, at), dot });
             }
             const sum = try b.result(.subgroup_fadd, b.f32_t, &.{ try b.u(3), 0, dot }); // Subgroup, Reduce
             score.* = try b.fp(.fmul, sum, try b.f(s.p.factor()));
@@ -3677,13 +3810,20 @@ const SdpaShader = struct {
         var next: [state.len]SdpaSpv.Id = undefined;
         next[0] = top;
         next[1] = try b.xf(.fma, &.{ state[1].value, old, total });
-        for (lane_dims[0..chunks], active[2..], next[2 .. 2 + chunks]) |d, acc, *dst| {
-            var sum = try b.fp(.fmul, old, acc.value);
+        var j: usize = 0;
+        while (j < chunks) : (j += if (paired) @as(usize, 2) else 1) {
+            var lo = try b.fp(.fmul, old, active[2 + j].value);
+            var hi = if (paired) try b.fp(.fmul, old, active[3 + j].value) else undefined;
             for (bases, weights) |base, w| {
-                const v = try s.readKv(b, s.v, try b.ui(.iadd, base, d));
-                sum = try b.xf(.fma, &.{ w, v, sum });
+                const at = try b.ui(.iadd, base, lane_dims[j]);
+                if (paired) {
+                    const pair = try s.readKvPair(b, s.v, at);
+                    lo = try b.xf(.fma, &.{ w, pair[0], lo });
+                    hi = try b.xf(.fma, &.{ w, pair[1], hi });
+                } else lo = try b.xf(.fma, &.{ w, try s.readKv(b, s.v, at), lo });
             }
-            dst.* = sum;
+            next[2 + j] = lo;
+            if (paired) next[3 + j] = hi;
         }
         try b.loopEnd(tiles, if (s.spill == null) partitions * tile else tile, active, next[0..active.len]);
         if (s.spill) |part| {
@@ -4401,10 +4541,10 @@ fn factorizedScanWords(a: Alloc, p: FactorizedScan, local: u32) ![]u32 {
     return b.finish();
 }
 
-fn checkPositionSplit(dev: hal.Device, window: u32) !void {
+fn checkPositionSplit(dev: hal.Device, window: u32, use_half: bool) !void {
     const a = testing.allocator;
     const c = try dev.queryCaps();
-    const p: msl.Sdpa = .{ .tokens = 2053, .head_dim = 64, .q_heads = 4, .kv_heads = 2, .position_slot = true, .sliding_window = window };
+    const p: msl.Sdpa = .{ .tokens = 2053, .head_dim = if (use_half) 128 else 64, .q_heads = 6, .kv_heads = 2, .position_slot = true, .sliding_window = window, .kv_dtype = if (use_half) .f16 else .f32 };
     const plan = splitDecodePlan(p, c) orelse return error.SkipZigTest;
     const item = try compileSplitDecode(a, dev, c, p, plan);
     defer dev.destroyKernel(item.partial);
@@ -4412,18 +4552,27 @@ fn checkPositionSplit(dev: hal.Device, window: u32) !void {
     const sizes = try codegenBindingBytes(.{ .sdpa_decode = p });
     const query = try a.alloc(f32, sizes[1] / 4);
     defer a.free(query);
-    const k = try a.alloc(f32, sizes[2] / 4);
+    const k = try a.alignedAlloc(u8, .@"4", sizes[2]);
     defer a.free(k);
-    const v = try a.alloc(f32, sizes[3] / 4);
+    const v = try a.alignedAlloc(u8, .@"4", sizes[3]);
     defer a.free(v);
     for (query, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 23)) / 16 - 0.5;
-    for (k, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 37)) / 64 - 0.25;
-    for (v, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 71)) / 32 - 1;
+    for (0..k.len / p.kv_dtype.bytes()) |i| {
+        const key: f32 = @as(f32, @floatFromInt(i % 37)) / 64 - 0.25;
+        const value: f32 = @as(f32, @floatFromInt(i % 71)) / 32 - 1;
+        if (use_half) {
+            std.mem.bytesAsSlice(f16, k)[i] = @floatCast(key);
+            std.mem.bytesAsSlice(f16, v)[i] = @floatCast(value);
+        } else {
+            std.mem.bytesAsSlice(f32, k)[i] = key;
+            std.mem.bytesAsSlice(f32, v)[i] = value;
+        }
+    }
     const qbuf = try allocCodegenTestBuffer(dev, sizes[1], std.mem.sliceAsBytes(query));
     defer dev.freeBuffer(qbuf);
-    const kbuf = try allocCodegenTestBuffer(dev, sizes[2], std.mem.sliceAsBytes(k));
+    const kbuf = try allocCodegenTestBuffer(dev, sizes[2], k);
     defer dev.freeBuffer(kbuf);
-    const vbuf = try allocCodegenTestBuffer(dev, sizes[3], std.mem.sliceAsBytes(v));
+    const vbuf = try allocCodegenTestBuffer(dev, sizes[3], v);
     defer dev.freeBuffer(vbuf);
     const pos = try allocCodegenTestBuffer(dev, 4, null);
     defer dev.freeBuffer(pos);
@@ -4437,16 +4586,26 @@ fn checkPositionSplit(dev: hal.Device, window: u32) !void {
     };
     const batch = (try dev.prepareBatch(&ds)) orelse return error.MissingPreparedBatch;
     defer dev.destroyPrepared(batch);
-    var expected: [64 * 4]f32 = undefined;
-    var actual: @TypeOf(expected) = undefined;
+    var expected_storage: [128 * 6]f32 = undefined;
+    var actual_storage: @TypeOf(expected_storage) = undefined;
+    const expected = expected_storage[0 .. sizes[0] / 4];
+    const actual = actual_storage[0 .. sizes[0] / 4];
     // Reuse the same batch across changing causal bounds, empty partitions,
     // a non-multiple-of-four tail, and a reset to a short prefix. 98 is the
     // last position before the 99-key window begins moving.
     for ([_]u32{ 0, 98, 99, 1024, p.tokens - 1, 3 }) |position| {
         try dev.upload(pos, 0, std.mem.asBytes(&position));
         _ = try dev.submitPrepared(batch);
-        try dev.download(out, 0, std.mem.asBytes(&actual));
-        try cpu.run(.{ .sdpa_decode = p }, .{ .out = &expected, .input = query, .rhs = k, .values = v, .indices = &.{position} });
+        try dev.download(out, 0, std.mem.sliceAsBytes(actual));
+        var inputs: cpu.Buffers = .{ .out = expected, .input = query, .indices = &.{position} };
+        if (use_half) {
+            inputs.packed_k = k;
+            inputs.packed_v = v;
+        } else {
+            inputs.rhs = std.mem.bytesAsSlice(f32, k);
+            inputs.values = std.mem.bytesAsSlice(f32, v);
+        }
+        try cpu.run(.{ .sdpa_decode = p }, inputs);
         for (expected, actual) |x, y| try testing.expectApproxEqAbs(x, y, 3e-5);
     }
 }
@@ -4454,15 +4613,18 @@ fn checkPositionSplit(dev: hal.Device, window: u32) !void {
 test "position-backed two-pass Metal attention replays with live causal bounds" {
     const dev = @import("hal/metal.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
     defer dev.deinit();
-    try checkPositionSplit(dev, 0);
-    try checkPositionSplit(dev, 99);
+    try checkPositionSplit(dev, 0, false);
+    try checkPositionSplit(dev, 99, false);
+    try checkPositionSplit(dev, 0, true);
+    try checkPositionSplit(dev, 99, true);
 }
 
 test "position-backed two-pass Vulkan attention replays with live causal bounds" {
     const dev = @import("hal/vulkan.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
     defer dev.deinit();
-    try checkPositionSplit(dev, 0);
-    try checkPositionSplit(dev, 99);
+    try checkPositionSplit(dev, 0, false);
+    try checkPositionSplit(dev, 99, false);
+    try checkPositionSplit(dev, 0, true);
 }
 
 fn checkWindowedUnequalSdpa(dev: hal.Device) !void {

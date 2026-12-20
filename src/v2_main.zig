@@ -45,7 +45,7 @@ const usage =
     \\  --backend auto|metal|vulkan|cpu  Default auto (not used by inspect).
     \\  --context N                     Compile-time context capacity (except probe/inspect).
     \\  --attention auto|single          Allow two-pass Split-K, or use one workgroup per head.
-    \\  --prefill-chunk N                Incremental only: 0 auto, 1 streaming, 2–64 tiled.
+    \\  --prefill-chunk N                Incremental only: 0 auto, 1 streaming, 2–128 tiled.
     \\  --kv-dtype f16|bf16|f32          Incremental attention cache storage (default: f32).
     \\  --decode-mode incremental|replay Safetensors only; default incremental.
     \\  --budget-s N                     Tuning budget (0..120, tune: 60, run/bench: 0).
@@ -180,7 +180,7 @@ const Options = struct {
                 .attention => opt.attention = std.meta.stringToEnum(Attention, val) orelse return error.InvalidArguments,
                 .@"prefill-chunk" => {
                     const n = try decimal(u8, val);
-                    if (n > 64) return error.InvalidArguments;
+                    if (n > v2.runtime.max_prefill_chunk) return error.InvalidArguments;
                     opt.prefill_chunk = n;
                 },
                 .@"kv-dtype" => opt.kv_dtype = std.meta.stringToEnum(v2.compiler.KvDType, val) orelse return error.InvalidArguments,
@@ -776,7 +776,13 @@ fn runDecode(
     var tg: Timing = .{};
     // Reset sequence state between runs, not weights or prepared kernels.
     const setup_start = nowNs();
-    const prefill_chunk: u8 = if (opt.prefill_chunk) |n| if (n != 0) n else defaultPrefillChunk(src, dev, prompt.len) else defaultPrefillChunk(src, dev, prompt.len);
+    const selected_chunk = opt.prefill_chunk orelse 0;
+    const prefill_chunk: u8 = if (selected_chunk != 0) selected_chunk else blk: {
+        var chunk = defaultPrefillChunk(src, dev, prompt.len);
+        const stride = try v2.compiler.bindingStride(program.scratch.arena.bytes);
+        while (chunk > 1 and stride > dev.storageLimit() / chunk) chunk /= 2;
+        break :blk chunk;
+    };
     var session = try v2.runtime.Session.init(a, dev, program, src, .{
         .sequence_inputs = if (src.decode == null) decode else null,
         .cache = cache,
@@ -823,7 +829,10 @@ fn runDecode(
 
 fn defaultPrefillChunk(src: *const v2.source.Source, dev: v2.device.Device, len: usize) u8 {
     if (src.decode == null or dev.kind() == .cpu or len <= 8) return 0;
-    if (src.format == .gguf and len >= 32) return if (dev.kind() == .metal and len >= 128) 64 else 32;
+    if (src.format == .gguf and len >= 32) {
+        if (dev.kind() == .metal and len > v2.runtime.max_prefill_chunk) return v2.runtime.max_prefill_chunk;
+        return if (dev.kind() == .metal and len >= 128) 64 else 32;
+    }
     return 8;
 }
 

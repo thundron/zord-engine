@@ -31,6 +31,8 @@ pub fn openDevice(a: std.mem.Allocator, backend: Backend) !hal.Device {
 
 pub const SequenceInputs = struct { token: ir.ValueId, position: ?ir.ValueId, logits: ir.ValueId, vocab: u32 };
 
+pub const max_prefill_chunk = 128;
+
 pub const Options = struct {
     sequence_inputs: ?SequenceInputs = null,
     cache: ?*verdict.VerdictCache = null,
@@ -289,7 +291,7 @@ pub const Session = struct {
     /// The caller retains the device and program until session deinit. Source
     /// payloads are copied exactly once; the source itself need not outlive init.
     pub fn init(a: A, dev: hal.Device, program: *const compiler.Program, source: *const model.Source, options: Options) !Session {
-        if (options.prefill_chunk > 64) return error.InvalidPrefillChunk;
+        if (options.prefill_chunk > max_prefill_chunk) return error.InvalidPrefillChunk;
         if (!std.meta.eql((try dev.queryCaps()).fingerprint, program.fingerprint)) return error.DeviceMismatch;
         if (source.graph.values.items.len != program.source_value_count or source.bindings.len != program.source_value_count) return error.BindingTableMismatch;
         const g = &program.rewritten.graph;

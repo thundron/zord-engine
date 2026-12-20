@@ -121,7 +121,7 @@ const Mac = struct {
     const max_buffers = 8;
     const max_push_bytes = 4096;
     const Buffer = struct { raw: *anyopaque, bytes: []u8 };
-    const Binding = struct { min_size: usize, alignment: usize };
+    const Binding = struct { min_size: usize, alignment: usize, read_only: bool };
     const Kernel = struct {
         pipeline: *anyopaque,
         max_threads: usize,
@@ -141,12 +141,14 @@ const Mac = struct {
         block: Size,
         scratch: usize,
         barrier_before: bool,
+        read_only_mask: u8 = 0,
     };
 
     const indirect_chunk = 16_384;
     const IndirectBatch = struct {
         commands: []*anyopaque,
         resources: []Obj,
+        read_only_count: usize,
 
         fn deinit(self: IndirectBatch, allocator: std.mem.Allocator) void {
             for (self.commands) |command| release(command);
@@ -510,6 +512,7 @@ const Mac = struct {
                         kernel.storage[index] = .{
                             .min_size = size,
                             .alignment = @max(1, send(usize, arg, "bufferAlignment", .{})),
+                            .read_only = send(usize, arg, "access", .{}) == 0, // MTLBindingAccessReadOnly
                         };
                     } else if (index == max_buffers and send(usize, arg, "access", .{}) == 0 and size <= max_push_bytes) {
                         kernel.push_min = @max(1, size);
@@ -593,8 +596,9 @@ const Mac = struct {
 
     fn nativeDispatch(ctx: *const Context, desc: hal.DispatchDesc) NativeDispatch {
         // The entire batch has already been validated.
+        const kernel = ctx.kernels.getPtr(desc.kernel).?;
         var native: NativeDispatch = .{
-            .pipeline = ctx.kernels.getPtr(desc.kernel).?.pipeline,
+            .pipeline = kernel.pipeline,
             .binding_count = desc.buffers.len,
             .push = desc.push_constants,
             .grid = Size.from(desc.launch.grid),
@@ -605,6 +609,9 @@ const Mac = struct {
         for (desc.buffers, 0..) |id, i| {
             native.buffers[i] = ctx.buffers.get(id).?.raw;
             native.offsets[i] = @intCast(bindingOffset(desc, i));
+            if (kernel.storage[i]) |binding| if (binding.read_only) {
+                native.read_only_mask |= @as(u8, 1) << @as(u3, @intCast(i));
+            };
         }
         return native;
     }
@@ -653,13 +660,17 @@ const Mac = struct {
         if (native.len == 0 or
             !responds(ctx.device, "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:")) return null;
         var bindings: usize = 0;
-        var resources: std.AutoArrayHashMapUnmanaged(*anyopaque, void) = .empty;
+        var resources: std.AutoArrayHashMapUnmanaged(*anyopaque, bool) = .empty;
         defer resources.deinit(ctx.allocator);
         for (native) |*d| {
             if (d.push.len != 0 or d.scratch != 0 or !responds(d.pipeline, "supportIndirectCommandBuffers") or
                 !yes(d.pipeline, "supportIndirectCommandBuffers", .{})) return null;
             bindings = @max(bindings, d.binding_count);
-            for (d.buffers[0..d.binding_count]) |buffer| try resources.put(ctx.allocator, buffer.?, {});
+            for (d.buffers[0..d.binding_count], 0..) |buffer, i| {
+                const read_only = d.read_only_mask & (@as(u8, 1) << @as(u3, @intCast(i))) != 0;
+                const entry = try resources.getOrPut(ctx.allocator, buffer.?);
+                entry.value_ptr.* = read_only and (!entry.found_existing or entry.value_ptr.*);
+            }
         }
         const desc = send(Obj, objc_getClass("MTLIndirectCommandBufferDescriptor"), "new", .{}) orelse return null;
         defer release(desc);
@@ -670,7 +681,17 @@ const Mac = struct {
         const refs = try ctx.allocator.alloc(Obj, resources.count());
         errdefer ctx.allocator.free(refs);
         const chunks = try ctx.allocator.alloc(*anyopaque, 1 + (native.len - 1) / indirect_chunk);
-        for (refs, resources.keys()) |*ref, key| ref.* = key;
+        var reads: usize = 0;
+        var writes = refs.len;
+        for (resources.keys(), resources.values()) |key, read_only| {
+            if (read_only) {
+                refs[reads] = key;
+                reads += 1;
+            } else {
+                writes -= 1;
+                refs[writes] = key;
+            }
+        }
         for (chunks, 0..) |*chunk, idx| {
             const from = idx * indirect_chunk;
             const span = native[from..][0..@min(indirect_chunk, native.len - from)];
@@ -690,7 +711,7 @@ const Mac = struct {
                 send(void, command, "concurrentDispatchThreadgroups:threadsPerThreadgroup:", .{ d.grid, d.block });
             }
         }
-        return .{ .commands = chunks, .resources = refs };
+        return .{ .commands = chunks, .resources = refs, .read_only_count = reads };
     }
 
     fn destroyPrepared(ptr: *anyopaque, id: hal.GraphId) void {
@@ -777,7 +798,13 @@ const Mac = struct {
         const command = send(Obj, ctx.queue, "commandBuffer", .{}) orelse return error.MetalCommandBufferUnavailable;
         var encoder = try Encoder.init(command, graph.concurrent or graph.indirect != null);
         if (graph.indirect) |batch| {
-            if (batch.resources.len != 0) send(void, encoder.raw, "useResources:count:usage:", .{ batch.resources.ptr, batch.resources.len, @as(usize, 3) });
+            // Do not declare immutable weight banks writable. A resource
+            // that is ever written (even through another binding) keeps the
+            // conservative read|write usage for the whole replay.
+            const read_only = batch.resources[0..batch.read_only_count];
+            const writable = batch.resources[batch.read_only_count..];
+            if (read_only.len != 0) send(void, encoder.raw, "useResources:count:usage:", .{ read_only.ptr, read_only.len, @as(usize, 1) });
+            if (writable.len != 0) send(void, encoder.raw, "useResources:count:usage:", .{ writable.ptr, writable.len, @as(usize, 3) });
             const Range = extern struct { location: usize, length: usize };
             for (batch.commands, 0..) |icb, i| {
                 if (i != 0) send(void, encoder.raw, "memoryBarrierWithScope:", .{@as(usize, 1)});
@@ -877,11 +904,14 @@ test "Metal generated Split-K attention binds arena offsets and merges causal sp
         .suffix = 0x5678,
     };
     try device.upload(arena, 0, std.mem.asBytes(&data));
+    const query = try device.allocBuffer(@sizeOf(@TypeOf(data.q)), .host_shared);
+    defer device.freeBuffer(query);
+    try device.upload(query, 0, std.mem.asBytes(&data.q));
     var descs: [2]hal.DispatchDesc = .{
         .{
             .kernel = undefined,
-            .buffers = &.{ arena, arena, arena, arena },
-            .offsets = &.{ @offsetOf(Layout, "scratch"), @offsetOf(Layout, "q"), @offsetOf(Layout, "k"), @offsetOf(Layout, "v") },
+            .buffers = &.{ arena, query, arena, arena },
+            .offsets = &.{ @offsetOf(Layout, "scratch"), 0, @offsetOf(Layout, "k"), @offsetOf(Layout, "v") },
             .launch = undefined,
             .barrier_before = false,
         },
@@ -918,11 +948,19 @@ test "Metal generated Split-K attention binds arena offsets and merges causal sp
     }
 
     var other = descs[0];
-    other.offsets = &.{ @offsetOf(Layout, "other"), @offsetOf(Layout, "q"), @offsetOf(Layout, "k"), @offsetOf(Layout, "v") };
+    other.offsets = &.{ @offsetOf(Layout, "other"), 0, @offsetOf(Layout, "k"), @offsetOf(Layout, "v") };
     // The two partial dispatches write disjoint regions, so replay uses a
     // concurrent encoder and must explicitly fence before the combine.
     const graph = (try device.prepareBatch(&.{ descs[0], other, descs[1] })) orelse return error.MissingPreparedBatchSupport;
     defer device.destroyPrepared(graph);
+    const ctx = Mac.context(device.ctx);
+    const prepared = ctx.prepared.get(graph).?;
+    try t.expect(prepared.concurrent);
+    if (prepared.indirect) |batch| {
+        try t.expectEqual(@as(usize, 1), batch.read_only_count);
+        try t.expectEqual(ctx.buffers.get(query).?.raw, batch.resources[0].?);
+        try t.expectEqual(ctx.buffers.get(arena).?.raw, batch.resources[1].?);
+    }
     // With only one producer, immediate submission can use a serial encoder.
     _ = try device.submitBatch(&descs);
     try device.download(arena, 0, std.mem.asBytes(&data));

@@ -881,7 +881,35 @@ fn pointDag(graph: *const ir.Graph, aliases: []const ?ir.ValueId, n: ir.NodeId, 
 /// The same virtual point expression can run over strided prefill rows even
 /// if it had no profitable fusion partner for single-token decode.
 pub fn prefillDag(program: *const Program, node: ir.NodeId, k: Kernel) ?BoundDag {
-    return pointDag(&program.rewritten.graph, program.aliases, node, k);
+    const graph = &program.rewritten.graph;
+    if (k.expression) |expr| if (expr == .gathered_rotation) {
+        return rotationDag(graph, program.aliases, node, k, expr.gathered_rotation) catch null;
+    };
+    return pointDag(graph, program.aliases, node, k);
+}
+
+fn rotationDag(graph: *const ir.Graph, aliases: []const ?ir.ValueId, node: ir.NodeId, k: Kernel, width: u32) !BoundDag {
+    // The decode-specific kernel computes the same gather and two products.
+    // Recover the expression for a strided slab without replaying it per row.
+    var b: DagBuilder = .{ .graph = graph, .kernels = &.{}, .producers = &.{}, .uses = &.{}, .segments = &.{}, .aliases = aliases, .segment = 0 };
+    const out = graph.nodes.items[node].output;
+    const count = try elems(graph.values.items[out]);
+    const x = try b.operand(k.slots[1], 0);
+    const cosine = try b.mapped(try b.operand(k.slots[2], 0), count, 1);
+    const sine = try b.mapped(try b.operand(k.slots[3], 0), count, 1);
+    const other = try b.append(count, .{ .gather = .{
+        .x = x,
+        .indices = try b.slot(aliases[k.slots[4]] orelse k.slots[4]),
+        .width = width,
+        .count = width,
+        .inner = 1,
+    } });
+    const a = try b.append(count, .{ .binary = .{ .op = .mul, .x = x, .y = cosine } });
+    const d = try b.append(count, .{ .binary = .{ .op = .mul, .x = other, .y = sine } });
+    b.plan.outputs[0] = try b.append(count, .{ .binary = .{ .op = .add, .x = a, .y = d } });
+    _ = try b.plan.layout();
+    b.slots[0] = out;
+    return .{ .plan = b.plan, .slots = b.slots };
 }
 
 const DagPack = struct {
