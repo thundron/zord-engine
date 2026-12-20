@@ -1,8 +1,6 @@
-//! File-backed Layer-1 PLE lookup for Qwen4-35B-A3B.
-//! HPLE0001 carries the codec layout, but not the model's hash profile. The
-//! constants here are from this Nano export's config and dense safetensors;
-//! a differently trained table with the same shape cannot be identified by
-//! its HPLE header. Pass only the matching table.
+//! File-backed HPLE0001 row decoder and Qwen4-35B-A3B Layer-1 PLE lookup.
+//! HPLE0001 carries the codec layout, but not the model's hash profile.
+//! For a model-specific lookup, pass only the matching table.
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -152,27 +150,19 @@ fn uintField(object: std.json.ObjectMap, name: []const u8) !u64 {
 /// Owns one read-only file and must not be copied as an owner. No row payload
 /// is loaded at open. Concurrent lookups may use separate destinations; close
 /// only after all lookups finish.
-pub const Hple = struct {
+pub const RowTable = struct {
     file: ?std.Io.File,
     io: std.Io,
     format: Format,
     num_rows: u64,
     data_offset: u64,
+    blocks: usize,
+    code_bytes: usize,
+    stride: usize,
 
-    pub const output_width: usize = head_count * row_dim;
-
-    pub fn outputWidth(_: *const Hple) usize {
-        return output_width;
-    }
-
-    /// Only seed 777 and the Nano's width-128 rows are supported. The
-    /// allocator is used only while parsing the file header.
-    pub fn open(allocator: std.mem.Allocator, path: []const u8) !Hple {
-        return openWithIo(allocator, std.Io.Threaded.global_single_threaded.io(), path);
-    }
-
-    /// The caller-provided I/O backend must remain live through deinit.
-    pub fn openWithIo(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Hple {
+    /// Only seed 777 and block size 128 are supported. The allocator is used
+    /// only for the header. The I/O backend must remain live through deinit.
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !RowTable {
         if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
         const file = try std.Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false });
         errdefer file.close(io);
@@ -199,51 +189,57 @@ pub const Hple = struct {
         if (try uintField(h, "seed") != codec_seed) return error.UnsupportedSeed;
         const num_rows = try uintField(h, "num_rows");
         const data_offset = try uintField(h, "data_offset");
-        const code_bytes = format.codeBytes();
-        const stride = code_bytes + 2;
-        if (num_rows < min_rows or try uintField(h, "dim") != row_dim or
-            try uintField(h, "block_size") != row_dim or try uintField(h, "n_blocks") != 1 or
-            try uintField(h, "code_bytes_per_row") != code_bytes or try uintField(h, "scale_bytes_per_row") != 2 or
-            try uintField(h, "row_bytes") != stride or data_offset < header_end or data_offset % 64 != 0)
-        {
+        const dim = std.math.cast(usize, try uintField(h, "dim")) orelse return error.InvalidLayout;
+        if (num_rows == 0 or dim == 0 or dim % row_dim != 0 or try uintField(h, "block_size") != row_dim)
             return error.InvalidLayout;
-        }
+        const blocks = dim / row_dim;
+        const code_bytes = blocks * format.codeBytes();
+        const scale_bytes = blocks * 2;
+        const stride = code_bytes + scale_bytes;
+        if (try uintField(h, "n_blocks") != blocks or try uintField(h, "code_bytes_per_row") != code_bytes or
+            try uintField(h, "scale_bytes_per_row") != scale_bytes or try uintField(h, "row_bytes") != stride or
+            data_offset < header_end or data_offset % 64 != 0) return error.InvalidLayout;
         const payload_size = std.math.mul(u64, num_rows, stride) catch return error.InvalidLayout;
         const expected_size = std.math.add(u64, data_offset, payload_size) catch return error.InvalidLayout;
         if (expected_size > std.math.maxInt(i64)) return error.InvalidLayout;
         if (stat.size < expected_size) return error.TruncatedFile;
         if (stat.size != expected_size) return error.InvalidLayout;
-        return .{ .file = file, .io = io, .format = format, .num_rows = num_rows, .data_offset = data_offset };
+        return .{
+            .file = file,
+            .io = io,
+            .format = format,
+            .num_rows = num_rows,
+            .data_offset = data_offset,
+            .blocks = blocks,
+            .code_bytes = code_bytes,
+            .stride = stride,
+        };
     }
 
-    pub fn deinit(self: *Hple) void {
+    pub fn deinit(self: *RowTable) void {
         if (self.file) |file| file.close(self.io);
         self.file = null;
     }
 
-    /// `history` is the absolute prompt prefix from position zero including
-    /// the current token. EOS resets are internal; the caller must not strip
-    /// EOS or pad the prefix. Writes exactly `output_width` floats: eight
-    /// bigram rows followed by eight trigram rows, each 128 floats. Dest is
-    /// unspecified after a file I/O failure (some rows may have been read).
-    pub fn lookup(self: *const Hple, history: []const u32, dest: []f32) !void {
+    /// Decode arbitrary row IDs in the requested order. Dest is a contiguous
+    /// [ids.len, dim] buffer, unspecified after an I/O failure.
+    pub fn decodeRows(self: *const RowTable, rows: []const i64, dest: []f32) !void {
         const file = self.file orelse return error.Closed;
-        if (dest.len != output_width) return error.InvalidOutputWidth;
-        const rows = try hashRows(history);
+        if (dest.len % (self.blocks * row_dim) != 0 or dest.len / (self.blocks * row_dim) != rows.len)
+            return error.InvalidOutputWidth;
         const fd: FileArg = if (builtin.os.tag == .windows) @intFromPtr(file.handle) else file.handle;
-        const code_bytes = self.format.codeBytes();
         const status = zord_hple_decode_rows(
             fd,
             self.data_offset,
-            code_bytes + 2,
-            code_bytes,
-            1,
+            self.stride,
+            self.code_bytes,
+            self.blocks,
             row_dim,
             @backingInt(self.format),
             self.num_rows,
             &signs,
             self.format.codebook(),
-            &rows,
+            rows.ptr,
             rows.len,
             dest.ptr,
         );
@@ -253,6 +249,42 @@ pub const Hple = struct {
             -2 => return error.InvalidRow,
             else => return error.HpleReadFailed,
         }
+    }
+};
+
+/// Nano-specific hash profile over a width-128 table.
+pub const Hple = struct {
+    table: RowTable,
+
+    pub const output_width: usize = head_count * row_dim;
+
+    pub fn outputWidth(_: *const Hple) usize {
+        return output_width;
+    }
+
+    pub fn open(allocator: std.mem.Allocator, path: []const u8) !Hple {
+        return openWithIo(allocator, std.Io.Threaded.global_single_threaded.io(), path);
+    }
+
+    pub fn openWithIo(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Hple {
+        var table = try RowTable.open(allocator, io, path);
+        errdefer table.deinit();
+        if (table.num_rows < min_rows or table.blocks != 1) return error.InvalidLayout;
+        return .{ .table = table };
+    }
+
+    pub fn deinit(self: *Hple) void {
+        self.table.deinit();
+    }
+
+    /// `history` is the absolute prompt prefix from position zero including
+    /// the current token. EOS resets are internal; the caller must not strip
+    /// EOS or pad the prefix. Writes eight bigram and eight trigram rows.
+    pub fn lookup(self: *const Hple, history: []const u32, dest: []f32) !void {
+        if (self.table.file == null) return error.Closed;
+        if (dest.len != output_width) return error.InvalidOutputWidth;
+        const rows = try hashRows(history);
+        return self.table.decodeRows(&rows, dest);
     }
 };
 

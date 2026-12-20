@@ -17,6 +17,7 @@ test {
     _ = @import("quantize.zig");
     _ = @import("speculative.zig");
     _ = @import("hple.zig");
+    _ = @import("pack_hple.zig");
     _ = @import("qwen4_config.zig");
     _ = @import("safetensors.zig");
     _ = @import("tokenizer.zig");
