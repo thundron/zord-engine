@@ -17,6 +17,7 @@ pub const usage =
     \\        [--backend auto|metal|vulkan] [--lm-head-bits 16|8|6] [--kv-bits 16|8|4]
     \\        [--speculative off|sam|tree|cascade] [--max-context 2..1048576]
     \\        [--prefill-chunk 1..256] (default 256)
+    \\        [--think-loop-breaker|--no-think-loop-breaker] (default on)
     \\        or --synthetic | --synthetic-deepseek
     \\  CLI options override ZORD_* environment settings and zord-engine/config.json
     \\  in $XDG_CONFIG_HOME (if absolute) or $HOME/.config. The JSON file uses
@@ -38,6 +39,7 @@ pub fn execute(init: std.process.Init, out: *std.Io.Writer, mode: Mode, args: []
     const engine = try service.Service.open(init.io, a, opt.model, opt.max_queue);
     defer engine.close();
     engine.prefill_chunk = opt.prefill_chunk;
+    engine.think_loop_breaker = opt.think_loop_breaker;
     switch (mode) {
         .chat => try chat.run(init.io, a, out, engine, opt.chat_options),
         .serve => try server.run(init.io, a, engine, opt.server_options),
@@ -50,6 +52,7 @@ const Cli = struct {
     server_options: server.Options = .{ .workers = 64 },
     max_queue: usize = 32,
     prefill_chunk: usize = service.default_prefill_chunk,
+    think_loop_breaker: bool = true,
 };
 
 fn resolve(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, diag: *std.Io.Writer, mode: Mode, argv: []const []const u8) !Cli {
@@ -74,6 +77,7 @@ fn resolve(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
     opt.model.speculation = settings.speculative orelse opt.model.speculation;
     opt.model.vision_enabled = settings.vision orelse opt.model.vision_enabled;
     opt.prefill_chunk = settings.prefill_chunk orelse opt.prefill_chunk;
+    opt.think_loop_breaker = settings.think_loop_breaker orelse opt.think_loop_breaker;
     switch (mode) {
         .chat => opt.model.slots = 1,
         .serve => {
@@ -104,6 +108,8 @@ const Arguments = struct {
         hple,
         vision,
         @"no-vision",
+        @"think-loop-breaker",
+        @"no-think-loop-breaker",
         backend,
         @"lm-head-bits",
         @"kv-bits",
@@ -175,6 +181,10 @@ const Arguments = struct {
                     if (self.settings.vision != null) return error.InvalidArguments;
                     self.settings.vision = flag == .vision;
                 },
+                .@"think-loop-breaker", .@"no-think-loop-breaker" => {
+                    if (self.settings.think_loop_breaker != null) return error.InvalidArguments;
+                    self.settings.think_loop_breaker = flag == .@"think-loop-breaker";
+                },
                 .quiet, .@"no-quiet" => {
                     if (self.settings.quiet != null) return error.InvalidArguments;
                     self.settings.quiet = flag == .quiet;
@@ -194,7 +204,7 @@ const Arguments = struct {
                             if (n == 0 or n >= qwen4_config.max_context) return error.InvalidArguments;
                             self.chat_options.max_tokens = n;
                         },
-                        .vision, .@"no-vision", .quiet, .@"no-quiet", .synthetic, .@"synthetic-deepseek", .thinking => unreachable,
+                        .vision, .@"no-vision", .@"think-loop-breaker", .@"no-think-loop-breaker", .quiet, .@"no-quiet", .synthetic, .@"synthetic-deepseek", .thinking => unreachable,
                         inline else => |f| self.settings.setText(f.setting(), value) catch return error.InvalidArguments,
                     }
                 },
@@ -242,6 +252,20 @@ test "server and chat mode options do not cross and model source is unique" {
     try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{ "--model", "m", "--kv-bits", "6" }));
 }
 
+test "think loop breaker defaults on and has mutually exclusive overrides in both modes" {
+    const t = std.testing;
+    var env: std.process.Environ.Map = .init(t.allocator);
+    defer env.deinit();
+    var diag: std.Io.Writer = .failing;
+    for ([_]Mode{ .serve, .chat }) |mode| {
+        try t.expect((try resolve(t.io, t.allocator, &env, &diag, mode, &.{"--synthetic"})).think_loop_breaker);
+        try t.expect(!(try resolve(t.io, t.allocator, &env, &diag, mode, &.{ "--synthetic", "--no-think-loop-breaker" })).think_loop_breaker);
+        try t.expectError(error.InvalidArguments, Arguments.parse(mode, &.{ "--think-loop-breaker", "--no-think-loop-breaker" }));
+        try t.expectError(error.InvalidArguments, Arguments.parse(mode, &.{ "--no-think-loop-breaker", "--think-loop-breaker" }));
+        try t.expectError(error.InvalidArguments, Arguments.parse(mode, &.{ "--no-think-loop-breaker", "--no-think-loop-breaker" }));
+    }
+}
+
 test "prefix cache budget flag is serve-only and accepts inclusive MiB bounds" {
     const t = std.testing;
     try t.expectError(error.InvalidArguments, Arguments.parse(.chat, &.{ "--prefix-cache-mb", "64" }));
@@ -275,7 +299,7 @@ test "server precedence is CLI over environment over the persistent file over de
         \\{"model":"file/model", "tokenizer":"file/tokenizer", "hple":"file/head",
         \\ "backend":"vulkan", "host":"127.0.0.2", "port":8100, "max_context":256,
         \\ "max_batch_size":4, "lm_head_bits":8, "kv_bits":8, "speculative":"tree", "vision":true,
-        \\ "prefill_chunk":24, "quiet":true, "workers":7, "max_queue_depth":3,
+        \\ "prefill_chunk":24, "quiet":true, "think_loop_breaker":false, "workers":7, "max_queue_depth":3,
         \\ "prefix_cache_size":2, "prefix_cache_mb":64, "temperature":1, "top_p":0.95,
         \\ "top_k":20, "min_p":0.05, "presence_penalty":0.5, "frequency_penalty":-0.25, "repetition_penalty":1.1}
         ,
@@ -297,6 +321,7 @@ test "server precedence is CLI over environment over the persistent file over de
     try t.expect(f.model.vision_enabled);
     try t.expectEqual(24, f.prefill_chunk);
     try t.expect(f.server_options.quiet);
+    try t.expect(!f.think_loop_breaker);
     try t.expectEqual(7, f.server_options.workers);
     try t.expectEqual(3, f.max_queue);
     try t.expectEqual(2, f.model.prefix_cache_size);
@@ -321,6 +346,7 @@ test "server precedence is CLI over environment over the persistent file over de
         .{ "ZORD_VISION", "false" },
         .{ "ZORD_PREFILL_CHUNK", "64" },
         .{ "ZORD_QUIET", "0" },
+        .{ "ZORD_THINK_LOOP_BREAKER", "1" },
         .{ "ZORD_PREFIX_CACHE_MB", "8192" },
         .{ "ZORD_TEMPERATURE", "0.7" },
         .{ "ZORD_TOP_P", "0.9" },
@@ -345,6 +371,7 @@ test "server precedence is CLI over environment over the persistent file over de
     try t.expect(!e.model.vision_enabled);
     try t.expectEqual(64, e.prefill_chunk);
     try t.expect(!e.server_options.quiet);
+    try t.expect(e.think_loop_breaker);
     try t.expectEqual(7, e.server_options.workers);
     try t.expectEqual(8192, e.model.prefix_cache_mb);
     try t.expectEqual(Overrides{ .temperature = 0.7, .top_p = 0.9, .top_k = 50, .min_p = 0.1, .presence_penalty = -0.25, .frequency_penalty = 1, .repetition_penalty = 2 }, e.model.sampling_overrides);
@@ -353,24 +380,30 @@ test "server precedence is CLI over environment over the persistent file over de
     try env.put("ZORD_QUIET", "1");
     try env.put("ZORD_PORT", "not-a-port");
     const c = try resolve(t.io, a, &env, &diag.writer, .serve, &.{
-        "--model",           "cli/model", "--port",             "0",  "--no-vision",         "--no-quiet", "--prefill-chunk",      "256",
-        "--prefix-cache-mb", "16384",     "--temperature",      "0",  "--top-p",             "1",          "--top-k",              "0",
-        "--min-p",           "0",         "--presence-penalty", "-2", "--frequency-penalty", "0",          "--repetition-penalty", "1",
+        "--model",                 "cli/model", "--port",             "0",  "--no-vision",         "--no-quiet", "--prefill-chunk",      "256",
+        "--prefix-cache-mb",       "16384",     "--temperature",      "0",  "--top-p",             "1",          "--top-k",              "0",
+        "--min-p",                 "0",         "--presence-penalty", "-2", "--frequency-penalty", "0",          "--repetition-penalty", "1",
+        "--no-think-loop-breaker",
     });
     try t.expectEqualStrings("cli/model", c.model.root.?);
     try t.expectEqualStrings("env/tokenizer", c.model.tokenizer.?);
     try t.expectEqual(0, c.server_options.port);
     try t.expect(!c.model.vision_enabled);
     try t.expect(!c.server_options.quiet);
+    try t.expect(!c.think_loop_breaker);
     try t.expectEqual(256, c.prefill_chunk);
     try t.expectEqual(16384, c.model.prefix_cache_mb);
     try t.expectEqual(Overrides{ .temperature = 0, .top_p = 1, .top_k = 0, .min_p = 0, .presence_penalty = -2, .frequency_penalty = 0, .repetition_penalty = 1 }, c.model.sampling_overrides);
     try t.expectEqual(0, diag.written().len);
+    try env.put("ZORD_THINK_LOOP_BREAKER", "false");
+    const enabled = try resolve(t.io, a, &env, &diag.writer, .serve, &.{ "--port", "0", "--think-loop-breaker" });
+    try t.expect(enabled.think_loop_breaker);
 
     // Chat still receives shared settings but never consumes server-only values.
     const ch = try resolve(t.io, a, &env, &diag.writer, .chat, &.{});
     try t.expectEqualStrings("env/model", ch.model.root.?);
     try t.expectEqual(@as(?usize, 1), ch.model.slots);
+    try t.expect(!ch.think_loop_breaker);
     try t.expectEqual(512, ch.model.context);
     try t.expectEqual(0, ch.model.prefix_cache_size);
     try t.expectEqual(4096, ch.model.prefix_cache_mb);

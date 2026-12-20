@@ -71,7 +71,7 @@ With `--vision` on Qwen4 Metal, a request can contain up to 32 ordered images or
 
 For multi-turn tool use, replay the assistant's `reasoning_content` alongside its text and tool calls (or replay Anthropic `thinking` blocks). Qwen4 native efforts are `xhigh`, `high`, `low`, and `off`; `medium` maps to `high`, `minimal` to `low`, and `none` is an alias for `off`. Chat Completions reports the model-tokenized reasoning count in `usage.completion_tokens_details.reasoning_tokens`. Set `stream_options.include_usage` to receive it in the final SSE usage chunk.
 
-When `</think>` is a single model token, thinking requests briefly mask it and end-of-sequence tokens at the start. If thought tokens fall into a sustained repetition loop, the server injects `</think>` and continues answering, logging `think_loop_broken: true`. Repetitions in the final answer are not affected. For greedy requests with speculation enabled, verification resumes after `</think>` so the loop breaker can check each thought token before the next one is committed.
+When `</think>` is a single model token, thinking requests briefly mask it and end-of-sequence tokens at the start. The loop breaker is on by default: if thought tokens fall into a sustained repetition loop, it injects `</think>` and continues answering, logging `think_loop_broken: true` on the server. It does not affect final-answer repetitions and checks thought tokens one at a time even with speculation enabled. In `serve` and `chat`, use `--no-think-loop-breaker` to disable it or `--think-loop-breaker` to enable it (CLI > `ZORD_THINK_LOOP_BREAKER` > `think_loop_breaker` in `config.json` > default).
 
 ```sh
 curl -N http://127.0.0.1:8000/v1/chat/completions \
