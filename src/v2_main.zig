@@ -50,6 +50,8 @@ const usage =
     \\  --tokenizer DIR|FILE             Hugging Face tokenizer.json (auto-detected if beside model).
     \\  --prompt TEXT                    Text prompt (requires tokenizer; prints decoded text).
     \\  --host ADDR --port N             Server bind address and port for serve (default 127.0.0.1:8000).
+    \\  --temperature F --top-p F        Sampling defaults for chat/serve (0.0 = greedy).
+    \\  --top-k N --min-p F              Top-k and min-p sampling filters for chat/serve.
     \\  --context N                     Compile-time context capacity (except probe/inspect).
     \\  --attention auto|single          Allow two-pass Split-K, or use one workgroup per head.
     \\  --profile-dispatches             Bench only: print lowered kernel counts and base barriers.
@@ -128,6 +130,10 @@ const Options = struct {
         tokenizer,
         host,
         port,
+        temperature,
+        @"top-p",
+        @"top-k",
+        @"min-p",
         @"max-tokens",
         @"gguf-embedding-norm",
         @"gguf-post-norm-epsilon",
@@ -154,6 +160,7 @@ const Options = struct {
     tokenizer: ?[]const u8 = null,
     host: []const u8 = "127.0.0.1",
     port: u16 = 8000,
+    sampling: v2_serve.Sampling = .{},
     max_tokens: ?u32 = null,
     gguf_decode: v2.source.GgufDecodeOptions = .{},
 
@@ -187,6 +194,7 @@ const Options = struct {
                 .prompt => cmd == .run or cmd == .@"run-gguf" or cmd == .bench or cmd == .chat,
                 .tokenizer => cmd == .run or cmd == .@"run-gguf" or cmd == .bench or cmd == .chat or cmd == .serve,
                 .host, .port => cmd == .serve,
+                .temperature, .@"top-p", .@"top-k", .@"min-p" => cmd == .chat or cmd == .serve,
                 .@"decode-mode" => cmd == .run or cmd == .bench,
                 .@"profile-dispatches" => cmd == .bench,
                 .@"gguf-embedding-norm", .@"gguf-post-norm-epsilon", .@"gguf-rope", .@"gguf-rope-layout" => cmd != .probe and cmd != .@"run-onnx",
@@ -228,6 +236,22 @@ const Options = struct {
                 .tokenizer => opt.tokenizer = val,
                 .host => opt.host = val,
                 .port => opt.port = try nonzero(u16, val),
+                .temperature => {
+                    const t = std.fmt.parseFloat(f32, val) catch return error.InvalidArguments;
+                    if (!std.math.isFinite(t) or t < 0.0) return error.InvalidArguments;
+                    opt.sampling.temperature = t;
+                },
+                .@"top-p" => {
+                    const p = std.fmt.parseFloat(f32, val) catch return error.InvalidArguments;
+                    if (!std.math.isFinite(p) or p <= 0.0 or p > 1.0) return error.InvalidArguments;
+                    opt.sampling.top_p = p;
+                },
+                .@"top-k" => opt.sampling.top_k = try decimal(u32, val),
+                .@"min-p" => {
+                    const p = std.fmt.parseFloat(f32, val) catch return error.InvalidArguments;
+                    if (!std.math.isFinite(p) or p < 0.0 or p > 1.0) return error.InvalidArguments;
+                    opt.sampling.min_p = p;
+                },
                 .@"max-tokens" => opt.max_tokens = try nonzero(u32, val),
                 .@"gguf-embedding-norm" => opt.gguf_decode.embedding_rms_norm = if (eql(val, "rms")) true else return error.InvalidArguments,
                 .@"gguf-post-norm-epsilon" => {
@@ -437,14 +461,15 @@ fn execute(init: std.process.Init, out: *Writer) !void {
             });
             defer session.deinit();
             if (cmd == .chat) {
-                try v2_serve.runChat(a, init.io, out, &session, inputs.token, inputs.position, &loaded_tok.?, opt.prompt, tokens, capacity);
+                try v2_serve.runChat(a, init.io, out, &session, inputs, &loaded_tok.?, opt.prompt, tokens, capacity, opt.sampling);
             } else {
                 const model_id = std.fs.path.basename(opt.model.?);
-                try v2_serve.runServer(a, init.io, out, &session, inputs.token, inputs.position, &loaded_tok.?, .{
+                try v2_serve.runServer(a, init.io, out, &session, inputs, &loaded_tok.?, .{
                     .host = opt.host,
                     .port = opt.port,
                     .model_id = model_id,
                     .max_context = capacity,
+                    .sampling = opt.sampling,
                 });
             }
         } else {

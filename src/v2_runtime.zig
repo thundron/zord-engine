@@ -1730,6 +1730,31 @@ pub const Session = struct {
         self.failed_step = false;
         @memset(self.present, false);
     }
+
+    pub fn currentPosition(self: *const Session) u64 {
+        return self.next_position;
+    }
+
+    /// True when the graph holds only positional KV cache state (no recurrent
+    /// or fixed-window buffers), so logical position can be safely rewound.
+    pub fn canRewind(self: *const Session) bool {
+        return self.fixed_states.items.len == 0;
+    }
+
+    /// Rewind a positional KV-only session to an earlier prefix length without
+    /// discarding earlier cache entries. Subsequent prefill/step overwrites
+    /// positions >= pos before attention reads them.
+    pub fn rewind(self: *Session, pos: u64) !void {
+        if (self.failed_step) return error.ResetRequired;
+        if (!self.canRewind() or pos > self.next_position) return error.CannotRewind;
+        if (pos == 0) {
+            self.reset();
+            return;
+        }
+        self.next_position = pos;
+        self.successful_step = false;
+        @memset(self.present, false);
+    }
 };
 
 // The wire byte at (r, k) holds rows r + plane * packed_rows, LSB
