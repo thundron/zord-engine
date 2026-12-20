@@ -413,42 +413,6 @@ fn extraCpu(ptrs: []const [*]u8, push: []const u8, _: [3]u32) void {
     }
 }
 
-// One SIMD group consumes a 16x16 native trellis tile. For each lane,
-// decode its consecutive windows from at most three wrapped words, then
-// accumulate the two output columns (four input samples each).
-const exl3_tile_msl =
-    \\template <uint Rate, uint K, uint N>
-    \\inline float2 project(device const uint* tiles, device const float* x, uint n, uint lane, uint start, uint end) {
-    \\    constexpr uint R=4u*Rate;
-    \\    const uint k0=(lane&3u)*2u;
-    \\    const uint first=lane*R+32u*R-16u, off=first&31u, a=(first>>5u)%R;
-    \\    const uint b=(a+1u)%R, c=(a+2u)%R;
-    \\    float2 acc(0.0f);
-    \\    for(uint kt=start; kt<end; ++kt) {
-    \\        const device uint* tile=tiles+(kt*(N/16u)+n)*R;
-    \\        const uint wa=tile[a], wb=tile[b];
-    \\        const uint wc=off+16u+R>64u ? tile[c] : 0u;
-    \\        const uint hi=off==0u ? wa : (wa<<off)|(wb>>(32u-off));
-    \\        const uint lo=off==0u ? wb : (wb<<off)|(wc>>(32u-off));
-    \\        const uint ex=wc<<off;
-    \\        const float4 v=float4(x[kt*16u+k0],x[kt*16u+k0+1u],x[kt*16u+k0+8u],x[kt*16u+k0+9u]);
-    \\        #pragma unroll
-    \\        for(uint e=0; e<8u; ++e) {
-    \\            const uint s=(e+1u)*Rate/2u;
-    \\            const uint bits=s<=16u ? hi>>(16u-s) : s<48u ? (hi<<(s-16u))|(lo>>(48u-s)) : lo;
-    \\            const uint xbits=((s>48u ? (lo<<(s-48u))|(ex>>(80u-s)) : bits)&65535u)*0x83dcd12du;
-    \\            const uint pairs=(xbits&0xff00ffu)+((xbits>>8u)&0xff00ffu);
-    \\            const half sample=as_type<half>(ushort(0x6400u+(pairs&65535u)+(pairs>>16u)));
-    \\            const float w=float(fma(sample,as_type<half>(ushort(0x1eeeu)),as_type<half>(ushort(0xc931u))));
-    \\            acc[e/4u]=fma(v[e%4u],w,acc[e/4u]);
-    \\        }
-    \\    }
-    \\    acc+=simd_shuffle_xor(acc,1u);
-    \\    return acc+simd_shuffle_xor(acc,2u);
-    \\}
-    \\
-;
-
 fn metalExl3Gemv(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, spec: msl.KernelSpec) !?Compiled {
     if (spec != .matvec_quant or device_caps.warp_size.value != 32 or !device_caps.supports_subgroups.value) return null;
     const p = spec.matvec_quant;
@@ -481,7 +445,7 @@ fn metalExl3Gemv(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, spec: 
         \\        out[g*32u+lane]=sum;
         \\    }}
         \\}}
-    , .{ exl3_tile_msl, parts, p.k, p.n, rate });
+    , .{ msl.exl3_tile_msl, parts, p.k, p.n, rate });
     defer a.free(source);
     return .{
         .id = try dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } }),
@@ -528,7 +492,7 @@ fn routedExl3Metal(a: Alloc, p: RoutedExl3) ![]u8 {
         \\    const uint row=g.y*N+tile*16u+lane/4u;
         \\    if((lane&3u)==0u) {{ out[row]=y.x; out[row+8u]=y.y; }}
         \\}}
-    , .{ init, exl3_tile_msl, p.input_width, p.output_width, p.experts, p.bank_bytes });
+    , .{ init, msl.exl3_tile_msl, p.input_width, p.output_width, p.experts, p.bank_bytes });
     return std.fmt.allocPrint(a, "{s}" ++
         \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
         \\    device const uchar* bank [[buffer(2)]], device const uint* route [[buffer(3)]],
@@ -747,11 +711,14 @@ fn factorizedScanCpu(ptrs: []const [*]u8, push: []const u8, _: [3]u32) void {
 pub fn compileCodegen(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, spec: msl.CodegenSpec) !CodegenCompiled {
     _ = try codegenBindingLayout(spec);
     const backend = dev.kind();
-    if (backend == .cpu) return .{
-        .id = try dev.compileKernel(.{ .cpu_fn = codegenCpuAdapter }),
-        .launch = .{ .block = .{ 1, 1, 1 } },
-        .spec = spec,
-    };
+    if (backend == .cpu) {
+        if (usesVariableWeights(spec)) return error.UnsupportedCodec;
+        return .{
+            .id = try dev.compileKernel(.{ .cpu_fn = codegenCpuAdapter }),
+            .launch = .{ .block = .{ 1, 1, 1 } },
+            .spec = spec,
+        };
+    }
     if (backend != .metal and backend != .vulkan) return error.UnsupportedBackend;
     // The legacy runtime-visible ABI uses inline constants on the GPU. Use
     // position_slot for a buffer-backed key count or the legacy compiler path.
@@ -808,6 +775,7 @@ fn codegenGpuLaunch(backend: caps.BackendKind, device_caps: caps.DeviceCaps, spe
 
 // These are the static scratch selections in the matching Wave 1 emitters.
 fn metalMatrixTile(p: msl.Matmul) bool {
+    if (p.use_mma) |enabled| return enabled;
     return p.tile_n == 8 and ((p.tile_m == 8 and p.tile_k == 8) or
         (p.m >= 4 and p.tile_m == 4 and p.tile_k == 32));
 }
@@ -823,9 +791,24 @@ fn vulkanCodegenMatmulScratch(p: msl.Matmul) u32 {
 
 /// The returned kernel ID belongs to the caller. Compilers consume source
 /// synchronously. CPU dispatches pass std.mem.asBytes(&compiled.spec).
-pub fn compileKernel(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, spec: msl.KernelSpec) !Compiled {
+fn usesVariableWeights(spec: msl.CodegenSpec) bool {
+    return switch (spec) {
+        .matvec_quant => |p| p.codec_id == .lbf11,
+        .matmul_tiled => |p| p.codec_id == .lbf11,
+        else => false,
+    };
+}
+
+pub fn compileKernel(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, requested: msl.KernelSpec) !Compiled {
+    var spec = requested;
+    if (dev.kind() == .metal and spec == .matmul_tiled and spec.matmul_tiled.m >= 8 and
+        spec.matmul_tiled.use_mma == null and device_caps.warp_size.value == 32 and device_caps.supports_subgroups.value)
+    {
+        spec.matmul_tiled = spec.matmul_tiled.withCooperativeCaps(try dev.cooperativeCaps());
+    }
     switch (dev.kind()) {
         .cpu => {
+            if (usesVariableWeights(spec.codegen())) return error.UnsupportedCodec;
             _ = try cpuLayout(spec);
             return .{ .id = try dev.compileKernel(.{ .cpu_fn = cpuAdapter }), .launch = .{ .block = .{ 1, 1, 1 } }, .spec = spec };
         },
@@ -1588,12 +1571,12 @@ fn codegenLayout(spec: msl.CodegenSpec) !Layout {
     const channels: usize = switch (spec) {
         .matvec_quant => |p| blk: {
             s[1] = Slot.floats(p.k);
-            s[2] = try Slot.packedBytes(p.codec_id, p.n, p.k);
+            s[2] = .{ .kind = .packed_bytes, .count = try msl.matrixAllocationBound(p.codec_id, p.k, p.n) };
             break :blk p.n;
         },
         .matmul_tiled => |p| blk: {
             s[1] = Slot.floats(@as(usize, p.m) * p.k);
-            s[2] = try Slot.packedBytes(p.codec_id, p.n, p.k);
+            s[2] = .{ .kind = .packed_bytes, .count = try msl.matrixAllocationBound(p.codec_id, p.k, p.n) };
             break :blk p.n;
         },
         .conv2d_direct => |p| blk: {
@@ -1853,6 +1836,11 @@ pub const Tuner = struct {
     /// A cache hit does not require a cold budget. The caller deduplicates by
     /// full ShapeKey. If time runs out, an unmeasured baseline is not cached.
     pub fn compile(self: *Tuner, baseline: msl.KernelSpec, key: schedule.ShapeKey) !Compiled {
+        // Synthetic fixed-size trial buffers are not encoded streams.
+        if (usesVariableWeights(baseline.codegen())) {
+            self.stats.skipped += 1;
+            return compileKernel(self.a, self.dev, self.device_caps, baseline);
+        }
         var fingerprint = self.device_caps.fingerprint;
         if (self.dev.kind() == .metal and self.device_caps.warp_size.value == 32 and baseline == .matvec_quant) {
             // Salt the entire candidate family: even a split-K baseline can
@@ -1861,7 +1849,7 @@ pub const Tuner = struct {
             const rows = metalKGemvFamilyRows(baseline.matvec_quant);
             if (rows != 0) fingerprint.compiler_hash = std.hash.Wyhash.hash(fingerprint.compiler_hash, &.{ 'K', 1, @intCast(rows) });
             if (@import("core/quant_codec.zig").exl3Rate(baseline.matvec_quant.codec_id) != null)
-                fingerprint.compiler_hash = std.hash.Wyhash.hash(fingerprint.compiler_hash, "metal-trellis-gemv-v1");
+                fingerprint.compiler_hash = std.hash.Wyhash.hash(fingerprint.compiler_hash, "metal-trellis-gemv-v2");
         } else if (self.dev.kind() == .metal and (try metalKGemmDispatch(baseline, self.device_caps)) != null) {
             // Old scalar baseline verdicts do not certify the matrix path.
             fingerprint.compiler_hash = std.hash.Wyhash.hash(fingerprint.compiler_hash, "metal-k-gemm-v1");
@@ -3109,6 +3097,7 @@ const SdpaSpv = struct {
         label = 248,
         branch = 249,
         branch_if = 250,
+        switch_branch = 251,
         ret = 253,
         subgroup_fadd = 350,
     };
@@ -3858,51 +3847,29 @@ const RoutedSpv = struct {
         try b.write(s.out, try b.ui(.iadd, tile_out, s.lane), try b.f(0));
         try b.ifEnd(invalid);
         const work = try b.ifBegin(valid);
-        const ring = try b.imm(.imul, rate, 4);
-        const ring_bits = try b.imm(.imul, ring, 32);
-        const first = try b.imm(.isub, try b.ui(.iadd, try b.ui(.imul, s.lane, ring), ring_bits), 16);
-        const bit_offset = try b.imm(.bit_and, first, 31);
-        const start = try b.ui(.umod, try b.imm(.shr, first, 5), ring);
-        const inv_shift = try b.imm(.bit_and, try b.ui(.isub, try b.u(32), bit_offset), 31);
-        const is_aligned = try b.cmp(.equal, bit_offset, zero);
-        const second = try b.ui(.umod, try b.imm(.iadd, start, 1), ring);
-        const third = try b.ui(.umod, try b.imm(.iadd, start, 2), ring);
-        const k0 = try b.imm(.imul, try b.imm(.bit_and, s.lane, 3), 2);
-        const x_row = try b.imm(.imul, s.route, p.input_width);
-        const bank_word = try b.imm(.shr, base, 2);
-        var acc: [2]B.Carry = undefined;
-        const kt = try b.loopBegin(zero, try b.u(p.input_width / 16), &.{ try b.f(0), try b.f(0) }, &acc);
-        const tile = try b.ui(.iadd, try b.imm(.imul, kt.i, p.output_width / 16), s.group);
-        const w = try b.ui(.iadd, bank_word, try b.ui(.imul, tile, ring));
-        const wa = try b.read(s.bank, try b.ui(.iadd, w, start));
-        const wb = try b.read(s.bank, try b.ui(.iadd, w, second));
-        const wc = try b.read(s.bank, try b.ui(.iadd, w, third));
-        const hi = try b.select(b.u32_t, is_aligned, wa, try b.ui(.bit_or, try b.ui(.shl, wa, bit_offset), try b.ui(.shr, wb, inv_shift)));
-        const lo = try b.select(b.u32_t, is_aligned, wb, try b.ui(.bit_or, try b.ui(.shl, wb, bit_offset), try b.ui(.shr, wc, inv_shift)));
-        const x0 = try b.ui(.iadd, x_row, try b.ui(.iadd, try b.imm(.imul, kt.i, 16), k0));
-        var xs: [4]Id = undefined;
-        for (&xs, [_]u32{ 0, 1, 8, 9 }) |*x, j| x.* = try b.read(s.input, try b.imm(.iadd, x0, j));
-        var values = [2]Id{ acc[0].value, acc[1].value };
-        for (0..8) |e| {
-            const offset = try b.imm(.shr, try b.imm(.imul, rate, @intCast(e + 1)), 1);
-            const right = try b.imm(.bit_and, try b.ui(.isub, try b.u(16), offset), 31);
-            const left = try b.imm(.bit_and, try b.imm(.isub, offset, 16), 31);
-            const left_tail = try b.imm(.bit_and, try b.ui(.isub, try b.u(48), offset), 31);
-            const middle = try b.ui(.bit_or, try b.ui(.shl, hi, left), try b.ui(.shr, lo, left_tail));
-            const word = try b.select(b.u32_t, try b.cmp(.ult, offset, try b.u(17)), try b.ui(.shr, hi, right), try b.select(b.u32_t, try b.cmp(.equal, offset, try b.u(48)), lo, middle));
-            const raw = try b.imm(.imul, try b.imm(.bit_and, word, 65535), 0x83dcd12d);
-            const pairs = try b.ui(.iadd, try b.imm(.bit_and, raw, 0xff00ff), try b.imm(.bit_and, try b.imm(.shr, raw, 8), 0xff00ff));
-            const bytes = try b.ui(.iadd, try b.imm(.bit_and, pairs, 65535), try b.imm(.shr, pairs, 16));
-            const as_float = try b.result(.convert_u_to_f, b.f32_t, &.{bytes});
-            const shifted = try b.xf(.fma, &.{ as_float, try b.f(1774.0 / 262144.0), try b.f((1774.0 * 1024.0 - 1329.0 * 2048.0) / 262144.0) });
-            const pairs_f32 = try b.result(.construct, s.v2, &.{ shifted, try b.f(0) });
-            const half_bits = try b.result(.ext_inst, b.u32_t, &.{ b.ext, @backingInt(B.Ext.pack_half2), pairs_f32 });
-            values[e / 4] = try b.xf(.fma, &.{ xs[e % 4], try s.half(half_bits), values[e / 4] });
+        // An expert's rate is uniform across a workgroup. Specialize the
+        // bit windows and ring addressing outside the hot K loop.
+        const rates = [_]u32{ 2, 3, 4, 5, 6, 7, 8, 10, 12 };
+        const join = b.id();
+        const fallback = b.block;
+        var cases: [rates.len * 2]u32 = undefined;
+        var phi: [2][(rates.len + 1) * 2]Id = undefined;
+        const fzero = try b.f(0);
+        for (&phi) |*col| col[0..2].* = .{ fzero, fallback };
+        for (rates, 0..) |r, i| cases[2 * i ..][0..2].* = .{ r, b.id() };
+        try b.code(.selection_merge, &.{ join, 0 });
+        try b.ins(.code, .switch_branch, &.{ rate, join }, &cases);
+        for (rates, 0..) |r, i| {
+            try b.label(cases[2 * i + 1]);
+            const values = try s.dotRate(base, r);
+            for (&phi, values) |*col, value| col[2 + 2 * i ..][0..2].* = .{ value, b.block };
+            try b.code(.branch, &.{join});
         }
-        try b.loopEnd(kt, 1, &acc, &values);
+        try b.label(join);
+        const acc = [2]Id{ try b.result(.phi, b.f32_t, &phi[0]), try b.result(.phi, b.f32_t, &phi[1]) };
         const partial = try b.shared(64);
-        try b.write(partial, s.lane, acc[0].value);
-        try b.write(partial, try b.imm(.iadd, s.lane, 32), acc[1].value);
+        try b.write(partial, s.lane, acc[0]);
+        try b.write(partial, try b.imm(.iadd, s.lane, 32), acc[1]);
         try s.sync();
         const leader = try b.ifBegin(try b.cmp(.equal, try b.imm(.bit_and, s.lane, 3), zero));
         const row = try b.ui(.iadd, tile_out, try b.imm(.shr, s.lane, 2));
@@ -3914,6 +3881,54 @@ const RoutedSpv = struct {
         }
         try b.ifEnd(leader);
         try b.ifEnd(work);
+    }
+
+    fn dotRate(s: RoutedSpv, base: Id, rate: u32) ![2]Id {
+        const b = s.b;
+        const p = s.p;
+        const ring = 4 * rate;
+        const zero = try b.u(0);
+        const first = try b.imm(.iadd, try b.imm(.imul, s.lane, ring), 32 * ring - 16);
+        const bit_offset = try b.imm(.bit_and, first, 31);
+        const inv_shift = try b.ui(.isub, try b.u(31), bit_offset);
+        const start = try b.imm(.umod, try b.imm(.shr, first, 5), ring);
+        const second = try b.imm(.umod, try b.imm(.iadd, start, 1), ring);
+        const third = try b.imm(.umod, try b.imm(.iadd, start, 2), ring);
+        const k0 = try b.imm(.imul, try b.imm(.bit_and, s.lane, 3), 2);
+        const x_row = try b.imm(.imul, s.route, p.input_width);
+        const bank_word = try b.imm(.shr, base, 2);
+        var acc: [2]B.Carry = undefined;
+        const kt = try b.loopBegin(zero, try b.u(p.input_width / 16), &.{ try b.f(0), try b.f(0) }, &acc);
+        const tile = try b.ui(.iadd, try b.imm(.imul, kt.i, p.output_width / 16), s.group);
+        const w = try b.ui(.iadd, bank_word, try b.imm(.imul, tile, ring));
+        const wa = try b.read(s.bank, try b.ui(.iadd, w, start));
+        const wb = try b.read(s.bank, try b.ui(.iadd, w, second));
+        const wc = if (rate == 7 or rate == 10 or rate == 12) try b.read(s.bank, try b.ui(.iadd, w, third)) else zero;
+        // Split the right shift so a zero offset inserts no history bits
+        // without ever emitting a shift by 32.
+        const hi = try b.ui(.bit_or, try b.ui(.shl, wa, bit_offset), try b.ui(.shr, try b.imm(.shr, wb, 1), inv_shift));
+        const lo = try b.ui(.bit_or, try b.ui(.shl, wb, bit_offset), try b.ui(.shr, try b.imm(.shr, wc, 1), inv_shift));
+        const x0 = try b.ui(.iadd, x_row, try b.ui(.iadd, try b.imm(.imul, kt.i, 16), k0));
+        var xs: [4]Id = undefined;
+        for (&xs, [_]u32{ 0, 1, 8, 9 }) |*x, j| x.* = try b.read(s.input, try b.imm(.iadd, x0, j));
+        var values = [2]Id{ acc[0].value, acc[1].value };
+        for (0..8) |e| {
+            const offset: u32 = @intCast((e + 1) * rate / 2);
+            const word = if (offset <= 16) try b.imm(.shr, hi, 16 - offset) else if (offset < 48)
+                try b.ui(.bit_or, try b.imm(.shl, hi, offset - 16), try b.imm(.shr, lo, 48 - offset))
+            else
+                lo;
+            const raw = try b.imm(.imul, try b.imm(.bit_and, word, 65535), 0x83dcd12d);
+            const pairs = try b.ui(.iadd, try b.imm(.bit_and, raw, 0xff00ff), try b.imm(.bit_and, try b.imm(.shr, raw, 8), 0xff00ff));
+            const bytes = try b.ui(.iadd, try b.imm(.bit_and, pairs, 65535), try b.imm(.shr, pairs, 16));
+            const as_float = try b.result(.convert_u_to_f, b.f32_t, &.{bytes});
+            const shifted = try b.xf(.fma, &.{ as_float, try b.f(1774.0 / 262144.0), try b.f((1774.0 * 1024.0 - 1329.0 * 2048.0) / 262144.0) });
+            const pairs_f32 = try b.result(.construct, s.v2, &.{ shifted, try b.f(0) });
+            const half_bits = try b.result(.ext_inst, b.u32_t, &.{ b.ext, @backingInt(B.Ext.pack_half2), pairs_f32 });
+            values[e / 4] = try b.xf(.fma, &.{ xs[e % 4], try s.half(half_bits), values[e / 4] });
+        }
+        try b.loopEnd(kt, 1, &acc, &values);
+        return .{ acc[0].value, acc[1].value };
     }
 };
 

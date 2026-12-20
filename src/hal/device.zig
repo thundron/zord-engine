@@ -52,6 +52,9 @@ pub const Device = struct {
     pub const VTable = struct {
         kind: *const fn (ctx: *anyopaque) caps.BackendKind,
         query_caps: *const fn (ctx: *anyopaque) anyerror!caps.DeviceCaps,
+        /// Maximum byte range bindable as one storage buffer (zero = unknown).
+        storage_limit: ?*const fn (ctx: *anyopaque) u64 = null,
+        cooperative_caps: ?*const fn (ctx: *anyopaque) anyerror!caps.CooperativeCaps = null,
         alloc_buffer: *const fn (ctx: *anyopaque, bytes: u64, usage: MemoryUsage) anyerror!BufferId,
         free_buffer: *const fn (ctx: *anyopaque, id: BufferId) void,
         upload: *const fn (ctx: *anyopaque, id: BufferId, offset: u64, src: []const u8) anyerror!void,
@@ -72,6 +75,12 @@ pub const Device = struct {
     }
     pub fn queryCaps(self: Device) !caps.DeviceCaps {
         return self.vtable.query_caps(self.ctx);
+    }
+    pub fn cooperativeCaps(self: Device) !caps.CooperativeCaps {
+        return if (self.vtable.cooperative_caps) |query| try query(self.ctx) else .{};
+    }
+    pub fn storageLimit(self: Device) u64 {
+        return if (self.vtable.storage_limit) |limit| limit(self.ctx) else 0;
     }
     pub fn allocBuffer(self: Device, bytes: u64, usage: MemoryUsage) !BufferId {
         return self.vtable.alloc_buffer(self.ctx, bytes, usage);

@@ -326,6 +326,90 @@ pub const Elementwise = struct {
         return .{ .period = if (self.rhs_period == 0) self.count else self.rhs_period, .repeat = self.rhs_repeat };
     }
 };
+/// Straight-line, per-element SSA. Load indices refer to the final output
+/// coordinate, so this contract does not move reductions across broadcasts.
+pub const Pointwise = struct {
+    pub const capacity = 24;
+    pub const Instruction = union(enum) {
+        load: struct { binding: u8, map: Elementwise.Broadcast },
+        unary: struct { op: ir.UnaryKind, x: u8 },
+        binary: struct { op: ir.BinaryKind, x: u8, y: u8 },
+        cast: struct { dtype: ir.DType, x: u8 },
+        select: struct { cond: u8, yes: u8, no: u8 },
+    };
+
+    count: u32,
+    len: u8 = 0,
+    inputs: u8 = 0,
+    instructions: [capacity]Instruction = @splat(.{ .unary = .{ .op = .cast, .x = 0 } }),
+
+    pub fn bindingBytes(p: Pointwise) Error![8]usize {
+        if (p.count == 0 or p.inputs == 0 or p.inputs >= 8 or p.len == 0 or p.len > capacity) return error.InvalidShape;
+        var sizes: [8]usize = @splat(0);
+        sizes[0] = @as(usize, p.count) * 4;
+        for (p.instructions[0..p.len], 0..) |op, i| switch (op) {
+            .load => |l| {
+                if (l.binding == 0 or l.binding > p.inputs or l.map.period == 0 or l.map.repeat == 0) return error.InvalidShape;
+                sizes[l.binding] = @max(sizes[l.binding], @as(usize, l.map.inputLen(p.count)) * 4);
+            },
+            .unary => |v| if (v.x >= i) return error.InvalidShape,
+            .binary => |v| if (v.x >= i or v.y >= i) return error.InvalidShape,
+            .cast => |v| if (v.x >= i or (v.dtype != .bf16 and v.dtype != .f16 and v.dtype != .f32)) return error.InvalidShape,
+            .select => |v| if (v.cond >= i or v.yes >= i or v.no >= i) return error.InvalidShape,
+        };
+        for (sizes[1 .. p.inputs + 1]) |size| if (size == 0) return error.InvalidShape;
+        return sizes;
+    }
+};
+/// Last-axis RMS scaling over dense F32, with runtime inverse width and
+/// epsilon. Gain (if present) tiles periodically across whole output rows.
+pub const WeightedRms = struct {
+    rows: u32,
+    width: u32,
+    gain_period: u32,
+
+    pub fn bindingBytes(p: WeightedRms) Error![8]usize {
+        const n = try product(&.{ p.rows, p.width });
+        if (p.gain_period > n or p.gain_period % p.width != 0) return error.InvalidShape;
+        return .{ @as(usize, n) * 4, @as(usize, n) * 4, @as(usize, p.gain_period) * 4, 4, 4, 0, 0, 0 };
+    }
+};
+
+/// One head of a hashed embedding lookup. Each dispatch binds only the
+/// head's row range, followed by token, position, ring history and metadata.
+/// Metadata is [modulus, lag, pad, writes_history, reciprocal_lo_hi,
+/// multiplier_lo_hi...]. Modulus is in [1, 2^31].
+pub const HpleLookup = struct {
+    width: u32,
+    order: u32,
+    codec: CodecId,
+
+    pub const signs: u128 = 0x5defba75aa0944513a4750183f52a0a3;
+
+    pub fn codeBytes(codec: CodecId) ?u32 {
+        return switch (codec) {
+            .hple_2b => 32,
+            .hple_2_5b => 43,
+            .hple_3b => 48,
+            .hple_4b => 64,
+            else => null,
+        };
+    }
+
+    pub fn centroids(codec: CodecId) []const f32 {
+        return switch (codec) {
+            .hple_2b => &.{ -1.5104, -0.4528, 0.4528, 1.5104 },
+            .hple_2_5b => &.{ -1.8435, -1.0196, -0.3266, 0.3266, 1.0196, 1.8435 },
+            .hple_3b => &.{ -2.1519, -1.3439, -0.7560, -0.2451, 0.2451, 0.7560, 1.3439, 2.1519 },
+            .hple_4b => &.{ -2.7326, -2.0690, -1.6180, -1.2562, -0.9423, -0.6568, -0.3880, -0.1284, 0.1284, 0.3880, 0.6568, 0.9423, 1.2562, 1.6180, 2.0690, 2.7326 },
+            else => &.{},
+        };
+    }
+
+    pub fn validate(p: HpleLookup) Error!void {
+        if (p.width == 0 or p.width % 128 != 0 or p.order < 2 or p.order > 64 or codeBytes(p.codec) == null) return error.InvalidShape;
+    }
+};
 pub const ReduceKind = enum { rmsnorm, layernorm, softmax, global_avg_pool, max_pool2d, argmax };
 pub const Pool2d = struct {
     in_h: u32,
@@ -937,11 +1021,17 @@ pub fn matrixBytes(codec: CodecId, k: u32, n: u32) Error!u32 {
     return @intCast(bytes);
 }
 
+/// Upper bound for validating a matrix specialization before its payload is
+/// bound. Variable-length streams must be validated on the host as well.
+pub fn matrixAllocationBound(codec: CodecId, k: u32, n: u32) Error!u32 {
+    if (codec != .lbf11) return matrixBytes(codec, k, n);
+    if (k % lbf11.block_elems != 0) return error.InvalidShape;
+    const bytes = lbf11.maxEncodedSize(try product(&.{ k, n })) catch return error.InvalidShape;
+    return @intCast(bytes);
+}
+
 fn weightsFit(codec: CodecId, k: u32, n: u32) Error!void {
-    if (codec == .lbf11) {
-        if (k % lbf11.block_elems != 0) return error.InvalidShape;
-        _ = lbf11.maxEncodedSize(try product(&.{ k, n })) catch return error.InvalidShape;
-    } else _ = try matrixBytes(codec, k, n);
+    _ = try matrixAllocationBound(codec, k, n);
 }
 
 pub fn bindingValue(op: ir.EpilogueOp) ?ir.ValueId {
@@ -1032,12 +1122,12 @@ pub fn dispatchCodegen(spec: CodegenSpec, simd_width: u32) Error!Dispatch {
             if (@as(u64, gx) * tn > 1 << 32 or @as(u64, gy) * tm > 1 << 32) return error.InvalidShape;
             return .{ .groups = .{ gx, gy, 1 }, .local = if (mma_rows != null) .{ simd_width, 1, 1 } else .{ tn, tm, 1 } };
         },
-        .reduce_norm => |p| if (p.kind != .max_pool2d) return .{ .groups = .{ p.rows, 1, 1 }, .local = .{ simd_width, 1, 1 } },
+        .reduce_norm => |p| if (p.kind != .max_pool2d) return .{ .groups = .{ p.rows, 1, 1 }, .local = .{ simd_width * @as(u32, if (p.kind == .argmax and p.width >= 4096) 4 else 1), 1, 1 } },
         .sdpa_decode => |p| {
             if (p.head_dim > 1024) return error.InvalidShape;
             return .{ .groups = .{ p.q_heads, 1, 1 }, .local = .{ simd_width, 1, 1 } };
         },
-        .grouped_matmul => return .{ .groups = .{ n, 1, 1 }, .local = .{ simd_width, 1, 1 } },
+        .grouped_matmul => |p| return .{ .groups = .{ if (core.quant_codec.exl3Rate(p.codec_id) != null) n / 16 else n, 1, 1 }, .local = .{ simd_width, 1, 1 } },
         .scan_linear => |p| return .{ .groups = .{ p.channels, 1, 1 }, .local = .{ simd_width, 1, 1 } },
         .orth_transform => |p| return .{ .groups = .{ p.rows, 1, 1 }, .local = .{ p.width(), 1, 1 } },
         .sdpa => |p| return .{
@@ -1145,26 +1235,28 @@ pub fn emit(allocator: std.mem.Allocator, spec: KernelSpec) (Error || std.mem.Al
     return emitCodegen(allocator, spec.codegen());
 }
 
+const prelude =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\inline float zord_erf(float x) {
+    \\    if (x == 0.0f) return x;
+    \\    float t = 1.0f / (1.0f + 0.3275911f * abs(x));
+    \\    float p = ((((1.061405429f*t-1.453152027f)*t+1.421413741f)*t-0.284496736f)*t+0.254829592f)*t;
+    \\    return copysign(1.0f - p*exp(-x*x), x);
+    \\}
+    \\inline float zord_softplus(float x) {
+    \\    float z = exp(-abs(x));
+    \\    return max(x, 0.0f) + (z < 1e-4f ? z : log(1.0f + z));
+    \\}
+    \\
+;
+
 /// In-memory emission for the full lowered operator contract.
 pub fn emitCodegen(allocator: std.mem.Allocator, spec: CodegenSpec) (Error || std.mem.Allocator.Error)![]u8 {
     _ = try dispatchCodegen(spec, 32);
     var s: Source = .{ .allocator = allocator };
     defer s.bytes.deinit(allocator);
-    try s.write(
-        \\#include <metal_stdlib>
-        \\using namespace metal;
-        \\inline float zord_erf(float x) {
-        \\    if (x == 0.0f) return x;
-        \\    float t = 1.0f / (1.0f + 0.3275911f * abs(x));
-        \\    float p = ((((1.061405429f*t-1.453152027f)*t+1.421413741f)*t-0.284496736f)*t+0.254829592f)*t;
-        \\    return copysign(1.0f - p*exp(-x*x), x);
-        \\}
-        \\inline float zord_softplus(float x) {
-        \\    float z = exp(-abs(x));
-        \\    return max(x, 0.0f) + (z < 1e-4f ? z : log(1.0f + z));
-        \\}
-        \\
-    );
+    try s.write(prelude);
     switch (spec) {
         .matvec_quant => |p| try emitMatvec(&s, p),
         .matmul_tiled => |p| try emitMatmul(&s, p),
@@ -1225,6 +1317,144 @@ pub fn emitCodegen(allocator: std.mem.Allocator, spec: CodegenSpec) (Error || st
             );
         },
     }
+    return s.bytes.toOwnedSlice(allocator);
+}
+
+pub fn emitWeightedRms(allocator: std.mem.Allocator, p: WeightedRms) (Error || std.mem.Allocator.Error)![]u8 {
+    _ = try p.bindingBytes();
+    var s: Source = .{ .allocator = allocator };
+    defer s.bytes.deinit(allocator);
+    try s.write(prelude);
+    try s.constant("WIDTH", p.width);
+    try s.constant("GAIN", p.gain_period);
+    try s.write("kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]]");
+    if (p.gain_period != 0) try s.write(", device const float* gain [[buffer(2)]]");
+    try s.write(
+        \\, device const float* inv_width [[buffer(3)]], device const float* eps [[buffer(4)]],
+        \\    uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+        \\    #pragma clang fp contract(off)
+        \\    const uint base = row*WIDTH;
+        \\    float sum = 0.0f;
+        \\    for (uint j=lane; j<WIDTH; j+=32u) { const float v=x[base+j]; sum += v*v; }
+        \\    const float scale = rsqrt(simd_sum(sum)*inv_width[0] + eps[0]);
+        \\    for (uint j=lane; j<WIDTH; j+=32u) {
+        \\        const uint i=base+j;
+        \\        const float y=x[i]*scale;
+        \\
+    );
+    try s.write(if (p.gain_period == 0) "        out[i]=y;\n" else "        out[i]=y*gain[i%GAIN];\n");
+    try s.write("    }\n}\n");
+    return s.bytes.toOwnedSlice(allocator);
+}
+
+pub fn emitHpleLookup(allocator: std.mem.Allocator, p: HpleLookup) (Error || std.mem.Allocator.Error)![]u8 {
+    try p.validate();
+    var s: Source = .{ .allocator = allocator };
+    defer s.bytes.deinit(allocator);
+    try s.write(prelude);
+    const code_bytes = HpleLookup.codeBytes(p.codec).?;
+    try s.constant("BLOCKS", p.width / 128);
+    try s.constant("ROW_BYTES", p.width / 128 * (code_bytes + 2));
+    try s.constant("CODE_BYTES", code_bytes);
+    try s.constant("ORDER", p.order);
+    try s.write("constant uint SIGNS[4] = {");
+    for (0..4) |i| try s.print("0x{x}u,", .{@as(u32, @truncate(HpleLookup.signs >> @as(u7, @intCast(32 * i))))});
+    try s.write("};\nconstant float CENTERS[] = {");
+    for (HpleLookup.centroids(p.codec)) |v| try s.print("{e}f,", .{v});
+    try s.write("};\ninline uint code(device const uchar* b, uint i) {\n");
+    try s.write(switch (p.codec) {
+        .hple_2b => "    return (uint(b[i/4u]) >> ((i%4u)*2u)) & 3u;\n",
+        .hple_2_5b => "    return (min(uint(b[i/3u]), 215u) / (i%3u==0u ? 1u : i%3u==1u ? 6u : 36u)) % 6u;\n",
+        .hple_3b => "    uint a=(i/8u)*3u; return ((uint(b[a]) | (uint(b[a+1u])<<8u) | (uint(b[a+2u])<<16u)) >> ((i%8u)*3u)) & 7u;\n",
+        .hple_4b => "    return (uint(b[i/2u]) >> ((i%2u)*4u)) & 15u;\n",
+        else => unreachable,
+    });
+    try s.write(
+        \\}
+        \\kernel void zord_kernel(device float* out [[buffer(0)]], device const uchar* table [[buffer(1)]],
+        \\    device const uint* token [[buffer(2)]], device const uint* position [[buffer(3)]],
+        \\    device uint* history [[buffer(4)]], device const uint* meta [[buffer(5)]],
+        \\    uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+        \\    const uint t = token[0], pos = position[0], pad = meta[2];
+        \\    ulong mixed = ulong(t) * (ulong(meta[6]) | (ulong(meta[7]) << 32u));
+        \\    bool stopped = false;
+        \\    for (uint lag=1u; lag<=meta[1]; ++lag) {
+        \\        const uint prior = pos >= lag ? history[(pos-lag)%ORDER] : pad;
+        \\        stopped = stopped || prior == pad;
+        \\        mixed ^= ulong(stopped ? pad : prior) * (ulong(meta[6u+2u*lag]) | (ulong(meta[7u+2u*lag]) << 32u));
+        \\    }
+        \\    if (meta[3] && g==0u && lane==0u) history[pos%ORDER] = t;
+        \\    const long m = long(meta[0]), rem = as_type<long>(mixed) % m;
+        \\    const uint row = uint(rem < 0 ? rem + m : rem);
+        \\    device const uchar* data = table + row*ROW_BYTES;
+        \\    device const uchar* packed = data + g*CODE_BYTES;
+        \\    device const uchar* scale_at = data + BLOCKS*CODE_BYTES + 2u*g;
+        \\    const float scale = float(as_type<half>(ushort(uint(scale_at[0]) | (uint(scale_at[1]) << 8u))));
+        \\    float4 v(CENTERS[code(packed,lane)],CENTERS[code(packed,lane+32u)],CENTERS[code(packed,lane+64u)],CENTERS[code(packed,lane+96u)]);
+        \\    #pragma unroll
+        \\    for (uint span=1u; span<32u; span*=2u) {
+        \\        float4 peer = simd_shuffle_xor(v,span);
+        \\        v = (lane&span)==0u ? v+peer : peer-v;
+        \\    }
+        \\    const float4 d(v.x+v.y,v.x-v.y,v.z+v.w,v.z-v.w);
+        \\    v=float4(d.xy+d.zw,d.xy-d.zw)*0.08838834764831844f;
+        \\    #pragma unroll
+        \\    for (uint part=0; part<4u; ++part) {
+        \\        const float sign = ((SIGNS[part]>>lane)&1u) ? 1.0f : -1.0f;
+        \\        out[g*128u+part*32u+lane] = (v[part]*sign)*scale;
+        \\    }
+        \\}
+        \\
+    );
+    return s.bytes.toOwnedSlice(allocator);
+}
+
+pub fn emitPointwise(allocator: std.mem.Allocator, p: Pointwise) (Error || std.mem.Allocator.Error)![]u8 {
+    _ = try p.bindingBytes();
+    var s: Source = .{ .allocator = allocator };
+    defer s.bytes.deinit(allocator);
+    try s.write(prelude);
+    try s.write("inline float bf16_round(float v) {\n" ++
+        "    uint b = as_type<uint>(v), m = b & 0x7fffffffu;\n" ++
+        "    b = m > 0x7f800000u ? (b | 0x00400000u) : b + 0x7fffu + ((b >> 16u) & 1u);\n" ++
+        "    return as_type<float>(b & 0xffff0000u);\n}\n");
+    try s.write("kernel void zord_kernel(device float* out [[buffer(0)]]");
+    for (1..p.inputs + 1) |i| try s.print(", device const float* a{d} [[buffer({d})]]", .{ i, i });
+    try s.print(", uint i [[thread_position_in_grid]]) {{\n    #pragma clang fp contract(off)\n    if (i >= {d}u) return;\n", .{p.count});
+    for (p.instructions[0..p.len], 0..) |op, i| {
+        try s.print("    float v{d} = ", .{i});
+        switch (op) {
+            .load => |l| if (l.map.period == 1)
+                try s.print("a{d}[0]", .{l.binding})
+            else if (l.map.repeat == 1 and l.map.period >= p.count)
+                try s.print("a{d}[i]", .{l.binding})
+            else
+                try s.print("a{d}[(i / {d}u) % {d}u]", .{ l.binding, l.map.repeat, l.map.period }),
+            .unary => |v| {
+                var buf: [8]u8 = undefined;
+                try unaryExpr(&s, v.op, std.fmt.bufPrint(&buf, "v{d}", .{v.x}) catch unreachable);
+            },
+            .binary => |v| switch (v.op) {
+                .min, .max, .pow => try s.print("{s}(v{d}, v{d})", .{ @tagName(v.op), v.x, v.y }),
+                else => try s.print("v{d} {c} v{d}", .{ v.x, @as(u8, switch (v.op) {
+                    .add => '+',
+                    .sub => '-',
+                    .mul => '*',
+                    .div => '/',
+                    else => unreachable,
+                }), v.y }),
+            },
+            .cast => |v| switch (v.dtype) {
+                .bf16 => try s.print("bf16_round(v{d})", .{v.x}),
+                .f16 => try s.print("float(half(v{d}))", .{v.x}),
+                .f32 => try s.print("v{d}", .{v.x}),
+                else => unreachable,
+            },
+            .select => |v| try s.print("v{d} != 0.0f ? v{d} : v{d}", .{ v.cond, v.yes, v.no }),
+        }
+        try s.write(";\n");
+    }
+    try s.print("    out[i] = v{d};\n}}\n", .{p.len - 1});
     return s.bytes.toOwnedSlice(allocator);
 }
 
@@ -2085,6 +2315,35 @@ fn emitOperand(s: *Source, v: []const u8, buffer: []const u8, broadcast: Element
 
 fn emitReduce(s: *Source, p: Reduce) !void {
     try s.constant("WIDTH", p.width);
+    if (p.kind == .argmax and p.width >= 4096) {
+        return s.write(
+            \\kernel void zord_kernel(device uint* out [[buffer(0)]], device const float* x [[buffer(1)]],
+            \\    uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+            \\    uint sg [[simdgroup_index_in_threadgroup]], uint lanes [[threads_per_simdgroup]]) {
+            \\    const uint base = row*WIDTH;
+            \\    float top = -INFINITY;
+            \\    uint first = WIDTH;
+            \\    for (uint j=sg*lanes+lane; j<WIDTH; j+=min(lanes*4u,WIDTH-j)) {
+            \\        const float v=x[base+j];
+            \\        if (v>top || (first==WIDTH && v==top)) { top=v; first=j; }
+            \\    }
+            \\    const float max_value=simd_max(top);
+            \\    first=simd_min(top==max_value ? first : WIDTH);
+            \\    threadgroup float values[4];
+            \\    threadgroup uint indices[4];
+            \\    if (lane==0u) { values[sg]=max_value; indices[sg]=first; }
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\    if (sg==0u && lane==0u) {
+            \\        top=values[0]; first=indices[0];
+            \\        for(uint g=1u; g<4u; ++g) {
+            \\            if(values[g]>top || (values[g]==top && indices[g]<first)) { top=values[g]; first=indices[g]; }
+            \\        }
+            \\        out[row]=first==WIDTH ? 0u : first;
+            \\    }
+            \\}
+            \\
+        );
+    }
     if (p.kind == .max_pool2d) {
         const pool = p.pool.?;
         const hw = try pool.outShape();
@@ -2168,7 +2427,53 @@ fn emitReduce(s: *Source, p: Reduce) !void {
     try s.write("}\n");
 }
 
+// One SIMD group consumes a 16x16 native trellis tile. For each lane,
+// decode its consecutive windows from at most three wrapped words, then
+// accumulate the two output columns (four input samples each).
+pub const exl3_tile_msl =
+    \\template <uint Rate, uint K, uint N>
+    \\inline float2 project(device const uint* tiles, device const float* x, uint n, uint lane, uint start, uint end) {
+    \\    constexpr uint R=4u*Rate;
+    \\    const uint k0=(lane&3u)*2u;
+    \\    const uint first=lane*R+32u*R-16u, off=first&31u, a=(first>>5u)%R;
+    \\    const uint b=(a+1u)%R, c=(a+2u)%R;
+    \\    float2 acc(0.0f);
+    \\    for(uint kt=start; kt<end; ++kt) {
+    \\        const device uint* tile=tiles+(kt*(N/16u)+n)*R;
+    \\        uint hi, lo, ex=0u;
+    \\        if (Rate==8u) {
+    \\            // One coalesced word per lane; the previous lane holds the
+    \\            // wrapped 16-bit history of this lane's first four samples.
+    \\            const uint wc=tile[lane], wa=simd_shuffle(wc,(lane+31u)&31u);
+    \\            hi=(wa<<16u)|(wc>>16u); lo=wc<<16u;
+    \\        } else {
+    \\            const uint wa=tile[a], wb=tile[b];
+    \\            const uint wc=off+16u+R>64u ? tile[c] : 0u;
+    \\            hi=(wa<<off)|((wb>>1u)>>(31u-off));
+    \\            lo=(wb<<off)|((wc>>1u)>>(31u-off));
+    \\            ex=wc<<off;
+    \\        }
+    \\        const device packed_float2* activation=(device const packed_float2*)(x+kt*16u+k0);
+    \\        const float4 v=float4(float2(activation[0]),float2(activation[4]));
+    \\        #pragma unroll
+    \\        for(uint e=0; e<8u; ++e) {
+    \\            const uint s=(e+1u)*Rate/2u;
+    \\            const uint bits=s<=16u ? hi>>(16u-s) : s<48u ? (hi<<(s-16u))|(lo>>(48u-s)) : lo;
+    \\            const uint xbits=((s>48u ? (lo<<(s-48u))|(ex>>(80u-s)) : bits)&65535u)*0x83dcd12du;
+    \\            const uint pairs=(xbits&0xff00ffu)+((xbits>>8u)&0xff00ffu);
+    \\            const half sample=as_type<half>(ushort(0x6400u+(pairs&65535u)+(pairs>>16u)));
+    \\            const float w=float(fma(sample,as_type<half>(ushort(0x1eeeu)),as_type<half>(ushort(0xc931u))));
+    \\            acc[e/4u]=fma(v[e%4u],w,acc[e/4u]);
+    \\        }
+    \\    }
+    \\    acc+=simd_shuffle_xor(acc,1u);
+    \\    return acc+simd_shuffle_xor(acc,2u);
+    \\}
+    \\
+;
+
 fn emitGroupedMatmul(s: *Source, p: GroupedMatmul) !void {
+    if (core.quant_codec.exl3Rate(p.codec_id)) |rate| return emitGroupedTrellis(s, p, rate);
     try emitWeight(s, p.codec_id, p.k, p.n);
     try s.constant("N", p.n);
     try s.constant("EXPERTS", p.experts);
@@ -2204,12 +2509,84 @@ fn emitGroupedMatmul(s: *Source, p: GroupedMatmul) !void {
     try s.write("    }\n    if (lane == 0u) out[i] = sum;\n}\n");
 }
 
+fn emitGroupedTrellis(s: *Source, p: GroupedMatmul, rate: u32) !void {
+    try emitWeight(s, p.codec_id, p.k, p.n);
+    try s.write(exl3_tile_msl);
+    try s.constant("N", p.n);
+    try s.constant("EXPERTS", p.experts);
+    try s.constant("TOP_K", p.top_k);
+    try s.write("kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]], device const uchar* bank [[buffer(2)]], device const uint* indices [[buffer(3)]],\n");
+    if (p.weighted_reduce) try s.write("    device const float* weights [[buffer(4)]],\n");
+    try s.write(
+        \\    uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]]) {
+        \\    const uint tile=g%TILE_COLS, row=g/TILE_COLS;
+        \\
+    );
+    if (p.weighted_reduce)
+        try s.write("    const uint token=row, first=row*TOP_K, last=first+TOP_K;\n")
+    else
+        try s.write("    const uint token=row/TOP_K, first=row, last=row+1u;\n");
+    try s.print(
+        \\    constexpr uint R={d}u;
+        \\    if (lanes==32u) {{
+        \\        float2 sum(0.0f);
+        \\        for (uint r=first; r<last; ++r) {{
+        \\            const uint e=indices[r];
+        \\            if (e>=EXPERTS) continue;
+        \\            device const uint* matrix=(device const uint*)bank + e*(K/16u)*TILE_COLS*(4u*R);
+        \\            const float2 v=project<R,K,N>(matrix,x+token*K,tile,lane,0u,K/16u);
+        \\
+    , .{rate});
+    try s.write(if (p.weighted_reduce) "            sum=fma(v,float2(weights[r]),sum);\n" else "            sum=v;\n");
+    try s.write(
+        \\        }
+        \\        if ((lane&3u)==0u) {
+        \\            const uint i=g*16u+lane/4u;
+        \\            out[i]=sum.x; out[i+8u]=sum.y;
+        \\        }
+        \\        return;
+        \\    }
+        \\    if (lane>=16u) return;
+        \\    float sum=0.0f;
+        \\    for (uint r=first; r<last; ++r) {
+        \\        const uint e=indices[r];
+        \\        if (e>=EXPERTS) continue;
+        \\        float value=0.0f;
+        \\        for (uint j=0u; j<K; ++j) value=fma(x[token*K+j],weight(bank,e*N+tile*16u+lane,j),value);
+        \\
+    );
+    try s.write(if (p.weighted_reduce) "        sum=fma(value,weights[r],sum);\n" else "        sum=value;\n");
+    try s.write("    }\n    out[g*16u+lane]=sum;\n}\n");
+}
+
 fn emitOrth(s: *Source, p: OrthTransform) !void {
     try s.constant("WIDTH", p.width());
     try s.print("constant float NORMALIZE = {e}f;\n", .{1 / @sqrt(@as(f32, @floatFromInt(p.width())))});
     try s.write(
         \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
-        \\    uint row [[threadgroup_position_in_grid]], uint j [[thread_index_in_threadgroup]]) {
+        \\    uint row [[threadgroup_position_in_grid]], uint j [[thread_index_in_threadgroup]],
+        \\    uint lanes [[threads_per_simdgroup]]) {
+        \\    // One SIMD group holds a whole transform in registers. Retain the
+        \\    // shared fallback for any other SIMD width.
+        \\    if (lanes == 32u && (WIDTH == 64u || WIDTH == 128u)) {
+        \\        if (j >= 32u) return;
+        \\        uint base = row*WIDTH+j;
+        \\        float4 v(x[base], x[base+32u], 0.0f, 0.0f);
+        \\        if (WIDTH == 128u) { v.z=x[base+64u]; v.w=x[base+96u]; }
+        \\        #pragma unroll
+        \\        for (uint stride=1u; stride<32u; stride*=2u) {
+        \\            const float4 peer = simd_shuffle_xor(v, stride);
+        \\            v = (j&stride)==0u ? v+peer : peer-v;
+        \\        }
+        \\        const float4 d(v.x+v.y,v.x-v.y,v.z+v.w,v.z-v.w);
+        \\        if (WIDTH == 128u) {
+        \\            const float4 y = float4(d.xy+d.zw,d.xy-d.zw)*NORMALIZE;
+        \\            out[base]=y.x; out[base+32u]=y.y; out[base+64u]=y.z; out[base+96u]=y.w;
+        \\        } else {
+        \\            out[base]=d.x*NORMALIZE; out[base+32u]=d.y*NORMALIZE;
+        \\        }
+        \\        return;
+        \\    }
         \\    threadgroup float stage[WIDTH];
         \\    uint i = row*WIDTH+j;
         \\    float v = x[i];

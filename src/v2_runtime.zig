@@ -11,6 +11,7 @@ const compiler = @import("v2_compiler.zig");
 const model = @import("v2_source.zig");
 const tune = @import("v2_tune.zig");
 const msl = @import("core/codegen/msl.zig");
+const spirv = @import("core/codegen/spirv.zig");
 
 pub const Backend = enum { auto, metal, vulkan, cpu };
 
@@ -37,8 +38,10 @@ pub const Options = struct {
     /// Append a device-side greedy reduction to a decode graph. The original
     /// logits remain downloadable; callers needing only the ID can read 4 bytes.
     greedy: bool = false,
-    /// Optional layer-major prefix tile. Zero leaves single-token sessions
-    /// unchanged. The final prompt token always produces the normal outputs.
+    /// Explicit layer-major prefix tile size. Zero selects the default: an
+    /// eight-row tile for compatible incremental Metal graphs at longer
+    /// contexts, otherwise single-token replay. The final prompt token
+    /// always produces the normal outputs.
     prefill_chunk: u8 = 0,
     /// Allow a separate workgroup-parallel attention plan for decode replay.
     split_decode: bool = true,
@@ -144,6 +147,19 @@ const Compiled = struct {
     }
 };
 
+const DeviceGather = struct {
+    kernel: hal.KernelId,
+    args: []Args,
+    dispatches: []hal.DispatchDesc,
+    output_stride: u64,
+
+    fn deinit(self: DeviceGather, a: std.mem.Allocator, dev: hal.Device) void {
+        dev.destroyKernel(self.kernel);
+        a.free(self.dispatches);
+        a.free(self.args);
+    }
+};
+
 const MappedGather = struct {
     plan: compiler.Kernel.MappedGather,
     region: pal.MappedRegion,
@@ -197,14 +213,8 @@ const MappedGather = struct {
 };
 
 fn decodeHpleRow(codec: msl.CodecId, code_bytes: usize, row: []const u8, out: []f32) void {
-    const signs: u128 = 0x5defba75aa0944513a4750183f52a0a3;
-    const centroids: []const f32 = switch (codec) {
-        .hple_2b => &.{ -1.5104, -0.4528, 0.4528, 1.5104 },
-        .hple_2_5b => &.{ -1.8435, -1.0196, -0.3266, 0.3266, 1.0196, 1.8435 },
-        .hple_3b => &.{ -2.1519, -1.3439, -0.7560, -0.2451, 0.2451, 0.7560, 1.3439, 2.1519 },
-        .hple_4b => &.{ -2.7326, -2.0690, -1.6180, -1.2562, -0.9423, -0.6568, -0.3880, -0.1284, 0.1284, 0.3880, 0.6568, 0.9423, 1.2562, 1.6180, 2.0690, 2.7326 },
-        else => unreachable,
-    };
+    const signs = msl.HpleLookup.signs;
+    const centroids = msl.HpleLookup.centroids(codec);
     const n = out.len / 128;
     for (0..n) |block| {
         const codes = row[block * code_bytes ..][0..code_bytes];
@@ -251,6 +261,7 @@ pub const Session = struct {
     kernels: std.ArrayList(Compiled) = .empty,
     split_kernels: std.ArrayList(hal.KernelId) = .empty,
     mapped_gathers: std.ArrayList(MappedGather) = .empty,
+    device_gathers: std.ArrayList(DeviceGather) = .empty,
     addresses: []Address,
     args: []Args,
     dispatches: []hal.DispatchDesc,
@@ -262,6 +273,7 @@ pub const Session = struct {
     prefill_plan: ?Prefill = null,
     stream_prefill: ?struct { dispatches: []hal.DispatchDesc, prepared: ?hal.GraphId } = null,
     prefill_chunk: u8 = 0,
+    lazy_prefill: bool = false,
     position: ?ir.ValueId = null,
     next_position: u64 = 0,
     successful_step: bool = false,
@@ -316,19 +328,29 @@ pub const Session = struct {
             self.vocab = d.vocab;
         }
         self.prefill_chunk = options.prefill_chunk;
-        if (self.prefill_chunk != 0 and (self.token == null or self.position == null or g.graph_inputs.items.len != 2 or options.sequence_inputs != null)) return error.UnsupportedPrefillGraph;
+        const simple_inputs = self.token != null and g.graph_inputs.items.len == 1 + @as(usize, @intFromBool(self.position != null));
+        if (self.prefill_chunk != 0 and !simple_inputs) return error.UnsupportedPrefillGraph;
+        if (options.prefill_chunk == 0 and simple_inputs and self.incremental and dev.kind() == .metal and program.context >= 64) {
+            self.prefill_chunk = 8;
+            self.lazy_prefill = true;
+        }
         try self.bindValues(source);
+        if (self.prefill_chunk != 0 and self.mapped_gathers.items.len != 0) {
+            if (!self.lazy_prefill) return error.UnsupportedPrefillGraph;
+            self.prefill_chunk = 0;
+            self.lazy_prefill = false;
+        }
         var tuner = tune.Tuner.init(a, dev, program.device_caps, options.cache, options.budget_s);
         try self.makeBatch(&tuner, command_capacity);
         if (options.greedy) {
             const decode = inputs orelse return error.NotDecodeGraph;
             try self.appendGreedy(try self.translate(decode.logits), decode.vocab);
         }
-        if (self.prefill_chunk != 0) self.prefill_plan = try self.makePrefill();
+        if (self.prefill_chunk != 0 and !self.lazy_prefill) self.prefill_plan = try self.makePrefill();
         if (self.incremental) try self.makeStreamPrefill();
-        if (self.dispatch_count != 0) {
+        if (self.dispatch_count != 0 or self.device_gathers.items.len != 0) {
             if (self.token != null and options.split_decode) self.prepared = try self.prepareSplitDecode();
-            if (self.prepared == null) self.prepared = try dev.prepareBatch(self.dispatches[0..self.dispatch_count]);
+            if (self.prepared == null) self.prepared = try self.prepareBatch(self.dispatches[0..self.dispatch_count]);
         }
         self.tuning = tuner.stats;
         return self;
@@ -353,6 +375,8 @@ pub const Session = struct {
         if (self.prepared) |id| self.dev.destroyPrepared(id);
         for (self.kernels.items) |k| self.dev.destroyKernel(k.id);
         for (self.split_kernels.items) |id| self.dev.destroyKernel(id);
+        for (self.device_gathers.items) |gather| gather.deinit(self.allocator, self.dev);
+        self.device_gathers.deinit(self.allocator);
         for (self.owned_buffers.items) |id| self.dev.freeBuffer(id);
         for (self.mapped_gathers.items) |gather| gather.deinit(self.allocator);
         self.mapped_gathers.deinit(self.allocator);
@@ -396,9 +420,12 @@ pub const Session = struct {
                     .offset = range.offset * rows,
                     .stride = try compiler.bindingStride(range.bytes),
                 };
-            } else if (bytes != 0) {
+            } else if (bytes != 0 and p.weight_layouts[v.id] != .lbf11) {
                 const input = v.kind == .input;
-                const stride = if (input and rows > 1) try compiler.bindingStride(bytes) else 0;
+                const mapped_output = v.kind == .activation and self.incremental and for (p.kernels) |maybe| {
+                    if (maybe) |k| if (k.mapped_gather != null and k.slots[0] == v.id) break true;
+                } else false;
+                const stride = if ((input or mapped_output) and rows > 1) try compiler.bindingStride(bytes) else 0;
                 self.addresses[v.id] = .{
                     .id = try self.allocBuffer(if (stride != 0) stride * rows else bytes, if (input) .host_shared else .device_local),
                     .stride = stride,
@@ -445,6 +472,10 @@ pub const Session = struct {
                 },
                 .ternary_output_planes => {
                     try self.uploadTernary(id, binding, source.paths, files, chunk);
+                    continue;
+                },
+                .lbf11 => {
+                    try self.uploadLbf11(id, binding, source.paths, files);
                     continue;
                 },
             }
@@ -520,6 +551,13 @@ pub const Session = struct {
         }
         for (offsets, moduli) |off, modulus| {
             if (off < 0 or off >= p.rows or modulus <= 0 or modulus > @as(i64, p.rows) - off) return error.InvalidHpleIndexShape;
+        }
+        if (try self.bindDeviceGather(p, slots, payload, @intCast(row_bytes), multipliers, offsets, moduli, pad)) {
+            region.deinit();
+            a.free(multipliers);
+            a.free(offsets);
+            a.free(moduli);
+            return;
         }
         const input = try a.alloc(u32, p.steps);
         errdefer a.free(input);
@@ -597,6 +635,31 @@ pub const Session = struct {
             block += count;
         }
         try self.padWeight(id);
+    }
+
+    fn uploadLbf11(self: *Session, id: ir.ValueId, payload: model.Binding, paths: []const []const u8, files: []?pal.FileHandle) !void {
+        const a = self.allocator;
+        const codec = @import("core/quant_codec.zig").lbf11;
+        const v = self.program.rewritten.graph.values.items[id];
+        const elems: usize = @intCast(v.shape.staticElems().?);
+        const reader = try BindingReader.init(payload, try std.math.mul(u64, elems, 2), paths, files);
+        const raw = try a.alloc(u16, elems);
+        defer a.free(raw);
+        try reader.read(0, std.mem.sliceAsBytes(raw));
+        const cap = try codec.maxEncodedSize(elems);
+        const encoded = try a.alloc(u8, cap);
+        defer a.free(encoded);
+        const stream = try codec.encode(raw, encoded);
+        const end = std.mem.alignForward(usize, stream.len, 4);
+        @memset(encoded[stream.len..end], 0);
+        const buffer = try self.allocBuffer(end, .device_local);
+        self.addresses[id] = .{ .id = buffer };
+        var offset: usize = 0;
+        while (offset < end) {
+            const next = @min(end, offset + 16 * 1024 * 1024);
+            try self.dev.upload(buffer, offset, encoded[offset..next]);
+            offset = next;
+        }
     }
 
     fn uploadTernary(self: *Session, id: ir.ValueId, payload: model.Binding, paths: []const []const u8, files: []?pal.FileHandle, chunk: []u8) !void {
@@ -683,8 +746,12 @@ pub const Session = struct {
             const object = &self.kernels.items[entry.value_ptr.*];
             const i = self.dispatch_count;
             const arg = &self.args[i];
-            if (kernel.expression == null) {
-                const required = try object.bindingBytes();
+            const binding_bytes: ?[compiler.max_bindings]usize = if (kernel.expression) |expr| switch (expr) {
+                .pointwise => |plan| try plan.bindingBytes(),
+                .weighted_rms => |plan| try plan.bindingBytes(),
+                .gathered_rotation => null,
+            } else try object.bindingBytes();
+            if (binding_bytes) |required| {
                 for (required, 0..) |bytes, slot| {
                     if (bytes == 0) continue;
                     if (slot >= kernel.count) return error.MissingBufferBinding;
@@ -715,6 +782,104 @@ pub const Session = struct {
         }
     }
 
+    fn bindDeviceGather(self: *Session, p: compiler.Kernel.MappedGather, slots: [compiler.max_bindings]ir.ValueId, payload: []const u8, row_bytes: u32, multipliers: []const i64, offsets: []const i64, moduli: []const i64, pad: u32) !bool {
+        const dev = self.dev;
+        const position = self.position orelse return false;
+        const caps = self.program.device_caps;
+        if (!self.incremental or slots[2] != self.token or p.steps != 1 or p.order > 64 or dev.vtable.prepare_batch == null or
+            (dev.kind() != .vulkan and (dev.kind() != .metal or caps.warp_size.value != 32)) or
+            caps.max_workgroup_threads.value < 128 or p.width / 128 > 65535) return false;
+        // Preflight the full residency cost and every descriptor range. The
+        // mapped CPU implementation remains usable on smaller devices.
+        const limit = @min(dev.storageLimit(), std.math.maxInt(u32) - 3);
+        var resident: u64 = 0;
+        for (moduli) |m| {
+            const bytes = @as(u64, @intCast(m)) * row_bytes;
+            if (m > 1 << 31 or std.mem.alignForward(u64, bytes, 4) > limit) return false;
+            resident = try std.math.add(u64, resident, bytes);
+        }
+        if (resident > caps.vram_bytes.value / 4) return false;
+        const a = self.allocator;
+        const spec: msl.HpleLookup = .{ .width = p.width, .order = p.order, .codec = p.codec };
+        const kernel = if (dev.kind() == .metal) blk: {
+            const code = try msl.emitHpleLookup(a, spec);
+            defer a.free(code);
+            break :blk dev.compileKernel(.{ .msl_source = .{ .source = code, .entry = msl.entry_point } }) catch |err| switch (err) {
+                error.MetalLibraryCompilationFailed, error.MetalPipelineCreationFailed => return false,
+                else => return err,
+            };
+        } else blk: {
+            const code = try spirv.emitHpleLookup(a, spec);
+            defer a.free(code);
+            break :blk try dev.compileKernel(.{ .spirv_words = .{ .words = code, .entry = spirv.entry_point } });
+        };
+        errdefer dev.destroyKernel(kernel);
+        const args = try a.alloc(Args, p.heads);
+        errdefer a.free(args);
+        const dispatches = try a.alloc(hal.DispatchDesc, p.heads);
+        errdefer a.free(dispatches);
+        const output = self.addresses[slots[0]];
+        const token = self.addresses[slots[2]];
+        const pos = self.addresses[position];
+        const history = try self.allocBuffer(@as(u64, p.order) * 4, .device_local);
+        const stride = try compiler.bindingStride((6 + @as(u64, p.order) * 2) * 4);
+        const meta = try self.allocBuffer(stride * p.heads, .host_shared);
+        const heads_per_order = p.heads / (p.order - 1);
+        var words: [6 + 128]u32 = undefined;
+        for (multipliers, 0..) |val, i| {
+            const bits: u64 = @bitCast(val);
+            words[6 + 2 * i] = @truncate(bits);
+            words[7 + 2 * i] = @truncate(bits >> 32);
+        }
+        for (moduli, offsets, args, dispatches, 0..) |m, offset, *arg, *desc, i| {
+            const mu = std.math.maxInt(u64) / @as(u64, @intCast(m));
+            words[0..6].* = .{ @intCast(m), @as(u32, @intCast(i)) / heads_per_order + 1, pad, @intFromBool(i == 0), @truncate(mu), @truncate(mu >> 32) };
+            try dev.upload(meta, stride * i, std.mem.sliceAsBytes(words[0 .. 6 + 2 * p.order]));
+            const bytes: usize = @intCast(@as(u64, @intCast(m)) * row_bytes);
+            const begin: usize = @intCast(@as(u64, @intCast(offset)) * row_bytes);
+            const table = try self.allocBuffer(bytes, .device_local);
+            const data = payload[begin..][0..bytes];
+            // Bound Vulkan staging allocations; shared-memory devices copy
+            // directly into their mapped device buffer.
+            var at: usize = 0;
+            const aligned = data.len & ~@as(usize, 3);
+            while (at < aligned) {
+                const end = @min(aligned, at + 16 * 1024 * 1024);
+                try dev.upload(table, at, data[at..end]);
+                at = end;
+            }
+            if (aligned != data.len) {
+                var tail: [4]u8 = @splat(0);
+                @memcpy(tail[0 .. data.len - aligned], data[aligned..]);
+                try dev.upload(table, aligned, &tail);
+            }
+            arg.ids[0..6].* = .{ output.id, table, token.id, pos.id, history, meta };
+            arg.offsets[0..6].* = .{ output.offset + i * @as(u64, p.width) * 4, 0, token.offset, pos.offset, 0, stride * i };
+            desc.* = .{
+                .kernel = kernel,
+                .buffers = arg.ids[0..6],
+                .offsets = arg.offsets[0..6],
+                .launch = .{ .grid = .{ p.width / 128, 1, 1 }, .block = .{ if (dev.kind() == .metal) 32 else 128, 1, 1 } },
+                // The history writer touches pos % order, which no lookup in
+                // this batch reads. A subsequent step sees it after replay.
+                .barrier_before = i == 0,
+            };
+        }
+        try self.device_gathers.append(a, .{ .kernel = kernel, .args = args, .dispatches = dispatches, .output_stride = output.stride });
+        return true;
+    }
+
+    fn prepareBatch(self: *const Session, dispatches: []const hal.DispatchDesc) !?hal.GraphId {
+        if (self.device_gathers.items.len == 0) return self.dev.prepareBatch(dispatches);
+        var joined: std.ArrayList(hal.DispatchDesc) = .empty;
+        defer joined.deinit(self.allocator);
+        for (self.device_gathers.items) |gather| try joined.appendSlice(self.allocator, gather.dispatches);
+        const first = joined.items.len;
+        try joined.appendSlice(self.allocator, dispatches);
+        if (first < joined.items.len) joined.items[first].barrier_before = true;
+        return (try self.dev.prepareBatch(joined.items)) orelse error.UnsupportedPreparedBatch;
+    }
+
     fn makeStreamPrefill(self: *Session) !void {
         const a = self.allocator;
         const p = self.program;
@@ -740,7 +905,7 @@ pub const Session = struct {
         errdefer a.free(dispatches);
         self.stream_prefill = .{
             .dispatches = dispatches,
-            .prepared = if (dispatches.len != 0) try self.dev.prepareBatch(dispatches) else null,
+            .prepared = if (dispatches.len != 0 or self.device_gathers.items.len != 0) try self.prepareBatch(dispatches) else null,
         };
     }
 
@@ -819,15 +984,50 @@ pub const Session = struct {
             }
         }
         @memcpy(ds[used..], self.dispatches[base_index..self.dispatch_count]); // optional GPU greedy
-        return self.dev.prepareBatch(ds);
+        return self.prepareBatch(ds);
     }
 
     fn compileExpression(self: *Session, spec: msl.KernelSpec, kind: compiler.Kernel.Expression) !tune.Compiled {
         const a = self.allocator;
+        if (kind == .pointwise) {
+            const p = kind.pointwise;
+            const dispatch = if (self.dev.kind() == .vulkan) try spirv.dispatchPointwise(p) else msl.Dispatch{
+                .groups = .{ 1 + (p.count - 1) / 64, 1, 1 },
+                .local = .{ 64, 1, 1 },
+            };
+            const id = if (self.dev.kind() == .vulkan) blk: {
+                const words = try spirv.emitPointwise(a, p);
+                defer a.free(words);
+                break :blk try self.dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } });
+            } else blk: {
+                const source = try msl.emitPointwise(a, p);
+                defer a.free(source);
+                break :blk try self.dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } });
+            };
+            return .{ .id = id, .spec = spec, .launch = .{ .grid = dispatch.groups, .block = dispatch.local } };
+        }
+        if (kind == .weighted_rms and (kind.weighted_rms.rows != 1 or kind.weighted_rms.gain_period == 0)) {
+            const p = kind.weighted_rms;
+            const dispatch = if (self.dev.kind() == .vulkan) try spirv.dispatchWeightedRms(p) else msl.Dispatch{
+                .groups = .{ p.rows, 1, 1 },
+                .local = .{ 32, 1, 1 },
+            };
+            const id = if (self.dev.kind() == .vulkan) blk: {
+                const words = try spirv.emitWeightedRms(a, p);
+                defer a.free(words);
+                break :blk try self.dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } });
+            } else blk: {
+                const code = try msl.emitWeightedRms(a, p);
+                defer a.free(code);
+                break :blk try self.dev.compileKernel(.{ .msl_source = .{ .source = code, .entry = msl.entry_point } });
+            };
+            return .{ .id = id, .spec = spec, .launch = .{ .grid = dispatch.groups, .block = dispatch.local } };
+        }
         const count = try spec.outputLen();
         const width = switch (kind) {
-            .weighted_rms => count,
+            .weighted_rms => |p| p.width,
             .gathered_rotation => |width| width,
+            .pointwise => unreachable,
         };
         const groups = if (kind == .weighted_rms) 1 else count / 128 + @intFromBool(count % 128 != 0);
         const launch: hal.LaunchConfig = .{ .grid = .{ groups, 1, 1 }, .block = .{ 128, 1, 1 } };
@@ -835,6 +1035,7 @@ pub const Session = struct {
             const code: []const u32 = switch (kind) {
                 .weighted_rms => &rms_spirv,
                 .gathered_rotation => &rotation_spirv,
+                .pointwise => unreachable,
             };
             return .{ .id = try self.compileVulkanTemplate(code, width, count), .spec = spec, .launch = launch };
         }
@@ -843,6 +1044,7 @@ pub const Session = struct {
         const source = try std.mem.concat(a, u8, &.{ prefix, switch (kind) {
             .weighted_rms => weighted_rms_msl,
             .gathered_rotation => gathered_rotation_msl,
+            .pointwise => unreachable,
         } });
         defer a.free(source);
         return .{
@@ -878,20 +1080,24 @@ pub const Session = struct {
         const rows = self.prefill_chunk;
         const live = try compiler.prefillLive(a, p);
         defer a.free(live);
-        // A shared KV slot is written at distinct positions, and each reader
-        // only sees [0, its_position]. State ops outside this contract cannot
-        // be executed layer-major.
+        // A KV slot is written at distinct positions and each reader sees
+        // only its own prefix. Fixed state instead needs an ordering point
+        // between replicas of its single read/modify/write kernel.
         for (p.rewritten.graph.nodes.items) |node| {
-            if (node.op == .state_write and node.inputs[2] != self.position.?) return error.UnsupportedPrefillGraph;
+            const state = node.op == .state_write;
+            if (state and node.input_count == 3 and node.inputs[2] != self.position) return error.UnsupportedPrefillGraph;
             const kernel = p.kernels[node.id] orelse continue;
-            if (kernel.effectiveSpec() != .sdpa_decode and node.op != .state_write) {
+            if (!state and kernel.effectiveSpec() != .sdpa_decode) {
                 for (kernel.slots[0..kernel.count]) |id| {
-                    if (id != ir.invalid_id and p.state_slots[id] != null) return error.UnsupportedPrefillGraph;
+                    if (id == ir.invalid_id or p.state_slots[id] == null) continue;
+                    if (!fixedStateEffect(kernel) or p.rewritten.graph.values.items[id].shape.rank != 1) return error.UnsupportedPrefillGraph;
                 }
             }
-            if (live[node.id] and node.op != .state_write and self.addresses[node.output].stride == 0) return error.UnsupportedPrefillGraph;
+            if (live[node.id] and !state and self.addresses[node.output].stride == 0) return error.UnsupportedPrefillGraph;
         }
-        const capacity = try std.math.mul(usize, self.dispatch_count, rows);
+        var per_row = self.dispatch_count;
+        for (self.device_gathers.items) |gather| per_row = try std.math.add(usize, per_row, gather.dispatches.len);
+        const capacity = try std.math.mul(usize, per_row, rows);
         const args = try a.alloc(Args, capacity);
         const dispatches = a.alloc(hal.DispatchDesc, capacity) catch |err| {
             a.free(args);
@@ -907,6 +1113,21 @@ pub const Session = struct {
         var epoch: usize = 1;
         var fenced = false;
         var base_index: usize = 0;
+        // Build all per-position hashed embeddings before the layer-major
+        // graph. Each row's head dispatches publish that row's history entry.
+        if (self.device_gathers.items.len != 0) for (0..rows) |row| {
+            for (self.device_gathers.items) |gather| for (gather.dispatches) |desc| {
+                const arg = &plan.args[plan.used];
+                arg.offsets[0..6].* = desc.offsets[0..6].*;
+                arg.offsets[0] += gather.output_stride * row;
+                arg.offsets[2] += self.addresses[self.token.?].stride * row;
+                arg.offsets[3] += self.addresses[self.position.?].stride * row;
+                plan.dispatches[plan.used] = desc;
+                plan.dispatches[plan.used].offsets = arg.offsets[0..6];
+                plan.used += 1;
+            };
+            fenced = true;
+        };
         for (p.scratch.steps) |step_desc| {
             const node = step_desc.node;
             const kernel = p.kernels[node] orelse {
@@ -914,6 +1135,7 @@ pub const Session = struct {
                 for (step_desc.wait_for) |prior| seen[node] = @max(seen[node], seen[prior]);
                 continue;
             };
+            if (kernel.mapped_gather != null) continue;
             const base = self.dispatches[base_index];
             base_index += 1;
             if (!live[node]) {
@@ -951,14 +1173,26 @@ pub const Session = struct {
                 }
                 plan.dispatches[plan.used] = base;
                 plan.dispatches[plan.used].offsets = arg.offsets[0..kernel.count];
-                // Replicas of a node may run concurrently; dependency
-                // barriers order all replicas of predecessor batches.
-                plan.dispatches[plan.used].barrier_before = barrier and row == 0;
+                // Independent replicas can overlap. Fixed-state updates
+                // use the same address for every row and must run in order.
+                const ordered = if (row == 0) barrier else fixedStateEffect(kernel);
+                plan.dispatches[plan.used].barrier_before = ordered;
+                if (ordered) epoch = plan.used + 1;
+                seen[node] = plan.used + 1;
                 plan.used += 1;
             }
         }
         if (plan.used != 0) plan.prepared = try self.dev.prepareBatch(plan.dispatches[0..plan.used]);
         return plan;
+    }
+
+    fn fixedStateEffect(kernel: compiler.Kernel) bool {
+        if (kernel.factorized_scan) |p| return p.persistent;
+        return if (kernel.extra) |op| switch (op) {
+            .conv_history => true,
+            .delta_scan => |p| p.persistent,
+            else => false,
+        } else false;
     }
 
     fn appendGreedy(self: *Session, logits: ir.ValueId, vocab: u32) !void {
@@ -1044,17 +1278,7 @@ pub const Session = struct {
         errdefer if (self.incremental) {
             self.failed_step = true;
         };
-        if (self.clear_fixed_state) {
-            const zeros: [64 * 1024]u8 = @splat(0);
-            for (self.fixed_states.items) |state| {
-                var offset: u64 = 0;
-                while (offset < state.bytes) : (offset += zeros.len) {
-                    const size: usize = @intCast(@min(zeros.len, state.bytes - offset));
-                    try self.dev.upload(state.id, offset, zeros[0..size]);
-                }
-            }
-            self.clear_fixed_state = false;
-        }
+        try self.clearFixedStates();
         for (self.mapped_gathers.items) |*gather| try gather.apply(self);
         const timing = if (!result and self.stream_prefill != null) blk: {
             const plan = self.stream_prefill.?;
@@ -1066,6 +1290,19 @@ pub const Session = struct {
             if (is_position) present.* = false;
         }
         return timing;
+    }
+
+    fn clearFixedStates(self: *Session) !void {
+        if (!self.clear_fixed_state) return;
+        const zeros: [64 * 1024]u8 = @splat(0);
+        for (self.fixed_states.items) |state| {
+            var offset: u64 = 0;
+            while (offset < state.bytes) : (offset += zeros.len) {
+                const size: usize = @intCast(@min(zeros.len, state.bytes - offset));
+                try self.dev.upload(state.id, offset, zeros[0..size]);
+            }
+        }
+        self.clear_fixed_state = false;
     }
 
     /// Consume a known prompt, leaving logits (and optionally greedy ID) for
@@ -1080,14 +1317,25 @@ pub const Session = struct {
         if (tokens.len == 0) return error.EmptyPrompt;
         if (tokens.len > self.program.context -| self.next_position) return error.ContextExceeded;
         for (tokens) |token| if (token >= self.vocab) return error.TokenOutOfRange;
+        if (self.lazy_prefill and tokens.len > self.prefill_chunk) {
+            self.prefill_plan = self.makePrefill() catch |err| switch (err) {
+                error.UnsupportedPrefillGraph => null,
+                else => return err,
+            };
+            self.lazy_prefill = false;
+        }
         var total: hal.SubmitTiming = .{};
         var start: usize = 0;
         if (self.prefill_plan) |plan| {
             while (tokens.len - start > self.prefill_chunk) : (start += self.prefill_chunk) {
+                errdefer if (self.incremental) {
+                    self.failed_step = true;
+                };
+                try self.clearFixedStates();
                 self.successful_step = false;
                 for (tokens[start..][0..self.prefill_chunk], 0..) |token, row| {
                     try self.uploadWord(tok, @intCast(row), token);
-                    try self.uploadWord(pos.?, @intCast(row), @intCast(self.next_position + row));
+                    if (pos) |id| try self.uploadWord(id, @intCast(row), @intCast(self.next_position + row));
                 }
                 const timing = if (plan.prepared) |id| try self.dev.submitPrepared(id) else try self.dev.submitBatch(plan.dispatches[0..plan.used]);
                 total.gpu_ns +|= timing.gpu_ns;

@@ -862,6 +862,11 @@ fn queryCaps(ctx: *anyopaque) !caps.DeviceCaps {
     return result;
 }
 
+fn storageLimit(ctx: *anyopaque) u64 {
+    const self: *const State = @ptrCast(@alignCast(ctx));
+    return @min(self.max_buffer_size, self.limits.max_storage_range);
+}
+
 fn allocBuffer(ctx: *anyopaque, bytes: u64, usage: hal.MemoryUsage) !hal.BufferId {
     const self = stateOf(ctx);
     try self.usable();
@@ -1144,6 +1149,7 @@ fn submitRecorded(self: *State, command: vk.Dispatch, start: u64) !hal.SubmitTim
 const vtable: hal.Device.VTable = .{
     .kind = kind,
     .query_caps = queryCaps,
+    .storage_limit = storageLimit,
     .alloc_buffer = allocBuffer,
     .free_buffer = freeBuffer,
     .upload = upload,

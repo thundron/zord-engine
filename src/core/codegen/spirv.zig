@@ -21,6 +21,8 @@ pub fn dispatch(spec: KernelSpec) contract.Error!contract.Dispatch {
 
 pub fn dispatchCodegen(spec: CodegenSpec) contract.Error!contract.Dispatch {
     const count = try workItems(spec);
+    if (Trellis.fromSpec(spec)) |p| return p.dispatch();
+    if (spec == .reduce_norm and spec.reduce_norm.kind == .argmax and spec.reduce_norm.width >= 4096) return argmaxDispatch(spec.reduce_norm);
     if (spec == .matvec_quant) {
         if (matvecGeometry(spec.matvec_quant)) |mv| return mv.dispatch();
     }
@@ -193,6 +195,7 @@ const Op = enum(u16) {
     access_chain = 65,
     decorate = 71,
     member_decorate = 72,
+    vector_extract_dynamic = 77,
     composite_construct = 80,
     composite_extract = 81,
     copy_object = 83,
@@ -209,6 +212,7 @@ const Op = enum(u16) {
     fmul = 133,
     udiv = 134,
     fdiv = 136,
+    umul_extended = 151,
     umod = 137,
     logical_or = 166,
     logical_and = 167,
@@ -220,6 +224,7 @@ const Op = enum(u16) {
     ult = 176,
     slt = 177,
     ford_equal = 180,
+    funord_not_equal = 183,
     ford_lt = 184,
     ford_gt = 186,
     shift_right_logical = 194,
@@ -421,10 +426,13 @@ pub const SpirvBuilder = struct {
         return b.result(.load, b.ty_u32, &.{pointer});
     }
     fn floatArray(b: *SpirvBuilder, kind: Storage, count: u32) !FloatArray {
+        return b.scalarArray(b.ty_f32, kind, count);
+    }
+    fn scalarArray(b: *SpirvBuilder, scalar: Id, kind: Storage, count: u32) !FloatArray {
         const storage = @backingInt(kind);
-        const array = try b.typ(.type_array, &.{ b.ty_f32, try b.u(count) });
+        const array = try b.typ(.type_array, &.{ scalar, try b.u(count) });
         const ptr = try b.typ(.type_pointer, &.{ storage, array });
-        const scalar_ptr = try b.typ(.type_pointer, &.{ storage, b.ty_f32 });
+        const scalar_ptr = try b.typ(.type_pointer, &.{ storage, scalar });
         const variable = if (kind == .function)
             try b.result(.variable, ptr, &.{storage})
         else
@@ -722,11 +730,51 @@ fn emitLbf11Records(b: *SpirvBuilder, i: Id) !void {
     try b.ifEnd(packed_branch);
 }
 
+pub fn dispatchPointwise(p: contract.Pointwise) contract.Error!contract.Dispatch {
+    _ = try p.bindingBytes();
+    return .{ .groups = grid(p.count), .local = local_size };
+}
+
+pub fn emitPointwise(allocator: Allocator, p: contract.Pointwise) Error![]u32 {
+    var b: SpirvBuilder = .{ .allocator = allocator };
+    defer b.deinit();
+    const i = try b.start(try dispatchPointwise(p), false, 0);
+    const live = try b.ifBegin(try b.cmp(.ult, i, try b.u(p.count)));
+    const out = try b.buffer(.float, 0, false);
+    var inputs: [7]Buffer = undefined;
+    for (inputs[0..p.inputs], 1..) |*buf, slot| buf.* = try b.buffer(.float, @intCast(slot), true);
+    var values: [contract.Pointwise.capacity]Id = undefined;
+    for (p.instructions[0..p.len], 0..) |op, j| {
+        values[j] = switch (op) {
+            .load => |l| try b.read(inputs[l.binding - 1], try operandIndex(&b, i, l.map, p.count)),
+            .unary => |v| try unary(&b, v.op, values[v.x]),
+            .binary => |v| blk: {
+                const result = try binary(&b, v.op, values[v.x], values[v.y]);
+                switch (v.op) {
+                    .add, .sub, .mul, .div => try b.decorate(result, .no_contraction, &.{}),
+                    else => {},
+                }
+                break :blk result;
+            },
+            .cast => |v| try cast(&b, v.dtype, values[v.x]),
+            .select => |v| try b.choose(.float, try b.cmp(.funord_not_equal, values[v.cond], try b.f(0)), values[v.yes], values[v.no]),
+        };
+    }
+    try b.write(out, i, values[p.len - 1]);
+    try b.ifEnd(live);
+    return b.finish();
+}
+
 /// Emit an owned binary SPIR-V 1.3 module for the lowered codegen contract.
 pub fn emitCodegen(allocator: Allocator, spec: CodegenSpec) Error![]u32 {
     const count = try workItems(spec);
     var b: SpirvBuilder = .{ .allocator = allocator };
     defer b.deinit();
+    if (Trellis.fromSpec(spec)) |p| {
+        const group = try b.start(p.dispatch(), true, 0);
+        try emitTrellis(&b, group, p);
+        return b.finish();
+    }
     if (spec == .matvec_quant) {
         if (matvecGeometry(spec.matvec_quant)) |mv| {
             const group = try b.start(mv.dispatch(), true, 0);
@@ -740,6 +788,12 @@ pub fn emitCodegen(allocator: Allocator, spec: CodegenSpec) Error![]u32 {
             try emitMatmul(&b, group, mm, spec.matmul_tiled);
             return b.finish();
         }
+    }
+    if (spec == .reduce_norm and spec.reduce_norm.kind == .argmax and spec.reduce_norm.width >= 4096) {
+        const p = spec.reduce_norm;
+        const row = try b.start(argmaxDispatch(p), true, 0);
+        try emitArgmax(&b, row, p);
+        return b.finish();
     }
     if (spec == .orth_transform) {
         const p = spec.orth_transform;
@@ -795,17 +849,205 @@ pub fn emitCodegen(allocator: Allocator, spec: CodegenSpec) Error![]u32 {
     return b.finish();
 }
 
+pub fn dispatchWeightedRms(p: contract.WeightedRms) contract.Error!contract.Dispatch {
+    _ = try p.bindingBytes();
+    return .{ .groups = workgroupGrid(p.rows), .local = .{ 32, 1, 1 } };
+}
+
+pub fn emitWeightedRms(allocator: Allocator, p: contract.WeightedRms) Error![]u32 {
+    var b: SpirvBuilder = .{ .allocator = allocator };
+    defer b.deinit();
+    const row = try b.start(try dispatchWeightedRms(p), true, 0);
+    const active = try b.ifBegin(try b.cmp(.ult, row, try b.u(p.rows)));
+    const out = try b.buffer(.float, 0, false);
+    const x = try b.buffer(.float, 1, true);
+    const gain = if (p.gain_period != 0) try b.buffer(.float, 2, true) else undefined;
+    const inv = try b.read(try b.buffer(.float, 3, true), try b.u(0));
+    const eps = try b.read(try b.buffer(.float, 4, true), try b.u(0));
+    const lane = b.local_index;
+    const base = try b.imm(.imul, row, p.width);
+    const trips = if (p.width % 32 == 0) try b.u(p.width / 32) else try b.choose(.uint, try b.cmp(.ult, lane, try b.u(p.width % 32)), try b.u(ceilDiv(p.width, 32)), try b.u(p.width / 32));
+    const start = try b.ui(.iadd, base, lane);
+    const loop = try b.loopBegin(trips, &.{.{ .ty = b.ty_f32, .id = try b.f(0) }});
+    const i = try b.ui(.iadd, start, try b.imm(.imul, loop.index, 32));
+    const value = try b.read(x, i);
+    const square = try b.fi(.fmul, value, value);
+    try b.decorate(square, .no_contraction, &.{});
+    try b.loopEnd(loop, &.{try b.fi(.fadd, loop.get(0), square)});
+    const work = try b.floatArray(.workgroup, 32);
+    try b.writeFloat(work, lane, loop.get(0));
+    var stride: u32 = 16;
+    while (stride > 0) : (stride /= 2) {
+        try b.workgroupBarrier();
+        const live = try b.ifBegin(try b.cmp(.ult, lane, try b.u(stride)));
+        const sum = try b.fi(.fadd, try b.readFloat(work, lane), try b.readFloat(work, try b.imm(.iadd, lane, stride)));
+        try b.writeFloat(work, lane, sum);
+        try b.ifEnd(live);
+    }
+    try b.workgroupBarrier();
+    const mean = try b.fi(.fmul, try b.readFloat(work, try b.u(0)), inv);
+    try b.decorate(mean, .no_contraction, &.{});
+    const scale = try b.xf(.rsqrt, &.{try b.fi(.fadd, mean, eps)});
+    const store = try b.loopBegin(trips, &.{});
+    const j = try b.ui(.iadd, start, try b.imm(.imul, store.index, 32));
+    const v = try b.fi(.fmul, try b.read(x, j), scale);
+    const y = if (p.gain_period != 0) try b.fi(.fmul, v, try b.read(gain, try b.imm(.umod, j, p.gain_period))) else v;
+    try b.write(out, j, y);
+    try b.loopEnd(store, &.{});
+    try b.ifEnd(active);
+    return b.finish();
+}
+
+pub fn dispatchHpleLookup(p: contract.HpleLookup) contract.Error!contract.Dispatch {
+    try p.validate();
+    return .{ .groups = .{ p.width / 128, 1, 1 }, .local = .{ 128, 1, 1 } };
+}
+
+/// The hash wraps at 64 bits, but using (lo, hi) and UMulExtended keeps this
+/// usable on Vulkan devices without the optional shaderInt64 feature.
+fn hashProduct(b: *SpirvBuilder, pair: Id, token: Id, meta: Buffer, lag: Id) ![2]Id {
+    const idx = try b.imm(.iadd, try b.imm(.imul, lag, 2), 6);
+    const lo = try b.read(meta, idx);
+    const hi = try b.read(meta, try b.imm(.iadd, idx, 1));
+    const product = try b.result(.umul_extended, pair, &.{ token, lo });
+    const bottom = try b.result(.composite_extract, b.ty_u32, &.{ product, 0 });
+    const carry = try b.result(.composite_extract, b.ty_u32, &.{ product, 1 });
+    return .{ bottom, try b.ui(.iadd, carry, try b.ui(.imul, token, hi)) };
+}
+
+fn hpleHash(b: *SpirvBuilder, p: contract.HpleLookup, block: Id, token: Buffer, position: Buffer, history: Buffer, meta: Buffer) !Id {
+    const zero = try b.u(0);
+    const t = try b.read(token, zero);
+    const pos = try b.read(position, zero);
+    const pad = try b.read(meta, try b.u(2));
+    const pair = try b.typ(.type_struct, &.{ b.ty_u32, b.ty_u32 });
+    const first = try hashProduct(b, pair, t, meta, zero);
+    const lag = try b.read(meta, try b.u(1));
+    const loop = try b.loopBegin(lag, &.{ .{ .ty = b.ty_u32, .id = first[0] }, .{ .ty = b.ty_u32, .id = first[1] }, .{ .ty = b.ty_u32, .id = zero } });
+    const k = try b.imm(.iadd, loop.index, 1);
+    const in_history = try b.ifBegin(try b.cmp(.uge, pos, k));
+    const old = try b.read(history, try b.imm(.umod, try b.ui(.isub, pos, k), p.order));
+    const prior = try b.ifResult(in_history, .uint, old, pad);
+    const stop = try b.cmp(.logical_or, try b.cmp(.iequal, prior, pad), try b.cmp(.inot_equal, loop.get(2), zero));
+    const prod = try hashProduct(b, pair, try b.choose(.uint, stop, pad, prior), meta, k);
+    try b.loopEnd(loop, &.{
+        try b.ui(.bit_xor, loop.get(0), prod[0]),
+        try b.ui(.bit_xor, loop.get(1), prod[1]),
+        try b.choose(.uint, stop, try b.u(1), zero),
+    });
+    const save = try b.ifBegin(try b.cmp(.logical_and, try b.cmp(.iequal, block, zero), try b.cmp(.inot_equal, try b.read(meta, try b.u(3)), zero)));
+    try b.write(history, try b.imm(.umod, pos, p.order), t);
+    try b.ifEnd(save);
+    const m = try b.read(meta, zero);
+    const lo = loop.get(0);
+    const hi = loop.get(1);
+    const negative = try b.cmp(.uge, hi, try b.u(0x80000000));
+    const abs_lo = try b.choose(.uint, negative, try b.ui(.isub, zero, lo), lo);
+    const abs_hi = try b.choose(.uint, negative, try b.ui(.isub, try b.ui(.isub, zero, hi), try b.choose(.uint, try b.cmp(.iequal, lo, zero), zero, try b.u(1))), hi);
+    // Word 2 of abs(mixed) * floor((2^64-1)/m) is the low word of an
+    // approximate quotient. It is at most one below the exact quotient.
+    // Because m <= 2^31, the provisional remainder fits in one word.
+    const mu_lo = try b.read(meta, try b.u(4));
+    const mu_hi = try b.read(meta, try b.u(5));
+    const p00 = try b.result(.umul_extended, pair, &.{ abs_lo, mu_lo });
+    const p01 = try b.result(.umul_extended, pair, &.{ abs_lo, mu_hi });
+    const p10 = try b.result(.umul_extended, pair, &.{ abs_hi, mu_lo });
+    const a = try b.result(.composite_extract, b.ty_u32, &.{ p00, 1 });
+    const c = try b.result(.composite_extract, b.ty_u32, &.{ p01, 0 });
+    const d = try b.result(.composite_extract, b.ty_u32, &.{ p10, 0 });
+    const ac = try b.ui(.iadd, a, c);
+    const acd = try b.ui(.iadd, ac, d);
+    const carry0 = try b.choose(.uint, try b.cmp(.ult, ac, a), try b.u(1), zero);
+    const carry1 = try b.choose(.uint, try b.cmp(.ult, acd, ac), try b.u(1), zero);
+    const cross = try b.ui(.iadd, try b.result(.composite_extract, b.ty_u32, &.{ p01, 1 }), try b.result(.composite_extract, b.ty_u32, &.{ p10, 1 }));
+    const q = try b.ui(.iadd, try b.ui(.iadd, cross, try b.ui(.imul, abs_hi, mu_hi)), try b.ui(.iadd, carry0, carry1));
+    const approx = try b.ui(.isub, abs_lo, try b.ui(.imul, q, m));
+    const rem = try b.choose(.uint, try b.cmp(.uge, approx, m), try b.ui(.isub, approx, m), approx);
+    const adjust = try b.cmp(.logical_and, negative, try b.cmp(.inot_equal, rem, zero));
+    return b.choose(.uint, adjust, try b.ui(.isub, m, rem), rem);
+}
+
+pub fn emitHpleLookup(allocator: Allocator, p: contract.HpleLookup) Error![]u32 {
+    var b: SpirvBuilder = .{ .allocator = allocator };
+    defer b.deinit();
+    const block = try b.start(try dispatchHpleLookup(p), true, 0);
+    const out = try b.buffer(.float, 0, false);
+    const table = try b.buffer(.uint, 1, true);
+    const token = try b.buffer(.uint, 2, true);
+    const position = try b.buffer(.uint, 3, true);
+    const history = try b.buffer(.uint, 4, false);
+    const meta = try b.buffer(.uint, 5, true);
+    const lane = b.local_index;
+    const zero = try b.u(0);
+    const slot = try b.floatArray(.workgroup, 1);
+    const leader = try b.ifBegin(try b.cmp(.iequal, lane, zero));
+    const row = try hpleHash(&b, p, block, token, position, history, meta);
+    try b.writeFloat(slot, zero, try b.result(.bitcast, b.ty_f32, &.{row}));
+    try b.ifEnd(leader);
+    try b.workgroupBarrier();
+    const code_bytes = contract.HpleLookup.codeBytes(p.codec).?;
+    const base = try b.imm(.imul, try b.result(.bitcast, b.ty_u32, &.{try b.readFloat(slot, zero)}), p.width / 128 * (code_bytes + 2));
+    const code_base = try b.ui(.iadd, base, try b.imm(.imul, block, code_bytes));
+    const code = switch (p.codec) {
+        .hple_2b, .hple_4b => blk: {
+            const bits: u32 = if (p.codec == .hple_2b) 2 else 4;
+            const per = 8 / bits;
+            const byte = try byteField(&b, table, code_base, try b.imm(.udiv, lane, per));
+            const shift = try b.imm(.imul, try b.imm(.umod, lane, per), bits);
+            break :blk try b.imm(.bit_and, try b.ui(.shift_right_logical, byte, shift), (@as(u32, 1) << @as(u5, @intCast(bits))) - 1);
+        },
+        .hple_2_5b => blk: {
+            const at = try b.imm(.umod, lane, 3);
+            const power = try b.choose(.uint, try b.cmp(.iequal, at, zero), try b.u(1), try b.choose(.uint, try b.cmp(.iequal, at, try b.u(1)), try b.u(6), try b.u(36)));
+            const raw = try byteField(&b, table, code_base, try b.imm(.udiv, lane, 3));
+            const byte = try b.choose(.uint, try b.cmp(.ult, raw, try b.u(215)), raw, try b.u(215));
+            break :blk try b.imm(.umod, try b.ui(.udiv, byte, power), 6);
+        },
+        .hple_3b => blk: {
+            const at = try b.imm(.imul, try b.imm(.udiv, lane, 8), 3);
+            var bits = try byteField(&b, table, code_base, at);
+            for (1..3) |j| bits = try b.ui(.bit_or, bits, try b.imm(.shift_left_logical, try byteField(&b, table, code_base, try b.imm(.iadd, at, @intCast(j))), @intCast(8 * j)));
+            const shift = try b.imm(.imul, try b.imm(.bit_and, lane, 7), 3);
+            break :blk try b.imm(.bit_and, try b.ui(.shift_right_logical, bits, shift), 7);
+        },
+        else => unreachable,
+    };
+    const centroids = contract.HpleLookup.centroids(p.codec);
+    var sample = try b.f(centroids[0]);
+    for (centroids[1..], 1..) |v, j| sample = try b.choose(.float, try b.cmp(.iequal, code, try b.u(@intCast(j))), try b.f(v), sample);
+    const y = try orthButterflies(&b, 128, lane, sample);
+    const offset = try b.ui(.iadd, try b.imm(.iadd, base, p.width / 128 * code_bytes), try b.imm(.imul, block, 2));
+    const low = try packedField(&b, table, offset, 255);
+    const high = try packedField(&b, table, try b.imm(.iadd, offset, 1), 255);
+    const scale = try unpackHalf(&b, try b.ui(.bit_or, low, try b.imm(.shift_left_logical, high, 8)));
+    const v4u = try b.typ(.type_vector, &.{ b.ty_u32, 4 });
+    const sign_words = try b.result(.composite_construct, v4u, &.{
+        try b.u(@truncate(contract.HpleLookup.signs)),       try b.u(@truncate(contract.HpleLookup.signs >> 32)),
+        try b.u(@truncate(contract.HpleLookup.signs >> 64)), try b.u(@truncate(contract.HpleLookup.signs >> 96)),
+    });
+    const mask = try b.result(.vector_extract_dynamic, b.ty_u32, &.{ sign_words, try b.imm(.shift_right_logical, lane, 5) });
+    const sign = try b.imm(.bit_and, try b.ui(.shift_right_logical, mask, try b.imm(.bit_and, lane, 31)), 1);
+    const signed_y = try b.choose(.float, try b.cmp(.iequal, sign, zero), try b.negate(y), y);
+    try b.write(out, try b.ui(.iadd, try b.imm(.imul, block, 128), lane), try b.fi(.fmul, signed_y, scale));
+    return b.finish();
+}
+
 fn emitOrthTransform(b: *SpirvBuilder, row: Id, p: contract.OrthTransform) !void {
     const width = p.width();
     const x = try b.buffer(.float, 1, true);
     const out = try b.buffer(.float, 0, false);
-    const scratch = try b.floatArray(.workgroup, width * 2);
     // The guard depends only on WorkgroupId: all lanes take the same path
     // through every barrier, including the final rounded-up workgroup row.
     const guard = try b.ifBegin(try b.cmp(.ult, row, try b.u(p.rows)));
     const lane = b.local_index;
     const i = try b.ui(.iadd, try b.imm(.imul, row, width), lane);
-    var self = try b.read(x, i);
+    try b.write(out, i, try orthButterflies(b, width, lane, try b.read(x, i)));
+    try b.ifEnd(guard);
+}
+
+fn orthButterflies(b: *SpirvBuilder, width: u32, lane: Id, input: Id) !Id {
+    const scratch = try b.floatArray(.workgroup, width * 2);
+    var self = input;
     var stride: u32 = 1;
     var bank: u32 = 0;
     // Natural-order Walsh-Hadamard butterflies. Alternate shared banks so
@@ -825,8 +1067,7 @@ fn emitOrthTransform(b: *SpirvBuilder, row: Id, p: contract.OrthTransform) !void
     }
     // Normalization makes the inverse identical to the forward transform.
     const factor = try b.f(1 / @sqrt(@as(f32, @floatFromInt(width))));
-    try b.write(out, i, try b.fi(.fmul, self, factor));
-    try b.ifEnd(guard);
+    return b.fi(.fmul, self, factor);
 }
 
 fn emitScan(b: *SpirvBuilder, c: Id, out: Buffer, x: Buffer, p: contract.ScanLinear) !void {
@@ -1159,7 +1400,10 @@ fn exl3Weight(b: *SpirvBuilder, w: Weights, rate: u32, row: Id, j: Id, expert: ?
     const shift = try b.ui(.isub, try b.u(48), bit);
     const whole = try b.ui(.bit_or, high, try b.ui(.shift_right_logical, z, shift));
     const state = try b.ifResult(straddles, .uint, whole, high);
+    return exl3Mul1(b, state);
+}
 
+fn exl3Mul1(b: *SpirvBuilder, state: Id) !Id {
     // mul1 rounds a dyadic affine function of the sum of four mixed bytes to
     // binary16. The exact value is a normal half-range float for every sum
     // in [0,1020] (minimum magnitude 476*2^-18). Round the low 13 mantissa
@@ -1172,6 +1416,145 @@ fn exl3Weight(b: *SpirvBuilder, w: Weights, rate: u32, row: Id, j: Id, expert: ?
     const tie = try b.imm(.bit_and, try b.imm(.shift_right_logical, raw, 13), 1);
     const rounded = try b.imm(.bit_and, try b.ui(.iadd, try b.imm(.iadd, raw, 0xfff), tie), 0xffffe000);
     return b.result(.bitcast, b.ty_f32, &.{rounded});
+}
+
+// A logical 32-lane tile needs neither a physical subgroup of a particular
+// width nor optional SPIR-V capabilities. Four adjacent lanes share two
+// output rows and each lane reuses the same ring words for eight weights.
+const Trellis = struct {
+    k: u32,
+    n: u32,
+    rows: u32,
+    rate: u32,
+    grouped: ?contract.GroupedMatmul = null,
+    epilogue: ir.EpilogueChain = .{},
+
+    fn fromSpec(spec: CodegenSpec) ?Trellis {
+        return switch (spec) {
+            .matvec_quant => |p| if (p.split_k == 1) .{ .k = p.k, .n = p.n, .rows = 1, .rate = quant_codec.exl3Rate(p.codec_id) orelse return null, .epilogue = p.epilogue } else null,
+            .grouped_matmul => |p| .{ .k = p.k, .n = p.n, .rows = p.tokens * (if (p.weighted_reduce) @as(u32, 1) else p.top_k), .rate = quant_codec.exl3Rate(p.codec_id) orelse return null, .grouped = p },
+            else => null,
+        };
+    }
+
+    fn parts(p: Trellis) u32 {
+        return if (p.k >= 1024) 4 else if (p.k >= 512) 2 else 1;
+    }
+
+    fn dispatch(p: Trellis) contract.Dispatch {
+        return .{ .groups = workgroupGrid(p.n / 16 * p.rows), .local = .{ p.parts() * 32, 1, 1 } };
+    }
+};
+
+fn emitTrellis(b: *SpirvBuilder, group: Id, p: Trellis) !void {
+    const out = try b.buffer(.float, 0, false);
+    const x = try b.buffer(.float, 1, true);
+    const w = try b.buffer(.uint, 2, true);
+    const tiles = p.n / 16;
+    const live = try b.ifBegin(try b.cmp(.ult, group, try b.u(tiles * p.rows)));
+    const tile = try b.imm(.umod, group, tiles);
+    const row = try b.imm(.udiv, group, tiles);
+    const lid = b.local_index;
+    const lane = try b.imm(.bit_and, lid, 31);
+    const part = try b.imm(.shift_right_logical, lid, 5);
+    const zero = try b.f(0);
+    var acc: [2]Id = undefined;
+    if (p.grouped) |g| {
+        const indices = try b.buffer(.uint, 3, true);
+        const token = if (g.weighted_reduce) row else try b.imm(.udiv, row, g.top_k);
+        const input = try b.imm(.imul, token, p.k);
+        if (g.weighted_reduce) {
+            const scores = try b.buffer(.float, 4, true);
+            const first = try b.imm(.imul, row, g.top_k);
+            const loop = try b.loopBegin(try b.u(g.top_k), &.{ .{ .ty = b.ty_f32, .id = zero }, .{ .ty = b.ty_f32, .id = zero } });
+            const route = try b.ui(.iadd, first, loop.index);
+            const e = try b.read(indices, route);
+            const valid = try b.ifBegin(try b.cmp(.ult, e, try b.u(g.experts)));
+            const base = try b.imm(.imul, e, p.k / 16 * tiles * (4 * p.rate));
+            const dot = try trellisDot(b, w, x, p, base, tile, input, lane, part);
+            const score = try b.read(scores, route);
+            const merged = [2]Id{
+                try b.xf(.fma, &.{ dot[0], score, loop.get(0) }),
+                try b.xf(.fma, &.{ dot[1], score, loop.get(1) }),
+            };
+            const yes = b.current_label;
+            try b.instruction(.branch, &.{valid.merge});
+            try b.label(valid.merge);
+            var next: [2]Id = undefined;
+            for (&next, merged, 0..) |*dst, v, j| dst.* = try b.result(.merge_value, b.ty_f32, &.{ v, yes, loop.get(j), valid.from });
+            try b.loopEnd(loop, &next);
+            acc = .{ loop.get(0), loop.get(1) };
+        } else {
+            const e = try b.read(indices, row);
+            const valid = try b.ifBegin(try b.cmp(.ult, e, try b.u(g.experts)));
+            const base = try b.imm(.imul, e, p.k / 16 * tiles * (4 * p.rate));
+            const dot = try trellisDot(b, w, x, p, base, tile, input, lane, part);
+            const yes = b.current_label;
+            try b.instruction(.branch, &.{valid.merge});
+            try b.label(valid.merge);
+            for (&acc, dot) |*dst, v| dst.* = try b.result(.merge_value, b.ty_f32, &.{ v, yes, zero, valid.from });
+        }
+    } else acc = try trellisDot(b, w, x, p, try b.u(0), tile, try b.u(0), lane, part);
+    const stride = 32 * p.parts();
+    const scratch = try b.floatArray(.workgroup, stride * 2);
+    for (acc, 0..) |v, half| {
+        const address = try b.floatAddress(scratch, try b.imm(.iadd, lid, @intCast(half * stride)));
+        try b.instruction(.store, &.{ address, v });
+    }
+    try b.workgroupBarrier();
+    const writer = try b.ifBegin(try b.cmp(.ult, lid, try b.u(16)));
+    const start = try b.imm(.imul, try b.imm(.bit_and, lid, 7), 4);
+    const at = try b.ui(.iadd, start, try b.imm(.imul, try b.imm(.udiv, lid, 8), stride));
+    var sum = zero;
+    for (0..p.parts()) |split| {
+        var v: [4]Id = undefined;
+        for (&v, 0..) |*value, j| value.* = try b.result(.load, b.ty_f32, &.{try b.floatAddress(scratch, try b.imm(.iadd, at, @intCast(32 * split + j)))});
+        sum = try b.fi(.fadd, sum, try b.fi(.fadd, try b.fi(.fadd, v[0], v[1]), try b.fi(.fadd, v[2], v[3])));
+    }
+    const channel = try b.ui(.iadd, try b.imm(.imul, tile, 16), lid);
+    const i = try b.ui(.iadd, try b.imm(.imul, row, p.n), channel);
+    try b.write(out, i, try applyEpilogue(b, p.epilogue, sum, i, channel));
+    try b.ifEnd(writer);
+    try b.ifEnd(live);
+}
+
+fn trellisDot(b: *SpirvBuilder, w: Buffer, x: Buffer, p: Trellis, base: Id, tile: Id, input: Id, lane: Id, part: Id) ![2]Id {
+    const words = 4 * p.rate;
+    const first = try b.imm(.iadd, try b.imm(.imul, lane, words), 32 * words - 16);
+    const bit = try b.imm(.bit_and, first, 31);
+    const back = try b.ui(.isub, try b.u(31), bit);
+    const a = try b.imm(.umod, try b.imm(.shift_right_logical, first, 5), words);
+    const c = try b.imm(.umod, try b.imm(.iadd, a, 1), words);
+    const d = try b.imm(.umod, try b.imm(.iadd, a, 2), words);
+    const k0 = try b.imm(.imul, try b.imm(.bit_and, lane, 3), 2);
+    const zero = try b.f(0);
+    const parts = p.parts();
+    const tiles_k = p.k / 16;
+    const trips = if (tiles_k % parts == 0) try b.u(tiles_k / parts) else try b.choose(.uint, try b.cmp(.ult, part, try b.u(tiles_k % parts)), try b.u(ceilDiv(tiles_k, parts)), try b.u(tiles_k / parts));
+    const loop = try b.loopBegin(trips, &.{ .{ .ty = b.ty_f32, .id = zero }, .{ .ty = b.ty_f32, .id = zero } });
+    const kt = try b.ui(.iadd, try b.imm(.imul, loop.index, parts), part);
+    const w_tile = try b.ui(.iadd, base, try b.imm(.imul, try b.ui(.iadd, try b.imm(.imul, kt, p.n / 16), tile), words));
+    const wa = try b.read(w, try b.ui(.iadd, w_tile, a));
+    const wb = try b.read(w, try b.ui(.iadd, w_tile, c));
+    const wc = if (p.rate == 7 or p.rate == 10 or p.rate == 12) try b.read(w, try b.ui(.iadd, w_tile, d)) else try b.u(0);
+    const hi = try b.ui(.bit_or, try b.ui(.shift_left_logical, wa, bit), try b.ui(.shift_right_logical, try b.imm(.shift_right_logical, wb, 1), back));
+    const lo = try b.ui(.bit_or, try b.ui(.shift_left_logical, wb, bit), try b.ui(.shift_right_logical, try b.imm(.shift_right_logical, wc, 1), back));
+    const x0 = try b.ui(.iadd, input, try b.ui(.iadd, try b.imm(.imul, kt, 16), k0));
+    var sums = [2]Id{ loop.get(0), loop.get(1) };
+    for ([_]u32{ 0, 1, 8, 9 }, 0..) |j, i| {
+        const act = try b.read(x, try b.imm(.iadd, x0, j));
+        for (&sums, 0..) |*sum, col| {
+            const end: u32 = @intCast((1 + i + 4 * col) * p.rate / 2);
+            const window = if (end <= 16) try b.imm(.shift_right_logical, hi, 16 - end) else if (end < 48)
+                try b.ui(.bit_or, try b.imm(.shift_left_logical, hi, end - 16), try b.imm(.shift_right_logical, lo, 48 - end))
+            else
+                lo;
+            const weight = try exl3Mul1(b, try b.imm(.bit_and, window, 65535));
+            sum.* = try b.xf(.fma, &.{ weight, act, sum.* });
+        }
+    }
+    try b.loopEnd(loop, &sums);
+    return .{ loop.get(0), loop.get(1) };
 }
 
 fn withSign(b: *SpirvBuilder, positive: Id, sign: Id) !Id {
@@ -2273,6 +2656,57 @@ fn fold(b: *SpirvBuilder, x: Buffer, base: Id, width: Id, mode: Accumulate, offs
     };
     try b.loopEnd(loop, &.{next});
     return sum;
+}
+
+const argmax_lanes = 128;
+fn argmaxDispatch(p: contract.Reduce) contract.Dispatch {
+    return .{ .groups = workgroupGrid(p.rows), .local = .{ argmax_lanes, 1, 1 } };
+}
+
+fn emitArgmax(b: *SpirvBuilder, row: Id, p: contract.Reduce) !void {
+    const out = try b.buffer(.uint, 0, false);
+    const x = try b.buffer(.float, 1, true);
+    const scores = try b.floatArray(.workgroup, argmax_lanes);
+    const indices = try b.scalarArray(b.ty_u32, .workgroup, argmax_lanes);
+    const lane = b.local_index;
+    const base = try b.imm(.imul, row, p.width);
+    const live = try b.ifBegin(try b.cmp(.ult, row, try b.u(p.rows)));
+    const stop = try b.u(p.width);
+    const steps = if (p.width % argmax_lanes == 0) try b.u(p.width / argmax_lanes) else try b.choose(.uint, try b.cmp(.ult, lane, try b.u(p.width % argmax_lanes)), try b.u(ceilDiv(p.width, argmax_lanes)), try b.u(p.width / argmax_lanes));
+    const loop = try b.loopBegin(steps, &.{
+        .{ .ty = b.ty_f32, .id = try b.f(-std.math.inf(f32)) },
+        .{ .ty = b.ty_u32, .id = stop },
+    });
+    const j = try b.ui(.iadd, lane, try b.imm(.imul, loop.index, argmax_lanes));
+    const v = try b.read(x, try b.ui(.iadd, base, j));
+    const better = try b.cmp(.ford_gt, v, loop.get(0));
+    const top = try b.choose(.float, better, v, loop.get(0));
+    const first = try b.choose(.uint, better, j, loop.get(1));
+    try b.loopEnd(loop, &.{ top, first });
+    const own = try b.floatAddress(indices, lane);
+    try b.writeFloat(scores, lane, loop.get(0));
+    try b.instruction(.store, &.{ own, loop.get(1) });
+    var stride: u32 = argmax_lanes / 2;
+    while (stride != 0) : (stride /= 2) {
+        try b.workgroupBarrier();
+        const active = try b.ifBegin(try b.cmp(.ult, lane, try b.u(stride)));
+        const peer = try b.imm(.iadd, lane, stride);
+        const va = try b.readFloat(scores, lane);
+        const vb = try b.readFloat(scores, peer);
+        const ia = try b.result(.load, b.ty_u32, &.{own});
+        const ib = try b.result(.load, b.ty_u32, &.{try b.floatAddress(indices, peer)});
+        const tie = try b.cmp(.logical_and, try b.cmp(.ford_equal, va, vb), try b.cmp(.ult, ib, ia));
+        const take = try b.cmp(.logical_or, try b.cmp(.ford_gt, vb, va), tie);
+        const idx = try b.choose(.uint, take, ib, ia);
+        if (stride == 1) {
+            try b.write(out, row, try b.choose(.uint, try b.cmp(.iequal, idx, stop), try b.u(0), idx));
+        } else {
+            try b.writeFloat(scores, lane, try b.choose(.float, take, vb, va));
+            try b.instruction(.store, &.{ own, idx });
+        }
+        try b.ifEnd(active);
+    }
+    try b.ifEnd(live);
 }
 
 fn emitReduce(b: *SpirvBuilder, row: Id, out: Buffer, x: Buffer, p: contract.Reduce) !void {

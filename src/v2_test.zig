@@ -95,6 +95,7 @@ fn checkStructuralState(backend: v2.runtime.Backend) !void {
     var session = try v2.runtime.Session.init(a, dev, &program, &source, .{
         .sequence_inputs = .{ .token = token, .position = pos, .logits = logits, .vocab = 4 },
         .greedy = true,
+        .prefill_chunk = 2,
     });
     defer session.deinit();
     try t.expectError(error.NoResult, session.greedyToken());
@@ -134,7 +135,7 @@ test "structural incremental convolution, SSM and KV match replay on Vulkan" {
     try checkStructuralState(.vulkan);
 }
 
-test "mapped HPLE gather preserves EOS-bounded history and resets without uploading the table" {
+fn checkHpleHistory(backend: v2.runtime.Backend) !void {
     const a = t.allocator;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -162,52 +163,66 @@ test "mapped HPLE gather preserves EOS-bounded history and resets without upload
         .shape = .fromStatic(&.{ rows, 128 }),
         .storage_bytes = rows * row_bytes,
     });
-    const multipliers = try tensor(g, .constant, .u8, &.{ 2, 8 });
-    const offsets = try tensor(g, .constant, .u8, &.{ 1, 8 });
-    const moduli = try tensor(g, .constant, .u8, &.{ 1, 8 });
+    const multipliers = try tensor(g, .constant, .u8, &.{ 3, 8 });
+    const offsets = try tensor(g, .constant, .u8, &.{ 2, 8 });
+    const moduli = try tensor(g, .constant, .u8, &.{ 2, 8 });
     const eos = try tensor(g, .constant, .u32, &.{});
-    const out = try sequenceTensor(g, .activation, .f32, &.{ 1, 128 }, 0);
-    try g.graph_inputs.append(a, ids);
+    const out = try sequenceTensor(g, .activation, .f32, &.{ 1, 256 }, 0);
+    const pos = try sequenceTensor(g, .input, .u32, &.{1}, 0);
+    try g.graph_inputs.appendSlice(a, &.{ ids, pos });
     try g.graph_outputs.append(a, out);
     _ = try g.addNode(.{ .gather = .{} }, &.{ table, ids, multipliers, offsets, moduli, eos }, out);
     source.bindings = &.{
         .none,
         .{ .file_range = .{ .shard = 0, .offset = offset, .bytes = rows * row_bytes } },
-        .{ .inline_bytes = std.mem.sliceAsBytes(&[_]i64{ 3, 5 }) },
-        .{ .inline_bytes = std.mem.sliceAsBytes(&[_]i64{0}) },
-        .{ .inline_bytes = std.mem.sliceAsBytes(&[_]i64{rows}) },
+        .{ .inline_bytes = std.mem.sliceAsBytes(&[_]i64{ 0x7ffffffffffffff9, -0x7fffffffffffffd9, 0x52dce7aaff307654 }) },
+        .{ .inline_bytes = std.mem.sliceAsBytes(&[_]i64{ 0, 0 }) },
+        .{ .inline_bytes = std.mem.sliceAsBytes(&[_]i64{ rows, rows }) },
         .{ .inline_bytes = std.mem.asBytes(&@as(u32, 3)) },
         .none,
+        .none,
     };
-    const dev = try v2.runtime.openDevice(a, .cpu);
-    defer dev.deinit();
-    const caps = try dev.queryCaps();
+    const cpu = try v2.runtime.openDevice(a, .cpu);
+    defer cpu.deinit();
+    const device = v2.runtime.openDevice(a, backend) catch |err| switch (err) {
+        error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.deinit();
+    const capabilities = try device.queryCaps();
     const tokens = [_]u32{ 2, 3, 1, 2 };
-    const indices = [_]usize{ 2, 3, 5, 3 };
-    var full = try v2.compiler.compile(a, g, caps, .{ .context = 4, .sequence = 4 });
+    const indices = [4][2]usize{ .{ 6, 1 }, .{ 1, 2 }, .{ 3, 5 }, .{ 0, 3 } };
+    var full = try v2.compiler.compile(a, g, try cpu.queryCaps(), .{ .context = 4, .sequence = 4 });
     defer full.deinit();
-    var reference = try v2.runtime.Session.init(a, dev, &full, &source, .{});
+    var reference = try v2.runtime.Session.init(a, cpu, &full, &source, .{});
     defer reference.deinit();
+    const positions = [_]u32{ 0, 1, 2, 3 };
     try reference.upload(ids, std.mem.asBytes(&tokens));
+    try reference.upload(pos, std.mem.asBytes(&positions));
     _ = try reference.step();
-    var expected: [4][128]f32 = undefined;
+    var expected: [4][256]f32 = undefined;
     try reference.download(out, std.mem.asBytes(&expected));
-    for (expected, indices) |row, i| {
-        try t.expectApproxEqAbs(2.1519 * @sqrt(@as(f32, 128)) * @as(f32, @floatFromInt(i + 1)), row[0], 2e-5);
-        for (row[1..]) |x| try t.expectEqual(0, x);
-    }
-    var incremental = try v2.compiler.compile(a, g, caps, .{ .context = 4, .sequence = 1, .incremental = true });
+    for (expected, indices) |row, pair| for (pair, 0..) |index, head| {
+        const v = row[head * 128 ..][0..128];
+        try t.expectApproxEqAbs(2.1519 * @sqrt(@as(f32, 128)) * @as(f32, @floatFromInt(index + 1)), v[0], 2e-5);
+        for (v[1..]) |x| try t.expectEqual(0, x);
+    };
+    var incremental = try v2.compiler.compile(a, g, capabilities, .{ .context = 4, .sequence = 1, .incremental = true });
     defer incremental.deinit();
-    var session = try v2.runtime.Session.init(a, dev, &incremental, &source, .{
-        .sequence_inputs = .{ .token = ids, .position = null, .logits = out, .vocab = 128 },
+    var session = try v2.runtime.Session.init(a, device, &incremental, &source, .{
+        .sequence_inputs = .{ .token = ids, .position = pos, .logits = out, .vocab = 256 },
         .greedy = true,
+        .prefill_chunk = if (backend == .cpu) 0 else 2,
     });
     defer session.deinit();
+    try t.expectEqual(@as(usize, if (backend == .cpu) 0 else 1), session.device_gathers.items.len);
+    try t.expectEqual(@as(usize, if (backend == .cpu) 1 else 0), session.mapped_gathers.items.len);
     _ = try session.prefill(tokens[0..2]);
-    var observed: [128]f32 = undefined;
+    var observed: [256]f32 = undefined;
     for (1..4) |i| {
         if (i >= 2) {
             try session.upload(ids, std.mem.asBytes(&tokens[i]));
+            try session.upload(pos, std.mem.asBytes(&positions[i]));
             _ = try session.step();
         }
         try session.download(out, std.mem.asBytes(&observed));
@@ -217,6 +232,184 @@ test "mapped HPLE gather preserves EOS-bounded history and resets without upload
     _ = try session.prefill(tokens[0..1]);
     try session.download(out, std.mem.asBytes(&observed));
     try t.expectEqualSlices(f32, &expected[0], &observed);
+    session.reset();
+    _ = try session.prefill(&tokens);
+    try session.download(out, std.mem.asBytes(&observed));
+    try t.expectEqualSlices(f32, &expected[3], &observed);
+}
+
+test "mapped HPLE gather preserves EOS-bounded history without uploading the table" {
+    try checkHpleHistory(.cpu);
+}
+
+test "Metal keeps HPLE lookup and history inside the prepared graph" {
+    try checkHpleHistory(.metal);
+}
+
+test "Vulkan keeps HPLE lookup and history inside the prepared graph" {
+    try checkHpleHistory(.vulkan);
+}
+
+fn checkLosslessProjection(backend: v2.runtime.Backend) !void {
+    const a = t.allocator;
+    const dev = v2.runtime.openDevice(a, backend) catch |err| switch (err) {
+        error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.deinit();
+    const caps = try dev.queryCaps();
+    for ([_]usize{ 1, 8 }) |m| {
+        var source = testSource(.safetensors);
+        defer source.deinit();
+        const g = &source.graph;
+        const x = try tensor(g, .input, .f32, &.{ m, 128 });
+        const w = try tensor(g, .weight, .bf16, &.{ 16, 128 });
+        const y = try tensor(g, .activation, .f32, &.{ m, 16 });
+        try g.graph_inputs.append(a, x);
+        try g.graph_outputs.append(a, y);
+        _ = try g.addNode(.{ .matmul = .{} }, &.{ x, w }, y);
+        var weights: [16 * 128]u16 = undefined;
+        for (&weights, 0..) |*val, i| {
+            // Include exponent escapes and a raw block, not just compressible weights.
+            const exponent: u16 = if (i < 32) @intCast(115 + i) else @intCast(if (i % 31 == 0) 111 else 121 + i % 7);
+            val.* = (@as(u16, @intCast(i & 1)) << 15) | (exponent << 7) | @as(u16, @intCast(i % 64));
+        }
+        source.bindings = &.{ .none, .{ .inline_bytes = std.mem.sliceAsBytes(&weights) }, .none };
+        var input: [8 * 128]f32 = undefined;
+        for (input[0 .. m * 128], 0..) |*val, i| val.* = @as(f32, @floatFromInt(i % 17)) / 16;
+        var outputs: [2][8 * 16]f32 = undefined;
+        for ([_]bool{ false, true }, &outputs) |compress, *output| {
+            var program = try v2.compiler.compile(a, g, caps, .{ .compress_bf16 = compress });
+            defer program.deinit();
+            const layout = program.weight_layouts[program.rewritten.value_map[w]];
+            try t.expectEqual(if (compress) std.meta.Tag(v2.compiler.WeightLayout).lbf11 else .native, std.meta.activeTag(layout));
+            var session = try v2.runtime.Session.init(a, dev, &program, &source, .{});
+            defer session.deinit();
+            try session.upload(x, std.mem.sliceAsBytes(input[0 .. m * 128]));
+            _ = try session.step();
+            try session.download(y, std.mem.sliceAsBytes(output[0 .. m * 16]));
+        }
+        // Storage is exact; dense and packed kernels may sum in different
+        // orders, particularly for nearly cancelling GEMV rows.
+        for (outputs[0][0 .. m * 16], outputs[1][0 .. m * 16]) |want, got| try t.expectApproxEqAbs(want, got, 4e-6 * @max(1, @abs(want)));
+    }
+}
+
+test "lossless BF16 projection storage agrees with native Metal GEMV and GEMM" {
+    try checkLosslessProjection(.metal);
+}
+
+test "lossless BF16 projection storage agrees with native Vulkan GEMV and GEMM" {
+    try checkLosslessProjection(.vulkan);
+}
+
+fn checkWideArgmax(backend: v2.runtime.Backend) !void {
+    const dev = v2.runtime.openDevice(t.allocator, backend) catch |err| switch (err) {
+        error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.deinit();
+    const width = 4103;
+    const msl = @import("core/codegen/msl.zig");
+    const kernel = try @import("v2_tune.zig").compileKernel(t.allocator, dev, try dev.queryCaps(), .{ .reduce_norm = msl.Reduce{ .kind = .argmax, .width = width, .rows = 3 } });
+    defer dev.destroyKernel(kernel.id);
+    var scores: [3][width]f32 = @splat(@splat(-std.math.inf(f32)));
+    scores[0][31] = 4;
+    scores[0][width - 1] = 4;
+    scores[0][320] = std.math.nan(f32);
+    scores[1] = @splat(std.math.nan(f32));
+    scores[2][33] = std.math.inf(f32);
+    scores[2][100] = std.math.inf(f32);
+    const input = try dev.allocBuffer(@sizeOf(@TypeOf(scores)), .host_shared);
+    defer dev.freeBuffer(input);
+    const out = try dev.allocBuffer(3 * @sizeOf(u32), .host_shared);
+    defer dev.freeBuffer(out);
+    try dev.upload(input, 0, std.mem.asBytes(&scores));
+    _ = try dev.submitBatch(&.{.{ .kernel = kernel.id, .buffers = &.{ out, input }, .launch = kernel.launch }});
+    var result: [3]u32 = undefined;
+    try dev.download(out, 0, std.mem.asBytes(&result));
+    try t.expectEqualSlices(u32, &.{ 31, 0, 33 }, &result);
+}
+
+test "wide Metal argmax preserves first-index ties, including nonfinite inputs" {
+    try checkWideArgmax(.metal);
+}
+
+test "wide Vulkan argmax preserves first-index ties, including nonfinite inputs" {
+    try checkWideArgmax(.vulkan);
+}
+
+fn validateShader(argv: []const []const u8, bytes: []const u8) !void {
+    var tool = std.process.spawn(t.io, .{ .argv = argv, .stdin = .pipe, .stdout = .ignore, .stderr = .inherit }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer tool.kill(t.io);
+    const input = tool.stdin.?;
+    const result = input.writeStreamingAll(t.io, bytes);
+    input.close(t.io);
+    tool.stdin = null;
+    try t.expect((try tool.wait(t.io)).success());
+    try result;
+}
+
+test "Wave 3 generated Metal and Vulkan kernels pass offline validation" {
+    const a = t.allocator;
+    const msl = @import("core/codegen/msl.zig");
+    const spirv = @import("core/codegen/spirv.zig");
+    const vk: []const []const u8 = &.{ "spirv-val", "--target-env", "vulkan1.1", "-" };
+    const metal: []const []const u8 = &.{ "xcrun", "metal", "-Werror", "-x", "metal", "-c", "-o", "/dev/null", "-" };
+    const is_mac = @import("builtin").os.tag == .macos;
+    for ([_]msl.CodecId{ .hple_2b, .hple_2_5b, .hple_3b, .hple_4b }) |codec| {
+        const p: msl.HpleLookup = .{ .width = 256, .order = 3, .codec = codec };
+        const words = try spirv.emitHpleLookup(a, p);
+        defer a.free(words);
+        try validateShader(vk, std.mem.sliceAsBytes(words));
+        if (is_mac) {
+            const code = try msl.emitHpleLookup(a, p);
+            defer a.free(code);
+            try validateShader(metal, code);
+        }
+    }
+    const norm: msl.WeightedRms = .{ .width = 127, .rows = 3, .gain_period = 127 };
+    const rms_words = try spirv.emitWeightedRms(a, norm);
+    defer a.free(rms_words);
+    try validateShader(vk, std.mem.sliceAsBytes(rms_words));
+    var expr: msl.Pointwise = .{ .count = 125, .inputs = 1, .len = 3 };
+    expr.instructions[0..3].* = .{
+        .{ .load = .{ .binding = 1, .map = .{ .period = 125, .repeat = 1 } } },
+        .{ .unary = .{ .op = .sigmoid, .x = 0 } },
+        .{ .cast = .{ .dtype = .bf16, .x = 1 } },
+    };
+    const pw_words = try spirv.emitPointwise(a, expr);
+    defer a.free(pw_words);
+    try validateShader(vk, std.mem.sliceAsBytes(pw_words));
+    if (is_mac) {
+        const rms_code = try msl.emitWeightedRms(a, norm);
+        defer a.free(rms_code);
+        try validateShader(metal, rms_code);
+        const pw_code = try msl.emitPointwise(a, expr);
+        defer a.free(pw_code);
+        try validateShader(metal, pw_code);
+    }
+    const specs = [_]msl.CodegenSpec{
+        .{ .orth_transform = .{ .kind = .had128, .rows = 3 } },
+        .{ .reduce_norm = .{ .kind = .argmax, .width = 4103, .rows = 3 } },
+        .{ .matvec_quant = .{ .codec_id = .exl3_mul1_r7, .k = 1040, .n = 32 } },
+        .{ .grouped_matmul = .{ .n = 16, .k = 512, .tokens = 2, .experts = 3, .top_k = 2, .codec_id = .exl3_mul1_r12 } },
+        .{ .grouped_matmul = .{ .n = 16, .k = 512, .tokens = 2, .experts = 3, .top_k = 2, .codec_id = .exl3_mul1_r5, .weighted_reduce = false } },
+        .{ .matmul_tiled = .{ .m = 8, .k = 128, .n = 16, .codec_id = .lbf11, .use_mma = true } },
+    };
+    for (specs) |spec| {
+        const words = try spirv.emitCodegen(a, spec);
+        defer a.free(words);
+        try validateShader(vk, std.mem.sliceAsBytes(words));
+        if (is_mac) {
+            const code = try msl.emitCodegen(a, spec);
+            defer a.free(code);
+            try validateShader(metal, code);
+        }
+    }
 }
 
 fn checkForward(backend: v2.runtime.Backend) !void {

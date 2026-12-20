@@ -18,6 +18,9 @@ pub const Options = struct {
     sequence: ?u32 = null,
     /// Retain causal state between evaluations instead of replaying the prefix.
     incremental: bool = false,
+    /// Choose lossless BF16 storage for projection-only constant matrices.
+    /// This changes the GPU binding ABI, not IR dtypes or arithmetic.
+    compress_bf16: bool = false,
 };
 pub const max_bindings = 8;
 // Storage-buffer offsets must satisfy both the GPU ABI and the scratch planner.
@@ -28,7 +31,7 @@ pub fn bindingStride(bytes: u64) !u64 {
 }
 
 pub const Kernel = struct {
-    pub const Expression = union(enum) { weighted_rms, gathered_rotation: u32 };
+    pub const Expression = union(enum) { weighted_rms: msl.WeightedRms, gathered_rotation: u32, pointwise: msl.Pointwise };
     pub const MappedGather = struct { rows: u32, width: u32, order: u32, heads: u32, steps: u32, codec: msl.CodecId };
 
     spec: msl.KernelSpec = undefined,
@@ -65,6 +68,7 @@ pub const WeightLayout = union(enum) {
     native,
     nvfp4_scale: ir.ValueId,
     ternary_output_planes,
+    lbf11,
 };
 
 pub const Program = struct {
@@ -218,6 +222,20 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
         if (state_slots[id] != null) return error.UnsupportedStateOutput;
         token_counts[id] += 1;
     }
+    if (options.compress_bf16 and (device.fingerprint.backend == .metal or device.fingerprint.backend == .vulkan)) {
+        const projections = try temp.alloc(u32, vals.len);
+        @memset(projections, 0);
+        for (nodes) |n| if (n.op == .matmul and n.input_count == 2) {
+            projections[n.inputs[1]] += 1;
+        };
+        for (vals, weight_layouts, projections, token_counts) |v, *layout, refs, uses| {
+            if (layout.* != .native or refs == 0 or refs != uses or v.kind != .weight or v.dtype != .bf16 or v.shape.rank != 2) continue;
+            const k = try dim(v, 1);
+            if (k % 32 != 0) continue;
+            _ = msl.matrixAllocationBound(.lbf11, k, try dim(v, 0)) catch continue;
+            layout.* = .lbf11;
+        }
+    }
     var slots: std.AutoHashMapUnmanaged(u32, ir.ValueId) = .empty;
     for (vals, bytes, 0..) |v, *size, i| {
         if (state_slots[i]) |slot| {
@@ -236,7 +254,10 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
             if (token_counts[i] != 0) return error.UnsupportedFenceValue;
             size.* = 0;
         } else {
-            size.* = try valueBytes(v, weight_layouts[i] == .nvfp4_scale);
+            size.* = if (weight_layouts[i] == .lbf11)
+                try msl.matrixAllocationBound(.lbf11, try dim(v, 1), try dim(v, 0))
+            else
+                try valueBytes(v, weight_layouts[i] == .nvfp4_scale);
         }
     }
     for (nodes, kernels) |n, *k| {
@@ -246,6 +267,11 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
             return err;
         };
         if (k.*) |*kernel| {
+            if (n.op == .matmul and weight_layouts[n.inputs[1]] == .lbf11) switch (kernel.spec) {
+                .matvec_quant => |*p| p.codec_id = .lbf11,
+                .matmul_tiled => |*p| p.codec_id = .lbf11,
+                else => return error.UnsupportedStorageLayout,
+            };
             const expected = if (n.op == .state_write) bytes[n.output] / 4 else try elems(vals[n.output]);
             const actual = if (kernel.extra) |p| (try p.bindingBytes())[0] / 4 else try kernel.effectiveSpec().outputLen();
             if (actual != expected) return error.ShapeMismatch;
@@ -288,6 +314,8 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
     if (device.max_workgroup_threads.value >= 128 and (device.fingerprint.backend == .vulkan or
         (device.fingerprint.backend == .metal and device.warp_size.value == 32)))
         try fuseExpressions(&rewritten, kernels, producers, token_counts, options.context);
+    if (device.fingerprint.backend == .metal or device.fingerprint.backend == .vulkan)
+        try fusePointwise(&rewritten, kernels, producers, token_counts, options.context);
     // Plan physical reads against the root so all alias consumers (including
     // graph output readback) extend its scratch lifetime. Lowering still sees
     // the original shapes; neither source maps nor kernel bindings change.
@@ -296,8 +324,12 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
     physical.graph_outputs.items = try temp.dupe(ir.ValueId, g.graph_outputs.items);
     for (physical.nodes.items, kernels) |*n, k| {
         if (k) |kernel| if (kernel.expression != null) {
-            n.input_count = kernel.count - 1;
-            @memcpy(n.inputs[0..n.input_count], kernel.slots[1..kernel.count]);
+            n.input_count = 0;
+            for (kernel.slots[1..kernel.count]) |input| {
+                if (input == ir.invalid_id) continue;
+                n.inputs[n.input_count] = input;
+                n.input_count += 1;
+            }
         };
         for (n.inputs[0..n.input_count]) |*id| id.* = aliases[id.*] orelse id.*;
         for (n.epilogue.ops[0..n.epilogue.len]) |*ep| switch (ep.*) {
@@ -467,21 +499,46 @@ const ExpressionMatch = struct {
 // family. Match only the unambiguous operand order produced by the graph.
 fn matchRms(p: Pattern, n: ir.Node) ?ExpressionMatch {
     if (n.op != .binary or n.op.binary != .mul or n.epilogue.len != 0) return null;
-    const norm = p.binary(n.inputs[0], .mul) orelse return null;
+    if (p.binary(n.inputs[0], .mul)) |norm| {
+        if (matchRmsBody(p, n, norm, n.inputs[1])) |match| return match;
+    }
+    return matchRmsBody(p, n, n, ir.invalid_id);
+}
+
+fn matchRmsBody(p: Pattern, n: ir.Node, norm: ir.Node, weight: ir.ValueId) ?ExpressionMatch {
     const x = norm.inputs[0];
-    const weight = n.inputs[1];
-    if (p.graph.values.items[x].shape.rank != 1 or !p.sameOutput(n, x) or !p.sameOutput(n, weight) or !p.sameOutput(n, norm.output)) return null;
+    const vals = p.graph.values.items;
+    const shape = vals[x].shape;
+    if (shape.rank == 0 or !p.sameOutput(n, x) or !p.sameOutput(n, norm.output)) return null;
+    const width = dim(vals[x], shape.rank - 1) catch return null;
+    const rows = (elems(vals[x]) catch return null) / width;
+    const gain_period = if (weight != ir.invalid_id) blk: {
+        const map = broadcast(vals[weight], vals[n.output]) catch return null;
+        if (map.repeat != 1 or map.period % width != 0) return null;
+        break :blk map.period;
+    } else 0;
     const scale = p.single(norm.inputs[1]) orelse return null;
-    if (scale.op != .unary or scale.op.unary != .rsqrt or !p.scalar(scale.output)) return null;
+    if (scale.op != .unary or scale.op.unary != .rsqrt) return null;
+    const norm_spec = p.kernels[norm.id].?.spec;
+    if (norm_spec != .elementwise or !std.meta.eql(norm_spec.elementwise.rhsBroadcast(), msl.Elementwise.Broadcast{ .period = rows, .repeat = width })) {
+        // Rank-one scalar broadcasts may canonically use repeat=1.
+        if (rows != 1 or !p.scalar(scale.output)) return null;
+    }
     const eps_add = p.binary(scale.inputs[0], .add) orelse return null;
     const eps = eps_add.inputs[1];
     const mean = p.binary(eps_add.inputs[0], .mul) orelse return null;
     const inv = mean.inputs[1];
     const sum = p.single(mean.inputs[0]) orelse return null;
-    if (sum.op != .reduce_sum or !p.scalar(sum.output) or !p.scalar(eps) or !p.scalar(inv)) return null;
+    if (sum.op != .reduce_sum or !p.scalar(eps) or !p.scalar(inv) or !sameShape(vals[sum.output], vals[scale.output])) return null;
+    const reduce = p.kernels[sum.id].?.spec.tensor.reduce_sum;
+    if (reduce.inner != 1 or reduce.width != width or reduce.outer != rows) return null;
     const square = p.binary(sum.inputs[0], .mul) orelse return null;
     if (square.inputs[0] != x or square.inputs[1] != x or !p.sameOutput(n, square.output)) return null;
-    return .{ .kind = .weighted_rms, .inputs = .{ x, weight, inv, eps }, .dead = .{ norm.id, scale.id, eps_add.id, mean.id, sum.id, square.id } };
+    return .{
+        .kind = .{ .weighted_rms = .{ .rows = rows, .width = width, .gain_period = gain_period } },
+        .inputs = .{ x, weight, inv, eps },
+        .dead = .{ if (norm.id == n.id) ir.invalid_id else norm.id, scale.id, eps_add.id, mean.id, sum.id, square.id },
+    };
 }
 
 fn matchRotation(p: Pattern, n: ir.Node) ?ExpressionMatch {
@@ -506,7 +563,10 @@ fn matchRotation(p: Pattern, n: ir.Node) ?ExpressionMatch {
 fn fuseExpressions(rewritten: *const fusion.Rewritten, kernels: []?Kernel, producers: []const ?ir.NodeId, uses: []const u32, context: u32) !void {
     const graph = &rewritten.graph;
     const p: Pattern = .{ .graph = graph, .kernels = kernels, .producers = producers, .uses = uses };
-    for (graph.nodes.items) |n| {
+    var i = graph.nodes.items.len;
+    while (i != 0) {
+        i -= 1;
+        const n = graph.nodes.items[i];
         if (kernels[n.id] == null or kernels[n.id].?.codegen != null or kernels[n.id].?.factorized_scan != null) continue;
         const expr = matchRms(p, n) orelse matchRotation(p, n) orelse continue;
         const original = kernels[n.id].?.spec;
@@ -524,6 +584,133 @@ fn fuseExpressions(rewritten: *const fusion.Rewritten, kernels: []?Kernel, produ
         for (expr.dead) |id| if (id != ir.invalid_id) {
             kernels[id] = null;
         };
+    }
+}
+
+const PointwiseBuilder = struct {
+    kernels: []const ?Kernel,
+    producers: []const ?ir.NodeId,
+    uses: []const u32,
+    plan: msl.Pointwise,
+    slots: [max_bindings]ir.ValueId = @splat(ir.invalid_id),
+    dead: [msl.Pointwise.capacity]ir.NodeId = undefined,
+    dead_count: u8 = 0,
+
+    const Full = error{RegionFull};
+    const Broadcast = msl.Elementwise.Broadcast;
+
+    fn append(b: *PointwiseBuilder, inst: msl.Pointwise.Instruction) Full!u8 {
+        const i = b.plan.len;
+        if (i == msl.Pointwise.capacity) return error.RegionFull;
+        b.plan.instructions[i] = inst;
+        b.plan.len += 1;
+        return i;
+    }
+
+    fn supports(k: Kernel) bool {
+        if (k.expression != null or k.codegen != null or k.factorized_scan != null or k.mapped_gather != null) return false;
+        if (k.extra) |e| return e == .select_scalar_else;
+        if (k.spec != .elementwise) return false;
+        const p = k.spec.elementwise;
+        if (p.op != .unary and p.op != .binary and p.op != .swiglu) return false;
+        for (p.epilogue.slice()) |op| switch (op) {
+            .cast, .unary => {},
+            else => return false,
+        };
+        return true;
+    }
+
+    fn operand(b: *PointwiseBuilder, id: ir.ValueId, map: Broadcast, depth: u8) Full!u8 {
+        // A shared producer retains its scheduled materialization. A varying
+        // broadcast can become a load, but cannot move a producer to another
+        // lane's coordinate. Scalars are safe to recompute in every lane.
+        const scalar = map.period == 1;
+        if (depth != 0 and b.uses[id] == 1 and (scalar or (map.repeat == 1 and map.period == b.plan.count))) {
+            if (b.producers[id]) |node| if (b.kernels[node]) |k| if (supports(k)) {
+                const result = try b.emit(k, scalar, depth - 1);
+                b.dead[b.dead_count] = node;
+                b.dead_count += 1;
+                return result;
+            };
+        }
+        var slot: u8 = 1;
+        while (slot <= b.plan.inputs and b.slots[slot] != id) : (slot += 1) {}
+        if (slot > b.plan.inputs) {
+            if (slot == max_bindings) return error.RegionFull;
+            b.slots[slot] = id;
+            b.plan.inputs = slot;
+        }
+        for (b.plan.instructions[0..b.plan.len], 0..) |op, i| {
+            if (op == .load and op.load.binding == slot and std.meta.eql(op.load.map, map)) return @intCast(i);
+        }
+        return b.append(.{ .load = .{ .binding = slot, .map = map } });
+    }
+
+    fn emit(b: *PointwiseBuilder, k: Kernel, scalar: bool, depth: u8) Full!u8 {
+        const one: Broadcast = .{ .period = 1, .repeat = 1 };
+        const identity: Broadcast = if (scalar) one else .{ .period = b.plan.count, .repeat = 1 };
+        if (k.extra != null) {
+            const cond = try b.operand(k.slots[1], identity, depth);
+            const yes = try b.operand(k.slots[2], identity, depth);
+            const no = try b.operand(k.slots[3], one, depth);
+            return b.append(.{ .select = .{ .cond = cond, .yes = yes, .no = no } });
+        }
+        const p = k.spec.elementwise;
+        const x = try b.operand(k.slots[1], if (scalar) one else p.lhsBroadcast(), depth);
+        var value = switch (p.op) {
+            .unary => |op| try b.append(.{ .unary = .{ .op = op, .x = x } }),
+            .binary => |op| blk: {
+                const y = try b.operand(k.slots[2], if (scalar) one else p.rhsBroadcast(), depth);
+                break :blk try b.append(.{ .binary = .{ .op = op, .x = x, .y = y } });
+            },
+            .swiglu => blk: {
+                const gate = try b.append(.{ .unary = .{ .op = .silu, .x = x } });
+                const y = try b.operand(k.slots[2], identity, depth);
+                break :blk try b.append(.{ .binary = .{ .op = .mul, .x = gate, .y = y } });
+            },
+            .rope => unreachable,
+        };
+        for (p.epilogue.slice()) |op| value = switch (op) {
+            .unary => |u| try b.append(.{ .unary = .{ .op = u, .x = value } }),
+            .cast => |dt| try b.append(.{ .cast = .{ .dtype = dt, .x = value } }),
+            else => unreachable,
+        };
+        return value;
+    }
+};
+
+fn fusePointwise(rewritten: *const fusion.Rewritten, kernels: []?Kernel, producers: []const ?ir.NodeId, uses: []const u32, context: u32) !void {
+    const graph = &rewritten.graph;
+    var i = graph.nodes.items.len;
+    while (i != 0) {
+        i -= 1;
+        const k = kernels[i] orelse continue;
+        if (!PointwiseBuilder.supports(k)) continue;
+        const n = graph.nodes.items[i];
+        const count = try k.spec.outputLen();
+        for ([_]u8{ 8, 4, 2, 1 }) |depth| {
+            var b: PointwiseBuilder = .{ .kernels = kernels, .producers = producers, .uses = uses, .plan = .{ .count = count } };
+            _ = b.emit(k, count == 1, depth) catch continue;
+            if (b.dead_count == 0) break;
+            _ = try b.plan.bindingBytes();
+            b.slots[0] = n.output;
+            var fused: Kernel = .{
+                .spec = .{ .tensor = .{ .copy = count } },
+                .expression = .{ .pointwise = b.plan },
+                .slots = b.slots,
+                .count = b.plan.inputs + 1,
+            };
+            fused.key = try shapeKey(rewritten, n, fused.effectiveSpec(), context);
+            var hash = std.hash.Fnv1a_64.init();
+            hashScalar(&hash, fused.key.variant_hash);
+            hashScalar(&hash, std.meta.Tag(Kernel.Expression).pointwise);
+            hashScalar(&hash, b.plan.inputs);
+            for (b.plan.instructions[0..b.plan.len]) |op| hashScalar(&hash, op);
+            fused.key.variant_hash = hash.final();
+            kernels[i] = fused;
+            for (b.dead[0..b.dead_count]) |node| kernels[node] = null;
+            break;
+        }
     }
 }
 

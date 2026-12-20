@@ -143,12 +143,25 @@ const Mac = struct {
         barrier_before: bool,
     };
 
+    const indirect_chunk = 16_384;
+    const IndirectBatch = struct {
+        commands: []*anyopaque,
+        resources: []Obj,
+
+        fn deinit(self: IndirectBatch, allocator: std.mem.Allocator) void {
+            for (self.commands) |command| release(command);
+            allocator.free(self.commands);
+            allocator.free(self.resources);
+        }
+    };
     const PreparedBatch = struct {
         dispatches: []const NativeDispatch,
         push_bytes: []const u8,
         concurrent: bool,
+        indirect: ?IndirectBatch,
 
         fn deinit(self: PreparedBatch, allocator: std.mem.Allocator) void {
+            if (self.indirect) |batch| batch.deinit(allocator);
             for (self.dispatches) |desc| {
                 release(desc.pipeline);
                 for (desc.buffers[0..desc.binding_count]) |buffer| release(buffer);
@@ -183,6 +196,7 @@ const Mac = struct {
         kernels: std.AutoHashMapUnmanaged(hal.KernelId, Kernel) = .{},
         prepared: std.AutoHashMapUnmanaged(hal.GraphId, PreparedBatch) = .{},
         cached_caps: ?caps.DeviceCaps = null,
+        cached_mma: ?bool = null,
     };
 
     fn context(ptr: *anyopaque) *Context {
@@ -212,6 +226,10 @@ const Mac = struct {
             .max_shared = send(usize, device, "maxThreadgroupMemoryLength", .{}),
         };
         return .{ .ctx = ctx, .vtable = &vtable };
+    }
+
+    fn storageLimit(ptr: *anyopaque) u64 {
+        return context(ptr).max_buffer;
     }
 
     fn kind(_: *anyopaque) caps.BackendKind {
@@ -405,6 +423,19 @@ const Mac = struct {
         const function = send(Obj, library, "newFunctionWithName:", .{name}) orelse return error.MetalFunctionNotFound;
         defer release(function);
         if (send(usize, function, "functionType", .{}) != 3) return error.UnsupportedKernelSource; // MTLFunctionTypeKernel
+        if (reflection) |out| {
+            if (responds(ctx.device, "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:")) {
+                const desc = send(Obj, objc_getClass("MTLComputePipelineDescriptor"), "new", .{});
+                defer release(desc);
+                if (desc != null and responds(desc, "setSupportIndirectCommandBuffers:")) {
+                    send(void, desc, "setComputeFunction:", .{function});
+                    send(void, desc, "setSupportIndirectCommandBuffers:", .{@as(u8, 1)});
+                    if (send(Obj, ctx.device, "newComputePipelineStateWithDescriptor:options:reflection:error:", .{ desc, @as(usize, 3), out, &diagnostic })) |pipeline| return pipeline;
+                    out.* = null;
+                    diagnostic = null;
+                }
+            }
+        }
         const pipeline = if (reflection) |out|
             send(Obj, ctx.device, "newComputePipelineStateWithFunction:options:reflection:error:", .{ function, @as(usize, 3), out, &diagnostic }) // BindingInfo | BufferTypeInfo
         else
@@ -413,6 +444,28 @@ const Mac = struct {
             logError("pipeline creation failed", diagnostic);
             return error.MetalPipelineCreationFailed;
         };
+    }
+
+    fn cooperativeCaps(ptr: *anyopaque) !caps.CooperativeCaps {
+        const ctx = context(ptr);
+        if (ctx.cached_mma == null) {
+            const pool = objc_autoreleasePoolPush();
+            defer objc_autoreleasePoolPop(pool);
+            ctx.cached_mma = try supportsShader(ctx,
+                \\#include <metal_stdlib>
+                \\#include <metal_simdgroup_matrix>
+                \\using namespace metal;
+                \\kernel void cap_main(device float* out [[buffer(0)]], device const float* in [[buffer(1)]]) {
+                \\    simdgroup_float8x8 a, b, sum;
+                \\    simdgroup_load(a, in, 8);
+                \\    simdgroup_load(b, in+64, 8);
+                \\    sum = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                \\    simdgroup_multiply_accumulate(sum, a, b, sum);
+                \\    simdgroup_store(sum, out, 8);
+                \\
+            );
+        }
+        return .{ .has_simdgroup_mma = .init(ctx.cached_mma.?, .queried) };
     }
 
     fn supportsShader(ctx: *const Context, source: []const u8) !bool {
@@ -568,8 +621,12 @@ const Mac = struct {
             resolved.push = bytes;
             offset += bytes.len;
         }
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        const indirect = try prepareIndirect(ctx, native);
+        errdefer if (indirect) |batch| batch.deinit(allocator);
         const id = try resourceId();
-        try ctx.prepared.put(allocator, id, .{ .dispatches = native, .push_bytes = push, .concurrent = concurrent });
+        try ctx.prepared.put(allocator, id, .{ .dispatches = native, .push_bytes = push, .concurrent = concurrent, .indirect = indirect });
         // Retain native resources so stored pointers cannot dangle, even if a
         // HAL handle is removed before its graph. Buffer contents remain live.
         for (native) |*desc| {
@@ -577,6 +634,53 @@ const Mac = struct {
             for (desc.buffers[0..desc.binding_count]) |buffer| _ = send(Obj, buffer, "retain", .{});
         }
         return id;
+    }
+
+    fn prepareIndirect(ctx: *const Context, native: []const NativeDispatch) !?IndirectBatch {
+        // MTLCommandBuffer is single-use; an ICB stores the reusable commands.
+        // Keep the native replay path for inline bytes, dynamic scratch, and
+        // devices/pipelines without compute ICB support.
+        if (native.len == 0 or
+            !responds(ctx.device, "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:")) return null;
+        var bindings: usize = 0;
+        var resources: std.AutoArrayHashMapUnmanaged(*anyopaque, void) = .empty;
+        defer resources.deinit(ctx.allocator);
+        for (native) |*d| {
+            if (d.push.len != 0 or d.scratch != 0 or !responds(d.pipeline, "supportIndirectCommandBuffers") or
+                !yes(d.pipeline, "supportIndirectCommandBuffers", .{})) return null;
+            bindings = @max(bindings, d.binding_count);
+            for (d.buffers[0..d.binding_count]) |buffer| try resources.put(ctx.allocator, buffer.?, {});
+        }
+        const desc = send(Obj, objc_getClass("MTLIndirectCommandBufferDescriptor"), "new", .{}) orelse return null;
+        defer release(desc);
+        send(void, desc, "setCommandTypes:", .{@as(usize, 1 << 5)}); // concurrentDispatch
+        send(void, desc, "setInheritPipelineState:", .{@as(u8, 0)});
+        send(void, desc, "setInheritBuffers:", .{@as(u8, 0)});
+        send(void, desc, "setMaxKernelBufferBindCount:", .{bindings});
+        const refs = try ctx.allocator.alloc(Obj, resources.count());
+        errdefer ctx.allocator.free(refs);
+        const chunks = try ctx.allocator.alloc(*anyopaque, 1 + (native.len - 1) / indirect_chunk);
+        for (refs, resources.keys()) |*ref, key| ref.* = key;
+        for (chunks, 0..) |*chunk, idx| {
+            const from = idx * indirect_chunk;
+            const span = native[from..][0..@min(indirect_chunk, native.len - from)];
+            chunk.* = send(Obj, ctx.device, "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:", .{ desc, span.len, @as(usize, 0) }) orelse {
+                for (chunks[0..idx]) |previous| release(previous);
+                ctx.allocator.free(chunks);
+                ctx.allocator.free(refs);
+                return null;
+            };
+            for (span, 0..) |*d, i| {
+                const command = send(Obj, chunk.*, "indirectComputeCommandAtIndex:", .{i});
+                if (i != 0 and d.barrier_before) send(void, command, "setBarrier", .{});
+                send(void, command, "setComputePipelineState:", .{d.pipeline});
+                for (d.buffers[0..d.binding_count], d.offsets[0..d.binding_count], 0..) |buffer, offset, slot| {
+                    send(void, command, "setKernelBuffer:offset:atIndex:", .{ buffer, offset, slot });
+                }
+                send(void, command, "concurrentDispatchThreadgroups:threadsPerThreadgroup:", .{ d.grid, d.block });
+            }
+        }
+        return .{ .commands = chunks, .resources = refs };
     }
 
     fn destroyPrepared(ptr: *anyopaque, id: hal.GraphId) void {
@@ -658,14 +762,19 @@ const Mac = struct {
         const start_ns = ctx.clock.nowNs();
         const graph = ctx.prepared.get(id) orelse return error.InvalidGraphId;
         if (graph.dispatches.len == 0) return .{};
-        // ICBs require compatible pipelines, explicit residency declarations,
-        // and backing buffers for inline bytes. Replay cached native bindings
-        // directly to preserve the same buffer barriers and launch ABI.
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         const command = send(Obj, ctx.queue, "commandBuffer", .{}) orelse return error.MetalCommandBufferUnavailable;
-        var encoder = try Encoder.init(command, graph.concurrent);
-        for (graph.dispatches) |*desc| encoder.encode(desc);
+        var encoder = try Encoder.init(command, graph.concurrent or graph.indirect != null);
+        if (graph.indirect) |batch| {
+            if (batch.resources.len != 0) send(void, encoder.raw, "useResources:count:usage:", .{ batch.resources.ptr, batch.resources.len, @as(usize, 3) });
+            const Range = extern struct { location: usize, length: usize };
+            for (batch.commands, 0..) |icb, i| {
+                if (i != 0) send(void, encoder.raw, "memoryBarrierWithScope:", .{@as(usize, 1)});
+                const len = @min(indirect_chunk, graph.dispatches.len - i * indirect_chunk);
+                send(void, encoder.raw, "executeCommandsInBuffer:withRange:", .{ icb, Range{ .location = 0, .length = len } });
+            }
+        } else for (graph.dispatches) |*desc| encoder.encode(desc);
         return finishBatch(ctx, command, encoder, start_ns);
     }
 
@@ -708,6 +817,8 @@ const Mac = struct {
     const vtable: hal.Device.VTable = .{
         .kind = kind,
         .query_caps = queryCaps,
+        .storage_limit = storageLimit,
+        .cooperative_caps = cooperativeCaps,
         .alloc_buffer = allocBuffer,
         .free_buffer = freeBuffer,
         .upload = upload,
