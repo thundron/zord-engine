@@ -78,6 +78,7 @@ fn mainInner(init: std.process.Init, out: *Writer) !void {
         return out.writeAll("zord-engine " ++ version ++ " (pure-zig)\n");
     }
     if (eq(cmd, "quantize")) return quantize_cli.execute(a, init.io, out, args[2..]);
+    if (eq(cmd, "quantize-batch")) return quantize_cli.executeBatch(a, init.io, out, args[2..]);
     if (eq(cmd, "pack-hple")) return pack_hple.execute(a, init.io, out, args[2..]);
     if (eq(cmd, "serve")) return service_cli.execute(init, out, .serve, args[2..]);
     if (eq(cmd, "chat")) return service_cli.execute(init, out, .chat, args[2..]);
