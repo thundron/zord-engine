@@ -47,10 +47,12 @@ kernel void exl3_quantize_tiles(device const float* targets [[buffer(0)]],
                                device ushort* history [[buffer(2)]],
                                device const float* table [[buffer(3)]],
                                constant uint& rate [[buffer(4)]],
+                               constant uint& first_tile [[buffer(5)]],
                                uint lane [[thread_index_in_threadgroup]],
-                               uint tile [[threadgroup_position_in_grid]]) {
+                               uint group [[threadgroup_position_in_grid]]) {
+    const uint tile = first_tile + group;
     const device float* samples = targets + tile * 256u;
-    device ushort* trace = history + tile * (256u * suffixes);
+    device ushort* trace = history + group * (256u * suffixes);
     threadgroup float cost[2][suffixes];
     threadgroup uint full[2][suffixes];
     for (uint q = lane; q < suffixes; q += 256u) {

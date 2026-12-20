@@ -14,6 +14,8 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const metal = @import("metal.zig");
 const vulkan = @import("quantize_vulkan.zig");
+const Workers = @import("quantize_workers.zig");
+const cholesky = @import("quantize_cholesky.zig");
 
 pub const tile_values = 256;
 pub const tile_edge = 16;
@@ -60,9 +62,11 @@ pub fn quantizeTiles(a: Allocator, targets: []const f32, rate_x2: u32, backend: 
     const count = targets.len / tile_values;
     const trellis = try a.alloc(u16, count * words);
     errdefer a.free(trellis);
-    var encoder = try Encoder.init(a, backend, count);
+    var workers: Workers = .{};
+    const capacity = if (backend == .metal) @min(count, metal_tile_batch) else count;
+    var encoder = try Encoder.init(a, backend, capacity, workers.size());
     defer encoder.deinit(a);
-    try encoder.encode(targets, rate_x2, trellis);
+    try encoder.encode(targets, rate_x2, trellis, &workers);
     var quality: Quality = .{};
     for (0..count) |tile| {
         const states = unpack(trellis[tile * words ..][0..words], rate_x2);
@@ -279,6 +283,9 @@ const CpuEncoder = struct {
     }
 };
 
+// Bound GPU trace scratch to 64 MiB (512 KiB per group), independent of
+// stripe width. Reuse it across dispatches when one stripe exceeds this cap.
+const metal_tile_batch: usize = 128;
 const MetalEncoder = if (has_metal) struct {
     queue: metal.Queue,
     pipeline: metal.Pipeline,
@@ -287,6 +294,7 @@ const MetalEncoder = if (has_metal) struct {
     output: metal.Buffer,
     trace: metal.Buffer,
     capacity: usize,
+    trace_tiles: usize,
 
     fn init(tile_count: usize) !MetalEncoder {
         const pool = metal.Pool.init();
@@ -303,14 +311,13 @@ const MetalEncoder = if (has_metal) struct {
         errdefer queue.deinit();
         const table = try device.copyBuffer(std.mem.asBytes(&codebook));
         errdefer table.deinit();
-        // Bound trace storage independently of input matrix size (8 MiB).
-        const capacity: usize = @min(tile_count, 16);
-        const input = try device.newBuffer(capacity * tile_values * @sizeOf(f32));
+        const input = try device.newBuffer(tile_count * tile_values * @sizeOf(f32));
         errdefer input.deinit();
-        const output = try device.newBuffer(capacity * 8 * 12 * @sizeOf(u16));
+        const output = try device.newBuffer(tile_count * 8 * 12 * @sizeOf(u16));
         errdefer output.deinit();
-        const trace = try device.newBuffer(capacity * trace_entries * @sizeOf(u16));
-        return .{ .queue = queue, .pipeline = pipeline, .table = table, .input = input, .output = output, .trace = trace, .capacity = capacity };
+        const trace_tiles: usize = @min(tile_count, metal_tile_batch);
+        const trace = try device.newBuffer(trace_tiles * trace_entries * @sizeOf(u16));
+        return .{ .queue = queue, .pipeline = pipeline, .table = table, .input = input, .output = output, .trace = trace, .capacity = tile_count, .trace_tiles = trace_tiles };
     }
 
     fn deinit(self: MetalEncoder) void {
@@ -340,7 +347,17 @@ const MetalEncoder = if (has_metal) struct {
             enc.setBuffer(2, self.trace.binding());
             enc.setBuffer(3, self.table.binding());
             enc.setBytes(4, std.mem.asBytes(&rate_x2));
-            enc.dispatchGroups(.{ .width = chunk }, .{ .width = 256 });
+            var first: usize = 0;
+            while (first < chunk) {
+                // A stripe shares one submission/wait, even when dispatches
+                // must finish using the trace buffer before the next reuses it.
+                if (first != 0) enc.barrier();
+                const tile_offset: u32 = @intCast(first);
+                enc.setBytes(5, std.mem.asBytes(&tile_offset));
+                const groups: usize = @min(self.trace_tiles, chunk - first);
+                enc.dispatchGroups(.{ .width = groups }, .{ .width = 256 });
+                first += groups;
+            }
             enc.end();
             _ = try cmd.submitAndWait();
             const dst = std.mem.sliceAsBytes(trellis[start * words ..][0 .. chunk * words]);
@@ -355,9 +372,9 @@ const Encoder = union(enum) {
     metal: MetalEncoder,
     vulkan: vulkan.Encoder,
 
-    fn init(a: Allocator, backend: Backend, capacity: usize) !Encoder {
+    fn init(a: Allocator, backend: Backend, capacity: usize, workers: usize) !Encoder {
         return switch (backend) {
-            .cpu => .{ .cpu = .{ .trace = try a.alloc(u16, trace_entries) } },
+            .cpu => .{ .cpu = .{ .trace = try a.alloc(u16, workers * trace_entries) } },
             .metal => if (has_metal) .{ .metal = try MetalEncoder.init(capacity) } else error.UnsupportedBackend,
             .vulkan => .{ .vulkan = try vulkan.Encoder.init(a, capacity) },
         };
@@ -371,12 +388,24 @@ const Encoder = union(enum) {
         }
     }
 
-    fn encode(self: *Encoder, samples: []const f32, rate_x2: u32, trellis: []u16) !void {
-        const words = 8 * @as(usize, rate_x2);
+    const CpuBatch = struct {
+        trace: []u16,
+        samples: []const f32,
+        rate: u32,
+        trellis: []u16,
+
+        fn run(self: CpuBatch, id: usize, start: usize, end: usize) void {
+            const cpu: CpuEncoder = .{ .trace = self.trace[id * trace_entries ..][0..trace_entries] };
+            const words = 8 * @as(usize, self.rate);
+            for (start..end) |i| {
+                cpu.encode(self.samples[i * tile_values ..][0..tile_values], self.rate, self.trellis[i * words ..][0..words]);
+            }
+        }
+    };
+
+    fn encode(self: *Encoder, samples: []const f32, rate_x2: u32, trellis: []u16, workers: *Workers) !void {
         switch (self.*) {
-            .cpu => |cpu| for (0..samples.len / tile_values) |i| {
-                cpu.encode(samples[i * tile_values ..][0..tile_values], rate_x2, trellis[i * words ..][0..words]);
-            },
+            .cpu => |cpu| workers.run(samples.len / tile_values, CpuBatch{ .trace = cpu.trace, .samples = samples, .rate = rate_x2, .trellis = trellis }, CpuBatch.run),
             .metal => |gpu| if (has_metal) try gpu.encode(samples, rate_x2, trellis) else unreachable,
             .vulkan => |*gpu| try gpu.encode(samples, rate_x2, trellis),
         }
@@ -388,6 +417,9 @@ pub const MatrixOptions = struct {
     backend: Backend = .cpu,
     seed: u64 = 42,
     apply_out_scales: bool = true,
+    /// Total CPU workers including the caller. Zero selects the CPU count;
+    /// larger values are capped at the CPU count and useful parallel work.
+    threads: usize = 0,
     /// Optional contiguous [K,K] input Gram matrix. Must be finite,
     /// symmetric and positive semidefinite (small damping for singular Grams).
     hessian: ?[]const f32 = null,
@@ -425,8 +457,8 @@ fn matrixSize(k: usize, n: usize) !usize {
 /// Encode contiguous [K,N] (input-major) weights, with positive axes divisible
 /// by 128. With a Gram, the reduced-state search uses the same block-LDLQ
 /// feedback as the Python EXL3 quantizer; it does not minimize the full Gram
-/// objective globally. Metal accelerates the trellis search only; basis changes,
-/// LDLQ and per-channel FP16 scale refit run on the CPU for both backends.
+/// objective globally. Metal accelerates the trellis search; basis changes,
+/// LDLQ and per-channel FP16 scale refit use the same CPU workers as CPU encoding.
 pub fn quantizeMatrix(a: Allocator, weights: []const f32, k: usize, n: usize, options: MatrixOptions) !Matrix {
     const words = try wordsPerTile(options.rate_x2);
     try validateBackend(options.backend);
@@ -446,20 +478,23 @@ pub fn quantizeMatrix(a: Allocator, weights: []const f32, k: usize, n: usize, op
     for (suh) |*sign| sign.* = if (prng.random().boolean()) 1 else -1;
     for (svh) |*sign| sign.* = if (prng.random().boolean()) 1 else -1;
 
-    const gram = if (options.hessian) |input| try Gram.init(a, input, suh) else null;
+    const stripe_tiles = n / tile_edge;
+    var workers: Workers = undefined;
+    try workers.init(a, options.threads, stripe_tiles);
+    defer workers.deinit(a);
+    const gram = if (options.hessian) |input| try Gram.init(a, input, suh, &workers) else null;
     defer if (gram) |g| g.deinit(a);
     const transformed = try a.dupe(f32, weights);
     defer a.free(transformed);
-    if (options.apply_out_scales) normalize(transformed, k, n);
-    signedBasis(transformed, n, suh, svh, false);
+    if (options.apply_out_scales) workers.run(stripe_tiles, Normalize{ .weights = transformed, .n = n }, Normalize.run);
+    signedBasis(transformed, n, suh, svh, false, &workers);
     for (transformed) |value| if (!std.math.isFinite(value)) return error.NonFiniteTransformedInput;
 
     const base = try a.alloc(f32, len);
     defer a.free(base);
-    const stripe_tiles = n / tile_edge;
     const samples = try a.alloc(f32, stripe_tiles * tile_values);
     defer a.free(samples);
-    var encoder = try Encoder.init(a, options.backend, stripe_tiles);
+    var encoder = try Encoder.init(a, options.backend, stripe_tiles, workers.size());
     defer encoder.deinit(a);
     const feedback = if (gram != null) try a.alloc(f64, len) else null;
     defer if (feedback) |e| a.free(e);
@@ -467,35 +502,39 @@ pub fn quantizeMatrix(a: Allocator, weights: []const f32, k: usize, n: usize, op
     var end = k;
     while (end > 0) {
         const start = end - tile_edge;
-        // If Hrot=C*C^T, each block isolates ||C[:,block]^T E||². Sweep
-        // backward: solve C[block,block]^T times correction = contribution
-        // from the already-quantized rows. Future entries are never read.
-        if (gram) |g| addFeedback(g.lower, feedback.?, k, n, start, end);
-        for (0..tile_edge) |r| {
-            for (0..n) |c| {
-                const idx = (start + r) * n + c;
-                const target: f32 = if (feedback) |e| @floatCast(@as(f64, transformed[idx]) + e[idx]) else transformed[idx];
-                if (!std.math.isFinite(target)) return error.NonFiniteTransformedInput;
-                samples[(c / tile_edge) * tile_values + ringIndex(r, c % tile_edge)] = target;
-            }
-        }
+        const stripe = start * n;
+        var invalid = std.atomic.Value(bool).init(false);
+        workers.run(stripe_tiles, Gather{
+            .transformed = transformed,
+            .n = n,
+            .start = start,
+            .feedback = feedback,
+            .lower = if (gram) |g| g.lower else null,
+            .samples = samples,
+            .invalid = &invalid,
+        }, Gather.run);
+        if (invalid.load(.monotonic)) return error.NonFiniteTransformedInput;
         const stripe_words = trellis[(start / tile_edge) * stripe_tiles * words ..][0 .. stripe_tiles * words];
-        try encoder.encode(samples, options.rate_x2, stripe_words);
-        const decoded = base[start * n ..][0 .. tile_edge * n];
-        decodeStripe(stripe_words, options.rate_x2, decoded, n);
-        if (feedback) |e| {
-            for (decoded, 0..) |value, i| {
-                const idx = start * n + i;
-                e[idx] = @as(f64, transformed[idx]) - value;
-            }
-        }
+        try encoder.encode(samples, options.rate_x2, stripe_words, &workers);
+        workers.run(stripe_tiles, Decode{
+            .trellis = stripe_words,
+            .rate = options.rate_x2,
+            .output = base[stripe..],
+            .n = n,
+            .transformed = transformed[stripe..],
+            .feedback = if (feedback) |e| e[stripe..] else null,
+        }, Decode.run);
         end = start;
     }
-    signedBasis(base, n, suh, svh, true);
-    @memset(out_scales, 1);
-    if (options.apply_out_scales) fitScales(weights, base, n, if (gram) |g| g.normalized else null, out_scales);
+    signedBasis(base, n, suh, svh, true, &workers);
+    if (options.apply_out_scales) {
+        workers.run(stripe_tiles, FitScales{ .weights = weights, .base = base, .h = if (gram) |g| g.normalized else null, .scales = out_scales }, FitScales.run);
+    } else @memset(out_scales, 1);
+    // Preserve row-major reduction order, independently of worker count.
     var quality: Quality = .{};
-    for (weights, base, 0..) |w, q, i| quality.add(w, q * @as(f32, out_scales[i % n]));
+    for (0..k) |r| {
+        for (weights[r * n ..][0..n], base[r * n ..][0..n], out_scales) |w, q, scale| quality.add(w, q * @as(f32, scale));
+    }
     return .{
         .allocator = a,
         .k = k,
@@ -518,11 +557,19 @@ pub fn dequantizeMatrix(matrix: Matrix, output: []f32) !void {
     if (output.len != len or matrix.trellis.len != len / tile_values * words or
         matrix.suh.len != matrix.k or matrix.svh.len != matrix.n or matrix.out_scales.len != matrix.n)
         return error.InvalidMatrixShape;
-    const stripe_words = matrix.n / tile_edge * words;
+    const tiles = matrix.n / tile_edge;
+    const stripe_words = tiles * words;
     for (0..matrix.k / tile_edge) |row| {
-        decodeStripe(matrix.trellis[row * stripe_words ..][0..stripe_words], matrix.rate_x2, output[row * tile_edge * matrix.n ..][0 .. tile_edge * matrix.n], matrix.n);
+        const decode: Decode = .{
+            .trellis = matrix.trellis[row * stripe_words ..][0..stripe_words],
+            .rate = matrix.rate_x2,
+            .output = output[row * tile_edge * matrix.n ..],
+            .n = matrix.n,
+        };
+        decode.run(0, 0, tiles);
     }
-    signedBasis(output, matrix.n, matrix.suh, matrix.svh, true);
+    var serial: Workers = .{};
+    signedBasis(output, matrix.n, matrix.suh, matrix.svh, true, &serial);
     for (output, 0..) |*value, i| value.* *= matrix.out_scales[i % matrix.n];
 }
 
@@ -530,74 +577,199 @@ fn ringIndex(r: usize, c: usize) usize {
     return (c % 8) * 32 + ((r % 8) / 2) * 8 + r % 2 + (r / 8) * 2 + (c / 8) * 4;
 }
 
-fn decodeStripe(trellis: []const u16, rate_x2: u32, output: []f32, n: usize) void {
-    const words = 8 * @as(usize, rate_x2);
-    for (0..n / tile_edge) |tile| {
-        const states = unpack(trellis[tile * words ..][0..words], rate_x2);
-        for (0..tile_edge) |r| {
-            for (0..tile_edge) |c| output[r * n + tile * tile_edge + c] = codebook[states[ringIndex(r, c)]];
-        }
-    }
-}
+const ring_order: [tile_edge][tile_edge]usize = blk: {
+    var map: [tile_edge][tile_edge]usize = undefined;
+    for (0..tile_edge) |r| for (0..tile_edge) |c| {
+        map[r][c] = ringIndex(r, c);
+    };
+    break :blk map;
+};
 
-fn normalize(weights: []f32, k: usize, n: usize) void {
-    for (0..n) |c| {
-        var power: f64 = 0;
-        for (0..k) |r| {
-            const value: f64 = weights[r * n + c];
-            power += value * value;
-        }
-        if (power == 0) continue;
-        const inverse_rms = @sqrt(@as(f64, @floatFromInt(k)) / power);
-        for (0..k) |r| weights[r * n + c] = @floatCast(@as(f64, weights[r * n + c]) * inverse_rms);
-    }
-}
+const Gather = struct {
+    transformed: []const f32,
+    n: usize,
+    start: usize,
+    feedback: ?[]f64,
+    lower: ?[]const f64,
+    samples: []f32,
+    invalid: *std.atomic.Value(bool),
 
-fn hadamard(comptime T: type, values: []T, start: usize, stride: usize) void {
-    var half: usize = 1;
-    while (half < 128) : (half *= 2) {
-        var group: usize = 0;
-        while (group < 128) : (group += 2 * half) {
-            for (0..half) |i| {
-                const left = start + (group + i) * stride;
-                const right = left + half * stride;
-                const x = values[left];
-                const y = values[right];
-                values[left] = x + y;
-                values[right] = x - y;
+    fn run(self: Gather, _: usize, first: usize, last: usize) void {
+        if (self.lower) |lower| {
+            // If Hrot=C*C^T, each block isolates ||C[:,block]^T E||².
+            // Sweep backward using the errors of already-quantized rows.
+            addFeedback(lower, self.feedback.?, self.transformed.len / self.n, self.n, self.start, self.start + tile_edge, first * tile_edge, last * tile_edge);
+        }
+        for (first..last) |tile| {
+            const samples = self.samples[tile * tile_values ..][0..tile_values];
+            for (&ring_order, 0..) |*row, r| {
+                const idx = (self.start + r) * self.n + tile * tile_edge;
+                const src = self.transformed[idx..][0..tile_edge];
+                if (self.feedback) |feedback| {
+                    for (src, feedback[idx..][0..tile_edge], row) |value, correction, dest| {
+                        const target: f32 = @floatCast(@as(f64, value) + correction);
+                        if (!std.math.isFinite(target)) {
+                            self.invalid.store(true, .monotonic);
+                            return;
+                        }
+                        samples[dest] = target;
+                    }
+                } else {
+                    for (src, row) |target, dest| samples[dest] = target;
+                }
             }
         }
     }
-    for (0..128) |i| values[start + i * stride] *= @as(T, 0.08838834764831844);
+};
+
+const Decode = struct {
+    trellis: []const u16,
+    rate: u32,
+    output: []f32,
+    n: usize,
+    transformed: []const f32 = &.{},
+    feedback: ?[]f64 = null,
+
+    fn run(self: Decode, _: usize, first: usize, last: usize) void {
+        const words = 8 * @as(usize, self.rate);
+        for (first..last) |tile| {
+            const states = unpack(self.trellis[tile * words ..][0..words], self.rate);
+            for (&ring_order, 0..) |*row, r| {
+                const idx = r * self.n + tile * tile_edge;
+                const dst = self.output[idx..][0..tile_edge];
+                for (dst, row) |*value, state| value.* = codebook[states[state]];
+                if (self.feedback) |feedback| {
+                    for (dst, self.transformed[idx..][0..tile_edge], feedback[idx..][0..tile_edge]) |value, target, *err| {
+                        err.* = @as(f64, target) - value;
+                    }
+                }
+            }
+        }
+    }
+};
+
+const Normalize = struct {
+    weights: []f32,
+    n: usize,
+
+    fn run(self: Normalize, _: usize, first: usize, last: usize) void {
+        const k = self.weights.len / self.n;
+        for (first..last) |tile| {
+            const c = tile * tile_edge;
+            var power: [tile_edge]f64 = @splat(0);
+            for (0..k) |r| {
+                for (&power, self.weights[r * self.n + c ..][0..tile_edge]) |*sum, value| {
+                    sum.* += @as(f64, value) * @as(f64, value);
+                }
+            }
+            var inverse: [tile_edge]f64 = undefined;
+            for (&inverse, power) |*dst, sum| dst.* = if (sum == 0) 1 else @sqrt(@as(f64, @floatFromInt(k)) / sum);
+            for (0..k) |r| {
+                for (self.weights[r * self.n + c ..][0..tile_edge], inverse) |*value, scale| {
+                    value.* = @floatCast(@as(f64, value.*) * scale);
+                }
+            }
+        }
+    }
+};
+
+const basis_edge = 128;
+
+// Each 128x128 block is independent on both axes. Preserve butterfly and
+// normalization order per element, but walk contiguous columns on either axis.
+fn BasisBlock(comptime T: type) type {
+    return struct {
+        values: []T,
+        stride: usize,
+        const Block = @This();
+        const norm: T = 0.08838834764831844;
+
+        fn row(self: Block, r: usize) *[basis_edge]T {
+            return self.values[r * self.stride ..][0..basis_edge];
+        }
+
+        fn rows(self: Block) void {
+            for (0..basis_edge) |r| {
+                const values = self.row(r);
+                inline for (0..7) |stage| {
+                    const half = 1 << stage;
+                    var group: usize = 0;
+                    while (group < basis_edge) : (group += 2 * half) {
+                        butterfly(T, values[group..][0..half], values[group + half ..][0..half]);
+                    }
+                }
+                for (values) |*value| value.* *= norm;
+            }
+        }
+
+        fn columns(self: Block) void {
+            var half: usize = 1;
+            while (half < basis_edge) : (half *= 2) {
+                var group: usize = 0;
+                while (group < basis_edge) : (group += 2 * half) {
+                    for (group..group + half) |r| butterfly(T, self.row(r), self.row(r + half));
+                }
+            }
+            for (0..basis_edge) |r| for (self.row(r)) |*value| {
+                value.* *= norm;
+            };
+        }
+    };
 }
 
-fn axisHadamard(comptime T: type, values: []T, n: usize, rows: bool) void {
-    const k = values.len / n;
-    if (rows) {
-        for (0..k) |r| for (0..n / 128) |b| hadamard(T, values, r * n + b * 128, 1);
-    } else {
-        for (0..k / 128) |b| for (0..n) |c| hadamard(T, values, b * 128 * n + c, n);
+inline fn butterfly(comptime T: type, left: []T, right: []T) void {
+    for (left, right) |*x, *y| {
+        const a = x.*;
+        const b = y.*;
+        x.* = a + b;
+        y.* = a - b;
     }
 }
 
-fn signedBasis(values: []f32, n: usize, suh: []const f16, svh: []const f16, inverse: bool) void {
-    if (inverse) {
-        axisHadamard(f32, values, n, true);
-        axisHadamard(f32, values, n, false);
-        for (values, 0..) |*x, i| x.* *= @as(f32, suh[i / n]) * @as(f32, svh[i % n]);
-    } else {
-        for (values, 0..) |*x, i| x.* *= suh[i / n];
-        axisHadamard(f32, values, n, false);
-        for (values, 0..) |*x, i| x.* *= svh[i % n];
-        axisHadamard(f32, values, n, true);
+const Basis = struct {
+    values: []f32,
+    n: usize,
+    suh: []const f16,
+    svh: []const f16,
+    inverse: bool,
+
+    fn run(self: Basis, _: usize, first: usize, last: usize) void {
+        const blocks = self.n / basis_edge;
+        for (first..last) |tile| {
+            const r = (tile / blocks) * basis_edge;
+            const c = (tile % blocks) * basis_edge;
+            const block: BasisBlock(f32) = .{ .values = self.values[r * self.n + c ..], .stride = self.n };
+            const signs_r = self.suh[r..][0..basis_edge];
+            const signs_c = self.svh[c..][0..basis_edge];
+            if (self.inverse) {
+                block.rows();
+                block.columns();
+                for (signs_r, 0..) |sign_r, i| {
+                    for (block.row(i), signs_c) |*x, sign_c| x.* *= @as(f32, sign_r) * @as(f32, sign_c);
+                }
+            } else {
+                for (signs_r, 0..) |sign_r, i| for (block.row(i)) |*x| {
+                    x.* *= sign_r;
+                };
+                block.columns();
+                for (0..basis_edge) |i| {
+                    for (block.row(i), signs_c) |*x, sign| x.* *= sign;
+                }
+                block.rows();
+            }
+        }
     }
+};
+
+fn signedBasis(values: []f32, n: usize, suh: []const f16, svh: []const f16, inverse: bool, workers: *Workers) void {
+    workers.run(values.len / (basis_edge * basis_edge), Basis{ .values = values, .n = n, .suh = suh, .svh = svh, .inverse = inverse }, Basis.run);
 }
 
 const Gram = struct {
     normalized: []f64,
     lower: []f64,
 
-    fn init(a: Allocator, raw: []const f32, signs: []const f16) !?Gram {
+    fn init(a: Allocator, raw: []const f32, signs: []const f16, workers: *Workers) !?Gram {
         const k = signs.len;
         if (raw.len != try std.math.mul(usize, k, k)) return error.InvalidHessianShape;
         var peak: f64 = 0;
@@ -614,23 +786,15 @@ const Gram = struct {
         if (identity) return null;
         const norm = try a.alloc(f64, raw.len);
         errdefer a.free(norm);
-        for (0..k) |r| {
-            for (0..r + 1) |c| {
-                const x = @as(f64, raw[r * k + c]) / peak;
-                const y = @as(f64, raw[c * k + r]) / peak;
-                if (@abs(x - y) > 1e-9 + 1e-6 * @max(@abs(x), @abs(y))) return error.NonSymmetricHessian;
-                norm[r * k + c] = (x + y) * 0.5;
-                norm[c * k + r] = norm[r * k + c];
-            }
-        }
+        var asymmetric = std.atomic.Value(bool).init(false);
+        workers.run(k, Symmetrize{ .raw = raw, .norm = norm, .k = k, .peak = peak, .invalid = &asymmetric }, Symmetrize.run);
+        if (asymmetric.load(.monotonic)) return error.NonSymmetricHessian;
         const rotated = try a.alloc(f64, raw.len);
         defer a.free(rotated);
-        for (rotated, norm, 0..) |*dst, src, i| dst.* = src * @as(f64, signs[i / k]) * @as(f64, signs[i % k]);
-        axisHadamard(f64, rotated, k, true);
-        axisHadamard(f64, rotated, k, false);
+        workers.run(raw.len / (basis_edge * basis_edge), Rotate{ .norm = norm, .rotated = rotated, .signs = signs }, Rotate.run);
         const lower = try a.alloc(f64, raw.len);
         errdefer a.free(lower);
-        if (!cholesky(rotated, k, 0, lower) and !cholesky(rotated, k, 1e-7, lower)) return error.IndefiniteHessian;
+        if (!cholesky.factor(rotated, k, 0, lower, workers) and !cholesky.factor(rotated, k, 1e-7, lower, workers)) return error.IndefiniteHessian;
         return .{ .normalized = norm, .lower = lower };
     }
 
@@ -640,68 +804,141 @@ const Gram = struct {
     }
 };
 
-fn cholesky(matrix: []const f64, n: usize, damping: f64, lower: []f64) bool {
-    for (0..n) |r| {
-        for (0..r + 1) |c| {
-            var value = (matrix[r * n + c] + matrix[c * n + r]) * 0.5;
-            for (lower[r * n ..][0..c], lower[c * n ..][0..c]) |x, y| value -= x * y;
-            if (r == c) {
-                value += damping;
-                if (!(value > 0) or !std.math.isFinite(value)) return false;
-                lower[r * n + c] = @sqrt(value);
-            } else {
-                lower[r * n + c] = value / lower[c * n + c];
+const Symmetrize = struct {
+    raw: []const f32,
+    norm: []f64,
+    k: usize,
+    peak: f64,
+    invalid: *std.atomic.Value(bool),
+
+    fn run(self: Symmetrize, _: usize, first: usize, last: usize) void {
+        for (first..last) |r| {
+            for (0..r + 1) |c| {
+                const x = @as(f64, self.raw[r * self.k + c]) / self.peak;
+                const y = @as(f64, self.raw[c * self.k + r]) / self.peak;
+                if (@abs(x - y) > 1e-9 + 1e-6 * @max(@abs(x), @abs(y))) {
+                    self.invalid.store(true, .monotonic);
+                    return;
+                }
+                const value = (x + y) * 0.5;
+                self.norm[r * self.k + c] = value;
+                self.norm[c * self.k + r] = value;
             }
         }
     }
-    return true;
-}
+};
 
-fn addFeedback(lower: []const f64, feedback: []f64, k: usize, n: usize, start: usize, end: usize) void {
+const Rotate = struct {
+    norm: []const f64,
+    rotated: []f64,
+    signs: []const f16,
+
+    fn run(self: Rotate, _: usize, first: usize, last: usize) void {
+        const k = self.signs.len;
+        const blocks = k / basis_edge;
+        for (first..last) |tile| {
+            const r = (tile / blocks) * basis_edge;
+            const c = (tile % blocks) * basis_edge;
+            const block: BasisBlock(f64) = .{ .values = self.rotated[r * k + c ..], .stride = k };
+            for (self.signs[r..][0..basis_edge], 0..) |sign_r, i| {
+                for (block.row(i), self.norm[(r + i) * k + c ..][0..basis_edge], self.signs[c..][0..basis_edge]) |*dst, src, sign_c| {
+                    dst.* = src * @as(f64, sign_r) * @as(f64, sign_c);
+                }
+            }
+            block.rows();
+            block.columns();
+        }
+    }
+};
+
+fn addFeedback(lower: []const f64, feedback: []f64, k: usize, n: usize, start: usize, end: usize, first: usize, last: usize) void {
+    @setFloatMode(.strict);
+    const width = last - first;
+    for (start..end) |r| @memset(feedback[r * n + first ..][0..width], 0);
+    // Reuse each row of residuals for all 16 output rows. Each sum still
+    // receives products in ascending j order before the triangular solve.
+    for (end..k) |j| {
+        const src = feedback[j * n + first ..][0..width];
+        for (start..end) |r| {
+            const value = lower[j * k + r];
+            for (feedback[r * n + first ..][0..width], src) |*x, err| x.* += value * err;
+        }
+    }
     var r = end;
     while (r > start) {
         r -= 1;
-        const dst = feedback[r * n ..][0..n];
-        @memset(dst, 0);
-        for (end..k) |j| {
-            const value = lower[j * k + r];
-            for (dst, feedback[j * n ..][0..n]) |*x, err| x.* += value * err;
-        }
+        const dst = feedback[r * n + first ..][0..width];
         for (r + 1..end) |j| {
             const value = lower[j * k + r];
-            for (dst, feedback[j * n ..][0..n]) |*x, correction| x.* -= value * correction;
+            for (dst, feedback[j * n + first ..][0..width]) |*x, correction| x.* -= value * correction;
         }
         const denom = lower[r * k + r];
         for (dst) |*x| x.* /= denom;
     }
 }
 
-fn fitScales(weights: []const f32, base: []const f32, n: usize, h: ?[]const f64, scales: []f16) void {
-    const k = weights.len / n;
-    for (scales, 0..) |*scale, c| {
-        var dot: f64 = 0;
-        var norm: f64 = 0;
-        if (h) |gram| {
-            for (0..k) |r| {
-                var weighted_base: f64 = 0;
-                for (gram[r * k ..][0..k], 0..) |value, j| weighted_base += value * base[j * n + c];
-                dot += @as(f64, weights[r * n + c]) * weighted_base;
-                norm += @as(f64, base[r * n + c]) * weighted_base;
-            }
-        }
-        if (norm <= 0) {
-            // Calibration does not constrain a column in its nullspace.
-            dot = 0;
-            norm = 0;
-            for (0..k) |r| {
-                const q: f64 = base[r * n + c];
-                dot += @as(f64, weights[r * n + c]) * q;
-                norm += q * q;
-            }
-        }
-        scale.* = if (norm > 0) @floatCast(std.math.clamp(dot / norm, -65504, 65504)) else 0;
+const FitScales = struct {
+    weights: []const f32,
+    base: []const f32,
+    h: ?[]const f64,
+    scales: []f16,
+    const columns = tile_edge / 2;
+    const V = @Vector(columns, f64);
+
+    fn load(values: []const f32, offset: usize) V {
+        const chunk: @Vector(columns, f32) = values[offset..][0..columns].*;
+        return @floatCast(chunk);
     }
-}
+
+    fn run(self: FitScales, _: usize, first: usize, last: usize) void {
+        @setFloatMode(.strict);
+        const n = self.scales.len;
+        const k = self.weights.len / n;
+        var c = first * tile_edge;
+        while (c < last * tile_edge) : (c += columns) {
+            var dot: V = @splat(0);
+            var norm: V = @splat(0);
+            if (self.h) |gram| {
+                // SIMD lanes are independent output channels. Batch several
+                // Gram rows to reuse each V of base values, without changing
+                // addition order for either inner or outer dot products.
+                const rows = 4;
+                var r: usize = 0;
+                while (r < k) : (r += rows) {
+                    var weighted: [rows]V = @splat(@splat(0));
+                    for (0..k) |j| {
+                        const q = load(self.base, j * n + c);
+                        inline for (&weighted, 0..) |*sum, i| {
+                            const h: V = @splat(gram[(r + i) * k + j]);
+                            sum.* += h * q;
+                        }
+                    }
+                    inline for (weighted, 0..) |q, i| {
+                        const idx = (r + i) * n + c;
+                        dot += load(self.weights, idx) * q;
+                        norm += load(self.base, idx) * q;
+                    }
+                }
+            }
+            const fallback = norm <= @as(V, @splat(0));
+            if (@reduce(.Or, fallback)) {
+                // Calibration does not constrain a column in its nullspace.
+                var plain_dot: V = @splat(0);
+                var plain_norm: V = @splat(0);
+                for (0..k) |r| {
+                    const q = load(self.base, r * n + c);
+                    plain_dot += load(self.weights, r * n + c) * q;
+                    plain_norm += q * q;
+                }
+                dot = @select(f64, fallback, plain_dot, dot);
+                norm = @select(f64, fallback, plain_norm, norm);
+            }
+            for (self.scales[c..][0..columns], @as([columns]f64, dot), @as([columns]f64, norm)) |*scale, d, p| {
+                scale.* = if (p > 0) @floatCast(std.math.clamp(d / p, -65504, 65504)) else 0;
+            }
+        }
+    }
+};
 
 test "tile file format, shape, rate and backend errors" {
     const a = std.testing.allocator;
@@ -788,18 +1025,20 @@ test "Metal trellis matches CPU across rates, chunks and overflow costs" {
     testSamples(&samples, 944);
     // Force +INF on each transition in the last tile while input stays finite.
     @memset(samples[16 * tile_values ..], std.math.floatMax(f32));
-    var cpu = try Encoder.init(a, .cpu, 17);
+    var serial: Workers = .{};
+    var cpu = try Encoder.init(a, .cpu, 17, serial.size());
     defer cpu.deinit(a);
-    var gpu = try Encoder.init(a, .metal, 17);
+    var gpu = try Encoder.init(a, .metal, 17, serial.size());
     defer gpu.deinit(a);
+    gpu.metal.trace_tiles = 16; // Force two dispatches within a single submission.
     var cpu_words: [17 * 96]u16 = undefined;
     var gpu_words: [17 * 96]u16 = undefined;
     for (supported_rates_x2) |rate| {
         const width = try wordsPerTile(rate);
         const count: usize = if (rate == 5) 17 else 2;
         const batch = if (count == 2) samples[15 * tile_values ..] else &samples;
-        try cpu.encode(batch, rate, cpu_words[0 .. count * width]);
-        try gpu.encode(batch, rate, gpu_words[0 .. count * width]);
+        try cpu.encode(batch, rate, cpu_words[0 .. count * width], &serial);
+        try gpu.encode(batch, rate, gpu_words[0 .. count * width], &serial);
         try std.testing.expectEqualSlices(u16, cpu_words[0 .. count * width], gpu_words[0 .. count * width]);
     }
 }
@@ -844,7 +1083,8 @@ test "matrix payload round trip, scale refit, identity Gram and LDLQ" {
     // An exactly singular rank-one Gram is legal: the damped factor must be
     // finite, with a nonzero diagonal so the feedback solve stays defined.
     @memset(gram, 1);
-    const singular = (try Gram.init(a, gram, scaled.suh)).?;
+    var serial: Workers = .{};
+    const singular = (try Gram.init(a, gram, scaled.suh, &serial)).?;
     defer singular.deinit(a);
     for (0..k) |r| try std.testing.expect(singular.lower[r * k + r] > 0);
 
@@ -908,6 +1148,36 @@ test "matrix payload round trip, scale refit, identity Gram and LDLQ" {
             power += 0.0625 * q * q;
         }
         try std.testing.expectEqual(@as(f16, @floatCast(dot / power)), fitted.out_scales[c]);
+    }
+}
+
+test "matrix output is bit-exact across CPU worker counts with and without LDLQ" {
+    const a = std.testing.allocator;
+    const k = 128;
+    const n = 256;
+    const weights = try a.alloc(f32, k * n);
+    defer a.free(weights);
+    testSamples(weights, 112);
+    const gram = try a.alloc(f32, k * k);
+    defer a.free(gram);
+    for (0..k) |r| for (0..k) |c| {
+        gram[r * k + c] = if (r == c) 2 else 1;
+    };
+    for ([_]Backend{ .cpu, .metal }) |backend| {
+        if (backend == .metal and !has_metal) continue;
+        for ([_]?[]const f32{ null, gram }) |hessian| {
+            var options: MatrixOptions = .{ .rate_x2 = 2, .backend = backend, .threads = 1, .hessian = hessian };
+            var serial = try quantizeMatrix(a, weights, k, n, options);
+            defer serial.deinit();
+            options.threads = 3;
+            var parallel = try quantizeMatrix(a, weights, k, n, options);
+            defer parallel.deinit();
+            try std.testing.expectEqualSlices(u16, serial.trellis, parallel.trellis);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(serial.suh), std.mem.sliceAsBytes(parallel.suh));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(serial.svh), std.mem.sliceAsBytes(parallel.svh));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(serial.out_scales), std.mem.sliceAsBytes(parallel.out_scales));
+            try std.testing.expectEqual(@as(u64, @bitCast(serial.sqnr_db)), @as(u64, @bitCast(parallel.sqnr_db)));
+        }
     }
 }
 
