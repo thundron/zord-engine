@@ -118,4 +118,4 @@ To enable live checkpoint integration tests, export `ZORD_QWEN4_CHECKPOINT`, `ZO
 
 ## License
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE)
