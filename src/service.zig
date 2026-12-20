@@ -56,6 +56,10 @@ pub const Request = struct {
     temperature: f32 = 0,
     top_p: f32 = 1,
     top_k: usize = 0,
+    min_p: f32 = 0,
+    presence_penalty: f32 = 0,
+    frequency_penalty: f32 = 0,
+    repetition_penalty: f32 = 1,
     stop: []const []const u8 = &.{},
     tools: ?[]const u8 = null,
     json_object: bool = false,
@@ -65,6 +69,18 @@ pub const Request = struct {
     context_usage: ?*ContextUsage = null,
     progress: ?*Progress = null,
     on_start: ?StartObserver = null,
+
+    pub fn samplingOptions(r: Request) sampling.Options {
+        return .{
+            .temperature = r.temperature,
+            .top_p = r.top_p,
+            .top_k = r.top_k,
+            .min_p = r.min_p,
+            .presence_penalty = r.presence_penalty,
+            .frequency_penalty = r.frequency_penalty,
+            .repetition_penalty = r.repetition_penalty,
+        };
+    }
 };
 pub const Start = struct {
     prompt_tokens: usize,
@@ -94,6 +110,7 @@ pub const Stats = struct {
     prefilled_tokens: usize = 0,
     visual_cache_hits: usize = 0,
     visual_cache_misses: usize = 0,
+    think_loop_broken: bool = false,
     // Seconds spent processing uncached prefill slices, excluding cache I/O.
     prefill_elapsed: f64 = 0,
 };
@@ -269,7 +286,7 @@ pub const Service = struct {
     model: Backend,
     thread: ?std.Thread = null,
     running: [scheduler_mod.max_slots]?*Job = @splat(null),
-    candidates: []sampling.Candidate,
+    sample_work: sampling.Work,
     visual_lock: std.Io.Mutex = .init,
     visual_cache: vision.VisualCache = .{},
     visual_encoder: ?Qwen4Encoder = null,
@@ -287,6 +304,8 @@ pub const Service = struct {
         errdefer a.destroy(self);
         const candidates = try a.alloc(sampling.Candidate, model.vocab);
         errdefer a.free(candidates);
+        const adjusted = try a.alloc(f32, model.vocab);
+        errdefer a.free(adjusted);
         self.* = .{
             .a = a,
             .queue = scheduler_mod.Scheduler.init(io, model.slots, max_queue),
@@ -294,7 +313,7 @@ pub const Service = struct {
             .model_id = model.model_id,
             .model_family = @tagName(model.model_family),
             .model = model,
-            .candidates = candidates,
+            .sample_work = .{ .candidates = candidates, .adjusted = adjusted },
         };
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         return self;
@@ -314,13 +333,22 @@ pub const Service = struct {
         self.shutdown();
         self.visual_cache.deinit(self.a);
         if (self.visual_encoder) |*encoder| encoder.deinit();
-        self.a.free(self.candidates);
+        self.a.free(self.sample_work.candidates);
+        self.a.free(self.sample_work.adjusted);
         self.model.deinit();
         self.a.destroy(self);
     }
 
     pub fn metrics(self: *Service) Metrics {
         return self.queue.metrics();
+    }
+
+    pub fn defaultSampling(self: *const Service) sampling.Options {
+        return self.model.default_sampling;
+    }
+
+    pub fn vocabSize(self: *const Service) usize {
+        return self.model.vocab;
     }
 
     /// The caller owns result.text. Each sink delta is valid only for the
@@ -330,8 +358,9 @@ pub const Service = struct {
         var local_control: Control = .{};
         const control = request.control orelse &local_control;
         if (control.isCancelled()) return error.Canceled;
-        const opts: sampling.Options = .{ .temperature = request.temperature, .top_p = request.top_p, .top_k = request.top_k };
+        const opts = request.samplingOptions();
         try sampling.validate(opts);
+        if (opts.top_k > self.model.vocab) return error.InvalidSamplingParameters;
         if (request.messages.len == 0) return error.EmptyPrompt;
         if (request.max_tokens == 0) return error.InvalidMaxTokens;
         if (request.stop.len > 16) return error.TooManyStopSequences;
@@ -376,6 +405,7 @@ pub const Service = struct {
                 .streaming = sink != null,
                 .on_start = request.on_start,
                 .require_thought = request.thinking and self.model.close_think_token != null,
+                .in_think = request.thinking and self.model.close_think_token != null,
             } },
         };
         defer job.arena.deinit();
@@ -599,7 +629,7 @@ pub const Service = struct {
                 const slot = &self.running[step.lane];
                 const job = slot.*.?;
                 const gen = &job.kind.generation;
-                const next = if (self.cancelled(job)) error.Canceled else if (step_error) |err| err else gen.select(&self.model, step.lane, self.candidates);
+                const next = if (self.cancelled(job)) error.Canceled else if (step_error) |err| err else gen.select(&self.model, step.lane, self.sample_work);
                 if (next) |token| {
                     gen.next = token;
                     active = true;
@@ -614,7 +644,7 @@ pub const Service = struct {
         if (job.cursor < job.ids.len) {
             const out: Backend.Output = switch (job.kind) {
                 .embedding => .hidden,
-                .generation => |gen| gen.stepOutput(),
+                .generation => |*gen| gen.stepOutput(),
             };
             const media = if (job.kind == .generation) job.kind.generation.media else null;
             const spans = if (media) |p| p.spans() else &.{};
@@ -643,7 +673,7 @@ pub const Service = struct {
                     return true;
                 },
                 .generation => |*gen| {
-                    gen.next = try gen.select(&self.model, lane, self.candidates);
+                    gen.next = try gen.select(&self.model, lane, self.sample_work);
                     if (gen.output() == .greedy and gen.media == null and self.model.options.speculation != .off) {
                         gen.draft = try speculative.Drafter.init(a, @intCast(self.model.options.context), 2);
                         try gen.draft.?.start(job.ids);
@@ -654,8 +684,9 @@ pub const Service = struct {
         }
         const gen = &job.kind.generation;
         if (gen.draft) |*drafter| {
-            if (gen.require_thought) {
-                // Index the anchor, but verification needs an unmasked target winner.
+            if (gen.in_think or gen.force_close_think) {
+                // A verified batch would advance past the point where the loop
+                // guard can replace the next token. Keep indexing single tokens.
                 try drafter.prepareAnchor(gen.next);
             } else {
                 const budget = @min(5, gen.limit - gen.count);
@@ -798,7 +829,8 @@ pub const Service = struct {
         const gen = &job.kind.generation;
         const a = job.arena.allocator();
         const stamp = Clock.now(self.queue.io, .awake);
-        if (!self.model.isEos(token)) {
+        const forced_close = gen.force_close_think and token == self.model.close_think_token.?;
+        if (forced_close or !self.model.isEos(token)) {
             const first = gen.count == 0;
             const delay = seconds(if (first) job.started else gen.last.?, stamp);
             if (first) gen.stats.ttft = delay;
@@ -807,10 +839,21 @@ pub const Service = struct {
             gen.count += 1;
             var scratch: [1]u8 = undefined;
             const piece = self.model.piece(token, &scratch);
-            gen.noteThoughtPiece(piece);
             const chunk = try gen.text.push(a, piece, gen.stops);
             try self.publish(job, chunk);
-            if (!gen.text.stopped and gen.count < gen.limit) return false;
+            if (forced_close) {
+                gen.force_close_think = false;
+                gen.stats.think_loop_broken = true;
+            }
+            if (!gen.text.stopped and gen.count < gen.limit) {
+                gen.noteThoughtToken(token, piece, self.model.close_think_token);
+                if (gen.sampling.hasPenalties()) {
+                    const entry = try gen.token_counts.getOrPut(a, token);
+                    if (!entry.found_existing) entry.value_ptr.* = 0;
+                    entry.value_ptr.* += 1;
+                }
+                return false;
+            }
             gen.finish = if (gen.text.stopped) .stop else .length;
         } else gen.finish = .stop;
         try self.publish(job, try gen.text.finish(a));
@@ -883,27 +926,85 @@ const Generation = struct {
     last: ?Clock = null,
     finish: ?Finish = null,
     draft: ?speculative.Drafter = null,
+    token_counts: sampling.TokenCounts = .empty,
     require_thought: bool = false,
     thought_ws_steps: u8 = 0,
+    in_think: bool = false,
+    force_close_think: bool = false,
+    close_prefix: u8 = 0,
+    thought: ThoughtRing = .{},
 
     fn output(self: *const Generation) Backend.Output {
-        return if (self.sampling.temperature == 0 or self.sampling.top_k == 1) .greedy else .logits;
+        return if (self.sampling.gpuGreedy()) .greedy else .logits;
     }
 
     fn stepOutput(self: *const Generation) Backend.Output {
+        if (self.force_close_think) return .none; // The next token is already known.
         return if (self.require_thought) .logits else self.output();
     }
 
-    fn select(self: *Generation, model: *Backend, lane: usize, work: []sampling.Candidate) !u32 {
-        const rng = self.random.random();
-        return if (self.require_thought) model.selectMasked(lane, work, self.sampling, rng) else model.select(lane, work, self.sampling, rng);
+    fn select(self: *Generation, model: *Backend, lane: usize, work: sampling.Work) !u32 {
+        if (self.force_close_think) return model.close_think_token.?;
+        return model.select(lane, work, self.sampling, self.random.random(), &self.token_counts, self.require_thought);
     }
 
-    fn noteThoughtPiece(self: *Generation, piece: []const u8) void {
-        if (!self.require_thought) return;
-        if (self.thought_ws_steps >= 4 or std.mem.trim(u8, piece, " \n\r\t").len != 0) {
+    fn sawCloseThink(self: *Generation, piece: []const u8) bool {
+        // Also recognize the textual delimiter if generated as multiple pieces.
+        const close = "</think>";
+        for (piece) |ch| {
+            self.close_prefix = if (ch == close[self.close_prefix]) self.close_prefix + 1 else @intFromBool(ch == '<');
+            if (self.close_prefix == close.len) return true;
+        }
+        return false;
+    }
+
+    fn noteThoughtToken(self: *Generation, token: u32, piece: []const u8, close_think: ?u32) void {
+        if (!self.in_think) return;
+        if (token == close_think.? or self.sawCloseThink(piece)) {
+            self.in_think = false;
             self.require_thought = false;
-        } else self.thought_ws_steps += 1;
+            return;
+        }
+        if (self.require_thought) {
+            if (self.thought_ws_steps >= 4 or std.mem.trim(u8, piece, " \n\r\t").len != 0) {
+                self.require_thought = false;
+            } else self.thought_ws_steps += 1;
+        }
+        if (self.thought.append(token)) {
+            self.in_think = false;
+            self.require_thought = false;
+            self.force_close_think = true;
+        }
+    }
+};
+
+const ThoughtRing = struct {
+    tokens: [256]u32 = undefined,
+    next: u8 = 0,
+    len: usize = 0,
+
+    fn ago(r: *const ThoughtRing, i: usize) u32 {
+        return r.tokens[r.next -% 1 -% @as(u8, @intCast(i))];
+    }
+
+    fn append(r: *ThoughtRing, token: u32) bool {
+        r.tokens[r.next] = token;
+        r.next +%= 1;
+        r.len = @min(r.len + 1, r.tokens.len);
+        if (r.len < 32) return false;
+        periods: for (4..@min(48, r.len / 4) + 1) |period| {
+            for (period..4 * period) |i| {
+                if (r.ago(i) != r.ago(i - period)) continue :periods;
+            }
+            return true;
+        }
+        var hits: usize = 1; // The current tail is its own first occurrence.
+        matches: for (1..@min(192, r.len) - 6 + 1) |offset| {
+            for (0..6) |i| if (r.ago(i) != r.ago(i + offset)) continue :matches;
+            hits += 1;
+            if (hits == 6) return true;
+        }
+        return false;
     }
 };
 
@@ -976,6 +1077,76 @@ test "thinking guard gives up after five whitespace tokens" {
     }, null);
     defer t.allocator.free(result.text);
     try t.expectEqualStrings("\t\t\t\t\t>", result.text);
+}
+
+test "think loop breaker schedules a close before the next generated token, only inside thought" {
+    const t = std.testing;
+    const s = try Service.open(t.io, std.heap.smp_allocator, .{ .synthetic = true }, 0);
+    defer s.close();
+    const exact = "abcdabcdabcdabcdabcdabcdabcdabcd";
+    // Same six-token phrase six times with changing continuations. None
+    // of the four adjacent chunks preceding the final suffix are identical.
+    const near = "ABCDEFaABCDEFbcABCDEFdefABCDEFghijABCDEFklmnoABCDEF";
+    const ordinary = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const cases = [_]struct { script: []const u8, want: []const u8, thinking: bool = true, close: ?u32 = '>', broken: bool = false }{
+        .{ .script = exact ++ "?answer", .want = exact ++ ">answer", .broken = true },
+        .{ .script = near ++ "?answer", .want = near ++ ">answer", .broken = true },
+        .{ .script = ordinary ++ ">answer", .want = ordinary ++ ">answer" },
+        .{ .script = "Thought>" ++ exact, .want = "Thought>" ++ exact },
+        .{ .script = "Thought</think>" ++ exact, .want = "Thought</think>" ++ exact, .close = '~' },
+        .{ .script = exact ++ "?answer", .want = exact ++ "?answer", .thinking = false },
+        .{ .script = exact ++ "?answer", .want = exact ++ "?answer", .close = null },
+        .{ .script = exact, .want = exact }, // no output budget left for an injected delimiter
+    };
+    for (cases) |case| {
+        s.model.close_think_token = case.close;
+        s.model.data.synthetic.test_tokens = case.script;
+        const result = try s.generate(t.allocator, .{
+            .messages = &.{.{ .role = .user, .content = "Compute 1+2." }},
+            .max_tokens = case.script.len,
+            .thinking = case.thinking,
+        }, null);
+        defer t.allocator.free(result.text);
+        try t.expectEqualStrings(case.want, result.text);
+        try t.expectEqual(case.broken, result.stats.think_loop_broken);
+        try t.expectEqual(case.script.len, result.completion_tokens);
+    }
+}
+
+test "thought ring detects a period of 48 across wrap and ignores stale n-grams" {
+    const t = std.testing;
+    var ring: ThoughtRing = .{};
+    for (0..220) |i| try t.expect(!ring.append(@intCast(1000 + i)));
+    // Use a 48-period loop with unique tokens (the near detector sees only 4 copies).
+    for (0..191) |i| try t.expect(!ring.append(@intCast(i % 48)));
+    try t.expect(ring.append(47));
+
+    ring = .{};
+    for (0..300) |i| {
+        const token: u32 = if (i % 40 < 6) @intCast(i % 40) else @intCast(1000 + i);
+        // Six matches would occupy more than 192 tokens; never trip.
+        try t.expect(!ring.append(token));
+    }
+}
+
+test "greedy penalties count only generated tokens and reset per request" {
+    const t = std.testing;
+    var logits: [256]f32 = @splat(-std.math.inf(f32));
+    logits['A'] = 2.125;
+    logits['B'] = 2;
+    const s = try Service.open(t.io, std.heap.smp_allocator, .{ .synthetic = true }, 0);
+    defer s.close();
+    s.model.data.synthetic.test_logits = &logits;
+    const request: Request = .{
+        .messages = &.{.{ .role = .user, .content = "AAAAAA" }},
+        .max_tokens = 5,
+        .frequency_penalty = 0.25,
+    };
+    for (0..2) |_| {
+        const result = try s.generate(t.allocator, request, null);
+        defer t.allocator.free(result.text);
+        try t.expectEqualStrings("ABABA", result.text);
+    }
 }
 
 test "synthetic Flash cascade proposes neural drafts but returns only canonical target tokens" {

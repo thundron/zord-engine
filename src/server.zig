@@ -95,6 +95,7 @@ pub fn run(io: std.Io, a: Allocator, service: anytype, options: Options) !void {
             .model = service.model_id,
             .model_path = if (comptime @hasField(Service, "model")) service.model.options.root else null,
             .max_context = if (comptime @hasField(Service, "model")) service.model.options.context else 0,
+            .default_sampling = if (comptime @hasDecl(Service, "defaultSampling")) service.defaultSampling() else null,
             .max_batch_size = if (comptime @hasField(Service, "model")) service.model.slots else 0,
             .prefix_cache_size = if (comptime @hasField(Service, "model")) service.model.options.prefix_cache_size else 0,
             .prefix_cache_mb = if (comptime @hasField(Service, "model")) service.model.options.prefix_cache_mb else 0,
@@ -176,6 +177,7 @@ const Lifecycle = struct {
             .generated_tokens = obs.generated,
             .decode_tok_per_s = obs.decode_tps,
             .tool_calls = obs.tool_calls,
+            .think_loop_broken = obs.think_loop_broken,
             .failure = obs.failure orelse if (err) |e| @errorName(e) else null,
         });
     }
@@ -198,6 +200,7 @@ const RequestLog = struct {
             .tools = obs.tools,
             .thinking = obs.thinking,
             .reasoning_effort = obs.reasoning_effort,
+            .sampling = obs.sampling,
         });
     }
 };
