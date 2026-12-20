@@ -7,9 +7,48 @@ pub const ShapeKey = schedule.ShapeKey;
 pub const ScheduleCandidate = schedule.ScheduleCandidate;
 pub const HardwareFingerprint = caps.HardwareFingerprint;
 
+pub const VerificationPolicy = enum {
+    fast_approx,
+    strict_0ulp,
+
+    pub const max_abs_default: f64 = 1e-4;
+
+    pub fn accepts(policy: VerificationPolicy, evidence: Evidence) bool {
+        return evidence.valid() and switch (policy) {
+            .fast_approx => evidence.max_abs <= max_abs_default,
+            .strict_0ulp => evidence.bit_exact,
+        };
+    }
+};
+
+pub const Evidence = struct {
+    max_abs: f64,
+    bit_exact: bool,
+
+    fn valid(self: Evidence) bool {
+        return std.math.isFinite(self.max_abs) and self.max_abs >= 0 and (!self.bit_exact or self.max_abs == 0);
+    }
+
+    /// Compare to a trusted reference for the same inputs. Do not ignore
+    /// signed zero or NaN payload differences for strict comparisons. For
+    /// approximate comparisons only bit-identical nonfinite values can match.
+    pub fn compare(reference: []const f32, observed: []const f32) ?Evidence {
+        if (reference.len == 0 or reference.len != observed.len) return null;
+        var result: Evidence = .{ .max_abs = 0, .bit_exact = true };
+        for (reference, observed) |a, b| {
+            if (@as(u32, @bitCast(a)) == @as(u32, @bitCast(b))) continue;
+            if (!std.math.isFinite(a) or !std.math.isFinite(b)) return null;
+            result.bit_exact = false;
+            result.max_abs = @max(result.max_abs, @abs(@as(f64, a) - @as(f64, b)));
+        }
+        return result;
+    }
+};
+
 pub const MeasuredVerdict = struct {
     candidate: ScheduleCandidate,
     median_us: f64,
+    evidence: ?Evidence = null,
 };
 
 const CacheKey = struct {
@@ -30,16 +69,18 @@ const KeyContext = struct {
     }
 };
 
-// Snapshot v1: magic, u32 version, u32 count, fixed-size records, CRC-32 of
+// Snapshots: magic, u32 version, u32 count, fixed-size records, CRC-32 of
 // all preceding bytes. Integers and f64 bit patterns use little endian.
+// v2 appends a verification tag and f64 max_abs; v1 loads as unverified.
 const magic = "ZVCH";
-const format_version: u32 = 1;
+const format_version: u32 = 2;
 const header_size = 12;
 const fingerprint_size = 29;
 const fingerprint_offset = ShapeKey.encoded_size;
 const candidate_offset = fingerprint_offset + fingerprint_size;
 const timing_offset = candidate_offset + ScheduleCandidate.encoded_size;
-const Record = [timing_offset + 8]u8;
+const evidence_offset = timing_offset + 8;
+const Record = [evidence_offset + 9]u8;
 const checksum_size = @sizeOf(u32);
 const max_entries = 1_000_000;
 
@@ -64,10 +105,17 @@ pub const VerdictCache = struct {
         return self.entries.get(.{ .shape = shape, .fingerprint = fingerprint });
     }
 
+    /// A caller requiring a verified result must use this accessor, not get.
+    pub fn getVerified(self: *const VerdictCache, shape: ShapeKey, fingerprint: HardwareFingerprint, policy: VerificationPolicy) ?MeasuredVerdict {
+        const winner = self.get(shape, fingerprint) orelse return null;
+        return if (policy.accepts(winner.evidence orelse return null)) winner else null;
+    }
+
     /// Insert a measured candidate or replace an existing winner only on a strict improvement.
     pub fn put(self: *VerdictCache, shape: ShapeKey, fingerprint: HardwareFingerprint, verdict: MeasuredVerdict) !void {
         if (!validTiming(verdict.median_us)) return error.InvalidVerdictTiming;
         if (!verdict.candidate.fitsShape(shape)) return error.InvalidVerdictCandidate;
+        if (verdict.evidence) |e| if (!e.valid()) return error.InvalidVerdictEvidence;
         const key: CacheKey = .{ .shape = shape, .fingerprint = fingerprint };
         if (self.entries.getPtr(key)) |winner| {
             if (verdict.median_us < winner.median_us) winner.* = verdict;
@@ -102,18 +150,22 @@ pub const VerdictCache = struct {
     pub fn fromBytes(self: *VerdictCache, bytes: []const u8) !void {
         if (bytes.len < header_size + checksum_size) return error.InvalidCacheLength;
         if (!std.mem.eql(u8, bytes[0..4], magic)) return error.InvalidCacheMagic;
-        if (std.mem.readInt(u32, bytes[4..8], .little) != format_version) return error.UnsupportedCacheVersion;
+        const stride: usize = switch (std.mem.readInt(u32, bytes[4..8], .little)) {
+            1 => evidence_offset,
+            format_version => @sizeOf(Record),
+            else => return error.UnsupportedCacheVersion,
+        };
         const n = std.mem.readInt(u32, bytes[8..12], .little);
         if (n > max_entries) return error.InvalidCacheCount;
-        const end = header_size + @as(usize, n) * @sizeOf(Record);
+        const end = header_size + @as(usize, n) * stride;
         if (bytes.len != end + checksum_size) return error.InvalidCacheLength;
         if (std.mem.readInt(u32, bytes[end..][0..checksum_size], .little) != std.hash.Crc32.hash(bytes[0..end]))
             return error.CorruptCacheChecksum;
 
         var next = VerdictCache.init(self.allocator);
         defer next.deinit();
-        for (std.mem.bytesAsSlice(Record, bytes[header_size..end])) |*record| {
-            const decoded = decodeRecord(record) orelse return error.InvalidCacheRecord;
+        for (0..n) |i| {
+            const decoded = decodeRecord(bytes[header_size + i * stride ..][0..stride]) orelse return error.InvalidCacheRecord;
             const slot = try next.entries.getOrPut(next.allocator, decoded.key);
             if (slot.found_existing) return error.InvalidCacheRecord;
             slot.value_ptr.* = decoded.verdict;
@@ -153,19 +205,36 @@ fn encodeRecord(key: CacheKey, verdict: MeasuredVerdict) Record {
     record[0..fingerprint_offset].* = key.shape.toBytes();
     record[fingerprint_offset..candidate_offset].* = encodeFingerprint(key.fingerprint);
     record[candidate_offset..timing_offset].* = verdict.candidate.toBytes();
-    std.mem.writeInt(u64, record[timing_offset..], @bitCast(verdict.median_us), .little);
+    std.mem.writeInt(u64, record[timing_offset..evidence_offset], @bitCast(verdict.median_us), .little);
+    record[evidence_offset..].* = @splat(0);
+    if (verdict.evidence) |e| {
+        record[evidence_offset] = if (e.bit_exact) 2 else 1;
+        std.mem.writeInt(u64, record[evidence_offset + 1 ..], @bitCast(e.max_abs), .little);
+    }
     return record;
 }
 
-fn decodeRecord(record: *const Record) ?struct { key: CacheKey, verdict: MeasuredVerdict } {
+fn decodeRecord(record: []const u8) ?struct { key: CacheKey, verdict: MeasuredVerdict } {
     const shape = ShapeKey.fromBytes(record[0..fingerprint_offset]) orelse return null;
     const fingerprint = decodeFingerprint(record[fingerprint_offset..candidate_offset]) orelse return null;
     const candidate = ScheduleCandidate.fromBytes(record[candidate_offset..timing_offset]) orelse return null;
-    const median_us: f64 = @bitCast(std.mem.readInt(u64, record[timing_offset..], .little));
+    const median_us: f64 = @bitCast(std.mem.readInt(u64, record[timing_offset..evidence_offset][0..8], .little));
     if (!validTiming(median_us) or !candidate.fitsShape(shape)) return null;
+    const evidence: ?Evidence = if (record.len == evidence_offset) null else blk: {
+        const payload = std.mem.readInt(u64, record[evidence_offset + 1 ..][0..8], .little);
+        switch (record[evidence_offset]) {
+            0 => if (payload == 0) break :blk null else return null,
+            1, 2 => |tag| {
+                const e: Evidence = .{ .max_abs = @bitCast(payload), .bit_exact = tag == 2 };
+                if (!e.valid()) return null;
+                break :blk e;
+            },
+            else => return null,
+        }
+    };
     return .{
         .key = .{ .shape = shape, .fingerprint = fingerprint },
-        .verdict = .{ .candidate = candidate, .median_us = median_us },
+        .verdict = .{ .candidate = candidate, .median_us = median_us, .evidence = evidence },
     };
 }
 
@@ -177,6 +246,181 @@ fn writeChecksum(bytes: []u8) void {
     const end = bytes.len - checksum_size;
     std.mem.writeInt(u32, bytes[end..][0..checksum_size], std.hash.Crc32.hash(bytes[0..end]), .little);
 }
+
+/// Caller-driven idle tuner. No threads, allocations, clocks or GPU calls.
+/// Serialize access to this state and the cache (as with VerdictCache.put).
+/// A request is issued only when the caller says the device is idle; complete
+/// all work for that request before submitting its timing. Calling next(false)
+/// invalidates an in-flight request and restarts the quartet on the next idle
+/// window. Pending jobs use caller-owned queue storage for the refiner's life.
+pub const IdleRefiner = struct {
+    pub const Job = struct {
+        shape: ShapeKey,
+        fingerprint: HardwareFingerprint,
+        candidate: ScheduleCandidate,
+        policy: VerificationPolicy = .fast_approx,
+        heat: u64 = 1,
+
+        fn same(a: Job, b: Job) bool {
+            return a.shape.eql(b.shape) and std.meta.eql(a.fingerprint, b.fingerprint) and std.meta.eql(a.candidate, b.candidate);
+        }
+
+        fn merge(self: *Job, other: Job) void {
+            self.heat +|= other.heat;
+            if (other.policy == .strict_0ulp) self.policy = .strict_0ulp;
+        }
+    };
+
+    pub const Arm = enum { baseline, challenger };
+    const order = [4]Arm{ .baseline, .challenger, .challenger, .baseline };
+    pub const Request = struct {
+        ticket: u64,
+        arm: Arm,
+        shape: ShapeKey,
+        fingerprint: HardwareFingerprint,
+        candidate: ScheduleCandidate,
+    };
+    pub const Outcome = enum { pending, stale, invalid_sample, verification_failed, noisy, not_faster, promoted };
+
+    const Series = struct {
+        job: Job,
+        baseline: MeasuredVerdict,
+        samples: [4]f64 = undefined,
+        times: [4]u64 = undefined,
+        clocked: bool = false,
+        completed: usize = 0,
+        evidence: Evidence = .{ .max_abs = 0, .bit_exact = true },
+    };
+
+    queue: []Job,
+    pending: usize = 0,
+    active: ?Series = null,
+    in_flight: ?u64 = null,
+    ticket: u64 = 0,
+
+    pub const min_fractional_gain: f64 = 0.02;
+    pub const max_residual_fraction: f64 = 0.03;
+
+    pub fn init(queue: []Job) IdleRefiner {
+        return .{ .queue = queue };
+    }
+
+    /// Most frequently observed classes run first; equal heat is FIFO.
+    /// Duplicate observations merge without consuming another queue slot.
+    pub fn enqueue(self: *IdleRefiner, job: Job) error{ InvalidJob, QueueFull }!void {
+        if (job.heat == 0 or !job.candidate.fitsShape(job.shape)) return error.InvalidJob;
+        if (self.active) |*series| if (series.job.same(job)) {
+            series.job.merge(job);
+            return;
+        };
+        for (self.queue[0..self.pending]) |*waiting| if (waiting.same(job)) {
+            waiting.merge(job);
+            return;
+        };
+        if (self.pending == self.queue.len) return error.QueueFull;
+        self.queue[self.pending] = job;
+        self.pending += 1;
+    }
+
+    pub fn next(self: *IdleRefiner, cache: *const VerdictCache, idle: bool) ?Request {
+        if (!idle) {
+            self.in_flight = null;
+            if (self.active) |*series| {
+                series.completed = 0;
+                series.evidence = .{ .max_abs = 0, .bit_exact = true };
+            }
+            return null;
+        }
+        if (self.in_flight != null) return null;
+        while (self.active == null and self.pending != 0) {
+            var hottest: usize = 0;
+            for (self.queue[0..self.pending], 0..) |job, i| {
+                if (job.heat > self.queue[hottest].heat) hottest = i;
+            }
+            const job = self.queue[hottest];
+            self.pending -= 1;
+            std.mem.copyForwards(Job, self.queue[hottest..self.pending], self.queue[hottest + 1 .. self.pending + 1]);
+            const baseline = cache.get(job.shape, job.fingerprint) orelse continue;
+            if (std.meta.eql(job.candidate, baseline.candidate)) continue;
+            self.active = .{ .job = job, .baseline = baseline };
+        }
+        const series = if (self.active) |*s| s else return null;
+        const arm = order[series.completed];
+        self.ticket +%= 1;
+        self.in_flight = self.ticket;
+        return .{
+            .ticket = self.ticket,
+            .arm = arm,
+            .shape = series.job.shape,
+            .fingerprint = series.job.fingerprint,
+            .candidate = if (arm == .baseline) series.baseline.candidate else series.job.candidate,
+        };
+    }
+
+    /// Report a timing for an evenly spaced run. B samples must carry
+    /// evidence against a trusted output, not the potentially approximate
+    /// baseline. A failed sample drops the job.
+    pub fn record(self: *IdleRefiner, cache: *VerdictCache, ticket: u64, us: f64, evidence: ?Evidence) Outcome {
+        return self.recordAt(cache, ticket, us, null, evidence);
+    }
+
+    /// Report a timing at the measured run's midpoint, in caller-defined
+    /// monotonic ticks. Use this for all four readings if runs are not evenly
+    /// spaced. Only relative ticks are used, so an arbitrary epoch is fine.
+    pub fn recordTimed(self: *IdleRefiner, cache: *VerdictCache, ticket: u64, us: f64, midpoint_ticks: u64, evidence: ?Evidence) Outcome {
+        return self.recordAt(cache, ticket, us, midpoint_ticks, evidence);
+    }
+
+    fn recordAt(self: *IdleRefiner, cache: *VerdictCache, ticket: u64, us: f64, midpoint: ?u64, evidence: ?Evidence) Outcome {
+        if (self.in_flight != ticket) return .stale;
+        self.in_flight = null;
+        const series = &self.active.?;
+        const i = series.completed;
+        const timed = midpoint != null;
+        const at: u64 = midpoint orelse @intCast(i);
+        if (!validTiming(us) or (i != 0 and (timed != series.clocked or at <= series.times[i - 1]))) {
+            self.active = null;
+            return .invalid_sample;
+        }
+        if (order[series.completed] == .challenger) {
+            const e: Evidence = evidence orelse .{ .max_abs = std.math.inf(f64), .bit_exact = false };
+            if (!series.job.policy.accepts(e)) {
+                self.active = null;
+                return .verification_failed;
+            }
+            series.evidence.max_abs = @max(series.evidence.max_abs, e.max_abs);
+            series.evidence.bit_exact = series.evidence.bit_exact and e.bit_exact;
+        }
+        series.samples[i] = us;
+        series.times[i] = at;
+        series.clocked = timed;
+        series.completed += 1;
+        if (series.completed != order.len) return .pending;
+        const finished = series.*;
+        self.active = null;
+        if (!finished.job.policy.accepts(finished.evidence)) return .verification_failed;
+        const a0, const b0, const b1, const a1 = finished.samples;
+        const t0, const t1, const t2, const t3 = finished.times;
+        const span: f64 = @floatFromInt(t3 - t0);
+        // Interpolate A at the B timestamps. This cancels additive linear
+        // drift, including uneven spacing if the caller supplied timestamps.
+        const a_at_b0 = a0 + (a1 - a0) * (@as(f64, @floatFromInt(t1 - t0)) / span);
+        const a_at_b1 = a0 + (a1 - a0) * (@as(f64, @floatFromInt(t2 - t0)) / span);
+        const a = a_at_b0 * 0.5 + a_at_b1 * 0.5;
+        const b = b0 * 0.5 + b1 * 0.5;
+        // Reject inconsistency between the two drift-corrected comparisons.
+        if (!validTiming(a) or @abs((a_at_b0 - b0) - (a_at_b1 - b1)) > a * max_residual_fraction) return .noisy;
+        if (b >= a * (1 - min_fractional_gain) or !validTiming(b)) return .not_faster;
+        const key: CacheKey = .{ .shape = finished.job.shape, .fingerprint = finished.job.fingerprint };
+        const slot = cache.entries.getPtr(key) orelse return .stale;
+        if (!std.meta.eql(slot.*, finished.baseline)) return .stale;
+        // Replace the whole verdict in one serialized transaction. Fresh A
+        // timings, not a historical median from different conditions, are
+        // the comparison baseline. An intervening winner is never clobbered.
+        slot.* = .{ .candidate = finished.job.candidate, .median_us = b, .evidence = finished.evidence };
+        return .promoted;
+    }
+};
 
 pub const TuningBudget = struct {
     remaining_ms: u64,
@@ -255,7 +499,7 @@ test "round trip separates full shape and fingerprint keys, and has canonical sn
     const reordered = try b.toBytes(testing.allocator);
     defer testing.allocator.free(reordered);
     try testing.expectEqualSlices(u8, bytes, reordered);
-    try testing.expectEqualSlices(u8, "ZVCH\x01\x00\x00\x00\x03\x00\x00\x00", bytes[0..header_size]);
+    try testing.expectEqualSlices(u8, "ZVCH\x02\x00\x00\x00\x03\x00\x00\x00", bytes[0..header_size]);
     try testing.expectEqualSlices(u8, &.{ 0, 4, 3, 2, 1, 0x0c, 0x0b, 0x0a, 9, 8, 7, 6, 5 }, bytes[header_size + fingerprint_offset ..][0..13]);
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0x40, 0x30, 0x40 }, bytes[header_size + timing_offset ..][0..8]);
 
@@ -267,6 +511,25 @@ test "round trip separates full shape and fingerprint keys, and has canonical sn
     try testing.expectEqualDeep(other_verdict, loaded.get(example_shape, other_fingerprint).?);
     try testing.expectEqualDeep(other_verdict, loaded.get(other_shape, example_fingerprint).?);
     try testing.expect(loaded.get(other_shape, other_fingerprint) == null);
+}
+
+test "v1 snapshots load as unverified, and v2 rejects malformed verification tags" {
+    var cache = VerdictCache.init(testing.allocator);
+    defer cache.deinit();
+    const record = encodeRecord(.{ .shape = example_shape, .fingerprint = example_fingerprint }, example_verdict);
+    var legacy: [header_size + evidence_offset + checksum_size]u8 = undefined;
+    legacy[0..header_size].* = "ZVCH\x01\x00\x00\x00\x01\x00\x00\x00".*;
+    legacy[header_size..][0..evidence_offset].* = record[0..evidence_offset].*;
+    writeChecksum(&legacy);
+    try cache.fromBytes(&legacy);
+    try testing.expectEqualDeep(example_verdict, cache.get(example_shape, example_fingerprint).?);
+    try testing.expect(cache.getVerified(example_shape, example_fingerprint, .fast_approx) == null);
+    const v2 = try cache.toBytes(testing.allocator);
+    defer testing.allocator.free(v2);
+    v2[header_size + evidence_offset] = 3;
+    writeChecksum(v2);
+    try testing.expectError(error.InvalidCacheRecord, cache.fromBytes(v2));
+    try testing.expectEqualDeep(example_verdict, cache.get(example_shape, example_fingerprint).?);
 }
 
 test "only faster valid measurements replace winners" {

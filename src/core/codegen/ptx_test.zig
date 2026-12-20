@@ -10,7 +10,7 @@ const codecs = [_]shared.CodecId{
     .f32,          .f16,          .bf16,          .gguf_q4_k,     .gguf_q4_0,
     .gguf_q8_0,    .fp8_e4m3,     .fp8_e5m2,      .nvfp4_e2m1,    .ternary_i2_s,
     .exl3_mul1_r2, .exl3_mul1_r3, .exl3_mul1_r4,  .exl3_mul1_r5,  .exl3_mul1_r6,
-    .exl3_mul1_r7, .exl3_mul1_r8, .exl3_mul1_r10, .exl3_mul1_r12,
+    .exl3_mul1_r7, .exl3_mul1_r8, .exl3_mul1_r10, .exl3_mul1_r12, .lbf11,
 };
 
 fn pipelineEpilogue() !shared.EpilogueChain {
@@ -49,6 +49,7 @@ pub fn validationSuite(context: anytype, validate: fn (@TypeOf(context), ptx.Cod
         try c.add(.{ .matmul_tiled = .{ .codec_id = codec, .m = 1, .k = k, .n = n } });
         try c.add(.{ .tensor = .{ .decode = .{ .codec_id = codec, .width = k, .rows = n } } });
         try c.add(.{ .tensor = .{ .gather_rows = .{ .codec_id = codec, .width = k, .rows = n, .count = 11 } } });
+        if (codec == .lbf11) continue; // An expert bank needs fixed strides.
         for ([_]bool{ false, true }) |weighted| try c.add(.{ .grouped_matmul = .{
             .codec_id = codec,
             .k = k,
@@ -288,6 +289,19 @@ test "all PTX fixtures have balanced structure, matching signatures and bounded 
         }
     }.check);
     try std.testing.expectEqual(@as(usize, 292), n);
+}
+
+test "LBF11 pack emits the two-word-buffer ABI on every numeric target" {
+    for ([_][2]u8{ .{ 7, 0 }, .{ 7, 2 }, .{ 7, 5 }, .{ 8, 0 }, .{ 8, 6 }, .{ 8, 7 }, .{ 8, 9 }, .{ 9, 0 }, .{ 10, 0 } }) |v| {
+        const opts: ptx.Options = .{ .sm_major = v[0], .sm_minor = v[1] };
+        const shape: shared.Lbf11Pack = .{ .elements = 32 * 257 };
+        const d = try ptx.dispatchLbf11Pack(shape, opts);
+        try std.testing.expectEqual(ptx.Dispatch{ .groups = .{ 3, 1, 1 }, .local = .{ 128, 1, 1 } }, d);
+        const kernel = try ptx.emitLbf11Pack(gpa, shape, opts);
+        defer gpa.free(kernel);
+        try std.testing.expect(std.mem.indexOf(u8, kernel, ".param .u64 .ptr .global .align 4 p1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, kernel, "mad.wide.u32 %out, %r0, 68, %out;") != null);
+    }
 }
 
 test "numeric profiles emit ISA 8.5 baseline and 8.6 for compute 10.0" {

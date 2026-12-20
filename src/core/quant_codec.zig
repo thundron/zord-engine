@@ -3,6 +3,7 @@
 //! HayateQuant .hple, and dynamic KV packs) registers as a compact codec descriptor.
 const std = @import("std");
 const ir = @import("ir.zig");
+pub const lbf11 = @import("codecs/lbf11_codec.zig");
 
 pub const CodecId = enum(u16) {
     none = 0,
@@ -10,6 +11,7 @@ pub const CodecId = enum(u16) {
     f32 = 1,
     f16 = 2,
     bf16 = 3,
+    lbf11 = 4,
     // Microscaling floats
     fp8_e4m3 = 10,
     fp8_e5m2 = 11,
@@ -79,22 +81,28 @@ pub const CodecFamily = enum(u8) {
     codebook_trellis,
     ternary,
     external_table,
+    lossless_float,
 };
 
 pub const BlockGeometry = struct {
     /// Logical elements per quantized block.
     block_elems: u32,
-    /// Packed bytes per quantized block.
+    /// Packed bytes per quantized block, or the maximum per-block contribution
+    /// (excluding stream-wide metadata) for a variable-size format.
     block_bytes: u32,
+    variable_size: bool = false,
     /// Required byte alignment (1 = unaligned ok).
     alignment: u32 = 1,
 
-    pub fn rowBytes(self: BlockGeometry, cols: u64) error{ MisalignedDimension, Overflow }!u64 {
+    pub fn rowBytes(self: BlockGeometry, cols: u64) error{ MisalignedDimension, Overflow, VariableSize }!u64 {
+        if (self.variable_size) return error.VariableSize;
         if (self.block_elems == 0 or cols % self.block_elems != 0) return error.MisalignedDimension;
         const blocks = cols / self.block_elems;
         return std.math.mul(u64, blocks, self.block_bytes) catch error.Overflow;
     }
 
+    /// Nominal width, or a per-block upper bound for variable-size formats.
+    /// A stream-wide directory sentinel is not included in that bound.
     pub fn bitsPerWeight(self: BlockGeometry) f32 {
         return @as(f32, @floatFromInt(self.block_bytes * 8)) / @as(f32, @floatFromInt(self.block_elems));
     }
@@ -117,6 +125,9 @@ pub const QuantCodec = struct {
     prefers_int_dot: bool = false,
     /// Hint whether hardware FP4/FP8 tensor cores accelerate this codec directly.
     prefers_hw_fp_mma: bool = false,
-    /// Optional host-side reference row dequantizer for oracle verification.
+    /// Optional lossless encoder for raw BF16 bit patterns. Returns the used
+    /// prefix of caller-owned storage.
+    encode_bf16: ?*const fn (src: []const u16, dst: []u8) error{InvalidBufferSize}![]u8 = null,
+    /// Optional host-side reference row (or whole indexed stream) decoder.
     dequant_row: ?*const fn (src: []const u8, dst: []f32) error{InvalidBufferSize}!void = null,
 };

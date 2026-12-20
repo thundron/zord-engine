@@ -169,6 +169,252 @@ test "integrated core resources unwind on allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkCore, .{});
 }
 
+const GiB = 1 << 30;
+
+fn layeredTopology(devices: []const caps.DeviceCaps, links: []const caps.LinkCaps, ram: u64) caps.MachineTopology {
+    return .{
+        .devices = devices,
+        .links = links,
+        .host_ram_bytes = .init(ram, .pinned),
+        .host_ram_bw_gbs = .init(100, .measured),
+        .nvme_read_bw_gbs = .init(7, .measured),
+        .cpu_cores = .init(8, .queried),
+        .cpu_simd_bits = .init(128, .queried),
+    };
+}
+
+fn layerLink(src: u32, dst: u32, kind: caps.LinkKind, bw: f64, us: f64) caps.LinkCaps {
+    return .{ .src_device = src, .dst_device = dst, .kind = kind, .bw_gbs = .init(bw, .measured), .latency_us = .init(us, .measured) };
+}
+
+fn checkLayerSplit(a: Allocator) !void {
+    var devices: [2]caps.DeviceCaps = @splat(fixtureDevice());
+    devices[0].vram_bytes.value = 32 * GiB;
+    devices[0].dram_bw_gbs.value = 1800;
+    devices[0].fp16_tflops.value = 32;
+    devices[1].vram_bytes.value = 24 * GiB;
+    devices[1].dram_bw_gbs.value = 960;
+    devices[1].fp16_tflops.value = 16;
+    const links = [_]caps.LinkCaps{
+        layerLink(0, 1, .pcie_p2p_dmabuf, 40, 2),
+        layerLink(1, 0, .pcie_p2p_dmabuf, 40, 8),
+    };
+    const topo = layeredTopology(&devices, &links, 32 * GiB);
+    var layers: [6]placement.LayerFootprint = @splat(.{ .weight_bytes = 6 * GiB, .kv_bytes = 2 * GiB, .flops = 32_000_000_000, .activation_bytes = 4096 });
+    var best = try placement.solveLayerPlacement(a, &layers, &topo, .{});
+    defer best.deinit(a);
+    try require(std.mem.eql(u64, best.device_reserved_bytes, &.{ 32 * GiB, 16 * GiB }));
+    for (best.layers, 0..) |entry, i| try require(entry.target.device == @intFromBool(i >= 4));
+    const rd: f64 = 8 * GiB;
+    const expected = 4 * (1000 + rd / 1_800_000) + 2 * (2000 + rd / 960_000) + 2 + @as(f64, 4096) / 40_000;
+    try require(@abs(best.estimated_step_us - expected) < 1e-8);
+
+    layers[3].activation_bytes = GiB;
+    layers[1].activation_bytes = GiB;
+    var shifted = try placement.solveLayerPlacement(a, &layers, &topo, .{});
+    defer shifted.deinit(a);
+    // Both four-layer placements now pay for the large boundary. It is
+    // faster to move one layer to the slower device and avoid that copy.
+    for (shifted.layers, 0..) |entry, i| try require(entry.target.device == @intFromBool(i >= 3));
+    try require(std.mem.eql(u64, shifted.device_reserved_bytes, &.{ 24 * GiB, 24 * GiB }));
+}
+
+test "layer splits optimize asymmetric compute, DRAM, and directed activation transfer under KV budgets" {
+    try checkLayerSplit(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkLayerSplit, .{});
+}
+
+test "layer placement falls back to bounded RAM and NVMe staging, never ignoring KV or headroom" {
+    var device = fixtureDevice();
+    device.vram_bytes.value = 12 * GiB + 64;
+    device.dram_bw_gbs.value = 1800;
+    const links = [_]caps.LinkCaps{
+        layerLink(placement.host_endpoint, 0, .host_staged, 32, 3),
+        layerLink(placement.nvme_endpoint, 0, .nvme_direct, 20, 7),
+    };
+    const topo = layeredTopology(&.{device}, &links, 5 * GiB);
+    var layers: [3]placement.LayerFootprint = @splat(.{ .weight_bytes = 4 * GiB, .kv_bytes = GiB, .flops = 7_000_000, .workspace_bytes = 64 });
+    layers[1].weight_bytes = 5 * GiB;
+    layers[2].weight_bytes = 3 * GiB;
+    const t = std.testing;
+    var plan = try placement.solveLayerPlacement(t.allocator, &layers, &topo, .{ .nvme_capacity_bytes = 4 * GiB });
+    defer plan.deinit(t.allocator);
+    try t.expectEqual(@as(u64, 12 * GiB + 64), plan.device_reserved_bytes[0]);
+    try t.expectEqual(@as(u64, 4 * GiB), plan.host_reserved_bytes);
+    try t.expectEqual(@as(u64, 3 * GiB), plan.nvme_used_bytes);
+    try t.expectEqual(.host_ram, plan.layers[0].weights);
+    try t.expectEqual(placement.MemoryDomain{ .device = 0 }, plan.layers[1].weights);
+    try t.expectEqual(.nvme, plan.layers[2].weights);
+    try t.expectApproxEqAbs(7 + (3 * @as(f64, GiB)) / 7000, plan.layers[2].transfer_us, 1e-9);
+    try t.expectError(error.Infeasible, placement.solveLayerPlacement(t.allocator, &layers, &topo, .{}));
+    try t.expectError(error.Infeasible, placement.solveLayerPlacement(t.allocator, &layers, &topo, .{ .nvme_capacity_bytes = 4 * GiB, .device_headroom_bytes = &.{2 * GiB} }));
+    try t.expectError(error.SearchLimitExceeded, placement.solveLayerPlacement(t.allocator, &layers, &topo, .{ .max_search_states = 1 }));
+}
+
+test "a fifty-layer split finds the minimum RAM offload with both heterogeneous devices full" {
+    const t = std.testing;
+    var devices: [2]caps.DeviceCaps = @splat(fixtureDevice());
+    devices[0].vram_bytes.value = 32 * GiB;
+    devices[0].dram_bw_gbs.value = 1800;
+    devices[1].vram_bytes.value = 24 * GiB;
+    devices[1].dram_bw_gbs.value = 960;
+    const topo = layeredTopology(&devices, &.{
+        layerLink(placement.host_endpoint, 0, .host_staged, 32, 3),
+        layerLink(placement.host_endpoint, 1, .host_staged, 24, 3),
+        layerLink(0, 1, .pcie_p2p_dmabuf, 40, 2),
+        layerLink(1, 0, .pcie_p2p_dmabuf, 40, 8),
+    }, 64 * GiB);
+    const layers: [50]placement.LayerFootprint = @splat(.{ .weight_bytes = GiB, .kv_bytes = GiB / 8, .flops = 7_000_000, .activation_bytes = 4096 });
+    var plan = try placement.solveLayerPlacement(t.allocator, &layers, &topo, .{});
+    defer plan.deinit(t.allocator);
+    // Without staging, max resident counts are 28 + 21. Staging one
+    // layer and keeping all KV drops the maximum resident count to 48.
+    try t.expectEqual(@as(u64, 2 * GiB), plan.host_reserved_bytes);
+    for (plan.device_reserved_bytes, devices) |used, device| try t.expect(used <= device.vram_bytes.value);
+    try t.expect(plan.search_states < (placement.LayerOptions{}).max_search_states);
+}
+
+test "offloaded weight spans can divide KV and staging between executors" {
+    const t = std.testing;
+    var devices: [2]caps.DeviceCaps = @splat(fixtureDevice());
+    for (&devices) |*device| device.vram_bytes.value = 7 * GiB;
+    const topo = layeredTopology(&devices, &.{
+        layerLink(placement.host_endpoint, 0, .host_staged, 32, 3),
+        layerLink(placement.host_endpoint, 1, .host_staged, 24, 3),
+        layerLink(0, 1, .pcie_p2p_dmabuf, 40, 2),
+        layerLink(1, 0, .pcie_p2p_dmabuf, 40, 8),
+    }, 24 * GiB);
+    const layers: [6]placement.LayerFootprint = @splat(.{ .weight_bytes = 4 * GiB, .kv_bytes = GiB, .flops = 7_000_000, .activation_bytes = 4096 });
+    var plan = try placement.solveLayerPlacement(t.allocator, &layers, &topo, .{});
+    defer plan.deinit(t.allocator);
+    try t.expectEqual(@as(u64, 24 * GiB), plan.host_reserved_bytes);
+    try t.expectEqualSlices(u64, &.{ 7 * GiB, 7 * GiB }, plan.device_reserved_bytes);
+    for (plan.layers, 0..) |layer, i| {
+        try t.expectEqual(.host_ram, layer.weights);
+        try t.expectEqual(@as(u32, @intFromBool(i >= 3)), layer.target.device);
+    }
+}
+
+const Refiner = verdict_cache.IdleRefiner;
+const tune_shape: schedule.ShapeKey = .{ .template = .matmul_tiled, .m = 32, .n = 64, .k = 128 };
+const tune_base: schedule.ScheduleCandidate = .{ .template = .matmul_tiled, .tile_m = 4, .tile_n = 8, .tile_k = 16 };
+const tune_fingerprint: caps.HardwareFingerprint = .{ .backend = .metal, .device_index = 0, .arch_hash = 9, .driver_hash = 6, .compiler_hash = 2 };
+const split_job: Refiner.Job = .{
+    .shape = tune_shape,
+    .fingerprint = tune_fingerprint,
+    .candidate = .{ .template = .matmul_tiled, .tile_m = 4, .tile_n = 8, .tile_k = 16, .split_k = 2 },
+    .heat = 8,
+};
+
+fn quartet(refiner: *Refiner, cache: *verdict_cache.VerdictCache, times: [4]f64, check: verdict_cache.Evidence) !Refiner.Outcome {
+    const order = [4]Refiner.Arm{ .baseline, .challenger, .challenger, .baseline };
+    for (order, times) |arm, ts| {
+        const task = refiner.next(cache, true) orelse return error.IntegrationCheckFailed;
+        try require(task.arm == arm and task.shape.eql(tune_shape));
+        try require(task.candidate.split_k == if (arm == .baseline) @as(u32, 1) else 2);
+        try require(refiner.next(cache, true) == null);
+        const result = refiner.record(cache, task.ticket, ts, if (arm == .challenger) check else null);
+        if (result != .pending) return result;
+    }
+    return .pending;
+}
+
+test "idle refinement cancels drift, rejects asymmetric noise, and persists the verified winner" {
+    const t = std.testing;
+    var cache = verdict_cache.VerdictCache.init(t.allocator);
+    defer cache.deinit();
+    try cache.put(tune_shape, tune_fingerprint, .{ .candidate = tune_base, .median_us = 70 });
+    var queue: [2]Refiner.Job = undefined;
+    var refiner = Refiner.init(&queue);
+    const exact = verdict_cache.Evidence.compare(&.{ 1, -0.0 }, &.{ 1, -0.0 }).?;
+    const approx = verdict_cache.Evidence.compare(&.{ 0, 1, -0.0 }, &.{ 0.00005, 1, 0.0 }).?;
+    try t.expect(!approx.bit_exact);
+    try t.expect(verdict_cache.Evidence.compare(&.{std.math.inf(f32)}, &.{1}) == null);
+    const nan: f32 = @bitCast(@as(u32, 0x7f810000));
+    try t.expect(verdict_cache.Evidence.compare(&.{nan}, &.{nan}).?.bit_exact);
+    try t.expect(verdict_cache.Evidence.compare(&.{nan}, &.{std.math.nan(f32)}) == null);
+
+    var strict = split_job;
+    strict.policy = .strict_0ulp;
+    try refiner.enqueue(strict);
+    try t.expect(refiner.next(&cache, false) == null);
+    const interrupted = refiner.next(&cache, true).?;
+    try t.expect(refiner.next(&cache, false) == null);
+    try t.expectEqual(.stale, refiner.record(&cache, interrupted.ticket, 100, null));
+    try t.expectEqual(.verification_failed, try quartet(&refiner, &cache, .{ 100, 82, 84, 106 }, approx));
+    try refiner.enqueue(split_job);
+    try t.expectEqual(.noisy, try quartet(&refiner, &cache, .{ 100, 82, 94, 106 }, exact));
+    try refiner.enqueue(split_job);
+    try t.expectEqual(.not_faster, try quartet(&refiner, &cache, .{ 100, 101, 103, 106 }, exact));
+    try t.expectEqual(tune_base, cache.get(tune_shape, tune_fingerprint).?.candidate);
+    try refiner.enqueue(split_job);
+    try t.expectEqual(.promoted, try quartet(&refiner, &cache, .{ 100, 82, 84, 106 }, approx));
+    const winner = cache.getVerified(tune_shape, tune_fingerprint, .fast_approx).?;
+    try t.expectEqual(split_job.candidate, winner.candidate);
+    try t.expectEqual(@as(f64, 83), winner.median_us);
+    try t.expect(cache.getVerified(tune_shape, tune_fingerprint, .strict_0ulp) == null);
+    const bytes = try cache.toBytes(t.allocator);
+    defer t.allocator.free(bytes);
+    var reload = verdict_cache.VerdictCache.init(t.allocator);
+    defer reload.deinit();
+    try reload.fromBytes(bytes);
+    try t.expectEqualDeep(winner, reload.getVerified(tune_shape, tune_fingerprint, .fast_approx).?);
+    try t.expect(reload.getVerified(tune_shape, tune_fingerprint, .strict_0ulp) == null);
+}
+
+test "idle refinement prioritizes heat and removes drift at uneven caller timestamps" {
+    const t = std.testing;
+    var cache = verdict_cache.VerdictCache.init(t.allocator);
+    defer cache.deinit();
+    const baseline: verdict_cache.MeasuredVerdict = .{ .candidate = tune_base, .median_us = 100 };
+    try cache.put(tune_shape, tune_fingerprint, baseline);
+    var cold = split_job;
+    cold.shape.epilogue_hash = 1;
+    cold.heat = 3;
+    try cache.put(cold.shape, cold.fingerprint, baseline);
+    var queue: [2]Refiner.Job = undefined;
+    var refiner = Refiner.init(&queue);
+    try refiner.enqueue(cold);
+    try refiner.enqueue(split_job);
+    try refiner.enqueue(split_job); // Duplicate hot job still fits a full queue.
+    const epoch = 0xff00_ff00_ff00_ff00;
+    const exact = verdict_cache.Evidence.compare(&.{1}, &.{1}).?;
+    for ([_]u64{ 10, 20, 30, 90 }, [_]f64{ 100, 110, 120, 180 }, 0..) |tick, us, i| {
+        const task = refiner.next(&cache, true).?;
+        try t.expect(task.shape.eql(tune_shape));
+        try t.expectEqual(if (i == 3) Refiner.Outcome.not_faster else .pending, refiner.recordTimed(&cache, task.ticket, us, epoch + tick, exact));
+    }
+    const task = refiner.next(&cache, true).?;
+    try t.expect(task.shape.eql(cold.shape));
+    try t.expectEqual(.invalid_sample, refiner.record(&cache, task.ticket, std.math.nan(f64), null));
+}
+
+test "an intervening cache replacement makes an otherwise winning idle refinement stale" {
+    const t = std.testing;
+    var cache = verdict_cache.VerdictCache.init(t.allocator);
+    defer cache.deinit();
+    try cache.put(tune_shape, tune_fingerprint, .{ .candidate = tune_base, .median_us = 100 });
+    var queue: [1]Refiner.Job = undefined;
+    var refiner = Refiner.init(&queue);
+    var strict = split_job;
+    strict.policy = .strict_0ulp;
+    const exact = verdict_cache.Evidence.compare(&.{1}, &.{1}).?;
+    try refiner.enqueue(strict);
+    for ([_]f64{ 100, 81, 80 }) |ts| {
+        const req = refiner.next(&cache, true).?;
+        try t.expectEqual(.pending, refiner.record(&cache, req.ticket, ts, exact));
+    }
+    var other = tune_base;
+    other.tile_n *= 2;
+    try cache.put(tune_shape, tune_fingerprint, .{ .candidate = other, .median_us = 99 });
+    try t.expectEqual(.stale, refiner.record(&cache, refiner.next(&cache, true).?.ticket, 97, null));
+    try t.expectEqual(other, cache.get(tune_shape, tune_fingerprint).?.candidate);
+    // The same exact B results succeed with an unchanged baseline.
+    try refiner.enqueue(strict);
+    try t.expectEqual(.promoted, try quartet(&refiner, &cache, .{ 100, 81, 80, 97 }, exact));
+    try t.expectEqual(strict.candidate, cache.getVerified(tune_shape, tune_fingerprint, .strict_0ulp).?.candidate);
+}
+
 test {
     _ = ir;
     _ = caps;
@@ -190,6 +436,13 @@ comptime {
 
 fn freestandingProbe(memory: [*]u8, len: usize) callconv(.c) u8 {
     var fixed = std.heap.FixedBufferAllocator.init(memory[0..len]);
-    checkCore(fixed.allocator()) catch return 1;
-    return 0;
+    const allocator = fixed.allocator();
+    checkCore(allocator) catch return 1;
+    checkLayerSplit(allocator) catch return 2;
+    const bits: [32]u16 = @splat(0x7f81);
+    var encoded: [72]u8 = undefined;
+    const s = quant.lbf11.encode(&bits, &encoded) catch return 3;
+    var decoded: [32]u16 = undefined;
+    quant.lbf11.decode(s, &decoded) catch return 4;
+    return if (std.mem.eql(u16, &bits, &decoded)) 0 else 5;
 }

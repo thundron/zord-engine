@@ -4,6 +4,16 @@ const std = @import("std");
 const core = @import("zord_core");
 pub const ir = core.ir;
 pub const CodecId = core.quant_codec.CodecId;
+const lbf11 = core.quant_codec.lbf11;
+
+// Emitted shaders specialize these wire constants (including the other
+// backends importing this contract). Make layout changes fail conspicuously.
+comptime {
+    if (lbf11.block_elems != 32 or lbf11.offset_bytes != 4 or lbf11.raw_bytes != 64 or
+        lbf11.base_offset != 12 or lbf11.field_offset != 13 or lbf11.escape_offset != 45 or lbf11.max_base != 249)
+        @compileError("update all LBF11 shader pack and weight templates for the new layout");
+}
+
 pub const EpilogueChain = ir.EpilogueChain;
 
 pub const Error = error{ InvalidShape, InvalidEpilogue, UnsupportedCodec, UnsupportedKernel };
@@ -23,7 +33,16 @@ pub const Matmul = struct {
     tile_m: u32 = 4,
     tile_n: u32 = 8,
     tile_k: u32 = 32,
+    /// Metal only: true uses native 8x8 matrix tiles, false uses scalar
+    /// tiles. Null preserves the existing Metal schedule selection.
+    use_mma: ?bool = null,
     epilogue: EpilogueChain = .{},
+
+    pub fn withCooperativeCaps(p: Matmul, features: core.caps.CooperativeCaps) Matmul {
+        var result = p;
+        result.use_mma = features.allowsSimdgroupMma();
+        return result;
+    }
 };
 /// NCHW activations, OIHW weights (I is in_c/groups); symmetric zero padding.
 pub const Conv2d = struct {
@@ -511,7 +530,8 @@ pub const KernelSpec = union(enum) {
 /// Tensor buffers are row-major, dense, and zero-based. GPU slot 0 is output
 /// (usually f32), 1 is input, 2 is RHS / K / weights, and 3 is V or u32
 /// indices. Argmax outputs u32; copy treats input/output as raw 32-bit words.
-/// Linear weight rows are [N,K] and little-endian;
+/// Linear weight rows are [N,K] and little-endian (LBF11 uses one indexed
+/// stream per matrix, produced by quant_codec.lbf11.encode);
 /// for SPIR-V, pad only the *end of the weight buffer* to a multiple of four
 /// bytes. Align Metal weight bindings to at least 8 bytes for half4 loads.
 /// Slots 4+ are f32 epilogue tensors, in first-use order by IR ValueId (except
@@ -882,6 +902,7 @@ pub fn geometry(codec: CodecId) Error!core.quant_codec.BlockGeometry {
         .f32,
         .f16,
         .bf16,
+        .lbf11,
         .gguf_q4_0,
         .gguf_q8_0,
         .gguf_q4_k,
@@ -899,11 +920,14 @@ pub fn geometry(codec: CodecId) Error!core.quant_codec.BlockGeometry {
     return (core.quant_codec.lookup(codec) orelse return error.UnsupportedCodec).geometry;
 }
 
-/// Byte count of a single [N,K] matrix (no inter-row or inter-matrix padding).
-/// Trellis codecs are laid out in [K/16,N/16] tiles, not logical rows.
-/// Reserve up to three bytes at the end for an aligned SPIR-V word load.
+/// Exact byte count for a fixed-size [N,K] weight representation. LBF11
+/// callers use the returned encoded slice length or lbf11.maxEncodedSize
+/// for an allocation bound (there is no fixed row stride). Trellis codecs
+/// are laid out in [K/16,N/16] tiles. For SPIR-V, reserve up to three bytes
+/// at the end for an aligned word load.
 pub fn matrixBytes(codec: CodecId, k: u32, n: u32) Error!u32 {
     const g = try geometry(codec);
+    if (g.variable_size) return error.UnsupportedCodec;
     const elements = try product(&.{ k, n });
     const bytes = if (core.quant_codec.exl3Rate(codec) != null) blk: {
         if (k % 16 != 0 or n % 16 != 0) return error.InvalidShape;
@@ -914,7 +938,10 @@ pub fn matrixBytes(codec: CodecId, k: u32, n: u32) Error!u32 {
 }
 
 fn weightsFit(codec: CodecId, k: u32, n: u32) Error!void {
-    _ = try matrixBytes(codec, k, n);
+    if (codec == .lbf11) {
+        if (k % lbf11.block_elems != 0) return error.InvalidShape;
+        _ = lbf11.maxEncodedSize(try product(&.{ k, n })) catch return error.InvalidShape;
+    } else _ = try matrixBytes(codec, k, n);
 }
 
 pub fn bindingValue(op: ir.EpilogueOp) ?ir.ValueId {
@@ -970,11 +997,13 @@ fn ceilDiv(x: u32, y: u32) u32 {
     return x / y + @intFromBool(x % y != 0);
 }
 
-fn matrixTile(p: Matmul) bool {
-    // Include the default runtime schedule, padding the four-row tile to
-    // the native extent. Leave the other tile choices on the generic path.
-    return p.tile_n == 8 and ((p.tile_m == 8 and p.tile_k == 8) or
-        (p.m >= 4 and p.tile_m == 4 and p.tile_k == 32));
+fn matrixTileRows(p: Matmul) ?u32 {
+    if (p.use_mma) |enabled| return if (enabled) 8 else null;
+    // Preserve the established implicit schedules, including the four-row
+    // runtime schedule, padded to the native extent.
+    if (p.tile_n == 8 and ((p.tile_m == 8 and p.tile_k == 8) or
+        (p.m >= 4 and p.tile_m == 4 and p.tile_k == 32))) return p.tile_m;
+    return null;
 }
 
 /// Use dispatchThreadgroups (full groups), not a non-uniform dispatchThreads.
@@ -994,11 +1023,14 @@ pub fn dispatchCodegen(spec: CodegenSpec, simd_width: u32) Error!Dispatch {
             return .{ .groups = .{ ceilDiv(p.n, p.rows_per_wg), 1, 1 }, .local = .{ @intCast(threads), 1, 1 } };
         },
         .matmul_tiled => |p| {
-            if (p.tile_k * (p.tile_m + p.tile_n) > 8192) return error.InvalidShape;
-            const gx = ceilDiv(p.n, p.tile_n);
-            const gy = ceilDiv(p.m, p.tile_m);
-            if (@as(u64, gx) * p.tile_n > 1 << 32 or @as(u64, gy) * p.tile_m > 1 << 32) return error.InvalidShape;
-            return .{ .groups = .{ gx, gy, 1 }, .local = if (matrixTile(p)) .{ simd_width, 1, 1 } else .{ p.tile_n, p.tile_m, 1 } };
+            const mma_rows = matrixTileRows(p);
+            const tm = mma_rows orelse p.tile_m;
+            const tn = if (mma_rows != null) 8 else p.tile_n;
+            if (mma_rows == null and p.tile_k * (tm + tn) > 8192) return error.InvalidShape;
+            const gx = ceilDiv(p.n, tn);
+            const gy = ceilDiv(p.m, tm);
+            if (@as(u64, gx) * tn > 1 << 32 or @as(u64, gy) * tm > 1 << 32) return error.InvalidShape;
+            return .{ .groups = .{ gx, gy, 1 }, .local = if (mma_rows != null) .{ simd_width, 1, 1 } else .{ tn, tm, 1 } };
         },
         .reduce_norm => |p| if (p.kind != .max_pool2d) return .{ .groups = .{ p.rows, 1, 1 }, .local = .{ simd_width, 1, 1 } },
         .sdpa_decode => |p| {
@@ -1018,6 +1050,79 @@ pub fn dispatchCodegen(spec: CodegenSpec, simd_width: u32) Error!Dispatch {
         else => {},
     }
     return .{ .groups = .{ ceilDiv(n, simd_width), 1, 1 }, .local = .{ simd_width, 1, 1 } };
+}
+
+/// Standalone parallel pack job, deliberately not a runtime CodegenSpec tag.
+/// Slot 1 contains raw little-endian BF16, slot 0 receives one aligned
+/// lbf11.record_bytes scratch record per block. Finalize with compactRecords.
+pub const Lbf11Pack = struct {
+    elements: u32,
+
+    pub fn blocks(p: Lbf11Pack) Error!u32 {
+        if (p.elements == 0) return error.InvalidShape;
+        const bytes = lbf11.maxEncodedSize(p.elements) catch return error.InvalidShape;
+        return @intCast((bytes - lbf11.offset_bytes) / lbf11.record_bytes);
+    }
+};
+
+pub fn dispatchLbf11Pack(p: Lbf11Pack, simd_width: u32) Error!Dispatch {
+    if (simd_width != 32 and simd_width != 64) return error.InvalidShape;
+    return .{ .groups = .{ ceilDiv(try p.blocks(), simd_width), 1, 1 }, .local = .{ simd_width, 1, 1 } };
+}
+
+/// Encode independent blocks in parallel; the host compacts the variable
+/// payloads afterwards. Every store is within the invocation's own record.
+pub fn emitLbf11Pack(allocator: std.mem.Allocator, p: Lbf11Pack) (Error || std.mem.Allocator.Error)![]u8 {
+    var s: Source = .{ .allocator = allocator };
+    defer s.bytes.deinit(allocator);
+    try s.write("#include <metal_stdlib>\nusing namespace metal;\n");
+    try s.constant("BLOCKS", try p.blocks());
+    try s.write(
+        \\kernel void zord_kernel(device uint* out [[buffer(0)]], device const ushort* src [[buffer(1)]],
+        \\                        uint i [[thread_position_in_grid]]) {
+        \\    if (i >= BLOCKS) return;
+        \\    src += i*32u;
+        \\    out += i*17u;
+        \\    device uchar* payload = (device uchar*)(out+1u);
+        \\    uint lo=255u, hi=0u;
+        \\    ushort bits[32];
+        \\    for (uint j=0u; j<32u; ++j) {
+        \\        bits[j]=src[j];
+        \\        uint e=(bits[j]>>7u)&255u;
+        \\        lo=min(lo,e); hi=max(hi,e);
+        \\    }
+        \\    uint base=min(lo,249u), hits=32u;
+        \\    if (hi-lo>6u) {
+        \\        uchar hist[256]={0};
+        \\        for (uint j=0u; j<32u; ++j) ++hist[(bits[j]>>7u)&255u];
+        \\        uint window=0u;
+        \\        for (uint j=0u; j<7u; ++j) window+=hist[lo+j];
+        \\        hits=window;
+        \\        for (uint j=lo+1u; j<=min(hi,249u); ++j) {
+        \\            window=window-hist[j-1u]+hist[j+6u];
+        \\            if (window>hits) { base=j; hits=window; }
+        \\        }
+        \\    }
+        \\    if (77u-hits>=64u) {
+        \\        out[0]=64u;
+        \\        for (uint j=0u; j<16u; ++j) out[j+1u]=uint(bits[2u*j])|(uint(bits[2u*j+1u])<<16u);
+        \\        return;
+        \\    }
+        \\    out[0]=77u-hits;
+        \\    payload[12]=uchar(base);
+        \\    uint3 planes=uint3(0u);
+        \\    uint tail=45u;
+        \\    for (uint j=0u; j<32u; ++j) {
+        \\        uint b=bits[j], e=(b>>7u)&255u, code=e-base;
+        \\        if (code>6u) { payload[tail++]=uchar(e); code=7u; }
+        \\        payload[13u+j]=uchar(((b>>8u)&128u)|(b&127u));
+        \\        planes |= ((uint3(code)>>uint3(0u,1u,2u))&1u)<<j;
+        \\    }
+        \\    out[1]=planes.x; out[2]=planes.y; out[3]=planes.z;
+        \\}
+        \\
+    );
+    return s.bytes.toOwnedSlice(allocator);
 }
 
 const Source = struct {
@@ -1240,6 +1345,24 @@ fn emitWeight(s: *Source, codec: CodecId, k: u32, n: u32) !void {
         .f32 => try s.write("inline float weight(device const float* w, uint row, uint j) { return w[row*K+j]; }\n"),
         .f16 => try s.write("inline float weight(device const half* w, uint row, uint j) { return float(w[row*K+j]); }\n"),
         .bf16 => try s.write("inline float weight(device const ushort* w, uint row, uint j) { return as_type<float>(uint(w[row*K+j]) << 16u); }\n"),
+        .lbf11 => try s.write(
+            \\inline uint lbf_word(device const uchar* p) {
+            \\    return uint(p[0]) | (uint(p[1]) << 8u) | (uint(p[2]) << 16u) | (uint(p[3]) << 24u);
+            \\}
+            \\inline float weight(device const uchar* w, uint row, uint j) {
+            \\    uint block = (row*K+j)/32u, i = j%32u;
+            \\    device const uint* offsets = (device const uint*)w;
+            \\    uint begin = offsets[block], size = offsets[block+1u] - begin;
+            \\    device const uchar* b = w + begin;
+            \\    if (size == 64u) return as_type<float>((uint(b[2u*i]) | (uint(b[2u*i+1u]) << 8u)) << 16u);
+            \\    uint p = lbf_word(b), q = lbf_word(b+4u), r = lbf_word(b+8u);
+            \\    uint code = ((p>>i)&1u) | (((q>>i)&1u)<<1u) | (((r>>i)&1u)<<2u);
+            \\    uint e = code != 7u ? uint(b[12])+code : uint(b[45u+popcount(p&q&r&((1u<<i)-1u))]);
+            \\    uint sm = b[13u+i];
+            \\    return as_type<float>(((sm&128u)<<24u) | (e<<23u) | ((sm&127u)<<16u));
+            \\}
+            \\
+        ),
         else => {
             const g = try geometry(codec);
             try s.constant("BLOCK_BYTES", g.block_bytes);
@@ -1403,7 +1526,7 @@ fn emitMatvec(s: *Source, p: Matvec) !void {
 }
 
 fn emitMatmul(s: *Source, p: Matmul) !void {
-    if (matrixTile(p)) return emitCooperativeMatmul(s, p);
+    if (matrixTileRows(p)) |rows| return emitCooperativeMatmul(s, p, rows);
     try emitWeight(s, p.codec_id, p.k, p.n);
     try s.constant("M", p.m);
     try s.constant("N", p.n);
@@ -1441,12 +1564,12 @@ fn emitMatmul(s: *Source, p: Matmul) !void {
     try finish(s, p.epilogue, b, "i", "n");
 }
 
-fn emitCooperativeMatmul(s: *Source, p: Matmul) !void {
+fn emitCooperativeMatmul(s: *Source, p: Matmul, rows: u32) !void {
     try s.write("#include <metal_simdgroup_matrix>\n");
     try emitWeight(s, p.codec_id, p.k, p.n);
     try s.constant("M", p.m);
     try s.constant("N", p.n);
-    try s.constant("TM", p.tile_m);
+    try s.constant("TM", rows);
     const b = try epilogueBindings(p.epilogue);
     try s.print("kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]], device const {s}* w [[buffer(2)]]", .{weightType(p.codec_id)});
     try epiArguments(s, b);

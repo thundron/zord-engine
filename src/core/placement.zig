@@ -534,11 +534,22 @@ const Search = struct {
         return .{ .target = target, .domain = domain, .compute_us = timing.us, .transfer_us = transfer };
     }
 
-    fn remaining(self: *const Search, domain: usize, execution: usize, local_free: u64) u64 {
+    fn route(self: *Search, src: usize, dst: usize, bytes: u64, execution: usize, local_free: u64) ?Wide {
+        return (RouteScratch{ .network = self.network, .free_bytes = self.free_bytes, .distances = self.distances, .visited = self.visited }).route(src, dst, bytes, execution, local_free);
+    }
+};
+
+const RouteScratch = struct {
+    network: *const Network,
+    free_bytes: []const u64,
+    distances: []Wide,
+    visited: []bool,
+
+    fn remaining(self: RouteScratch, domain: usize, execution: usize, local_free: u64) u64 {
         return if (domain == execution) local_free else self.free_bytes[domain];
     }
 
-    fn route(self: *Search, src: usize, dst: usize, bytes: u64, execution: usize, local_free: u64) ?Wide {
+    fn route(self: RouteScratch, src: usize, dst: usize, bytes: u64, execution: usize, local_free: u64) ?Wide {
         if (src == dst or bytes == 0) return 0;
         @memset(self.distances, infinity);
         @memset(self.visited, false);
@@ -576,6 +587,346 @@ fn reserve(free: *u64, bytes: u64) bool {
     free.* -= bytes;
     return true;
 }
+
+/// Serial, ordered layer chain. Weights and KV survive the step; KV is
+/// always resident on the executor. Workspace includes local activations
+/// (including input/output buffers); activation_bytes is the outgoing link
+/// payload, ignored on the final layer.
+pub const LayerFootprint = struct {
+    weight_bytes: u64,
+    flops: u64,
+    kv_bytes: u64 = 0,
+    activation_bytes: u64 = 0,
+    workspace_bytes: u64 = 0,
+};
+
+pub const LayerOptions = struct {
+    /// Per-device extra reserved memory, in topology order. Shared devices
+    /// use host_headroom_bytes instead; their per-device entry must be zero.
+    device_headroom_bytes: []const u64 = &.{},
+    host_headroom_bytes: u64 = 0,
+    nvme_capacity_bytes: u64 = 0,
+    /// Zero disables the implicit host CPU executor (RAM can still offload).
+    host_tflops: f64 = 0,
+    max_search_states: u64 = 1_000_000,
+};
+
+pub const LayerPlacement = struct {
+    weights: MemoryDomain,
+    target: ExecutionTarget,
+    compute_us: f64,
+    dram_us: f64,
+    /// Weight fetch plus incoming activation, if any.
+    transfer_us: f64,
+};
+
+pub const LayerPlan = struct {
+    layers: []LayerPlacement,
+    /// Peak reservation: weights + KV + largest local workspace/staging
+    /// requirement + requested headroom. Transient relays use free capacity.
+    device_reserved_bytes: []u64,
+    host_reserved_bytes: u64,
+    nvme_used_bytes: u64,
+    estimated_step_us: f64,
+    search_states: u64,
+
+    pub fn deinit(self: *LayerPlan, allocator: Allocator) void {
+        allocator.free(self.device_reserved_bytes);
+        allocator.free(self.layers);
+        self.* = undefined;
+    }
+};
+
+/// Exact bounded split-point search for a layer chain. Each (weight home,
+/// executor) pair can own one contiguous span, in any order. A resident
+/// accelerator span must run locally; RAM and NVMe may each supply multiple
+/// executors, with capacity shared across those spans. The same executor can
+/// run its resident span and offloaded spans. This is not a general graph scheduler;
+/// for independently assignable tensor homes use solvePlacement instead.
+///
+/// Costs serialize FLOPs/TFLOP/s plus local weight/KV reads/GB/s, weight
+/// staging when remote, and directed activation transfers at split points.
+/// Uses the same sparse pairwise topology and routing as solvePlacement.
+/// Ties retain the first assignment (resident topology order, then offload
+/// tier and executor order). A search limit returns an error, not a heuristic
+/// plan disguised as an optimum. Execution and transfers do not overlap.
+pub fn solveLayerPlacement(allocator: Allocator, layers: []const LayerFootprint, topology: *const caps.MachineTopology, options: LayerOptions) Error!LayerPlan {
+    if (!finiteNonnegative(options.host_tflops) or (options.host_tflops > 0 and topology.cpu_cores.value == 0) or
+        (options.device_headroom_bytes.len != 0 and options.device_headroom_bytes.len != topology.devices.len)) return error.InvalidOptions;
+    const result = try allocator.alloc(LayerPlacement, layers.len);
+    errdefer allocator.free(result);
+    const device_used = try allocator.alloc(u64, topology.devices.len);
+    errdefer allocator.free(device_used);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    const net = try Network.init(temp, topology, .{ .nvme_capacity_bytes = options.nvme_capacity_bytes });
+    const free = try temp.alloc(u64, net.domains.len);
+    for (free, net.domains) |*f, d| f.* = d.capacity;
+    if (!reserve(&free[host], options.host_headroom_bytes)) return error.Infeasible;
+    for (options.device_headroom_bytes, net.device_domains[0..options.device_headroom_bytes.len]) |bytes, d| {
+        if (d == host and bytes != 0) return error.InvalidOptions;
+        if (!reserve(&free[d], bytes)) return error.Infeasible;
+    }
+    var places: std.ArrayList(LayerChoice) = .empty;
+    const host_bw = topology.host_ram_bw_gbs.value;
+    for (topology.devices, net.device_domains, 0..) |d, memory, i| {
+        if (!finiteNonnegative(d.dram_bw_gbs.value) or !finiteNonnegative(d.fp16_tflops.value)) return error.InvalidTopology;
+        try places.append(temp, .{
+            .home = memory,
+            .memory = memory,
+            .target = .{ .device = @intCast(i) },
+            .tflops = d.fp16_tflops.value,
+            .bw = if (memory == host) @min(host_bw, d.dram_bw_gbs.value) else d.dram_bw_gbs.value,
+        });
+    }
+    if (options.host_tflops > 0) try places.append(temp, .{ .home = host, .memory = host, .target = .host_cpu, .tflops = options.host_tflops, .bw = host_bw });
+    const residents = places.items.len;
+    for ([_]usize{ host, storage }) |tier| {
+        if (net.domains[tier].capacity == 0) continue;
+        for (0..residents) |i| {
+            var place = places.items[i];
+            if (place.home == tier) continue;
+            place.home = tier;
+            try places.append(temp, place);
+        }
+    }
+    const used = try temp.alloc(bool, places.items.len);
+    const peaks = try temp.alloc(u64, net.domains.len);
+    @memset(used, false);
+    @memset(peaks, 0);
+    @memset(device_used, 0);
+    const suffix = try temp.alloc(LayerSearch.Suffix, layers.len + 1);
+    suffix[layers.len] = .{ .weight_bytes = 0, .local_us = 0 };
+    var i = layers.len;
+    while (i != 0) {
+        i -= 1;
+        var cheapest = infinity;
+        for (places.items[0..residents]) |place| cheapest = @min(cheapest, place.compute(layers[i]) + place.dram(layers[i]));
+        if (cheapest == infinity) return error.Infeasible;
+        suffix[i] = .{ .weight_bytes = suffix[i + 1].weight_bytes + layers[i].weight_bytes, .local_us = suffix[i + 1].local_us + cheapest };
+    }
+    var search: LayerSearch = .{
+        .layers = layers,
+        .choices = places.items,
+        .routes = .{ .network = &net, .free_bytes = free, .distances = try temp.alloc(Wide, net.domains.len), .visited = try temp.alloc(bool, net.domains.len) },
+        .free = free,
+        .peaks = peaks,
+        .used = used,
+        .suffix = suffix,
+        .available = try temp.alloc(LayerSearch.Availability, net.domains.len),
+        .host_bw = host_bw,
+        .nvme_bw = topology.nvme_read_bw_gbs.value,
+        .frames = try temp.alloc(LayerSearch.Frame, layers.len),
+        .trial = try temp.alloc(LayerPlacement, layers.len),
+        .budget = options.max_search_states,
+        .plan = .{
+            .layers = result,
+            .device_reserved_bytes = device_used,
+            .host_reserved_bytes = 0,
+            .nvme_used_bytes = 0,
+            .estimated_step_us = 0,
+            .search_states = 0,
+        },
+    };
+    try search.run();
+    if (search.best == infinity) return error.Infeasible;
+    if (search.best > std.math.floatMax(f64)) return error.CostOverflow;
+    search.plan.estimated_step_us = @floatCast(search.best);
+    search.plan.search_states = options.max_search_states - search.budget;
+    return search.plan;
+}
+
+const LayerChoice = struct {
+    home: usize,
+    memory: usize,
+    target: ExecutionTarget,
+    tflops: f64,
+    bw: f64,
+
+    fn compute(place: LayerChoice, layer: LayerFootprint) Wide {
+        return layerTime(layer.flops, place.tflops, 1_000_000);
+    }
+
+    fn dram(place: LayerChoice, layer: LayerFootprint) Wide {
+        return layerTime(@as(u128, layer.weight_bytes) + layer.kv_bytes, place.bw, 1000);
+    }
+};
+
+fn layerTime(amount: u128, throughput: f64, scale: Wide) Wide {
+    if (amount == 0) return 0;
+    if (throughput == 0) return infinity;
+    return @as(Wide, @floatFromInt(amount)) / (@as(Wide, throughput) * scale);
+}
+
+const LayerSearch = struct {
+    const Suffix = struct { weight_bytes: u128, local_us: Wide };
+    const Availability = struct { home: bool = false, resident: bool = false };
+    const Frame = struct {
+        next: usize = 0,
+        choice: usize = undefined,
+        old_peak: u64 = undefined,
+        new_span: bool = undefined,
+        prefix: Wide = undefined,
+    };
+
+    layers: []const LayerFootprint,
+    choices: []const LayerChoice,
+    routes: RouteScratch,
+    free: []u64,
+    peaks: []u64,
+    used: []bool,
+    suffix: []const Suffix,
+    available: []Availability,
+    host_bw: f64,
+    nvme_bw: f64,
+    frames: []Frame,
+    trial: []LayerPlacement,
+    budget: u64,
+    best: Wide = infinity,
+    plan: LayerPlan,
+
+    fn run(s: *LayerSearch) Error!void {
+        @memset(s.frames, .{});
+        var depth: usize = 0;
+        enumerate: while (true) {
+            if (depth == s.layers.len) {
+                s.evaluate();
+                if (s.best == 0) return;
+            } else {
+                const f = &s.frames[depth];
+                const layer = s.layers[depth];
+                const prev = if (depth == 0) null else s.frames[depth - 1];
+                const base = if (prev) |p| p.prefix else 0;
+                while (f.next < s.choices.len) {
+                    if (s.budget == 0) return error.SearchLimitExceeded;
+                    s.budget -= 1;
+                    const choice = f.next;
+                    f.next += 1;
+                    const place = s.choices[choice];
+                    const new_span = if (prev) |p| p.choice != choice else true;
+                    if (new_span and s.used[choice]) continue;
+                    const local = place.compute(layer) + place.dram(layer);
+                    if (base + local >= s.best) continue;
+                    const old_peak = s.apply(layer, place) orelse continue;
+                    f.choice = choice;
+                    f.old_peak = old_peak;
+                    f.new_span = new_span;
+                    s.used[choice] = true;
+                    // Partial assignments have more free relay space, so these
+                    // route prices lower-bound their prices in a complete plan.
+                    if (s.transfers(depth, place)) |transfer| {
+                        f.prefix = base + (local + transfer);
+                        if (f.prefix < s.best and s.canImprove(depth + 1, choice, f.prefix)) {
+                            depth += 1;
+                            continue :enumerate;
+                        }
+                    }
+                    s.undo(depth);
+                }
+                f.next = 0;
+            }
+            if (depth == 0) return;
+            depth -= 1;
+            s.undo(depth);
+        }
+    }
+
+    fn canImprove(s: *LayerSearch, next: usize, active: usize, prefix: Wide) bool {
+        if (next == s.layers.len) return true;
+        // Relax the remaining problem: split weights fractionally, ignore
+        // future KV/workspace, use the cheapest local roof for each layer,
+        // and charge transfer time only for the *unavoidable* streamed bytes.
+        @memset(s.available, .{});
+        for (s.choices, s.used, 0..) |place, used, i| {
+            if (used and i != active) continue;
+            const a = &s.available[place.home];
+            a.home = true;
+            a.resident = a.resident or place.home == place.memory;
+        }
+        var resident: u128 = 0;
+        var not_storage: u128 = 0;
+        for (s.available, s.free, 0..) |a, bytes, d| {
+            if (d != storage and a.home) not_storage += bytes;
+            if (a.resident) resident += bytes;
+        }
+        const todo = s.suffix[next];
+        const nvme_bytes = todo.weight_bytes -| not_storage;
+        if (nvme_bytes != 0 and (!s.available[storage].home or nvme_bytes > s.free[storage])) return false;
+        if (s.best == infinity) return true;
+        const remote = todo.weight_bytes -| resident;
+        const transfer = layerTime(nvme_bytes, s.nvme_bw, 1000) + layerTime(remote - nvme_bytes, @max(s.host_bw, s.nvme_bw), 1000);
+        const relaxed = prefix + (todo.local_us + transfer);
+        // The relaxed sums use a different grouping from the leaf's serial
+        // sum. Bias pruning conservatively by more than their rounding bound.
+        const rounding = 8 * std.math.floatEps(Wide) * @as(Wide, @floatFromInt(s.layers.len + 1));
+        return relaxed <= s.best * (1 + rounding);
+    }
+
+    fn apply(s: *LayerSearch, layer: LayerFootprint, place: LayerChoice) ?u64 {
+        const old_peak = s.peaks[place.memory];
+        const stage = if (place.home != place.memory) layer.weight_bytes else 0;
+        const temp = std.math.add(u64, layer.workspace_bytes, stage) catch return null;
+        const extra = temp -| old_peak;
+        if (!reserve(&s.free[place.home], layer.weight_bytes)) return null;
+        if (!reserve(&s.free[place.memory], layer.kv_bytes)) {
+            s.free[place.home] += layer.weight_bytes;
+            return null;
+        }
+        if (!reserve(&s.free[place.memory], extra)) {
+            s.free[place.memory] += layer.kv_bytes;
+            s.free[place.home] += layer.weight_bytes;
+            return null;
+        }
+        s.peaks[place.memory] = old_peak + extra;
+        return old_peak;
+    }
+
+    fn undo(s: *LayerSearch, depth: usize) void {
+        const f = s.frames[depth];
+        const place = s.choices[f.choice];
+        const layer = s.layers[depth];
+        s.free[place.memory] += s.peaks[place.memory] - f.old_peak;
+        s.free[place.memory] += layer.kv_bytes;
+        s.free[place.home] += layer.weight_bytes;
+        s.peaks[place.memory] = f.old_peak;
+        if (f.new_span) s.used[f.choice] = false;
+    }
+
+    fn transfers(s: *const LayerSearch, depth: usize, place: LayerChoice) ?Wide {
+        var cost = s.routes.route(place.home, place.memory, s.layers[depth].weight_bytes, none, 0) orelse return null;
+        if (depth != 0) {
+            const previous = s.choices[s.frames[depth - 1].choice];
+            cost += s.routes.route(previous.memory, place.memory, s.layers[depth - 1].activation_bytes, none, 0) orelse return null;
+        }
+        return cost;
+    }
+
+    fn evaluate(s: *LayerSearch) void {
+        var total: Wide = 0;
+        const net = s.routes.network;
+        for (s.layers, s.frames, s.trial, 0..) |layer, f, *trial, i| {
+            const place = s.choices[f.choice];
+            const compute = place.compute(layer);
+            const dram = place.dram(layer);
+            const transfer = s.transfers(i, place) orelse return;
+            total += (compute + dram) + transfer;
+            if (total >= s.best) return;
+            // Preserve an overflowing feasible optimum so the caller can
+            // distinguish CostOverflow from Infeasible, but don't cast it.
+            if (total > std.math.floatMax(f64)) continue;
+            trial.* = .{ .weights = net.domains[place.home].name, .target = place.target, .compute_us = @floatCast(compute), .dram_us = @floatCast(dram), .transfer_us = @floatCast(transfer) };
+        }
+        s.best = total;
+        if (total > std.math.floatMax(f64)) return;
+        @memcpy(s.plan.layers, s.trial);
+        for (net.device_domains, s.plan.device_reserved_bytes) |d, *bytes| {
+            bytes.* = if (d == host) 0 else net.domains[d].capacity - s.free[d];
+        }
+        s.plan.host_reserved_bytes = net.domains[host].capacity - s.free[host];
+        s.plan.nvme_used_bytes = net.domains[storage].capacity - s.free[storage];
+    }
+};
 
 fn testTrack(comptime T: type, value: T) caps.Tracked(T) {
     return caps.Tracked(T).init(value, .pinned);

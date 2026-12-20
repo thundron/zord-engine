@@ -4,6 +4,7 @@ const std = @import("std");
 const contract = @import("msl.zig");
 const core = @import("zord_core");
 const quant = core.quant_codec;
+const lbf11 = quant.lbf11;
 pub const KernelSpec = contract.KernelSpec;
 pub const CodegenSpec = contract.CodegenSpec;
 pub const CodecId = contract.CodecId;
@@ -68,6 +69,7 @@ fn referenceDecoder(codec: CodecId) Error!Decoder {
 /// rows. EXL3 accepts a stream of complete tiles here; use Tensor.decode to
 /// convert a whole EXL3 matrix into logical [N,K] rows.
 pub fn decodeRow(codec: CodecId, packed_bytes: []const u8, dst: []f32) Error!void {
+    if (codec == .lbf11) return lbf11.dequantRow(packed_bytes, dst);
     const row_bytes = try packedRowBytes(codec, dst.len);
     if (packed_bytes.len < row_bytes) return error.InvalidBufferSize;
     switch (codec) {
@@ -282,6 +284,7 @@ pub fn runCodegen(spec: CodegenSpec, b: Buffers) Error!void {
     const ep = try Epilogue.init(spec, b, n, ch);
     switch (spec) {
         .matvec_quant => |p| {
+            if (p.codec_id == .lbf11) return projectLbf11(1, p.k, p.n, b, ep);
             const layout = try MatrixLayout.init(p.codec_id, p.k, p.n);
             if (b.weights.len < layout.bytes or b.input.len < p.k) return error.InvalidBufferSize;
             if (layout.exl3) |tiles| {
@@ -292,6 +295,7 @@ pub fn runCodegen(spec: CodegenSpec, b: Buffers) Error!void {
             }
         },
         .matmul_tiled => |p| {
+            if (p.codec_id == .lbf11) return projectLbf11(p.m, p.k, p.n, b, ep);
             const layout = try MatrixLayout.init(p.codec_id, p.k, p.n);
             if (b.weights.len < layout.bytes or b.input.len < try bufferProduct(p.m, p.k)) return error.InvalidBufferSize;
             if (layout.exl3) |tiles| {
@@ -404,6 +408,7 @@ fn tensor(t: contract.Tensor, b: Buffers, n: usize) Error!void {
             for (i..n) |j| b.out[j] = @floatFromInt(b.input_u32[j]);
         },
         .decode => |p| {
+            if (p.codec_id == .lbf11) return lbf11.dequantRow(b.weights, b.out[0..n]);
             const layout = try MatrixLayout.init(p.codec_id, p.width, p.rows);
             if (b.weights.len < layout.bytes) return error.InvalidBufferSize;
             if (layout.exl3) |tiles| {
@@ -415,16 +420,22 @@ fn tensor(t: contract.Tensor, b: Buffers, n: usize) Error!void {
         .gather_rows => |p| {
             if (b.indices.len < p.count) return error.InvalidBufferSize;
             const dense = p.codec_id == .f32;
-            const layout = if (dense) null else try MatrixLayout.init(p.codec_id, p.width, p.rows);
+            const stream = if (p.codec_id == .lbf11) try lbf11.Stream.init(b.weights, @as(usize, p.rows) * p.width) else null;
+            const layout = if (dense or stream != null) null else try MatrixLayout.init(p.codec_id, p.width, p.rows);
             if (dense) {
                 if (b.input.len < try bufferProduct(p.rows, p.width)) return error.InvalidBufferSize;
-            } else if (b.weights.len < layout.?.bytes) return error.InvalidBufferSize;
+            } else if (layout) |l| {
+                if (b.weights.len < l.bytes) return error.InvalidBufferSize;
+            }
             for (b.indices[0..p.count], 0..) |row, i| {
                 const dst = b.out[i * p.width ..][0..p.width];
                 if (row >= p.rows) {
                     @memset(dst, 0);
                 } else if (dense) {
                     @memcpy(dst, b.input[@as(usize, row) * p.width ..][0..p.width]);
+                } else if (stream) |s| {
+                    const blocks = p.width / lbf11.block_elems;
+                    for (0..blocks) |j| lbf11.unpackBlock(s.block(@as(usize, row) * blocks + j), dst[j * lbf11.block_elems ..]);
                 } else if (layout.?.exl3) |tiles| {
                     tiles.decodeLogicalRow(b.weights, row, dst);
                 } else {
@@ -665,6 +676,37 @@ fn weightDot(comptime c: CodecId, x: []const f32, w: []const u8, begin: usize, e
     var sum = @reduce(.Add, accum);
     while (j < end) : (j += 1) sum = @mulAdd(f32, x[j], weight(c, w, j), sum);
     return sum;
+}
+
+fn projectLbf11(m: usize, k: usize, n: usize, b: Buffers, ep: Epilogue) Error!void {
+    if (b.input.len < try bufferProduct(m, k)) return error.InvalidBufferSize;
+    const s = try lbf11.Stream.init(b.weights, k * n);
+    const blocks = k / lbf11.block_elems;
+    // Reuse each small decoded block across up to four activation rows. SIMD
+    // lanes contract K; no temporary whole weight row or matrix is allocated.
+    var decoded: [lbf11.block_elems]f32 = undefined;
+    var mb: usize = 0;
+    while (mb < m) {
+        const rows = @min(4, m - mb);
+        for (0..n) |ch| {
+            var acc: [4]Vec = @splat(broadcast(0));
+            for (0..blocks) |j| {
+                lbf11.unpackBlock(s.block(ch * blocks + j), &decoded);
+                inline for (0..lbf11.block_elems / lanes) |v| {
+                    const w = load(&decoded, v * lanes);
+                    for (0..rows) |r| {
+                        const x = load(b.input, (mb + r) * k + j * lbf11.block_elems + v * lanes);
+                        acc[r] = @mulAdd(Vec, x, w, acc[r]);
+                    }
+                }
+            }
+            for (0..rows) |r| {
+                const i = (mb + r) * n + ch;
+                b.out[i] = ep.apply(@reduce(.Add, acc[r]), i, ch);
+            }
+        }
+        mb += rows;
+    }
 }
 
 fn matvec(comptime c: CodecId, p: contract.Matvec, row_bytes: usize, b: Buffers, ep: Epilogue) void {

@@ -301,6 +301,148 @@ pub fn emitCodegen(allocator: std.mem.Allocator, spec: CodegenSpec, options: Opt
     return s.bytes.toOwnedSliceSentinel(allocator, 0);
 }
 
+pub fn dispatchLbf11Pack(spec: contract.Lbf11Pack, options: Options) Error!Dispatch {
+    _ = try options.version();
+    return .{ .groups = grid(ceilDiv(try spec.blocks(), scalar_block)), .local = .{ scalar_block, 1, 1 } };
+}
+
+/// Positional arguments are the output records and raw BF16 input (slots 0,1).
+pub fn emitLbf11Pack(allocator: std.mem.Allocator, spec: contract.Lbf11Pack, options: Options) EmitError![:0]u8 {
+    _ = try dispatchLbf11Pack(spec, options);
+    var s: Source = .{ .allocator = allocator };
+    defer s.bytes.deinit(allocator);
+    try s.print(
+        \\.version 8.{d}
+        \\.target sm_{d}{d}
+        \\.address_size 64
+        \\.visible .entry zord_kernel(
+        \\    .param .u64 .ptr .global .align 4 p0,
+        \\    .param .u64 .ptr .global .align 4 p1
+        \\).reqntid {d}, 1, 1
+        \\{{
+        \\    .reg .b64 %in, %out, %a;
+        \\    .reg .b32 %r<16>;
+        \\    .reg .pred %p<3>;
+        \\    mov.u32 %r0, %ctaid.x;
+        \\    mov.u32 %r1, %tid.x;
+        \\    mad.lo.u32 %r0, %r0, {d}, %r1;
+        \\    setp.ge.u32 %p0, %r0, {d};
+        \\    @%p0 bra DONE;
+        \\    ld.param.u64 %out, [p0];
+        \\    ld.param.u64 %in, [p1];
+        \\    mad.wide.u32 %out, %r0, 68, %out;
+        \\    mad.wide.u32 %in, %r0, 64, %in;
+        \\
+    , .{ try options.version(), options.sm_major, options.sm_minor, scalar_block, scalar_block, try spec.blocks() });
+    try s.write(
+        \\    mov.u32 %r1, 0;
+        \\    mov.u32 %r2, 255;
+        \\    mov.u32 %r3, 0;
+        \\BOUNDS:
+        \\    mad.wide.u32 %a, %r1, 2, %in;
+        \\    ld.global.u16 %r4, [%a];
+        \\    bfe.u32 %r4, %r4, 7, 8;
+        \\    min.u32 %r2, %r2, %r4;
+        \\    max.u32 %r3, %r3, %r4;
+        \\    add.u32 %r1, %r1, 1;
+        \\    setp.lt.u32 %p0, %r1, 32;
+        \\    @%p0 bra BOUNDS;
+        \\    min.u32 %r5, %r2, 249;
+        \\    mov.u32 %r6, 32;
+        \\    sub.u32 %r3, %r3, %r2;
+        \\    setp.le.u32 %p0, %r3, 6;
+        \\    @%p0 bra SIZE;
+        \\    mov.u32 %r1, 0;
+        \\    mov.u32 %r6, 0;
+        \\WINDOWS:
+        \\    mad.wide.u32 %a, %r1, 2, %in;
+        \\    ld.global.u16 %r7, [%a];
+        \\    bfe.u32 %r7, %r7, 7, 8;
+        \\    max.u32 %r7, %r7, 6;
+        \\    sub.u32 %r7, %r7, 6;
+        \\    max.u32 %r7, %r7, %r2;
+        \\    mov.u32 %r8, 0;
+        \\    mov.u32 %r9, 0;
+        \\SCORE:
+        \\    mad.wide.u32 %a, %r8, 2, %in;
+        \\    ld.global.u16 %r4, [%a];
+        \\    bfe.u32 %r4, %r4, 7, 8;
+        \\    sub.u32 %r4, %r4, %r7;
+        \\    setp.le.u32 %p0, %r4, 6;
+        \\    @%p0 add.u32 %r9, %r9, 1;
+        \\    add.u32 %r8, %r8, 1;
+        \\    setp.lt.u32 %p0, %r8, 32;
+        \\    @%p0 bra SCORE;
+        \\    setp.gt.u32 %p0, %r9, %r6;
+        \\    setp.eq.u32 %p1, %r9, %r6;
+        \\    setp.lt.and.u32 %p2, %r7, %r5, %p1;
+        \\    or.pred %p0, %p0, %p2;
+        \\    @%p0 mov.u32 %r5, %r7;
+        \\    @%p0 mov.u32 %r6, %r9;
+        \\    add.u32 %r1, %r1, 1;
+        \\    setp.lt.u32 %p0, %r1, 32;
+        \\    @%p0 bra WINDOWS;
+        \\SIZE:
+        \\    sub.u32 %r6, 77, %r6;
+        \\    min.u32 %r0, %r6, 64;
+        \\    st.global.u32 [%out], %r0;
+        \\    add.u64 %out, %out, 4;
+        \\    mov.u32 %r1, 0;
+        \\    setp.ge.u32 %p0, %r6, 64;
+        \\    @%p0 bra RAW;
+        \\    st.global.u8 [%out+12], %r5;
+        \\    mov.u32 %r8, 45;
+        \\    mov.u32 %r10, 0;
+        \\    mov.u32 %r11, 0;
+        \\    mov.u32 %r12, 0;
+        \\PACK:
+        \\    mad.wide.u32 %a, %r1, 2, %in;
+        \\    ld.global.u16 %r4, [%a];
+        \\    bfe.u32 %r7, %r4, 7, 8;
+        \\    sub.u32 %r6, %r7, %r5;
+        \\    setp.gt.u32 %p0, %r6, 6;
+        \\    @%p0 mad.wide.u32 %a, %r8, 1, %out;
+        \\    @%p0 st.global.u8 [%a], %r7;
+        \\    @%p0 add.u32 %r8, %r8, 1;
+        \\    @%p0 mov.u32 %r6, 7;
+        \\    bfe.u32 %r13, %r6, 0, 1;
+        \\    bfe.u32 %r14, %r6, 1, 1;
+        \\    bfe.u32 %r15, %r6, 2, 1;
+        \\    shl.b32 %r13, %r13, %r1;
+        \\    shl.b32 %r14, %r14, %r1;
+        \\    shl.b32 %r15, %r15, %r1;
+        \\    or.b32 %r10, %r10, %r13;
+        \\    or.b32 %r11, %r11, %r14;
+        \\    or.b32 %r12, %r12, %r15;
+        \\    shr.u32 %r7, %r4, 8;
+        \\    and.b32 %r7, %r7, 128;
+        \\    and.b32 %r4, %r4, 127;
+        \\    or.b32 %r4, %r4, %r7;
+        \\    mad.wide.u32 %a, %r1, 1, %out;
+        \\    st.global.u8 [%a+13], %r4;
+        \\    add.u32 %r1, %r1, 1;
+        \\    setp.lt.u32 %p0, %r1, 32;
+        \\    @%p0 bra PACK;
+        \\    st.global.u32 [%out], %r10;
+        \\    st.global.u32 [%out+4], %r11;
+        \\    st.global.u32 [%out+8], %r12;
+        \\    bra DONE;
+        \\RAW:
+        \\    mad.wide.u32 %a, %r1, 4, %in;
+        \\    ld.global.u32 %r4, [%a];
+        \\    mad.wide.u32 %a, %r1, 4, %out;
+        \\    st.global.u32 [%a], %r4;
+        \\    add.u32 %r1, %r1, 1;
+        \\    setp.lt.u32 %p0, %r1, 16;
+        \\    @%p0 bra RAW;
+        \\DONE:
+        \\    ret;
+        \\}
+        \\
+    );
+    return s.bytes.toOwnedSliceSentinel(allocator, 0);
+}
+
 const Source = struct {
     allocator: std.mem.Allocator,
     bytes: std.ArrayList(u8) = .empty,
@@ -405,7 +547,7 @@ fn weights(spec: CodegenSpec) ?WeightSpec {
 
 fn checkCodec(codec: contract.CodecId) Error!void {
     switch (codec) {
-        .f32, .f16, .bf16, .gguf_q4_k, .gguf_q4_0, .gguf_q8_0, .fp8_e4m3, .fp8_e5m2, .nvfp4_e2m1, .ternary_i2_s => {},
+        .f32, .f16, .bf16, .lbf11, .gguf_q4_k, .gguf_q4_0, .gguf_q8_0, .fp8_e4m3, .fp8_e5m2, .nvfp4_e2m1, .ternary_i2_s => {},
         else => if (quant.exl3Rate(codec) == null) return error.UnsupportedCodec,
     }
 }
@@ -427,6 +569,7 @@ fn emitWeight(s: *Source, w: WeightSpec) !void {
     if (quant.exl3Rate(w.codec)) |rate| {
         try emitTrellis(s, w, rate);
     } else switch (w.codec) {
+        .lbf11 => try emitLbf11Weight(s, w.k),
         .f32, .f16, .bf16 => {
             try s.print(
                 \\    mad.lo.u32 %r2, %r0, {d}, %r1;
@@ -506,6 +649,75 @@ fn emitWeight(s: *Source, w: WeightSpec) !void {
         },
     }
     try s.write("    st.param.f32 [result], %f0;\n    ret;\n}\n\n");
+}
+
+fn emitLbf11Weight(s: *Source, k: u32) !void {
+    try s.print(
+        \\    shr.u32 %r2, %r1, 5;
+        \\    mad.lo.u32 %r2, %r0, {d}, %r2;
+        \\    mad.wide.u32 %a, %r2, 4, %base;
+        \\    ld.global.u32 %r4, [%a];
+        \\    ld.global.u32 %r5, [%a+4];
+        \\    sub.u32 %r5, %r5, %r4;
+        \\    and.b32 %r3, %r1, 31;
+        \\    setp.eq.u32 %p0, %r5, 64;
+        \\    @%p0 bra LBF_RAW;
+        \\
+    , .{k / 32});
+    try s.write(
+        \\    and.b32 %r6, %r4, 3;
+        \\    shl.b32 %r6, %r6, 3;
+        \\    and.b32 %r5, %r4, 0xfffffffc;
+        \\    mad.wide.u32 %a, %r5, 1, %base;
+        \\    ld.global.u32 %r7, [%a];
+        \\    ld.global.u32 %r8, [%a+4];
+        \\    ld.global.u32 %r9, [%a+8];
+        \\    ld.global.u32 %r10, [%a+12];
+        \\    shf.r.wrap.b32 %r7, %r7, %r8, %r6;
+        \\    shf.r.wrap.b32 %r8, %r8, %r9, %r6;
+        \\    shf.r.wrap.b32 %r9, %r9, %r10, %r6;
+        \\    bfe.u32 %r10, %r7, %r3, 1;
+        \\    bfe.u32 %r11, %r8, %r3, 1;
+        \\    bfe.u32 %r12, %r9, %r3, 1;
+        \\    mad.lo.u32 %r10, %r11, 2, %r10;
+        \\    mad.lo.u32 %r10, %r12, 4, %r10;
+        \\    mad.wide.u32 %a, %r4, 1, %base;
+        \\    setp.eq.u32 %p1, %r10, 7;
+        \\    @!%p1 ld.global.u8 %r11, [%a+12];
+        \\    @!%p1 add.u32 %r10, %r10, %r11;
+        \\    @%p1 and.b32 %r11, %r7, %r8;
+        \\    @%p1 and.b32 %r11, %r11, %r9;
+        \\    @%p1 bfe.u32 %r11, %r11, 0, %r3;
+        \\    @%p1 popc.b32 %r11, %r11;
+        \\    @%p1 add.u64 %a, %a, 45;
+        \\    @%p1 cvt.u64.u32 %base, %r11;
+        \\    @%p1 add.u64 %a, %a, %base;
+        \\    @%p1 ld.global.u8 %r10, [%a];
+        \\    @%p1 sub.u64 %a, %a, %base;
+        \\    @%p1 sub.u64 %a, %a, 45;
+        \\    cvt.u64.u32 %base, %r3;
+        \\    add.u64 %a, %a, %base;
+        \\    ld.global.u8 %r11, [%a+13];
+        \\    and.b32 %r12, %r11, 128;
+        \\    and.b32 %r11, %r11, 127;
+        \\    shl.b32 %r12, %r12, 24;
+        \\    shl.b32 %r11, %r11, 16;
+        \\    shl.b32 %r10, %r10, 23;
+        \\    or.b32 %r10, %r10, %r11;
+        \\    or.b32 %r10, %r10, %r12;
+        \\    bra LBF_END;
+        \\LBF_RAW:
+        \\    mad.lo.u32 %r4, %r3, 2, %r4;
+        \\    mad.wide.u32 %a, %r4, 1, %base;
+        \\    ld.global.u8 %r10, [%a];
+        \\    ld.global.u8 %r11, [%a+1];
+        \\    shl.b32 %r10, %r10, 16;
+        \\    shl.b32 %r11, %r11, 24;
+        \\    or.b32 %r10, %r10, %r11;
+        \\LBF_END:
+        \\    mov.b32 %f0, %r10;
+        \\
+    );
 }
 
 // Four scale/min pairs use low six bits; four more take their low nibbles

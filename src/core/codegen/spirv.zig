@@ -210,9 +210,11 @@ const Op = enum(u16) {
     udiv = 134,
     fdiv = 136,
     umod = 137,
+    logical_or = 166,
     logical_and = 167,
     select = 169,
     iequal = 170,
+    inot_equal = 171,
     ugt = 172,
     uge = 174,
     ult = 176,
@@ -226,6 +228,7 @@ const Op = enum(u16) {
     bit_xor = 198,
     bit_and = 199,
     bit_reverse = 204,
+    bit_count = 205,
     control_barrier = 224,
     merge_value = 245,
     loop_merge = 246,
@@ -312,7 +315,7 @@ const Loop = struct {
     end: Id,
     index: Id,
     next_index: Id,
-    slots: [2]struct { ty: Id, id: Id, next: Id } = undefined,
+    slots: [4]struct { ty: Id, id: Id, next: Id } = undefined,
     count: usize,
 
     fn get(self: Loop, i: usize) Id {
@@ -613,6 +616,110 @@ pub const SpirvBuilder = struct {
 /// stream. All arrays are storage buffers in descriptor set zero.
 pub fn emit(allocator: Allocator, spec: KernelSpec) Error![]u32 {
     return emitCodegen(allocator, spec.codegen());
+}
+
+pub fn dispatchLbf11Pack(p: contract.Lbf11Pack) contract.Error!contract.Dispatch {
+    return .{ .groups = grid(try p.blocks()), .local = local_size };
+}
+
+/// Encode aligned scratch records using only 32-bit storage buffers.
+pub fn emitLbf11Pack(allocator: Allocator, p: contract.Lbf11Pack) Error![]u32 {
+    const count = try p.blocks();
+    var b: SpirvBuilder = .{ .allocator = allocator };
+    defer b.deinit();
+    const i = try b.start(try dispatchLbf11Pack(p), false, 0);
+    const guard = try b.ifBegin(try b.cmp(.ult, i, try b.u(count)));
+    try emitLbf11Records(&b, i);
+    try b.ifEnd(guard);
+    return b.finish();
+}
+
+fn lbf11Input(b: *SpirvBuilder, src: Buffer, start: Id, i: Id) !Id {
+    return packedField(b, src, try b.ui(.iadd, start, try b.imm(.imul, i, 2)), 65535);
+}
+
+fn lbf11Exponent(b: *SpirvBuilder, bits: Id) !Id {
+    return b.imm(.bit_and, try b.imm(.shift_right_logical, bits, 7), 255);
+}
+
+fn lbf11StoreByte(b: *SpirvBuilder, out: Buffer, start: Id, byte: Id, value: Id) !void {
+    // The target byte is still zero, and this invocation exclusively owns
+    // the whole 17-word record. No subword stores or atomics are needed.
+    const index = try b.ui(.iadd, start, try b.imm(.shift_right_logical, byte, 2));
+    const shift = try b.imm(.imul, try b.imm(.bit_and, byte, 3), 8);
+    const old = try b.read(out, index);
+    try b.write(out, index, try b.ui(.bit_or, old, try b.ui(.shift_left_logical, value, shift)));
+}
+
+fn emitLbf11Records(b: *SpirvBuilder, i: Id) !void {
+    const src = try b.buffer(.uint, 1, true);
+    const out = try b.buffer(.uint, 0, false);
+    const input_byte = try b.imm(.imul, i, 64);
+    const record = try b.imm(.imul, i, 17);
+    const payload = try b.imm(.iadd, record, 1);
+    const zero: Value = .{ .ty = b.ty_u32, .id = try b.u(0) };
+    const n = try b.u(32);
+    const bounds = try b.loopBegin(n, &.{ .{ .ty = b.ty_u32, .id = try b.u(255) }, zero });
+    const e = try lbf11Exponent(b, try lbf11Input(b, src, input_byte, bounds.index));
+    const lo = try umin(b, bounds.get(0), e);
+    const hi = try b.choose(.uint, try b.cmp(.ugt, e, bounds.get(1)), e, bounds.get(1));
+    try b.loopEnd(bounds, &.{ lo, hi });
+    const narrow = try b.cmp(.ult, try b.ui(.isub, bounds.get(1), bounds.get(0)), try b.u(7));
+    const base0 = try umin(b, bounds.get(0), try b.u(249));
+    const tries = try b.choose(.uint, narrow, zero.id, n);
+    const windows = try b.loopBegin(tries, &.{ .{ .ty = b.ty_u32, .id = base0 }, zero });
+    // A window can first improve only when a new exponent enters its right
+    // end. Score those candidates (and lo) and tie-break to the lowest base.
+    const right = try lbf11Exponent(b, try lbf11Input(b, src, input_byte, windows.index));
+    const shifted = try b.imm(.isub, try b.choose(.uint, try b.cmp(.ult, right, try b.u(6)), try b.u(6), right), 6);
+    const option = try b.choose(.uint, try b.cmp(.ugt, shifted, base0), shifted, base0);
+    const score = try b.loopBegin(n, &.{zero});
+    const exp = try lbf11Exponent(b, try lbf11Input(b, src, input_byte, score.index));
+    const in_window = try b.cmp(.ult, try b.ui(.isub, exp, option), try b.u(7));
+    const next_score = try b.ui(.iadd, score.get(0), try b.choose(.uint, in_window, try b.u(1), zero.id));
+    try b.loopEnd(score, &.{next_score});
+    const better = try b.cmp(.ugt, score.get(0), windows.get(1));
+    const equal = try b.cmp(.iequal, score.get(0), windows.get(1));
+    const earlier = try b.cmp(.ult, option, windows.get(0));
+    const wins = try b.result(.logical_or, b.ty_bool, &.{ better, try b.result(.logical_and, b.ty_bool, &.{ equal, earlier }) });
+    const base_next = try b.choose(.uint, wins, option, windows.get(0));
+    const hits_next = try b.choose(.uint, wins, score.get(0), windows.get(1));
+    try b.loopEnd(windows, &.{ base_next, hits_next });
+    const hits = try b.choose(.uint, narrow, n, windows.get(1));
+    const size = try b.ui(.isub, try b.u(77), hits);
+    const compact = try b.cmp(.ult, size, try b.u(64));
+    try b.write(out, record, try b.choose(.uint, compact, size, try b.u(64)));
+    const raw = try b.ifBegin(try b.cmp(.uge, size, try b.u(64)));
+    const copy = try b.loopBegin(try b.u(16), &.{});
+    const word = try b.ui(.iadd, try b.imm(.imul, i, 16), copy.index);
+    try b.write(out, try b.ui(.iadd, payload, copy.index), try b.read(src, word));
+    try b.loopEnd(copy, &.{});
+    try b.ifEnd(raw);
+    const packed_branch = try b.ifBegin(compact);
+    try b.write(out, try b.imm(.iadd, payload, 3), windows.get(0));
+    const clear = try b.loopBegin(try b.u(12), &.{});
+    try b.write(out, try b.ui(.iadd, try b.imm(.iadd, payload, 4), clear.index), zero.id);
+    try b.loopEnd(clear, &.{});
+    const pack = try b.loopBegin(n, &.{ zero, zero, zero, .{ .ty = b.ty_u32, .id = try b.u(45) } });
+    const bits = try lbf11Input(b, src, input_byte, pack.index);
+    const exp_bits = try lbf11Exponent(b, bits);
+    const delta = try b.ui(.isub, exp_bits, windows.get(0));
+    const escaped = try b.cmp(.uge, delta, try b.u(7));
+    const save_exp = try b.ifBegin(escaped);
+    try lbf11StoreByte(b, out, payload, pack.get(3), exp_bits);
+    try b.ifEnd(save_exp);
+    const tail = try b.ui(.iadd, pack.get(3), try b.choose(.uint, escaped, try b.u(1), zero.id));
+    const code = try b.choose(.uint, escaped, try b.u(7), delta);
+    const sm = try b.ui(.bit_or, try b.imm(.bit_and, bits, 127), try b.imm(.bit_and, try b.imm(.shift_right_logical, bits, 8), 128));
+    try lbf11StoreByte(b, out, payload, try b.imm(.iadd, pack.index, 13), sm);
+    var planes: [3]Id = undefined;
+    for (&planes, 0..) |*plane, bit| {
+        const one = try b.imm(.bit_and, try b.imm(.shift_right_logical, code, @intCast(bit)), 1);
+        plane.* = try b.ui(.bit_or, pack.get(bit), try b.ui(.shift_left_logical, one, pack.index));
+    }
+    try b.loopEnd(pack, &.{ planes[0], planes[1], planes[2], tail });
+    for (0..planes.len) |pi| try b.write(out, try b.imm(.iadd, payload, @intCast(pi)), pack.get(pi));
+    try b.ifEnd(packed_branch);
 }
 
 /// Emit an owned binary SPIR-V 1.3 module for the lowered codegen contract.
@@ -1133,7 +1240,63 @@ fn tq1Digit(b: *SpirvBuilder, w: Buffer, base: Id, i: Id) !Id {
     return b.imm(.shift_right_logical, try b.imm(.imul, q, 3), 8);
 }
 
+fn lbf11Weight(b: *SpirvBuilder, w: Buffer, k: u32, row: Id, j: Id) !Id {
+    const offset_idx = try b.ui(.iadd, try b.imm(.imul, row, k / 32), try b.imm(.udiv, j, 32));
+    const base = try b.read(w, offset_idx);
+    const end = try b.read(w, try b.imm(.iadd, offset_idx, 1));
+    const lane = try b.imm(.bit_and, j, 31);
+    const raw_label = b.id();
+    const packed_label = b.id();
+    const merge = b.id();
+    const raw = try b.cmp(.iequal, try b.ui(.isub, end, base), try b.u(64));
+    try b.instruction(.selection_merge, &.{ merge, 0 });
+    try b.instruction(.branch_conditional, &.{ raw, raw_label, packed_label });
+    try b.label(raw_label);
+    const byte = try b.imm(.imul, lane, 2);
+    const raw_lo = try byteField(b, w, base, byte);
+    const raw_hi = try byteField(b, w, base, try b.imm(.iadd, byte, 1));
+    const raw_bits = try b.ui(.bit_or, try b.imm(.shift_left_logical, raw_hi, 24), try b.imm(.shift_left_logical, raw_lo, 16));
+    try b.instruction(.branch, &.{merge});
+    try b.label(packed_label);
+    // Payloads need not start on a word. Read four adjacent aligned words
+    // (all within the padded buffer), then funnel each pair into one plane.
+    const word = try b.imm(.shift_right_logical, base, 2);
+    const shift = try b.imm(.imul, try b.imm(.bit_and, base, 3), 8);
+    const unaligned = try b.cmp(.inot_equal, shift, try b.u(0));
+    const hi_shift = try b.imm(.bit_and, try b.ui(.isub, try b.u(32), shift), 31);
+    var prev = try b.read(w, word);
+    var planes: [3]Id = undefined;
+    for (&planes, 1..) |*p, idx| {
+        const next = try b.read(w, try b.imm(.iadd, word, @intCast(idx)));
+        const lo = try b.ui(.shift_right_logical, prev, shift);
+        const hi = try b.choose(.uint, unaligned, try b.ui(.shift_left_logical, next, hi_shift), try b.u(0));
+        p.* = try b.ui(.bit_or, lo, hi);
+        prev = next;
+    }
+    var code = try b.u(0);
+    for (planes, 0..) |p, bit| {
+        const one = try b.imm(.bit_and, try b.ui(.shift_right_logical, p, lane), 1);
+        code = try b.ui(.bit_or, code, try b.imm(.shift_left_logical, one, @intCast(bit)));
+    }
+    const common = try b.ui(.iadd, try byteField(b, w, base, try b.u(12)), code);
+    const escape = try b.ifBegin(try b.cmp(.iequal, code, try b.u(7)));
+    const before = try b.imm(.isub, try b.ui(.shift_left_logical, try b.u(1), lane), 1);
+    const exceptional = try b.ui(.bit_and, try b.ui(.bit_and, planes[0], planes[1]), planes[2]);
+    const rank = try b.result(.bit_count, b.ty_u32, &.{try b.ui(.bit_and, before, exceptional)});
+    const exponent = try b.ifResult(escape, .uint, try byteField(b, w, base, try b.imm(.iadd, rank, 45)), common);
+    const sm = try byteField(b, w, base, try b.imm(.iadd, lane, 13));
+    const sign = try b.imm(.shift_left_logical, try b.imm(.bit_and, sm, 128), 24);
+    const mant = try b.imm(.shift_left_logical, try b.imm(.bit_and, sm, 127), 16);
+    const bits = try b.ui(.bit_or, try b.ui(.bit_or, sign, mant), try b.imm(.shift_left_logical, exponent, 23));
+    const packed_end = b.current_label;
+    try b.instruction(.branch, &.{merge});
+    try b.label(merge);
+    const result = try b.result(.merge_value, b.ty_u32, &.{ raw_bits, raw_label, bits, packed_end });
+    return b.result(.bitcast, b.ty_f32, &.{result});
+}
+
 fn rowWeightValue(b: *SpirvBuilder, w: Buffer, codec: contract.CodecId, k: u32, row: Id, j: Id) !Id {
+    if (codec == .lbf11) return lbf11Weight(b, w, k, row, j);
     if (codec == .f32) return b.read(w, try b.ui(.iadd, try b.imm(.imul, row, k), j));
     if (codec == .f16 or codec == .bf16) {
         const elem = try b.ui(.iadd, try b.imm(.imul, row, k), j);

@@ -12,7 +12,18 @@ pub const CodecId = quant.CodecId;
 pub const QuantCodec = quant.QuantCodec;
 
 /// The immutable registry. Iteration order is not part of the ABI.
-pub const all = gguf.all ++ microscaling.all ++ exl3.all ++ ternary.all ++ hple.all;
+pub const all = gguf.all ++ microscaling.all ++ exl3.all ++ ternary.all ++ hple.all ++ [_]QuantCodec{.{
+    .id = .lbf11,
+    .family = .lossless_float,
+    .name = "lbf11",
+    .geometry = .{
+        .block_elems = quant.lbf11.block_elems,
+        .block_bytes = quant.lbf11.raw_bytes + quant.lbf11.offset_bytes,
+        .variable_size = true,
+    },
+    .encode_bf16 = quant.lbf11.encode,
+    .dequant_row = quant.lbf11.dequantRow,
+}};
 
 pub fn lookup(id: CodecId) ?*const QuantCodec {
     for (&all) |*c| if (c.id == id) return c;
@@ -100,7 +111,11 @@ test "registry exposes exactly the requested IDs and geometry" {
         .{ .id = .hple_3b, .family = .external_table, .elems = 128, .bytes = 50, .host = false },
         .{ .id = .hple_4b, .family = .external_table, .elems = 128, .bytes = 66, .host = false },
     };
-    try equal(expected.len, all.len);
+    try equal(expected.len + 1, all.len);
+    const lossless = lookup(.lbf11).?;
+    try equal(.lossless_float, lossless.family);
+    try expect(lossless.encode_bf16 != null and lossless.dequant_row != null);
+    try testingVariable(lossless.geometry);
     for (&all) |*c| try expect(lookup(c.id).? == c);
     for (expected) |e| {
         const c = lookup(e.id) orelse return error.TestUnexpectedResult;
@@ -123,6 +138,12 @@ test "registry exposes exactly the requested IDs and geometry" {
     for ([_]CodecId{ .none, .gguf_iq1_m, .affine_gs32_b2, .mxfp6, @fromBackingInt(@intCast(0xffff)) }) |id| {
         try expect(lookup(id) == null);
     }
+}
+
+fn testingVariable(g: quant.BlockGeometry) !void {
+    try std.testing.expect(g.variable_size);
+    try std.testing.expectEqual(quant.lbf11.block_elems, g.block_elems);
+    try std.testing.expectError(error.VariableSize, g.rowBytes(32));
 }
 
 test "v2.1 codec IDs and EXL3 half-bit rates match the serialized ABI" {
@@ -148,6 +169,7 @@ test "every reference decoder rejects invalid lengths before writing" {
     var out: [513]f32 = @splat(-17);
     for (all) |c| {
         const decode = c.dequant_row orelse continue;
+        if (c.geometry.variable_size) continue; // Indexed stream validation lives with the codec tests.
         const n: usize = c.geometry.block_elems;
         const bytes: usize = c.geometry.block_bytes;
         try decode(&.{}, out[0..0]);

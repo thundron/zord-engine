@@ -97,7 +97,7 @@ pub fn validationSuite(validate: fn (CodegenSpec) anyerror!void) !void {
         try validate(.{ .tensor = .{ .decode = .{ .codec_id = codec, .width = width, .rows = 3 } } });
         try validate(.{ .tensor = .{ .gather_rows = .{ .codec_id = codec, .width = width, .rows = 3, .count = 7 } } });
     }
-    for (narrow_codecs ++ trellis_codecs) |codec| {
+    for (narrow_codecs ++ trellis_codecs ++ .{metal.CodecId.lbf11}) |codec| {
         const trellis = isTrellis(codec);
         const n: u32 = if (trellis) 32 else 7;
         const k: u32 = if (trellis) 32 else @max(32, (try metal.geometry(codec)).block_elems);
@@ -130,6 +130,8 @@ pub fn validationSuite(validate: fn (CodegenSpec) anyerror!void) !void {
             .epilogue = ep,
         } });
     }
+    try validate(.{ .matmul_tiled = .{ .codec_id = .lbf11, .m = 13, .k = 96, .n = 27, .use_mma = true, .epilogue = ep } });
+    try validate(.{ .matmul_tiled = .{ .codec_id = .f32, .m = 13, .k = 19, .n = 27, .use_mma = true, .epilogue = ep } });
     for ([_]metal.CodecId{ .f16, .bf16, .gguf_q4_k }) |codec| {
         try validate(.{ .matmul_tiled = .{ .codec_id = codec, .k = if (codec == .gguf_q4_k) 256 else 19, .m = 13, .n = 27 } });
     }
@@ -215,6 +217,144 @@ test "all SPIR-V fixtures emit a binary 1.3 module" {
             try std.testing.expectEqualSlices(u32, &.{ 0x07230203, 0x00010300 }, words[0..2]);
         }
     }.validate);
+}
+
+pub const lbf11 = @import("zord_core").quant_codec.lbf11;
+
+/// Shared deterministic weight data for freestanding and live hardware oracles.
+pub fn gaussianBf16(bits: []u16) void {
+    var prng = std.Random.DefaultPrng.init(0x513a_12bf);
+    const rng = prng.random();
+    for (bits) |*w| {
+        const x: u32 = @bitCast(rng.floatNorm(f32) * 0.02);
+        w.* = @truncate((x +% (0x7fff + ((x >> 16) & 1))) >> 16);
+    }
+}
+
+/// Compact blocks (including escapes and both ends of bitplanes), raw blocks,
+/// and compact blocks at every byte alignment, with special BF16 values.
+pub fn edgeBf16(bits: []u16) void {
+    for (bits, 0..) |*w, i| {
+        const lane = i % 32;
+        const block = i / 32;
+        if (block % 5 == 4) {
+            w.* = @truncate(i *% 40503);
+        } else {
+            const sign: u16 = if (lane % 2 == 0) 0 else 0x8000;
+            const close: u16 = @intCast(119 + lane % 7);
+            w.* = sign | (close << 7) | @as(u16, @truncate(i & 127));
+            // Vary the escape count so the next block can be unaligned.
+            if (lane < block % 5) w.* = ([_]u16{ 0x0000, 0x7f81, 0x8000, 0xff80 })[lane];
+            if (lane == 31) w.* = ([_]u16{ 0x8001, 0x7fc5, 0x7f80, 0xffa9 })[block % 5];
+        }
+    }
+}
+
+test "LBF11 reconstructs every BF16 bit pattern in raw and compact blocks" {
+    const codec = @import("zord_core").quant_codec.lookup(.lbf11).?;
+    const t = std.testing;
+    const count = 65536;
+    const src = try gpa.alloc(u16, count);
+    defer gpa.free(src);
+    const dst = try gpa.alloc(u16, count);
+    defer gpa.free(dst);
+    const bytes = try gpa.alloc(u8, (try lbf11.maxEncodedSize(count)) + 1);
+    defer gpa.free(bytes);
+    const f32s = try gpa.alloc(f32, count);
+    defer gpa.free(f32s);
+    for ([_]u16{ 1, 40503 }) |stride| {
+        for (src, 0..) |*w, i| w.* = @as(u16, @intCast(i)) *% stride;
+        const stream = try codec.encode_bf16.?(src, bytes[1..]); // deliberately unaligned
+        const s = try lbf11.Stream.init(stream, count);
+        for (0..count / lbf11.block_elems) |i| try t.expectEqual(@as(usize, if (stride == 1) lbf11.escape_offset else lbf11.raw_bytes), s.block(i).len);
+        try lbf11.decode(stream, dst);
+        try t.expectEqualSlices(u16, src, dst);
+        try cpu.decodeRow(.lbf11, stream, f32s);
+        for (src, f32s) |w, v| try t.expectEqual(@as(u32, w) << 16, @as(u32, @bitCast(v)));
+    }
+    edgeBf16(src);
+    const stream = try lbf11.encode(src, bytes);
+    try lbf11.decode(stream, dst);
+    try t.expectEqualSlices(u16, src, dst);
+    @memset(dst, 0xdead);
+    try t.expectError(error.InvalidBufferSize, lbf11.decode(stream[0 .. stream.len - 1], dst));
+    stream[0] ^= 1;
+    try t.expectError(error.InvalidBufferSize, lbf11.decode(stream, dst));
+    stream[0] ^= 1;
+    stream[4] ^= 1;
+    try t.expectError(error.InvalidBufferSize, lbf11.decode(stream, dst));
+    for (dst) |x| try t.expectEqual(@as(u16, 0xdead), x);
+}
+
+test "LBF11 compresses Gaussian BF16 and fuses with SIMD matvec and tiled matmul" {
+    const count = 1 << 18;
+    const src = try gpa.alloc(u16, count);
+    defer gpa.free(src);
+    gaussianBf16(src);
+    const bytes = try gpa.alloc(u8, try lbf11.maxEncodedSize(count));
+    defer gpa.free(bytes);
+    const stream = try lbf11.encode(src, bytes);
+    try std.testing.expect(stream.len * 100 >= 70 * 2 * count and stream.len * 100 <= 80 * 2 * count);
+    const restored = try gpa.alloc(u16, count);
+    defer gpa.free(restored);
+    try lbf11.decode(stream, restored);
+    try std.testing.expectEqualSlices(u16, src, restored);
+
+    const m = 5;
+    const k = 96;
+    const n = 7;
+    const small = try lbf11.encode(src[0 .. k * n], bytes);
+    var x: [m * k]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 41)) / 54 - 0.3;
+    var out: [m * n]f32 = undefined;
+    var ep: ir.EpilogueChain = .{};
+    try ep.append(.{ .add_bias = 13 });
+    const bias: [n]f32 = .{ 0.01, 0.03, -0.02, 0, 0.02, 0.05, 0.09 };
+    const buffers: cpu.Buffers = .{ .weights = small, .input = &x, .out = &out, .epilogue = &.{&bias} };
+    try cpu.run(.{ .matvec_quant = .{ .codec_id = .lbf11, .k = k, .n = n, .split_k = 3, .epilogue = ep } }, buffers);
+    const first: [n]f32 = out[0..n].*;
+    try cpu.run(.{ .matmul_tiled = .{ .codec_id = .lbf11, .m = m, .k = k, .n = n, .tile_k = 17, .epilogue = ep } }, buffers);
+    for (0..m) |i| for (0..n) |j| {
+        var expected: f32 = 0;
+        for (0..k) |q| expected = @mulAdd(f32, x[i * k + q], lbf11.expand(src[j * k + q]), expected);
+        try std.testing.expectApproxEqAbs(expected + bias[j], out[i * n + j], 1e-5);
+    };
+    try std.testing.expectEqualSlices(f32, &first, out[0..n]);
+    @memset(&out, -9);
+    var short = buffers;
+    short.weights = small[0 .. small.len - 1];
+    try std.testing.expectError(error.InvalidBufferSize, cpu.run(.{ .matvec_quant = .{ .codec_id = .lbf11, .k = k, .n = n } }, short));
+    for (out) |v| try std.testing.expectEqual(@as(f32, -9), v);
+}
+
+test "LBF11 pack launch owns aligned records without extending CodegenSpec" {
+    const t = std.testing;
+    const p: metal.Lbf11Pack = .{ .elements = 32 * 67 };
+    try t.expectEqual(metal.Dispatch{ .groups = .{ 3, 1, 1 }, .local = .{ 32, 1, 1 } }, try metal.dispatchLbf11Pack(p, 32));
+    const msl = try metal.emitLbf11Pack(gpa, p);
+    defer gpa.free(msl);
+    try t.expect(std.mem.find(u8, msl, "i*17u") != null);
+    const words = try spirv.emitLbf11Pack(gpa, p);
+    defer gpa.free(words);
+    try t.expectEqualSlices(u32, &.{ 0x07230203, 0x00010300 }, words[0..2]);
+    try t.expectError(error.InvalidShape, metal.emitLbf11Pack(gpa, .{ .elements = 33 }));
+    try t.expectError(error.InvalidShape, spirv.emitLbf11Pack(gpa, .{ .elements = 0 }));
+}
+
+test "explicit Metal MMA changes only the Metal schedule and uses native boundary tiles" {
+    const t = std.testing;
+    var p: metal.Matmul = .{ .codec_id = .lbf11, .m = 13, .k = 96, .n = 27, .tile_m = 2, .tile_n = 3, .tile_k = 17, .use_mma = false };
+    const scalar = try metal.dispatch(.{ .matmul_tiled = p }, 32);
+    try t.expectEqual(metal.Dispatch{ .groups = .{ 9, 7, 1 }, .local = .{ 3, 2, 1 } }, scalar);
+    const vk = try spirv.dispatch(.{ .matmul_tiled = p });
+    const no_mma = p.withCooperativeCaps(.{});
+    try t.expectEqual(scalar, try metal.dispatch(.{ .matmul_tiled = no_mma }, 32));
+    p = p.withCooperativeCaps(.{ .has_simdgroup_mma = .init(true, .queried) });
+    try t.expectEqual(metal.Dispatch{ .groups = .{ 4, 2, 1 }, .local = .{ 32, 1, 1 } }, try metal.dispatch(.{ .matmul_tiled = p }, 32));
+    try t.expectEqual(vk, try spirv.dispatch(.{ .matmul_tiled = p }));
+    const source = try metal.emit(gpa, .{ .matmul_tiled = p });
+    defer gpa.free(source);
+    try t.expect(std.mem.find(u8, source, "simdgroup_multiply_accumulate(sum, lhs, rhs, sum)") != null);
 }
 
 fn isTrellis(codec: metal.CodecId) bool {
@@ -1658,11 +1798,22 @@ test "both emitters free all partial allocations on allocation failure" {
 }
 
 // A non-test freestanding object root that forces code generation of the real
-// APIs with a runtime spec. Supply a zord_core module exposing ir and
-// quant_codec without importing this test suite. No test runner is linked.
+// APIs with runtime inputs. No test runner is linked.
 comptime {
-    if (!builtin.is_test and builtin.os.tag == .freestanding)
+    if (!builtin.is_test and builtin.os.tag == .freestanding) {
         @export(&freestandingCheck, .{ .name = "zord_codegen_freestanding_check" });
+        @export(&freestandingPackCheck, .{ .name = "zord_pack_freestanding_check" });
+    }
+}
+
+fn freestandingPackCheck(elements: u32, storage: [*]u8, len: usize) callconv(.c) usize {
+    var scratch: std.heap.FixedBufferAllocator = .init(storage[0..len]);
+    const allocator = scratch.allocator();
+    const spec: metal.Lbf11Pack = .{ .elements = elements };
+    const source = metal.emitLbf11Pack(allocator, spec) catch return 0;
+    const words = spirv.emitLbf11Pack(allocator, spec) catch return 0;
+    const ptx_source = @import("ptx.zig").emitLbf11Pack(allocator, spec, .{ .sm_major = 8, .sm_minor = 0 }) catch return 0;
+    return source.len + words.len + ptx_source.len;
 }
 
 fn freestandingCheck(spec: *const CodegenSpec, b: *const cpu.Buffers, storage: [*]u8, len: usize) callconv(.c) usize {

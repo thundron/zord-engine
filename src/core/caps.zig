@@ -74,6 +74,16 @@ pub const DeviceCaps = struct {
     fp16_tflops: Tracked(f64),
 };
 
+/// Optional codegen capabilities from a probe, kept separate from the
+/// mandatory DeviceCaps fields reported by every backend.
+pub const CooperativeCaps = struct {
+    has_simdgroup_mma: ?Tracked(bool) = null,
+
+    pub fn allowsSimdgroupMma(self: CooperativeCaps) bool {
+        return if (self.has_simdgroup_mma) |flag| flag.value else false;
+    }
+};
+
 pub const LinkKind = enum(u8) {
     unified_coherent,
     pcie_p2p_dmabuf,
