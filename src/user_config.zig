@@ -217,7 +217,7 @@ pub fn loadEnv(env: *const Env, cli: Settings, serving: bool, synthetic: bool, d
         if (comptime envName(field)) |key| {
             const applies = switch (field) {
                 .model, .tokenizer, .hple => !synthetic,
-                .host, .port, .max_batch_size, .quiet, .prefix_cache_mb, .temperature, .top_p, .top_k, .min_p, .presence_penalty, .frequency_penalty, .repetition_penalty => serving,
+                .host, .port, .max_batch_size, .quiet => serving,
                 else => true,
             };
             if (applies and @field(cli, name) == null) {
@@ -358,7 +358,7 @@ test "think loop breaker environment parses booleans and skips CLI overrides" {
     try t.expect(std.mem.find(u8, diag.written(), key) != null);
 }
 
-test "prefix cache budget environment validates serve values and ignores chat and CLI overrides" {
+test "prefix cache budget environment validates serve and chat values and ignores CLI overrides" {
     const t = std.testing;
     var env: Env = .init(t.allocator);
     defer env.deinit();
@@ -370,9 +370,9 @@ test "prefix cache budget environment validates serve values and ignores chat an
         try t.expectError(error.InvalidEnvironmentSetting, loadEnv(&env, .{}, true, false, &diag.writer));
         try t.expect(std.mem.find(u8, diag.written(), key) != null);
         diag.clearRetainingCapacity();
-        const chat = try loadEnv(&env, .{}, false, false, &diag.writer);
-        try t.expect(!chat.used);
-        try t.expectEqual(null, chat.settings.prefix_cache_mb);
+        try t.expectError(error.InvalidEnvironmentSetting, loadEnv(&env, .{}, false, false, &diag.writer));
+        try t.expect(std.mem.find(u8, diag.written(), key) != null);
+        diag.clearRetainingCapacity();
         const overridden = try loadEnv(&env, .{ .prefix_cache_mb = 64 }, true, false, &diag.writer);
         try t.expect(!overridden.used);
         try t.expectEqual(null, overridden.settings.prefix_cache_mb);
@@ -382,4 +382,7 @@ test "prefix cache budget environment validates serve values and ignores chat an
     const serve = try loadEnv(&env, .{}, true, false, &diag.writer);
     try t.expect(serve.used);
     try t.expectEqual(@as(?usize, 131_072), serve.settings.prefix_cache_mb);
+    const chat = try loadEnv(&env, .{}, false, false, &diag.writer);
+    try t.expect(chat.used);
+    try t.expectEqual(@as(?usize, 131_072), chat.settings.prefix_cache_mb);
 }

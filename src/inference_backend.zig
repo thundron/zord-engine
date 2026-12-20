@@ -40,6 +40,8 @@ pub const Options = struct {
     slots: ?usize = null,
     context: usize = auto_context,
     prefix_cache_size: usize = 0,
+    /// When true, enable a default 2-slot prefix cache on backends that support it (used by chat).
+    auto_prefix_cache: bool = false,
     /// Total prefix snapshot and key budget in MiB (64..131072).
     prefix_cache_mb: usize = 4096,
     sampling_overrides: sampling.Overrides = .{},
@@ -154,6 +156,7 @@ pub const Backend = struct {
         errdefer self.tok.?.deinit();
         const close_think = try closeThinkToken(&self.tok.?, a);
         const use_metal = opt.backend == .metal or (opt.backend == .auto and has_metal);
+        if (opt.prefix_cache_size == 0 and opt.auto_prefix_cache) opt.prefix_cache_size = 2;
         if (use_metal) {
             if (comptime !has_metal) return error.MetalBackendUnavailable;
             if (opt.speculation == .cascade) return error.MissingNeuralDraftHead;

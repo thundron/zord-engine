@@ -8,15 +8,15 @@ const user_config = @import("user_config.zig");
 pub const Mode = enum { chat, serve };
 pub const usage =
     \\  zord-engine serve [--host 127.0.0.1] [--port 8000] [--workers 64] [--quiet|--no-quiet]
-    \\                    [--max-queue-depth 32] [--max-batch-size 1..16] [--prefix-cache-size 0]
-    \\                    [--prefix-cache-mb 64..131072] (MiB, default 4096)
-    \\                    [--temperature N] [--top-p N] [--top-k K] [--min-p N]
-    \\                    [--presence-penalty N] [--frequency-penalty N] [--repetition-penalty N]
-    \\  zord-engine chat [--prompt TEXT] [--max-tokens 4096] [--thinking]
+    \\                    [--max-queue-depth 32] [--max-batch-size 1..16]
+    \\  zord-engine chat [--prompt TEXT] [--system TEXT] [--max-tokens 4096] [--thinking]
     \\  Both: [--model DIR] [--tokenizer DIR|FILE] [--hple FILE] [--vision|--no-vision]
     \\        [--backend auto|metal|vulkan] [--lm-head-bits 16|8|6] [--kv-bits 16|8|4]
     \\        [--speculative off|sam|tree|cascade] [--max-context 2..1048576]
     \\        [--prefill-chunk 1..256] (default 256)
+    \\        [--prefix-cache-size 0..N] [--prefix-cache-mb 64..131072] (MiB, default 4096)
+    \\        [--temperature N] [--top-p N] [--top-k K] [--min-p N]
+    \\        [--presence-penalty N] [--frequency-penalty N] [--repetition-penalty N]
     \\        [--think-loop-breaker|--no-think-loop-breaker] (default on)
     \\        or --synthetic | --synthetic-deepseek
     \\  CLI options override ZORD_* environment settings and zord-engine/config.json
@@ -25,8 +25,21 @@ pub const usage =
     \\
 ;
 
+pub const chat_usage =
+    \\Usage: zord-chat [--model DIR] [--tokenizer DIR|FILE] [--hple FILE] [--vision|--no-vision]
+    \\                 [--prompt TEXT] [--system TEXT] [--max-tokens 4096] [--thinking]
+    \\                 [--backend auto|metal|vulkan] [--lm-head-bits 16|8|6] [--kv-bits 16|8|4]
+    \\                 [--max-context 2..1048576] [--prefill-chunk 1..256]
+    \\                 [--prefix-cache-size N] [--prefix-cache-mb 64..131072]
+    \\                 [--temperature N] [--top-p N] [--top-k K] [--min-p N]
+    \\                 [--presence-penalty N] [--frequency-penalty N] [--repetition-penalty N]
+    \\                 [--think-loop-breaker|--no-think-loop-breaker] [--version | --help]
+    \\
+;
+
 pub fn execute(init: std.process.Init, out: *std.Io.Writer, mode: Mode, args: []const []const u8) !void {
-    if (args.len == 1 and std.mem.eql(u8, args[0], "--help")) return out.writeAll(usage);
+    if (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")))
+        return out.writeAll(if (mode == .chat) chat_usage else usage);
     var arena = std.heap.ArenaAllocator.init(init.gpa);
     defer arena.deinit();
     const opt = blk: {
@@ -78,13 +91,17 @@ fn resolve(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
     opt.model.vision_enabled = settings.vision orelse opt.model.vision_enabled;
     opt.prefill_chunk = settings.prefill_chunk orelse opt.prefill_chunk;
     opt.think_loop_breaker = settings.think_loop_breaker orelse opt.think_loop_breaker;
+    opt.model.sampling_overrides = settings.samplingOverrides();
+    opt.model.prefix_cache_size = settings.prefix_cache_size orelse opt.model.prefix_cache_size;
+    opt.model.prefix_cache_mb = settings.prefix_cache_mb orelse opt.model.prefix_cache_mb;
     switch (mode) {
-        .chat => opt.model.slots = 1,
+        .chat => {
+            opt.model.slots = 1;
+            opt.model.auto_prefix_cache = settings.prefix_cache_size == null;
+            opt.chat_options.ansi = env.get("NO_COLOR") == null;
+        },
         .serve => {
             opt.model.slots = settings.max_batch_size orelse opt.model.slots;
-            opt.model.sampling_overrides = settings.samplingOverrides();
-            opt.model.prefix_cache_size = settings.prefix_cache_size orelse opt.model.prefix_cache_size;
-            opt.model.prefix_cache_mb = settings.prefix_cache_mb orelse opt.model.prefix_cache_mb;
             opt.server_options.host = settings.host orelse opt.server_options.host;
             opt.server_options.port = settings.port orelse opt.server_options.port;
             opt.server_options.workers = settings.workers orelse opt.server_options.workers;
@@ -118,6 +135,7 @@ const Arguments = struct {
         synthetic,
         @"synthetic-deepseek",
         prompt,
+        system,
         @"max-tokens",
         thinking,
         host,
@@ -172,8 +190,8 @@ const Arguments = struct {
             if (seen.contains(flag)) return error.InvalidArguments;
             seen.insert(flag);
             switch (flag) {
-                .prompt, .@"max-tokens", .thinking => if (mode != .chat) return error.InvalidArguments,
-                .host, .port, .workers, .@"max-queue-depth", .@"max-batch-size", .@"prefix-cache-size", .@"prefix-cache-mb", .quiet, .@"no-quiet", .temperature, .@"top-p", .@"top-k", .@"min-p", .@"presence-penalty", .@"frequency-penalty", .@"repetition-penalty" => if (mode != .serve) return error.InvalidArguments,
+                .prompt, .system, .@"max-tokens", .thinking => if (mode != .chat) return error.InvalidArguments,
+                .host, .port, .workers, .@"max-queue-depth", .@"max-batch-size", .quiet, .@"no-quiet" => if (mode != .serve) return error.InvalidArguments,
                 else => {},
             }
             switch (flag) {
@@ -196,9 +214,10 @@ const Arguments = struct {
                     i += 1;
                     if (i == args.len) return error.InvalidArguments;
                     const value = args[i];
-                    if (flag != .prompt and (value.len == 0 or std.mem.startsWith(u8, value, "--"))) return error.InvalidArguments;
+                    if (flag != .prompt and flag != .system and (value.len == 0 or std.mem.startsWith(u8, value, "--"))) return error.InvalidArguments;
                     switch (flag) {
                         .prompt => self.chat_options.prompt = value,
+                        .system => self.chat_options.system = value,
                         .@"max-tokens" => {
                             const n = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArguments;
                             if (n == 0 or n >= qwen4_config.max_context) return error.InvalidArguments;
@@ -266,9 +285,11 @@ test "think loop breaker defaults on and has mutually exclusive overrides in bot
     }
 }
 
-test "prefix cache budget flag is serve-only and accepts inclusive MiB bounds" {
+test "prefix cache budget flag works in both serve and chat modes with inclusive MiB bounds" {
     const t = std.testing;
-    try t.expectError(error.InvalidArguments, Arguments.parse(.chat, &.{ "--prefix-cache-mb", "64" }));
+    const chat_pc = try Arguments.parse(.chat, &.{ "--prefix-cache-size", "4", "--prefix-cache-mb", "64" });
+    try t.expectEqual(@as(?usize, 4), chat_pc.settings.prefix_cache_size);
+    try t.expectEqual(@as(?usize, 64), chat_pc.settings.prefix_cache_mb);
     try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{"--prefix-cache-mb"}));
     for ([_][]const u8{ "63", "131073", "bad" }) |value| {
         try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{ "--prefix-cache-mb", value }));
@@ -399,16 +420,18 @@ test "server precedence is CLI over environment over the persistent file over de
     const enabled = try resolve(t.io, a, &env, &diag.writer, .serve, &.{ "--port", "0", "--think-loop-breaker" });
     try t.expect(enabled.think_loop_breaker);
 
-    // Chat still receives shared settings but never consumes server-only values.
+    // Chat receives shared settings (including sampling and prefix cache) but never server-only values.
     const ch = try resolve(t.io, a, &env, &diag.writer, .chat, &.{});
     try t.expectEqualStrings("env/model", ch.model.root.?);
     try t.expectEqual(@as(?usize, 1), ch.model.slots);
     try t.expect(!ch.think_loop_breaker);
     try t.expectEqual(512, ch.model.context);
-    try t.expectEqual(0, ch.model.prefix_cache_size);
-    try t.expectEqual(4096, ch.model.prefix_cache_mb);
-    try t.expectEqual(Overrides{}, ch.model.sampling_overrides);
-    try t.expectError(error.InvalidArguments, Arguments.parse(.chat, &.{ "--temperature", "0.5" }));
+    try t.expectEqual(2, ch.model.prefix_cache_size);
+    try t.expectEqual(8192, ch.model.prefix_cache_mb);
+    try t.expectEqual(Overrides{ .temperature = 0.7, .top_p = 0.9, .top_k = 50, .min_p = 0.1, .presence_penalty = -0.25, .frequency_penalty = 1, .repetition_penalty = 2 }, ch.model.sampling_overrides);
+    const chat_temp = try Arguments.parse(.chat, &.{ "--temperature", "0.5", "--system", "Be concise." });
+    try t.expectEqual(@as(?f32, 0.5), chat_temp.settings.temperature);
+    try t.expectEqualStrings("Be concise.", chat_temp.chat_options.system.?);
     try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{ "--top-p", "0" }));
     try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{ "--min-p", "NaN" }));
     const synth = try resolve(t.io, a, &env, &diag.writer, .serve, &.{ "--synthetic", "--port", "0" });

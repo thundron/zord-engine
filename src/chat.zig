@@ -12,19 +12,27 @@ const Reader = std.Io.Reader;
 
 pub const Options = struct {
     prompt: ?[]const u8 = null,
+    system: ?[]const u8 = null,
     max_tokens: usize = 4096,
     thinking: bool = false,
+    temperature: ?f32 = null,
+    ansi: bool = false,
 };
 
 const help =
-    "/image PATH                 Attach a PNG, JPEG or PPM to the next turn\n" ++
+    "/image PATH                 Attach a PNG, JPEG or PPM to the next turn (drag-and-drop paths supported)\n" ++
     "/video DIR|FRAME1,FRAME2     Attach up to 64 ordered image frames (Qwen4)\n" ++
+    "/system [TEXT|off]           Show, set, or clear the system prompt\n" ++
+    "/temp [N]                    Show or change sampling temperature (0 = greedy)\n" ++
     "/think [on|off]              Show or change thinking mode\n" ++
     "/max-tokens N                Set the generation token limit\n" ++
-    "/stats                      Show the last successful turn's statistics\n" ++
-    "/reset                      Clear the conversation and attachments\n" ++
-    "/quit                       Exit (EOF also exits)\n" ++
-    "Use // to send text starting with /. The latest attachment stays active until replaced or reset.\n";
+    "/undo                        Remove the last turn from conversation history\n" ++
+    "/retry                       Regenerate the last assistant response\n" ++
+    "/context                     Show last turn's context window usage\n" ++
+    "/stats                       Show the last successful turn's statistics\n" ++
+    "/reset                       Clear the conversation and attachments\n" ++
+    "/quit | /exit                Exit (EOF also exits)\n" ++
+    "Multi-line: paste directly, end a line with \\, or wrap a block in \"\"\". Use // to send text starting with /.\n";
 const whitespace = " \t\r\n";
 const max_frames = 64;
 const line_buffer_size = 64 * 1024;
@@ -49,37 +57,161 @@ pub fn run(io: std.Io, a: Allocator, out: *Writer, service: anytype, options: Op
     try interactive(io, a, &stdin.interface, out, service, options, true);
 }
 
+const paste_start = "\x1b[200~";
+const paste_end = "\x1b[201~";
+const paste_enable = "\x1b[?2004h";
+const paste_disable = "\x1b[?2004l";
+const ansi_dim = "\x1b[2m";
+const ansi_reset = "\x1b[0m";
+
+const ReadPrompt = union(enum) {
+    eof,
+    too_long,
+    line: []u8,
+};
+
+fn readPrompt(a: Allocator, in: *Reader, out: *Writer, interactive_tty: bool) !ReadPrompt {
+    const raw = in.takeDelimiter('\n') catch |err| switch (err) {
+        error.ReadFailed => return err,
+        error.StreamTooLong => {
+            try out.writeAll("Input line is too long.\n");
+            _ = in.discardDelimiterInclusive('\n') catch |discard_err| switch (discard_err) {
+                error.EndOfStream => return .eof,
+                error.ReadFailed => return discard_err,
+            };
+            return .too_long;
+        },
+    } orelse return .eof;
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(a);
+    const first = std.mem.trimEnd(u8, raw, "\r");
+
+    // 1. Bracketed paste (\x1b[200~ ... \x1b[201~) collapses multi-line pastes into one prompt.
+    if (std.mem.find(u8, first, paste_start)) |start_idx| {
+        const after_start = first[start_idx + paste_start.len ..];
+        try buf.appendSlice(a, first[0..start_idx]);
+        if (std.mem.find(u8, after_start, paste_end)) |end_idx| {
+            try buf.appendSlice(a, after_start[0..end_idx]);
+            try buf.appendSlice(a, after_start[end_idx + paste_end.len ..]);
+            return .{ .line = try buf.toOwnedSlice(a) };
+        }
+        try buf.appendSlice(a, after_start);
+        while (true) {
+            const next_raw = in.takeDelimiter('\n') catch |err| switch (err) {
+                error.ReadFailed => return err,
+                error.StreamTooLong => return .too_long,
+            } orelse break;
+            const next = std.mem.trimEnd(u8, next_raw, "\r");
+            try buf.append(a, '\n');
+            if (std.mem.find(u8, next, paste_end)) |end_idx| {
+                try buf.appendSlice(a, next[0..end_idx]);
+                try buf.appendSlice(a, next[end_idx + paste_end.len ..]);
+                break;
+            }
+            try buf.appendSlice(a, next);
+        }
+        return .{ .line = try buf.toOwnedSlice(a) };
+    }
+
+    // 2. Triple-quote fenced multi-line block (""").
+    const trimmed_first = std.mem.trim(u8, first, " \t");
+    if (std.mem.startsWith(u8, trimmed_first, "\"\"\"")) {
+        const rest = trimmed_first[3..];
+        if (rest.len >= 3 and std.mem.endsWith(u8, rest, "\"\"\"")) {
+            return .{ .line = try a.dupe(u8, rest[0 .. rest.len - 3]) };
+        }
+        if (rest.len != 0) try buf.appendSlice(a, rest);
+        while (true) {
+            if (interactive_tty) {
+                try out.writeAll("... ");
+                try out.flush();
+            }
+            const next_raw = in.takeDelimiter('\n') catch |err| switch (err) {
+                error.ReadFailed => return err,
+                error.StreamTooLong => return .too_long,
+            } orelse break;
+            const next = std.mem.trimEnd(u8, next_raw, "\r");
+            if (std.mem.eql(u8, std.mem.trim(u8, next, " \t"), "\"\"\"")) break;
+            if (buf.items.len != 0) try buf.append(a, '\n');
+            try buf.appendSlice(a, next);
+        }
+        return .{ .line = try buf.toOwnedSlice(a) };
+    }
+
+    // 3. Trailing backslash (\) line continuation.
+    if (first.len > 0 and first[first.len - 1] == '\\') {
+        try buf.appendSlice(a, first[0 .. first.len - 1]);
+        while (true) {
+            if (interactive_tty) {
+                try out.writeAll("... ");
+                try out.flush();
+            }
+            const next_raw = in.takeDelimiter('\n') catch |err| switch (err) {
+                error.ReadFailed => return err,
+                error.StreamTooLong => return .too_long,
+            } orelse break;
+            const next = std.mem.trimEnd(u8, next_raw, "\r");
+            try buf.append(a, '\n');
+            if (next.len > 0 and next[next.len - 1] == '\\') {
+                try buf.appendSlice(a, next[0 .. next.len - 1]);
+                continue;
+            }
+            try buf.appendSlice(a, next);
+            break;
+        }
+        return .{ .line = try buf.toOwnedSlice(a) };
+    }
+
+    return .{ .line = try a.dupe(u8, first) };
+}
+
 fn interactive(io: std.Io, a: Allocator, in: *Reader, out: *Writer, service: anytype, initial: Options, terminal: bool) !void {
     var history: History = .{};
     defer history.reset(a);
     var options = initial;
+    if (initial.system) |sys| history.system = try a.dupe(u8, sys);
+    const use_paste = terminal and options.ansi and builtin.os.tag != .windows;
+    defer if (use_paste) {
+        out.writeAll(paste_disable) catch {};
+        out.flush() catch {};
+    };
     try out.writeAll("Interactive chat. Type /help for commands. Ctrl+C cancels generation.\n");
     while (true) {
+        if (use_paste) try out.writeAll(paste_enable);
         try out.writeAll("You: ");
         try out.flush();
-        const line = in.takeDelimiter('\n') catch |err| switch (err) {
-            error.ReadFailed => return err,
-            error.StreamTooLong => {
-                try out.writeAll("Input line is too long.\n");
-                _ = in.discardDelimiterInclusive('\n') catch |discard_err| switch (discard_err) {
-                    error.EndOfStream => return out.flush(),
-                    error.ReadFailed => return discard_err,
-                };
-                continue;
+        const read = try readPrompt(a, in, out, terminal);
+        if (use_paste) {
+            try out.writeAll(paste_disable);
+            try out.flush();
+        }
+        const owned_line = switch (read) {
+            .eof => {
+                try out.writeByte('\n');
+                return out.flush();
             },
-        } orelse {
-            try out.writeByte('\n');
-            return out.flush();
+            .too_long => continue,
+            .line => |s| s,
         };
-        const trimmed = std.mem.trim(u8, line, whitespace);
+        defer a.free(owned_line);
+        const trimmed = std.mem.trim(u8, owned_line, whitespace);
         if (trimmed.len == 0) continue;
-        var prompt = std.mem.trimEnd(u8, line, "\r");
-        if (trimmed[0] == '/') {
+        var prompt: []const u8 = owned_line;
+        var retry_buf: ?[]u8 = null;
+        defer if (retry_buf) |rb| a.free(rb);
+        if (trimmed[0] == '/' and std.mem.indexOfScalar(u8, owned_line, '\n') == null) {
             if (std.mem.startsWith(u8, trimmed, "//")) {
                 prompt = trimmed[1..];
             } else {
-                if (try history.command(io, a, out, &options, trimmed[1..])) return out.flush();
-                continue;
+                switch (try history.command(io, a, out, &options, trimmed[1..])) {
+                    .quit => return out.flush(),
+                    .handled => continue,
+                    .retry => |last_prompt| {
+                        retry_buf = last_prompt;
+                        prompt = last_prompt;
+                    },
+                }
             }
         }
         var turn: Turn = .{ .terminal = terminal, .show_label = true };
@@ -325,24 +457,86 @@ const Stream = struct {
     out: *Writer,
     wrote: bool = false,
     control: ?*service_api.Control = null,
+    dim_think: bool = false,
+    in_think: bool = false,
+    think_done: bool = false,
+    tail: [7]u8 = undefined,
+    tail_len: usize = 0,
+
+    const close_tag = "</think>";
 
     fn write(context: *anyopaque, bytes: []const u8) anyerror!void {
         const self: *Stream = @ptrCast(@alignCast(context));
         if (self.control) |control| if (control.isCancelled()) return error.Canceled;
         if (bytes.len == 0) return;
-        try self.out.writeAll(bytes);
+        if (!self.dim_think or self.think_done) {
+            try self.out.writeAll(bytes);
+            try self.out.flush();
+            self.wrote = true;
+            return;
+        }
+        if (!self.in_think) {
+            try self.out.writeAll(ansi_dim ++ "<think>\n");
+            self.in_think = true;
+        }
+        // Scan tail + bytes for "</think>" across arbitrary chunk splits.
+        var combined_buf: [512]u8 = undefined;
+        var rest = bytes;
+        while (rest.len > 0) {
+            const take = @min(rest.len, combined_buf.len - self.tail_len);
+            @memcpy(combined_buf[0..self.tail_len], self.tail[0..self.tail_len]);
+            @memcpy(combined_buf[self.tail_len..][0..take], rest[0..take]);
+            const slice = combined_buf[0 .. self.tail_len + take];
+            rest = rest[take..];
+            if (std.mem.find(u8, slice, close_tag)) |idx| {
+                try self.out.writeAll(slice[0..idx]);
+                try self.out.writeAll("\n</think>" ++ ansi_reset ++ "\n");
+                const after = std.mem.trimStart(u8, slice[idx + close_tag.len ..], " \t\r\n");
+                if (after.len > 0) try self.out.writeAll(after);
+                if (rest.len > 0) try self.out.writeAll(rest);
+                self.tail_len = 0;
+                self.in_think = false;
+                self.think_done = true;
+                break;
+            }
+            const keep = @min(slice.len, self.tail.len);
+            const flush_len = slice.len - keep;
+            if (flush_len > 0) try self.out.writeAll(slice[0..flush_len]);
+            @memcpy(self.tail[0..keep], slice[flush_len..]);
+            self.tail_len = keep;
+        }
         try self.out.flush();
         self.wrote = true;
     }
+
+    fn finish(self: *Stream) Writer.Error!void {
+        if (self.tail_len > 0) {
+            try self.out.writeAll(self.tail[0..self.tail_len]);
+            self.tail_len = 0;
+        }
+        if (self.in_think) {
+            try self.out.writeAll(ansi_reset);
+            self.in_think = false;
+        }
+    }
+};
+
+const CommandAction = union(enum) {
+    handled,
+    quit,
+    retry: []u8,
 };
 
 const History = struct {
+    system: ?[]u8 = null,
     messages: std.ArrayList(Message) = .empty,
     active: ?usize = null,
     pending: ?Media = null,
     stats: ?Stats = null,
+    last_usage: ?service_api.ContextUsage = null,
 
     fn reset(self: *History, a: Allocator) void {
+        if (self.system) |sys| a.free(sys);
         for (self.messages.items) |m| {
             a.free(m.content);
             if (m.media) |media| freeMedia(a, media);
@@ -358,13 +552,16 @@ const History = struct {
         var turn_arena = std.heap.ArenaAllocator.init(a);
         defer turn_arena.deinit();
         const tmp = turn_arena.allocator();
+        const sys_text: ?[]const u8 = self.system orelse options.system;
+        const sys_offset: usize = if (sys_text != null) 1 else 0;
         const user_index = self.messages.items.len;
-        const messages = try tmp.alloc(Message, user_index + 1);
-        @memcpy(messages[0..user_index], self.messages.items);
+        const messages = try tmp.alloc(Message, sys_offset + user_index + 1);
+        if (sys_text) |sys| messages[0] = .{ .role = .system, .content = sys };
+        @memcpy(messages[sys_offset .. sys_offset + user_index], self.messages.items);
         if (self.pending != null) if (self.active) |i| {
-            messages[i].media = null;
+            messages[sys_offset + i].media = null;
         };
-        messages[user_index] = .{ .role = .user, .content = prompt, .media = self.pending };
+        messages[sys_offset + user_index] = .{ .role = .user, .content = prompt, .media = self.pending };
 
         try self.messages.ensureUnusedCapacity(a, 2);
         const owned_prompt = try a.dupe(u8, prompt);
@@ -375,9 +572,26 @@ const History = struct {
         };
         const Request = @typeInfo(@TypeOf(Service.generate)).@"fn".param_types[2].?;
         var request: Request = .{ .messages = messages, .max_tokens = options.max_tokens, .thinking = options.thinking };
+        if (@hasDecl(Service, "defaultSampling")) {
+            const s = service.defaultSampling();
+            if (@hasField(Request, "temperature")) request.temperature = s.temperature;
+            if (@hasField(Request, "top_p")) request.top_p = s.top_p;
+            if (@hasField(Request, "top_k")) request.top_k = s.top_k;
+            if (@hasField(Request, "min_p")) request.min_p = s.min_p;
+            if (@hasField(Request, "presence_penalty")) request.presence_penalty = s.presence_penalty;
+            if (@hasField(Request, "frequency_penalty")) request.frequency_penalty = s.frequency_penalty;
+            if (@hasField(Request, "repetition_penalty")) request.repetition_penalty = s.repetition_penalty;
+        }
+        if (options.temperature) |temp| if (@hasField(Request, "temperature")) {
+            request.temperature = temp;
+        };
         if (@hasField(Request, "control")) request.control = &state.control;
         if (@hasField(Request, "context_usage")) request.context_usage = &state.usage;
-        var stream: Stream = .{ .out = out, .control = &state.control };
+        var stream: Stream = .{
+            .out = out,
+            .control = &state.control,
+            .dim_think = options.thinking and options.ansi and state.show_label,
+        };
         const terminal = if (state.terminal) try Terminal.begin() else null;
         if (terminal != null) state.control.probe = Terminal.cancelled;
         // Keep all errors, including writes, as values until console cleanup.
@@ -393,11 +607,11 @@ const History = struct {
             if (try guard.end()) state.control.cancelled.store(true, .release);
             state.control.probe = null;
         }
+        stream.finish() catch {};
         const result = try generation;
         if (state.control.isCancelled()) return error.Canceled;
         if (!stream.wrote) try out.writeAll(result.text);
         try out.writeByte('\n');
-        try out.flush();
         const answer = try a.dupe(u8, answerText(result.text, options.thinking));
 
         if (self.pending != null) {
@@ -410,7 +624,7 @@ const History = struct {
         self.messages.appendAssumeCapacity(.{ .role = .user, .content = owned_prompt, .media = self.pending });
         self.messages.appendAssumeCapacity(.{ .role = .assistant, .content = answer });
         self.pending = null;
-        self.stats = .{
+        const turn_stats: Stats = .{
             .prompt_tokens = result.prompt_tokens,
             .completion_tokens = result.completion_tokens,
             .finish_reason = switch (result.finish_reason) {
@@ -422,9 +636,19 @@ const History = struct {
             .accepted = result.stats.accepted,
             .proposed = result.stats.proposed,
         };
+        self.stats = turn_stats;
+        if (state.usage.max_context != 0) self.last_usage = state.usage;
+        if (options.ansi and state.terminal and state.show_label) {
+            const decode = turn_stats.elapsed - turn_stats.ttft;
+            const rate = if (decode > 0) @as(f64, @floatFromInt(turn_stats.completion_tokens -| 1)) / decode else 0;
+            try out.print(ansi_dim ++ "[{d} prompt + {d} gen | TTFT {d:.0} ms | {d:.1} tok/s]" ++ ansi_reset ++ "\n", .{
+                turn_stats.prompt_tokens, turn_stats.completion_tokens, turn_stats.ttft * 1000, rate,
+            });
+        }
+        try out.flush();
     }
 
-    fn command(self: *History, io: std.Io, a: Allocator, out: *Writer, options: *Options, line: []const u8) !bool {
+    fn command(self: *History, io: std.Io, a: Allocator, out: *Writer, options: *Options, line: []const u8) !CommandAction {
         const end = std.mem.indexOfAny(u8, line, whitespace) orelse line.len;
         const cmd = line[0..end];
         const arg = std.mem.trim(u8, line[end..], whitespace);
@@ -432,13 +656,13 @@ const History = struct {
             const video = std.mem.eql(u8, cmd, "video");
             if (arg.len == 0) {
                 try out.writeAll(if (video) "Usage: /video DIR|FRAME1,FRAME2,...\n" else "Usage: /image PATH\n");
-                return false;
+                return .handled;
             }
             const media = loadAttachment(io, a, video, arg) catch |err| switch (err) {
                 error.Canceled, error.OutOfMemory => return err,
                 else => {
                     try out.print("Could not stage attachment: {s}\n", .{@errorName(err)});
-                    return false;
+                    return .handled;
                 },
             };
             if (self.pending) |old| freeMedia(a, old);
@@ -446,6 +670,39 @@ const History = struct {
             if (media == .video) {
                 try out.print("Staged {d} video frame(s). Enter a prompt.\n", .{media.video.len});
             } else try out.writeAll("Staged image. Enter a prompt.\n");
+        } else if (std.mem.eql(u8, cmd, "system")) {
+            if (arg.len == 0) {
+                if (self.system) |sys| {
+                    try out.print("System prompt: {s}\n", .{sys});
+                } else try out.writeAll("System prompt: (none)\n");
+            } else if (std.mem.eql(u8, arg, "off") or std.mem.eql(u8, arg, "clear")) {
+                if (self.system) |old| a.free(old);
+                self.system = null;
+                options.system = null;
+                try out.writeAll("System prompt cleared.\n");
+            } else {
+                const copy = try a.dupe(u8, arg);
+                if (self.system) |old| a.free(old);
+                self.system = copy;
+                try out.writeAll("System prompt updated.\n");
+            }
+        } else if (std.mem.eql(u8, cmd, "temp") or std.mem.eql(u8, cmd, "temperature")) {
+            if (arg.len == 0) {
+                if (options.temperature) |t| {
+                    try out.print("Temperature: {d:.3}\n", .{t});
+                } else try out.writeAll("Temperature: model default\n");
+            } else {
+                const parsed = std.fmt.parseFloat(f32, arg) catch {
+                    try out.writeAll("Usage: /temp [N] (finite >= 0)\n");
+                    return .handled;
+                };
+                if (!std.math.isFinite(parsed) or parsed < 0) {
+                    try out.writeAll("Usage: /temp [N] (finite >= 0)\n");
+                    return .handled;
+                }
+                options.temperature = parsed;
+                try out.print("Temperature: {d:.3}\n", .{parsed});
+            }
         } else if (std.mem.eql(u8, cmd, "think")) {
             if (std.mem.eql(u8, arg, "on")) {
                 options.thinking = true;
@@ -453,27 +710,62 @@ const History = struct {
                 options.thinking = false;
             } else if (arg.len != 0) {
                 try out.writeAll("Usage: /think [on|off]\n");
-                return false;
+                return .handled;
             }
             try out.print("Thinking: {s}\n", .{if (options.thinking) "on" else "off"});
         } else if (std.mem.eql(u8, cmd, "max-tokens")) {
             const limit = parseTokenLimit(arg) orelse {
                 try out.writeAll("Usage: /max-tokens N (1..262143)\n");
-                return false;
+                return .handled;
             };
             options.max_tokens = limit;
             try out.print("Max tokens: {d}\n", .{limit});
-        } else if (arg.len == 0 and std.mem.eql(u8, cmd, "quit")) {
-            return true;
+        } else if (arg.len == 0 and (std.mem.eql(u8, cmd, "undo") or std.mem.eql(u8, cmd, "retry"))) {
+            const is_retry = std.mem.eql(u8, cmd, "retry");
+            if (self.messages.items.len < 2) {
+                try out.writeAll("No completed turns to undo.\n");
+                return .handled;
+            }
+            const assistant_msg = self.messages.pop().?;
+            const user_msg = self.messages.pop().?;
+            a.free(assistant_msg.content);
+            if (assistant_msg.media) |m| freeMedia(a, m);
+            if (self.active) |idx| if (idx >= self.messages.items.len) {
+                self.active = null;
+            };
+            if (is_retry) {
+                if (user_msg.media) |m| {
+                    if (self.pending) |old| freeMedia(a, old);
+                    self.pending = m;
+                }
+                return .{ .retry = @constCast(user_msg.content) };
+            }
+            a.free(user_msg.content);
+            if (user_msg.media) |m| freeMedia(a, m);
+            try out.writeAll("Removed last turn.\n");
+        } else if (arg.len == 0 and std.mem.eql(u8, cmd, "context")) {
+            if (self.last_usage) |u| {
+                try u.format(out);
+                try out.writeByte('\n');
+            } else if (self.stats) |s| {
+                try out.print("Context: {d} prompt + {d} completion = {d} tokens\n", .{
+                    s.prompt_tokens, s.completion_tokens, s.prompt_tokens + s.completion_tokens,
+                });
+            } else try out.writeAll("No completed turns.\n");
+        } else if (arg.len == 0 and (std.mem.eql(u8, cmd, "quit") or std.mem.eql(u8, cmd, "exit"))) {
+            return .quit;
         } else if (arg.len == 0 and std.mem.eql(u8, cmd, "reset")) {
+            const saved_sys = self.system;
+            self.system = null;
             self.reset(a);
+            self.system = saved_sys;
             try out.writeAll("Conversation reset.\n");
         } else if (arg.len == 0 and std.mem.eql(u8, cmd, "stats")) {
             if (self.stats) |stats| try stats.write(out) else try out.writeAll("No completed turns.\n");
         } else if (arg.len == 0 and std.mem.eql(u8, cmd, "help")) {
             try out.writeAll(help);
         } else try out.writeAll("Unknown command or invalid arguments. Type /help for commands.\n");
-        return false;
+        return .handled;
     }
 };
 
@@ -524,7 +816,31 @@ fn byPath(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-fn loadAttachment(io: std.Io, a: Allocator, video: bool, path: []const u8) !Media {
+fn unescapePath(a: Allocator, raw: []const u8) ![]u8 {
+    var s = std.mem.trim(u8, raw, whitespace);
+    if (s.len >= 2 and ((s[0] == '\'' and s[s.len - 1] == '\'') or (s[0] == '"' and s[s.len - 1] == '"'))) {
+        return a.dupe(u8, s[1 .. s.len - 1]);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (builtin.os.tag != .windows and s[i] == '\\' and i + 1 < s.len) {
+            const next = s[i + 1];
+            if (next == ' ' or next == '\\' or next == '\'' or next == '"' or next == '(' or next == ')' or next == '[' or next == ']') {
+                try out.append(a, next);
+                i += 1;
+                continue;
+            }
+        }
+        try out.append(a, s[i]);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn loadAttachment(io: std.Io, a: Allocator, video: bool, raw_path: []const u8) !Media {
+    const path = try unescapePath(a, raw_path);
+    defer a.free(path);
     if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidMediaPath;
     if (!video) {
         try requireFile(io, path);
@@ -534,14 +850,15 @@ fn loadAttachment(io: std.Io, a: Allocator, video: bool, path: []const u8) !Medi
     defer frames.deinit(a);
     errdefer for (frames.items) |frame| a.free(frame);
 
-    if (std.mem.indexOfScalar(u8, path, ',') != null) {
-        var paths = std.mem.splitScalar(u8, path, ',');
+    if (std.mem.indexOfScalar(u8, raw_path, ',') != null) {
+        var paths = std.mem.splitScalar(u8, raw_path, ',');
         while (paths.next()) |item| {
-            const frame = std.mem.trim(u8, item, whitespace);
+            const frame = try unescapePath(a, item);
+            errdefer a.free(frame);
             if (frames.items.len >= max_frames) return error.TooManyVideoFrames;
             try requireFile(io, frame);
             try frames.ensureUnusedCapacity(a, 1);
-            frames.appendAssumeCapacity(try a.dupe(u8, frame));
+            frames.appendAssumeCapacity(frame);
         }
     } else if (std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true })) |dir| {
         defer dir.close(io);
@@ -871,4 +1188,80 @@ test "server chat failure or late cancellation preserves pending visual replacem
     try history.turn(t.allocator, &out.writer, &service, .{}, "second question", &state);
     try t.expect(history.pending == null);
     try history.turn(t.allocator, &out.writer, &service, .{}, "follow-up", &state);
+}
+
+test "chat multi-line paste, blocks, slash commands (/system /temp /undo /retry /context /exit), dim thinking, and escaped paths" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // 1. Multi-line input: bracketed paste, """ fence, and trailing \ continuation
+    {
+        var out: Writer.Allocating = .init(a);
+        defer out.deinit();
+        var in = Reader.fixed(
+            paste_start ++ "line one\nline two" ++ paste_end ++ "\n" ++
+                "\"\"\"\nfn main() {}\nreturn 0;\n\"\"\"\n" ++
+                "hello \\\nworld\n",
+        );
+        const p1 = try readPrompt(a, &in, &out.writer, false);
+        defer a.free(p1.line);
+        try t.expectEqualStrings("line one\nline two", p1.line);
+
+        const p2 = try readPrompt(a, &in, &out.writer, false);
+        defer a.free(p2.line);
+        try t.expectEqualStrings("fn main() {}\nreturn 0;", p2.line);
+
+        const p3 = try readPrompt(a, &in, &out.writer, false);
+        defer a.free(p3.line);
+        try t.expectEqualStrings("hello \nworld", p3.line);
+    }
+
+    // 2. Dimmed <think>...</think> streaming across arbitrary chunk splits
+    {
+        var out: Writer.Allocating = .init(a);
+        defer out.deinit();
+        var s: Stream = .{ .out = &out.writer, .dim_think = true };
+        try Stream.write(&s, "step 1</th");
+        try Stream.write(&s, "ink>\n\nFinal answer!");
+        try s.finish();
+        try t.expectEqualStrings(ansi_dim ++ "<think>\nstep 1\n</think>" ++ ansi_reset ++ "\nFinal answer!", out.written());
+    }
+
+    // 3. Drag-and-drop path unescaping
+    {
+        const q1 = try unescapePath(a, "'/tmp/my photo.png'");
+        defer a.free(q1);
+        try t.expectEqualStrings("/tmp/my photo.png", q1);
+        const q2 = try unescapePath(a, "\"/tmp/my photo.png\"");
+        defer a.free(q2);
+        try t.expectEqualStrings("/tmp/my photo.png", q2);
+        if (builtin.os.tag != .windows) {
+            const q3 = try unescapePath(a, "/tmp/my\\ photo\\ \\(1\\).png");
+            defer a.free(q3);
+            try t.expectEqualStrings("/tmp/my photo (1).png", q3);
+        }
+    }
+
+    // 4. Interactive /system, /temp, /context, /undo, /retry, /exit
+    {
+        var out: Writer.Allocating = .init(a);
+        defer out.deinit();
+        var in = Reader.fixed("/system Be brief.\n/temp 0.6\nhello\n/context\n/retry\n/undo\n/exit\nignored\n");
+        var service: Fake = .{ .verify = struct {
+            fn check(call: usize, req: Fake.Request) !void {
+                try t.expectEqual(@as(f32, 0.6), req.temperature);
+                try t.expectEqual(@as(usize, 2), req.messages.len);
+                try t.expectEqual(chat_prompt.Role.system, req.messages[0].role);
+                try t.expectEqualStrings("Be brief.", req.messages[0].content);
+                try t.expectEqualStrings("hello", req.messages[1].content);
+                try t.expect(call <= 1);
+            }
+        }.check };
+        try interactive(t.io, a, &in, &out.writer, &service, .{}, false);
+        try t.expectEqual(@as(usize, 2), service.calls);
+        try t.expect(std.mem.find(u8, out.written(), "System prompt updated.") != null);
+        try t.expect(std.mem.find(u8, out.written(), "Temperature: 0.600") != null);
+        try t.expect(std.mem.find(u8, out.written(), "Context: 8 prompt + 2 completion = 10 tokens") != null);
+        try t.expect(std.mem.find(u8, out.written(), "Removed last turn.") != null);
+    }
 }
