@@ -71,8 +71,8 @@ fn portableRsqrt(p: msl.CodegenSpec) bool {
 // RMS inputs are positive normals. Use the same f32 Newton steps on all
 // backends: a one-ULP rsqrt difference can cross a later BF16 midpoint and
 // then an int8 activation threshold. Keep the native IEEE special cases.
-const rsqrt_seed = 0x5f375a86;
-const rsqrt_iterations = 4;
+const rsqrt_seed = msl.stable_rsqrt_seed;
+const rsqrt_iterations = msl.stable_rsqrt_iterations;
 fn stableRsqrt(x: f32) f32 {
     const bits: u32 = @bitCast(x);
     if (bits < 0x00800000 or bits >= 0x7f800000) return 1 / @sqrt(x);
@@ -89,21 +89,11 @@ fn compileRsqrt(a: Alloc, dev: hal.Device, count: u32, launch: hal.LaunchConfig)
         const source = try std.fmt.allocPrint(a,
             \\#include <metal_stdlib>
             \\using namespace metal;
+            \\{s}
             \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* in [[buffer(1)]], uint i [[thread_position_in_grid]]) {{
-            \\    #pragma clang fp contract(off)
-            \\    if (i >= {d}u) return;
-            \\    float x = in[i];
-            \\    uint bits = as_type<uint>(x);
-            \\    if (bits < 0x00800000u || bits >= 0x7f800000u) {{ out[i] = rsqrt(x); return; }}
-            \\    float y = as_type<float>({d}u - (bits >> 1u));
-            \\    #pragma unroll
-            \\    for (uint j = 0u; j < {d}u; ++j) {{
-            \\        float err = fma(-x * y, y, 1.0f);
-            \\        y = fma(0.5f * y, err, y);
-            \\    }}
-            \\    out[i] = y;
+            \\    if (i < {d}u) out[i] = zord_stable_rsqrt(in[i]);
             \\}}
-        , .{ count, rsqrt_seed, rsqrt_iterations });
+        , .{ msl.stable_rsqrt_msl, count });
         defer a.free(source);
         break :blk try dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } });
     } else blk: {
@@ -489,7 +479,8 @@ fn metalTrellis(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, spec: m
     const reference_partition = k >= 1024 and k <= 4096 and n >= 1024 and n < 4096;
     const parts: u32 = if (k >= 1024 and !reference_partition) 8 else if (k >= 512) 4 else 1;
     const local = parts * 2 * 32;
-    const tile_m: u32 = if (rows == 1) 1 else 4;
+    const tile_m: u32 = if (rows == 1) 1 else if (rows % 8 == 0 and rows >= 16 and
+        8 * parts * 32 * 4 <= device_caps.shared_mem_bytes.value) 8 else 4;
     if (local > device_caps.max_workgroup_threads.value or tile_m * parts * 32 * 4 > device_caps.shared_mem_bytes.value) return null;
     const source = try std.fmt.allocPrint(a,
         \\#include <metal_stdlib>
@@ -790,6 +781,7 @@ pub fn compileCodegen(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, s
     const backend = dev.kind();
     if (backend == .cpu) {
         if (usesVariableWeights(spec)) return error.UnsupportedCodec;
+        if (spec == .orth_transform and (!std.meta.eql(spec.orth_transform.gains, @as([3]?msl.OrthTransform.Gain, @splat(null))) or spec.orth_transform.round_to != .f32)) return error.UnsupportedKernel;
         return .{
             .id = try dev.compileKernel(.{ .cpu_fn = codegenCpuAdapter }),
             .launch = .{ .block = .{ 1, 1, 1 } },
@@ -803,6 +795,19 @@ pub fn compileCodegen(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, s
         if (spec.sdpa_decode.runtime_visible) return error.UnsupportedKernel;
         const tuned = try compileKernel(a, dev, device_caps, .{ .sdpa_decode = spec.sdpa_decode });
         return .{ .id = tuned.id, .launch = tuned.launch, .spec = spec };
+    }
+    if (backend == .vulkan and spec == .orth_transform and device_caps.max_workgroup_threads.value >= 32 and
+        (try dev.cooperativeCaps()).allowsShuffle32())
+    shuffled: {
+        const p = spec.orth_transform;
+        const d = try spirv.dispatchOrthShuffle(p);
+        const words = try spirv.emitOrthShuffle(a, p);
+        defer a.free(words);
+        const id = dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } }) catch |err| switch (err) {
+            error.UnsupportedVulkan, error.VulkanFailure => break :shuffled,
+            else => return err,
+        };
+        return .{ .id = id, .launch = .{ .grid = d.groups, .block = d.local }, .spec = spec };
     }
     const launch = try codegenGpuLaunch(backend, device_caps, spec);
     if (portableRsqrt(spec)) return .{ .id = try compileRsqrt(a, dev, spec.elementwise.count, launch), .launch = launch, .spec = spec };
@@ -927,6 +932,18 @@ pub fn compileKernel(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, re
         },
         .vulkan => {
             if (try compileVulkanKGemv(a, dev, device_caps, spec)) |compiled| return compiled;
+            // Keep the baseline reduction/accumulation schedule for decode
+            // and narrow slabs. Use the shuffle tile only for wide prefill.
+            if (spec == .matmul_tiled and spec.matmul_tiled.m >= 32) if (spirv.dispatchTrellisShuffle(spec)) |launch| shuffled: {
+                if (launch.local[0] > device_caps.max_workgroup_threads.value or !(try dev.cooperativeCaps()).allowsShuffle32()) break :shuffled;
+                const words = try spirv.emitTrellisShuffle(a, spec);
+                defer a.free(words);
+                const id = dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } }) catch |err| switch (err) {
+                    error.UnsupportedVulkan, error.VulkanFailure => break :shuffled,
+                    else => return err,
+                };
+                return .{ .id = id, .launch = .{ .grid = launch.groups, .block = launch.local }, .spec = spec };
+            };
             const d = try spirv.dispatch(spec); // validates the shared spec
             if (vulkanSdpaPlan(spec, device_caps)) |plan| specialized: {
                 const words = try vulkanSdpaWords(a, spec.sdpa_decode, plan);
@@ -966,6 +983,45 @@ pub fn compileKernel(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, re
         },
         else => return error.UnsupportedBackend,
     }
+}
+
+pub fn compileQ4KSwiGluPrefill(a: Alloc, dev: hal.Device, c: caps.DeviceCaps, matmul: msl.Matmul) !?Compiled {
+    if (dev.kind() != .metal) return null;
+    const p = matmul.withCooperativeCaps(try dev.cooperativeCaps());
+    const d = msl.WideMatmul.dispatchSwiGlu(p) orelse return null;
+    if (!c.supports_fp16.value or d.local[0] > c.max_workgroup_threads.value or
+        c.shared_mem_bytes.value < msl.WideMatmul.swigluSharedBytes(p)) return null;
+    const source = try msl.WideMatmul.emitSwiGlu(a, p);
+    defer a.free(source);
+    const id = dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } }) catch |err| switch (err) {
+        error.MetalLibraryCompilationFailed, error.MetalPipelineCreationFailed => return null,
+        else => return err,
+    };
+    return .{ .id = id, .launch = .{ .grid = d.groups, .block = d.local }, .spec = .{ .matmul_tiled = p } };
+}
+
+pub fn compileQ4KSiblingPrefill(a: Alloc, dev: hal.Device, c: caps.DeviceCaps, pack: msl.Q4KSiblings, rows: u32) !?Compiled {
+    if (dev.kind() != .metal) return null;
+    const p = (msl.Matmul{
+        .m = rows,
+        .k = pack.k,
+        .n = pack.maxColumns(),
+        .codec_id = .gguf_q4_k,
+        .tile_m = 8,
+        .tile_n = 16,
+        .tile_k = 32,
+        .prefill = true,
+    }).withCooperativeCaps(try dev.cooperativeCaps());
+    const spec: msl.KernelSpec = .{ .matmul_tiled = p };
+    _ = metalWideGemmDispatch(spec, c) orelse return null;
+    const d = msl.WideMatmul.dispatchSiblings(p, pack) orelse return null;
+    const source = try msl.WideMatmul.emitSiblings(a, p, pack);
+    defer a.free(source);
+    const id = dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } }) catch |err| switch (err) {
+        error.MetalLibraryCompilationFailed, error.MetalPipelineCreationFailed => return null,
+        else => return err,
+    };
+    return .{ .id = id, .launch = .{ .grid = d.groups, .block = d.local }, .spec = spec };
 }
 
 fn metalWideGemmDispatch(spec: msl.KernelSpec, c: caps.DeviceCaps) ?msl.Dispatch {
@@ -1787,8 +1843,13 @@ fn codegenLayout(spec: msl.CodegenSpec) !Layout {
             }
             break :blk 0;
         },
-        .orth_transform => blk: {
+        .orth_transform => |p| blk: {
             s[1] = Slot.floats(n);
+            var slot: usize = 2;
+            for (p.gains) |maybe| if (maybe) |g| {
+                s[slot] = if (g.dtype == .f32) Slot.floats(g.period) else try Slot.packedBytes(if (g.dtype == .f16) .f16 else .bf16, 1, g.period);
+                slot += 1;
+            };
             break :blk 0;
         },
         .sdpa => |p| blk: {
@@ -2668,11 +2729,97 @@ fn checkPrefillQueries(dev: hal.Device) !void {
     }
 }
 
+fn checkOrthGains(dev: hal.Device) !void {
+    const x: [128]f32 = @splat(1);
+    const pre: [64]f16 = @splat(1);
+    const post: [64]u16 = @splat(0x3f80); // BF16 1.0
+    const other = @as(f32, 2);
+    var expected: [128]f32 = @splat(0);
+    expected[0] = 16;
+    expected[64] = 16;
+    try checkCodegenPass(dev, try dev.queryCaps(), .{ .orth_transform = .{
+        .kind = .fwht64,
+        .rows = 2,
+        .gains = .{ .{ .period = 64, .dtype = .f16 }, .{ .period = 64, .dtype = .bf16 }, .{ .period = 1, .dtype = .f32 } },
+        .round_to = .bf16,
+    } }, &.{ std.mem.asBytes(&x), std.mem.asBytes(&pre), std.mem.asBytes(&post), std.mem.asBytes(&other) }, std.mem.asBytes(&expected));
+}
+
+fn tryPackedProjectionFixtures(dev: hal.Device) !void {
+    const a = testing.allocator;
+    const c = try dev.queryCaps();
+    const m, const k = .{ 19, 256 };
+    const pack: msl.Q4KSiblings = .{ .count = 4, .n = .{ 67, 67, 129, 35 }, .k = k, .groups = 4, .rows = 2 };
+    const pair: msl.Q4KSwiGlu = .{ .n = pack.n[0], .k = k, .groups = pack.groups, .rows = pack.rows };
+    const x: [m * k]f32 = @splat(1);
+    const activation = try allocCodegenTestBuffer(dev, @sizeOf(@TypeOf(x)), std.mem.asBytes(&x));
+    defer dev.freeBuffer(activation);
+    var outputs: [pack.count]hal.BufferId = undefined;
+    var weights: [pack.count]hal.BufferId = undefined;
+    var count: usize = 0;
+    defer for (outputs[0..count], weights[0..count]) |y, w| {
+        dev.freeBuffer(y);
+        dev.freeBuffer(w);
+    };
+    for (pack.n, &outputs, &weights, 1..) |n, *y, *w, j| {
+        const wire = try a.alloc(u8, n * 144);
+        defer a.free(wire);
+        for (0..n) |row| {
+            const blk = wire[row * 144 ..][0..144];
+            // d=1/256; scale=1, min=0 for all 32-value groups. The
+            // projection of a row of ones is the nibble value.
+            std.mem.writeInt(u16, blk[0..2], 0x1c00, .little);
+            @memset(blk[2..4], 0);
+            @memset(blk[4..8], 1);
+            @memset(blk[8..12], 0);
+            @memset(blk[12..16], 1);
+            @memset(blk[16..], @intCast(0x11 * (j + row % 5)));
+        }
+        y.* = try allocCodegenTestBuffer(dev, m * n * 4, null);
+        errdefer dev.freeBuffer(y.*);
+        w.* = try allocCodegenTestBuffer(dev, wire.len, wire);
+        count += 1;
+    }
+    for ([_]u32{ 1, m }) |rows| {
+        const joint = if (rows == 1) blk: {
+            const code = try msl.Q4KSiblings.emit(a, pack);
+            defer a.free(code);
+            const d = try pack.dispatch();
+            break :blk Compiled{ .id = try dev.compileKernel(.{ .msl_source = .{ .source = code, .entry = msl.entry_point } }), .spec = .{ .tensor = .{ .copy = pack.n[0] } }, .launch = .{ .grid = d.groups, .block = d.local } };
+        } else (try compileQ4KSiblingPrefill(a, dev, c, pack, rows)) orelse return error.UnsupportedKernel;
+        defer dev.destroyKernel(joint.id);
+        _ = try dev.submitBatch(&.{.{ .kernel = joint.id, .buffers = &(outputs ++ .{activation} ++ weights), .launch = joint.launch }});
+        for (pack.n, outputs, 1..) |n, y, j| {
+            const got = try a.alloc(f32, rows * n);
+            defer a.free(got);
+            try dev.download(y, 0, std.mem.sliceAsBytes(got));
+            for (got, 0..) |v, i| try testing.expectEqual(@as(f32, @floatFromInt(j + (i % n) % 5)), v);
+        }
+        const fused = if (rows == 1) blk: {
+            const code = try msl.Q4KSwiGlu.emit(a, pair);
+            defer a.free(code);
+            const d = try pair.dispatch();
+            break :blk Compiled{ .id = try dev.compileKernel(.{ .msl_source = .{ .source = code, .entry = msl.entry_point } }), .spec = .{ .tensor = .{ .copy = pair.n } }, .launch = .{ .grid = d.groups, .block = d.local } };
+        } else (try compileQ4KSwiGluPrefill(a, dev, c, .{ .m = m, .n = pair.n, .k = k, .codec_id = .gguf_q4_k, .prefill = true })) orelse return error.UnsupportedKernel;
+        defer dev.destroyKernel(fused.id);
+        _ = try dev.submitBatch(&.{.{ .kernel = fused.id, .buffers = &.{ outputs[0], activation, weights[0], weights[1] }, .launch = fused.launch }});
+        const got = try a.alloc(f32, rows * pair.n);
+        defer a.free(got);
+        try dev.download(outputs[0], 0, std.mem.sliceAsBytes(got));
+        for (got, 0..) |v, i| {
+            const gate: f32 = @floatFromInt(1 + (i % pair.n) % 5);
+            try testing.expectApproxEqAbs((gate / (1 + @exp(-gate))) * (gate + 1), v, 3e-5);
+        }
+    }
+}
+
 test "wide Metal MMA tails and strided compact-cache prefill" {
     const dev = @import("hal/metal.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
     defer dev.deinit();
     if (!(try dev.cooperativeCaps()).allowsSimdgroupMma()) return error.SkipZigTest;
     try checkWidePrefill(dev);
+    try tryPackedProjectionFixtures(dev);
+    try checkOrthGains(dev);
     try checkCompactKv(dev);
     try checkPrefillQueries(dev);
 }
@@ -2681,6 +2828,7 @@ test "wide Vulkan GEMM tails and strided compact-cache prefill" {
     const dev = @import("hal/vulkan.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
     defer dev.deinit();
     try checkWidePrefill(dev);
+    try checkOrthGains(dev);
     try checkCompactKv(dev);
     const c = try dev.queryCaps();
     if (c.supports_subgroups.value and c.warp_size.value == 32) try checkPrefillQueries(dev);
@@ -2689,7 +2837,7 @@ test "wide Vulkan GEMM tails and strided compact-cache prefill" {
 fn checkTrellisBatch(dev: hal.Device) !void {
     const a = testing.allocator;
     const c = try dev.queryCaps();
-    const m, const n, const k = .{ 16, 64, 512 };
+    const m, const n, const k = .{ 32, 64, 512 };
     var x: [m * k]f32 = undefined;
     for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + i / k) % 31)) - 15)) / 16;
     const input = try allocCodegenTestBuffer(dev, @sizeOf(@TypeOf(x)), std.mem.asBytes(&x));
@@ -2968,13 +3116,14 @@ test "Wave 2 CodegenSpec validates binding budget, tiled codec bytes, and GPU la
     const ortho: msl.CodegenSpec = .{ .orth_transform = .{ .kind = .had128, .rows = 2 } };
     for ([_]caps.BackendKind{ .metal, .vulkan }, [_]u32{ 512, 1024 }) |backend, shared| {
         var limited = testCaps(backend);
-        limited.max_workgroup_threads.value = 127;
+        const threads: u32 = if (backend == .metal) 32 else 128;
+        limited.max_workgroup_threads.value = threads - 1;
         try testing.expectError(error.InvalidLaunch, codegenGpuLaunch(backend, limited, ortho));
-        limited.max_workgroup_threads.value = 128;
+        limited.max_workgroup_threads.value = threads;
         limited.shared_mem_bytes.value = shared - 1;
         try testing.expectError(error.InvalidLaunch, codegenGpuLaunch(backend, limited, ortho));
         limited.shared_mem_bytes.value = shared;
-        try testing.expectEqual([3]u32{ 128, 1, 1 }, (try codegenGpuLaunch(backend, limited, ortho)).block);
+        try testing.expectEqual([3]u32{ threads, 1, 1 }, (try codegenGpuLaunch(backend, limited, ortho)).block);
     }
 }
 

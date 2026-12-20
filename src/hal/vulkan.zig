@@ -17,7 +17,8 @@ const hal = @import("device.zig");
 const pal = @import("../pal/pal.zig");
 const probes = @import("probes.zig");
 
-const binding_count = 8;
+const minimum_bindings = 8;
+const binding_count = 12;
 const push_bytes = 128;
 const sets_per_pool = 128;
 const max_cached_sets = 1024;
@@ -135,8 +136,9 @@ const Candidate = struct {
         api.vkGetPhysicalDeviceProperties2(handle, &props);
         const limits = props.properties.limits;
         if (props.properties.api_version < vk.api_1_1 or
-            limits.max_per_stage_storage_buffers < binding_count or
-            limits.max_set_storage_buffers < binding_count or
+            limits.max_per_stage_storage_buffers < minimum_bindings or
+            limits.max_set_storage_buffers < minimum_bindings or
+            limits.max_per_stage_resources < minimum_bindings or
             limits.max_push_constants < push_bytes)
             return null;
 
@@ -453,12 +455,16 @@ const State = struct {
         }
     }
 
+    fn storageBindingCount(self: *const State) u32 {
+        return @min(binding_count, self.limits.max_per_stage_storage_buffers, self.limits.max_set_storage_buffers, self.limits.max_per_stage_resources);
+    }
+
     fn setup(self: *State) !void {
         const api = &self.api;
         const logical = self.logical;
         var bindings: [binding_count]vk.DescriptorSetLayoutBinding = undefined;
         for (&bindings, 0..) |*binding, i| binding.* = .{ .binding = @intCast(i) };
-        const set_info: vk.DescriptorSetLayoutCreateInfo = .{ .binding_count = binding_count, .bindings = &bindings };
+        const set_info: vk.DescriptorSetLayoutCreateInfo = .{ .binding_count = self.storageBindingCount(), .bindings = &bindings };
         try check(api.vkCreateDescriptorSetLayout(logical, &set_info, null, &self.set_layout));
         const range: vk.PushConstantRange = .{ .stage_flags = vk.compute_shader, .offset = 0, .size = push_bytes };
         const layout_info: vk.PipelineLayoutCreateInfo = .{
@@ -724,7 +730,7 @@ const State = struct {
     }
 
     fn descriptorsFor(self: *State, cache: *DescriptorCache, dispatch: hal.DispatchDesc) !BoundDescriptors {
-        if (dispatch.buffers.len > binding_count) return error.TooManyBufferBindings;
+        if (dispatch.buffers.len > self.storageBindingCount()) return error.TooManyBufferBindings;
         if (dispatch.offsets.len != 0 and dispatch.offsets.len != dispatch.buffers.len) return error.InvalidOffsets;
         if (dispatch.buffers.len == 0) return .{};
         var key: DescriptorKey = .{};
@@ -751,7 +757,7 @@ const State = struct {
         }
         if (cache.pool_index == cache.pools.items.len) {
             try cache.pools.ensureUnusedCapacity(self.allocator, 1);
-            const size: vk.DescriptorPoolSize = .{ .count = binding_count * sets_per_pool };
+            const size: vk.DescriptorPoolSize = .{ .count = self.storageBindingCount() * sets_per_pool };
             const create: vk.DescriptorPoolCreateInfo = .{ .max_sets = sets_per_pool, .size_count = 1, .sizes = &size };
             var pool: vk.Handle = vk.nil;
             try self.checkRun(self.api.vkCreateDescriptorPool(self.logical, &create, null, &pool));
@@ -851,6 +857,7 @@ fn queryCaps(ctx: *anyopaque) !caps.DeviceCaps {
         .supports_hw_fp4 = queried(false),
         .supports_subgroups = queried(subgroup.stages & vk.compute_shader != 0 and subgroup.operations & subgroup_ops == subgroup_ops),
         .supports_external_mem_p2p = queried(false),
+        .storage_buffer_bindings = queried(self.storageBindingCount()),
         .dram_bw_gbs = roof.dram_bw_gbs,
         .l2_bw_gbs = roof.l2_bw_gbs,
         .shared_bw_gbs = roof.shared_bw_gbs,
@@ -860,6 +867,14 @@ fn queryCaps(ctx: *anyopaque) !caps.DeviceCaps {
     };
     self.cached_caps = result;
     return result;
+}
+
+fn cooperativeCaps(ctx: *anyopaque) !caps.CooperativeCaps {
+    const self = stateOf(ctx);
+    try self.usable();
+    const sg = self.selected.subgroup;
+    const required = vk.subgroup_basic | vk.subgroup_shuffle;
+    return .{ .has_shuffle32 = queried(sg.size == 32 and sg.stages & vk.compute_shader != 0 and sg.operations & required == required) };
 }
 
 fn storageLimit(ctx: *anyopaque) u64 {
@@ -1149,6 +1164,7 @@ fn submitRecorded(self: *State, command: vk.Dispatch, start: u64) !hal.SubmitTim
 const vtable: hal.Device.VTable = .{
     .kind = kind,
     .query_caps = queryCaps,
+    .cooperative_caps = cooperativeCaps,
     .storage_limit = storageLimit,
     .alloc_buffer = allocBuffer,
     .free_buffer = freeBuffer,
@@ -1226,6 +1242,7 @@ const vk = struct {
     const queue_compute = 2;
     const subgroup_basic = 1;
     const subgroup_arithmetic = 4;
+    const subgroup_shuffle = 16;
     const compute_shader = 0x20;
     const compute_bind_point = 1;
     const storage_usage = 0x20;

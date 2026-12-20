@@ -64,6 +64,8 @@ pub const DeviceCaps = struct {
     supports_hw_fp4: Tracked(bool),
     supports_subgroups: Tracked(bool),
     supports_external_mem_p2p: Tracked(bool),
+    /// Storage slots exposed by the backend's pipeline layout, when queried.
+    storage_buffer_bindings: ?Tracked(u32) = null,
 
     // Measured silicon roofs (populated by hal/probes.zig)
     dram_bw_gbs: Tracked(f64),
@@ -78,6 +80,11 @@ pub const DeviceCaps = struct {
 /// mandatory DeviceCaps fields reported by every backend.
 pub const CooperativeCaps = struct {
     has_simdgroup_mma: ?Tracked(bool) = null,
+    has_shuffle32: ?Tracked(bool) = null,
+
+    pub fn allowsShuffle32(self: CooperativeCaps) bool {
+        return if (self.has_shuffle32) |flag| flag.value else false;
+    }
 
     pub fn allowsSimdgroupMma(self: CooperativeCaps) bool {
         return if (self.has_simdgroup_mma) |flag| flag.value else false;

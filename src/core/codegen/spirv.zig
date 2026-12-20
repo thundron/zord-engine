@@ -242,6 +242,8 @@ const Op = enum(u16) {
     branch = 249,
     branch_conditional = 250,
     ret = 253,
+    subgroup_shuffle = 345,
+    subgroup_shuffle_xor = 346,
 };
 
 const Ext = enum(u32) {
@@ -320,7 +322,7 @@ const Loop = struct {
     end: Id,
     index: Id,
     next_index: Id,
-    slots: [8]struct { ty: Id, id: Id, next: Id } = undefined,
+    slots: [16]struct { ty: Id, id: Id, next: Id } = undefined,
     count: usize,
 
     fn get(self: Loop, i: usize) Id {
@@ -351,6 +353,7 @@ pub const SpirvBuilder = struct {
     buffer_u32: BufferType = undefined,
     buffer_f32: BufferType = undefined,
     local_index: Id = undefined,
+    subgroup_index: Id = undefined,
     private_state: FloatArray = undefined,
     current_label: Id = undefined,
 
@@ -453,7 +456,15 @@ pub const SpirvBuilder = struct {
         try b.instruction(.control_barrier, &.{ scope, scope, try b.u(0x108) }); // AcquireRelease | WorkgroupMemory
     }
     fn start(b: *SpirvBuilder, launch: contract.Dispatch, cooperative: bool, private_count: u32) !Id {
+        return b.startWithLane(launch, cooperative, private_count, false);
+    }
+
+    fn startWithLane(b: *SpirvBuilder, launch: contract.Dispatch, cooperative: bool, private_count: u32, shuffle: bool) !Id {
         try b.preamble.ins(b.allocator, .capability, &.{1}, &.{}); // Shader
+        if (shuffle) {
+            try b.preamble.ins(b.allocator, .capability, &.{61}, &.{}); // GroupNonUniform
+            try b.preamble.ins(b.allocator, .capability, &.{65}, &.{}); // GroupNonUniformShuffle
+        }
         b.ext_import = b.id();
         try b.preamble.string(b.allocator, .ext_inst_import, &.{b.ext_import}, "GLSL.std.450", &.{});
         try b.preamble.ins(b.allocator, .memory_model, &.{ 0, 1 }, &.{}); // Logical GLSL450
@@ -468,22 +479,28 @@ pub const SpirvBuilder = struct {
         const input_ptr = try b.typ(.type_pointer, &.{ @backingInt(Storage.input), b.ty_v3u });
         const invocation = try b.declResult(.variable, input_ptr, &.{@backingInt(Storage.input)});
         try b.decorate(invocation, .built_in, &.{if (cooperative) 26 else 28}); // WorkgroupId / GlobalInvocationId
-        var interface = [2]Id{ invocation, undefined };
+        var interface = [3]Id{ invocation, undefined, undefined };
+        const multiple_subgroups = shuffle and launch.local[0] > 32;
         if (cooperative) {
             const index_ptr = try b.typ(.type_pointer, &.{ @backingInt(Storage.input), b.ty_u32 });
             interface[1] = try b.declResult(.variable, index_ptr, &.{@backingInt(Storage.input)});
-            try b.decorate(interface[1], .built_in, &.{29}); // LocalInvocationIndex
+            try b.decorate(interface[1], .built_in, &.{if (shuffle) 41 else 29}); // SubgroupLocalInvocationId / LocalInvocationIndex
+            if (multiple_subgroups) {
+                interface[2] = try b.declResult(.variable, index_ptr, &.{@backingInt(Storage.input)});
+                try b.decorate(interface[2], .built_in, &.{40}); // SubgroupId
+            }
         }
         b.buffer_f32 = try b.makeBufferType(b.ty_f32);
         b.buffer_u32 = try b.makeBufferType(b.ty_u32);
         const main = b.id();
-        try b.preamble.string(b.allocator, .entry_point, &.{ 5, main }, entry_point, interface[0..if (cooperative) 2 else 1]); // GLCompute
+        try b.preamble.string(b.allocator, .entry_point, &.{ 5, main }, entry_point, interface[0..if (multiple_subgroups) 3 else if (cooperative) 2 else 1]); // GLCompute
         try b.preamble.ins(b.allocator, .execution_mode, &.{ main, 17 }, &launch.local); // LocalSize
         try b.instruction(.function, &.{ b.ty_void, main, 0, b.ty_function });
         try b.label(b.id());
         // Function-storage variables must precede all other entry-block instructions.
         if (private_count != 0) b.private_state = try b.floatArray(.function, private_count);
         if (cooperative) b.local_index = try b.result(.load, b.ty_u32, &.{interface[1]});
+        if (shuffle) b.subgroup_index = if (multiple_subgroups) try b.result(.load, b.ty_u32, &.{interface[2]}) else try b.u(0);
         const ids = try b.result(.load, b.ty_v3u, &.{invocation});
         const x = try b.result(.composite_extract, b.ty_u32, &.{ ids, 0 });
         if (launch.groups[1] == 1) return x;
@@ -596,6 +613,7 @@ pub const SpirvBuilder = struct {
     fn loopBegin(b: *SpirvBuilder, limit: Id, initial: []const Value) !Loop {
         const pre = b.current_label;
         var l: Loop = .{ .header = b.id(), .continuing = b.id(), .end = b.id(), .index = b.id(), .next_index = b.id(), .count = initial.len };
+        std.debug.assert(initial.len <= l.slots.len);
         const body = b.id();
         try b.instruction(.branch, &.{l.header});
         try b.label(l.header);
@@ -995,6 +1013,7 @@ pub fn emitWeightedRms(allocator: Allocator, p: contract.WeightedRms) Error![]u3
     const out = try b.buffer(.float, 0, false);
     const x = try b.buffer(.float, 1, true);
     const gain = if (p.gain_period != 0) try b.buffer(.float, 2, true) else undefined;
+    const residual = if (p.residual != .none) try b.buffer(.float, 5, true) else undefined;
     const inv = try b.read(try b.buffer(.float, 3, true), try b.u(0));
     const eps = try b.read(try b.buffer(.float, 4, true), try b.u(0));
     const lane = b.local_index;
@@ -1020,15 +1039,39 @@ pub fn emitWeightedRms(allocator: Allocator, p: contract.WeightedRms) Error![]u3
     try b.workgroupBarrier();
     const mean = try b.fi(.fmul, try b.readFloat(work, try b.u(0)), inv);
     try b.decorate(mean, .no_contraction, &.{});
-    const scale = try b.xf(.rsqrt, &.{try b.fi(.fadd, mean, eps)});
+    const norm = try b.fi(.fadd, mean, eps);
+    const scale = if (p.stable_rsqrt) try stableRsqrt(&b, norm) else try b.xf(.rsqrt, &.{norm});
     const store = try b.loopBegin(trips, &.{});
     const j = try b.ui(.iadd, start, try b.imm(.imul, store.index, 32));
     const v = try b.fi(.fmul, try b.read(x, j), scale);
     const y = if (p.gain_period != 0) try b.fi(.fmul, v, try b.read(gain, try b.imm(.umod, j, p.gain_period))) else v;
-    try b.write(out, j, y);
+    try b.decorate(v, .no_contraction, &.{});
+    if (y != v) try b.decorate(y, .no_contraction, &.{});
+    const result = switch (p.residual) {
+        .none => y,
+        .lhs => try b.fi(.fadd, try b.read(residual, j), y),
+        .rhs => try b.fi(.fadd, y, try b.read(residual, j)),
+    };
+    try b.write(out, j, result);
     try b.loopEnd(store, &.{});
     try b.ifEnd(active);
     return b.finish();
+}
+
+fn stableRsqrt(b: *SpirvBuilder, x: Id) !Id {
+    const bits = try b.result(.bitcast, b.ty_u32, &.{x});
+    const normal = try b.cmp(.logical_and, try b.cmp(.ult, try b.u(0x007fffff), bits), try b.cmp(.ult, bits, try b.u(0x7f800000)));
+    const neg = try b.result(.bitcast, b.ty_f32, &.{try b.imm(.bit_xor, bits, 0x80000000)});
+    var y = try b.result(.bitcast, b.ty_f32, &.{try b.ui(.isub, try b.u(contract.stable_rsqrt_seed), try b.imm(.shift_right_logical, bits, 1))});
+    for (0..contract.stable_rsqrt_iterations) |_| {
+        const xy = try b.fi(.fmul, neg, y);
+        try b.decorate(xy, .no_contraction, &.{});
+        const err = try b.xf(.fma, &.{ xy, y, try b.f(1) });
+        const half_y = try b.fi(.fmul, try b.f(0.5), y);
+        try b.decorate(half_y, .no_contraction, &.{});
+        y = try b.xf(.fma, &.{ half_y, err, y });
+    }
+    return b.choose(.float, normal, y, try b.xf(.rsqrt, &.{x}));
 }
 
 pub fn dispatchHpleLookup(p: contract.HpleLookup) contract.Error!contract.Dispatch {
@@ -1165,6 +1208,68 @@ pub fn emitHpleLookup(allocator: Allocator, p: contract.HpleLookup) Error![]u32 
     return b.finish();
 }
 
+pub fn dispatchOrthShuffle(p: contract.OrthTransform) contract.Error!contract.Dispatch {
+    _ = try (CodegenSpec{ .orth_transform = p }).outputLen();
+    return .{ .groups = workgroupGrid(p.rows), .local = .{ 32, 1, 1 } };
+}
+
+/// One full 32-lane subgroup per transform; keep the higher butterfly
+/// stages in registers. The caller must query subgroup width and shuffle.
+pub fn emitOrthShuffle(allocator: Allocator, p: contract.OrthTransform) Error![]u32 {
+    var b: SpirvBuilder = .{ .allocator = allocator };
+    defer b.deinit();
+    const row = try b.startWithLane(try dispatchOrthShuffle(p), true, 0, true);
+    const live = try b.ifBegin(try b.cmp(.ult, row, try b.u(p.rows)));
+    const lane = b.local_index;
+    const width = p.width();
+    const base = try b.ui(.iadd, try b.imm(.imul, row, width), lane);
+    const x = try b.buffer(.float, 1, true);
+    const out = try b.buffer(.float, 0, false);
+    const num = width / 32;
+    var v: [4]Id = undefined;
+    var at: [4]Id = undefined;
+    for (v[0..num], at[0..num], 0..) |*val, *index, j| {
+        index.* = try b.imm(.iadd, base, @intCast(j * 32));
+        val.* = try b.read(x, index.*);
+        if (p.gains[0]) |g| val.* = try orthGain(&b, g, 2, index.*, val.*);
+    }
+    const scope = try b.u(3); // Subgroup
+    var step: u32 = 1;
+    while (step < 32) : (step *= 2) {
+        const upper = try b.cmp(.inot_equal, try b.imm(.bit_and, lane, step), try b.u(0));
+        const mask = try b.u(step);
+        for (v[0..num]) |*val| {
+            const other = try b.result(.subgroup_shuffle_xor, b.ty_f32, &.{ scope, val.*, mask });
+            val.* = try b.choose(.float, upper, try b.fi(.fsub, other, val.*), try b.fi(.fadd, val.*, other));
+        }
+    }
+    // Same increasing-stride order as the workgroup fallback.
+    step = 1;
+    while (step < num) : (step *= 2) {
+        var j: u32 = 0;
+        while (j < num) : (j += step * 2) {
+            for (j..j + step) |i| {
+                const a = v[i];
+                v[i] = try b.fi(.fadd, a, v[i + step]);
+                v[i + step] = try b.fi(.fsub, a, v[i + step]);
+            }
+        }
+    }
+    const normalization = try b.f(1 / @sqrt(@as(f32, @floatFromInt(width))));
+    for (v[0..num], at[0..num]) |val, index| {
+        var product = try b.fi(.fmul, val, normalization);
+        try b.decorate(product, .no_contraction, &.{});
+        var slot: u8 = if (p.gains[0] == null) 2 else 3;
+        for (p.gains[1..]) |maybe| if (maybe) |g| {
+            product = try orthGain(&b, g, slot, index, product);
+            slot += 1;
+        };
+        try b.write(out, index, try cast(&b, p.round_to, product));
+    }
+    try b.ifEnd(live);
+    return b.finish();
+}
+
 fn emitOrthTransform(b: *SpirvBuilder, row: Id, p: contract.OrthTransform) !void {
     const width = p.width();
     const x = try b.buffer(.float, 1, true);
@@ -1174,8 +1279,33 @@ fn emitOrthTransform(b: *SpirvBuilder, row: Id, p: contract.OrthTransform) !void
     const guard = try b.ifBegin(try b.cmp(.ult, row, try b.u(p.rows)));
     const lane = b.local_index;
     const i = try b.ui(.iadd, try b.imm(.imul, row, width), lane);
-    try b.write(out, i, try orthButterflies(b, width, lane, try b.read(x, i)));
+    var v = try b.read(x, i);
+    var slot: u8 = 2;
+    if (p.gains[0]) |g| {
+        v = try orthGain(b, g, slot, i, v);
+        slot += 1;
+    }
+    v = try orthButterflies(b, width, lane, v);
+    try b.decorate(v, .no_contraction, &.{});
+    for (p.gains[1..]) |maybe| if (maybe) |g| {
+        v = try orthGain(b, g, slot, i, v);
+        slot += 1;
+    };
+    try b.write(out, i, try cast(b, p.round_to, v));
     try b.ifEnd(guard);
+}
+
+fn orthGain(b: *SpirvBuilder, gain: contract.OrthTransform.Gain, slot: u8, i: Id, v: Id) !Id {
+    const index = if (gain.period == 1) try b.u(0) else try b.imm(.umod, i, gain.period);
+    const coef = if (gain.dtype == .f32) try b.read(try b.buffer(.float, slot, true), index) else blk: {
+        const word = try b.read(try b.buffer(.uint, slot, true), try b.imm(.shift_right_logical, index, 1));
+        const shift = try b.imm(.shift_left_logical, try b.imm(.bit_and, index, 1), 4);
+        const bits = try b.ui(.shift_right_logical, word, shift);
+        break :blk if (gain.dtype == .f16) try unpackHalf(b, bits) else try b.result(.bitcast, b.ty_f32, &.{try b.imm(.shift_left_logical, bits, 16)});
+    };
+    const product = try b.fi(.fmul, v, coef);
+    try b.decorate(product, .no_contraction, &.{});
+    return product;
 }
 
 fn orthButterflies(b: *SpirvBuilder, width: u32, lane: Id, input: Id) !Id {
@@ -1566,6 +1696,7 @@ const Trellis = struct {
     batch: u32 = 1,
     grouped: ?contract.GroupedMatmul = null,
     epilogue: ir.EpilogueChain = .{},
+    shuffle: bool = false,
 
     fn fromSpec(spec: CodegenSpec) ?Trellis {
         return switch (spec) {
@@ -1574,7 +1705,7 @@ const Trellis = struct {
                 .k = p.k,
                 .n = p.n,
                 .rows = p.m,
-                .batch = 4,
+                .batch = if (p.m >= 16 and p.m % 8 == 0) 8 else 4,
                 .rate = quant_codec.exl3Rate(p.codec_id) orelse return null,
                 .epilogue = p.epilogue,
             } else null,
@@ -1592,6 +1723,28 @@ const Trellis = struct {
     }
 };
 
+fn shuffledTrellis(spec: KernelSpec) ?Trellis {
+    const code = spec.codegen();
+    _ = code.outputLen() catch return null;
+    var p = Trellis.fromSpec(code) orelse return null;
+    if (p.rate != 8 or p.grouped != null or p.k % 128 != 0 or p.n % 16 != 0) return null;
+    p.shuffle = true;
+    return p;
+}
+
+pub fn dispatchTrellisShuffle(spec: KernelSpec) ?contract.Dispatch {
+    return (shuffledTrellis(spec) orelse return null).dispatch();
+}
+
+pub fn emitTrellisShuffle(allocator: Allocator, spec: KernelSpec) Error![]u32 {
+    const p = shuffledTrellis(spec) orelse return error.UnsupportedKernel;
+    var b: SpirvBuilder = .{ .allocator = allocator };
+    defer b.deinit();
+    const group = try b.startWithLane(p.dispatch(), true, 0, true);
+    try emitTrellis(&b, group, p);
+    return b.finish();
+}
+
 fn emitTrellis(b: *SpirvBuilder, group: Id, p: Trellis) !void {
     const out = try b.buffer(.float, 0, false);
     const x = try b.buffer(.float, 1, true);
@@ -1600,14 +1753,18 @@ fn emitTrellis(b: *SpirvBuilder, group: Id, p: Trellis) !void {
     const live = try b.ifBegin(try b.cmp(.ult, group, try b.u(tiles * (p.rows / p.batch))));
     const tile = try b.imm(.umod, group, tiles);
     const row = try b.imm(.udiv, group, tiles);
-    const lid = b.local_index;
-    const lane = try b.imm(.bit_and, lid, 31);
-    const part = try b.imm(.shift_right_logical, lid, 5);
+    const lane = if (p.shuffle) b.local_index else try b.imm(.bit_and, b.local_index, 31);
+    const part = if (p.shuffle) b.subgroup_index else try b.imm(.shift_right_logical, b.local_index, 5);
+    const lid = if (p.shuffle) try b.ui(.iadd, try b.imm(.imul, part, 32), lane) else b.local_index;
     const zero = try b.f(0);
-    var acc: [8]Id = undefined;
-    if (p.batch == 4) {
-        const input = try b.imm(.imul, row, 4 * p.k);
-        acc = try trellisDotRows(4, b, w, x, p, try b.u(0), tile, input, lane, part);
+    var acc: [16]Id = undefined;
+    if (p.batch > 1) {
+        const input = try b.imm(.imul, row, p.batch * p.k);
+        switch (p.batch) {
+            4 => acc[0..8].* = try trellisDotRows(4, b, w, x, p, try b.u(0), tile, input, lane, part),
+            8 => acc = try trellisDotRows(8, b, w, x, p, try b.u(0), tile, input, lane, part),
+            else => unreachable,
+        }
     } else if (p.grouped) |g| {
         const indices = try b.buffer(.uint, 3, true);
         const token = if (g.weighted_reduce) row else try b.imm(.udiv, row, g.top_k);
@@ -1644,6 +1801,11 @@ fn emitTrellis(b: *SpirvBuilder, group: Id, p: Trellis) !void {
             for (acc[0..2], dot) |*dst, v| dst.* = try b.result(.merge_value, b.ty_f32, &.{ v, yes, zero, valid.from });
         }
     } else acc[0..2].* = try trellisDot(b, w, x, p, try b.u(0), tile, try b.u(0), lane, part);
+    if (p.shuffle) {
+        try finishTrellisShuffle(b, p, out, acc[0 .. p.batch * 2], row, tile, lane, part);
+        try b.ifEnd(live);
+        return;
+    }
     const stride = 32 * p.parts();
     const scratch = try b.floatArray(.workgroup, stride * 2 * p.batch);
     for (acc[0 .. p.batch * 2], 0..) |v, half| {
@@ -1670,6 +1832,45 @@ fn emitTrellis(b: *SpirvBuilder, group: Id, p: Trellis) !void {
     try b.ifEnd(live);
 }
 
+fn finishTrellisShuffle(b: *SpirvBuilder, p: Trellis, out: Buffer, acc: []Id, row: Id, tile: Id, lane: Id, part: Id) !void {
+    const scope = try b.u(3);
+    for (acc) |*v| {
+        for ([_]u32{ 1, 2 }) |shift| {
+            const other = try b.result(.subgroup_shuffle_xor, b.ty_f32, &.{ scope, v.*, try b.u(shift) });
+            v.* = try b.fi(.fadd, v.*, other);
+        }
+    }
+    const column = try b.imm(.shift_right_logical, lane, 2);
+    const leader = try b.cmp(.iequal, try b.imm(.bit_and, lane, 3), try b.u(0));
+    const writer = try b.ifBegin(leader);
+    const scratch = if (p.parts() != 1) try b.floatArray(.workgroup, p.parts() * 16 * p.batch) else undefined;
+    for (acc, 0..) |v, j| {
+        const c = try b.imm(.iadd, column, @intCast((j % 2) * 8));
+        if (p.parts() == 1) {
+            const channel = try b.ui(.iadd, try b.imm(.imul, tile, 16), c);
+            const base = try b.imm(.iadd, try b.imm(.imul, row, p.batch * p.n), @intCast((j / 2) * p.n));
+            const dst = try b.ui(.iadd, base, channel);
+            try b.write(out, dst, try applyEpilogue(b, p.epilogue, v, dst, channel));
+        } else {
+            const base = try b.imm(.iadd, try b.imm(.imul, part, 16), @intCast((j / 2) * p.parts() * 16));
+            try b.writeFloat(scratch, try b.ui(.iadd, base, c), v);
+        }
+    }
+    try b.ifEnd(writer);
+    if (p.parts() == 1) return;
+    try b.workgroupBarrier();
+    const first_part = try b.ifBegin(try b.cmp(.logical_and, try b.cmp(.iequal, part, try b.u(0)), try b.cmp(.ult, lane, try b.u(16))));
+    const channel = try b.ui(.iadd, try b.imm(.imul, tile, 16), lane);
+    for (0..p.batch) |token| {
+        var sum = try b.f(0);
+        for (0..p.parts()) |split| sum = try b.fi(.fadd, sum, try b.readFloat(scratch, try b.imm(.iadd, lane, @intCast(16 * (token * p.parts() + split)))));
+        const base = try b.imm(.iadd, try b.imm(.imul, row, p.batch * p.n), @intCast(token * p.n));
+        const dst = try b.ui(.iadd, base, channel);
+        try b.write(out, dst, try applyEpilogue(b, p.epilogue, sum, dst, channel));
+    }
+    try b.ifEnd(first_part);
+}
+
 fn trellisDot(b: *SpirvBuilder, w: Buffer, x: Buffer, p: Trellis, base: Id, tile: Id, input: Id, lane: Id, part: Id) ![2]Id {
     return trellisDotRows(1, b, w, x, p, base, tile, input, lane, part);
 }
@@ -1690,11 +1891,23 @@ fn trellisDotRows(comptime rows: usize, b: *SpirvBuilder, w: Buffer, x: Buffer, 
     const loop = try b.loopBegin(trips, &@as([2 * rows]Value, @splat(.{ .ty = b.ty_f32, .id = zero })));
     const kt = try b.ui(.iadd, try b.imm(.imul, loop.index, parts), part);
     const w_tile = try b.ui(.iadd, base, try b.imm(.imul, try b.ui(.iadd, try b.imm(.imul, kt, p.n / 16), tile), words));
-    const wa = try b.read(w, try b.ui(.iadd, w_tile, a));
-    const wb = try b.read(w, try b.ui(.iadd, w_tile, c));
-    const wc = if (p.rate == 7 or p.rate == 10 or p.rate == 12) try b.read(w, try b.ui(.iadd, w_tile, d)) else try b.u(0);
-    const hi = try b.ui(.bit_or, try b.ui(.shift_left_logical, wa, bit), try b.ui(.shift_right_logical, try b.imm(.shift_right_logical, wb, 1), back));
-    const lo = try b.ui(.bit_or, try b.ui(.shift_left_logical, wb, bit), try b.ui(.shift_right_logical, try b.imm(.shift_right_logical, wc, 1), back));
+    const hi, const lo = if (p.shuffle) blk: {
+        const word = try b.read(w, try b.ui(.iadd, w_tile, lane));
+        const prev = try b.imm(.bit_and, try b.imm(.iadd, lane, 31), 31);
+        const peer = try b.result(.subgroup_shuffle, b.ty_u32, &.{ try b.u(3), word, prev });
+        break :blk .{
+            try b.ui(.bit_or, try b.imm(.shift_left_logical, peer, 16), try b.imm(.shift_right_logical, word, 16)),
+            try b.imm(.shift_left_logical, word, 16),
+        };
+    } else blk: {
+        const wa = try b.read(w, try b.ui(.iadd, w_tile, a));
+        const wb = try b.read(w, try b.ui(.iadd, w_tile, c));
+        const wc = if (p.rate == 7 or p.rate == 10 or p.rate == 12) try b.read(w, try b.ui(.iadd, w_tile, d)) else try b.u(0);
+        break :blk .{
+            try b.ui(.bit_or, try b.ui(.shift_left_logical, wa, bit), try b.ui(.shift_right_logical, try b.imm(.shift_right_logical, wb, 1), back)),
+            try b.ui(.bit_or, try b.ui(.shift_left_logical, wb, bit), try b.ui(.shift_right_logical, try b.imm(.shift_right_logical, wc, 1), back)),
+        };
+    };
     const x0 = try b.ui(.iadd, input, try b.ui(.iadd, try b.imm(.imul, kt, 16), k0));
     var sums: [2 * rows]Id = undefined;
     for (&sums, 0..) |*sum, j| sum.* = loop.get(j);

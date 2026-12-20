@@ -146,9 +146,12 @@ fn checkCaps(c: caps.DeviceCaps, backend: caps.BackendKind) !void {
     try t.expect(c.max_workgroup_threads.value > 0);
     try t.expect(c.vram_bytes.value > 0);
     inline for (comptime std.meta.fieldNames(caps.DeviceCaps)) |name| {
-        if (@FieldType(caps.DeviceCaps, name) != caps.HardwareFingerprint) {
-            const v = @field(c, name);
-            try t.expect(v.provenance == .queried or v.provenance == .measured);
+        const T = @FieldType(caps.DeviceCaps, name);
+        if (T != caps.HardwareFingerprint) {
+            const field = @field(c, name);
+            if (@typeInfo(T) == .optional) {
+                if (field) |v| try t.expect(v.provenance == .queried or v.provenance == .measured);
+            } else try t.expect(field.provenance == .queried or field.provenance == .measured);
         }
     }
     for ([_]caps.Tracked(f64){ c.dram_bw_gbs, c.l2_bw_gbs, c.launch_overhead_us, c.graph_launch_overhead_us }) |roof| {

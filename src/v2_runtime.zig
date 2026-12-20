@@ -41,9 +41,12 @@ pub const Options = struct {
     /// logits remain downloadable; callers needing only the ID can read 4 bytes.
     greedy: bool = false,
     /// Layer-major prefix tile: zero selects the automatic policy; one
-    /// forces streaming; 2–64 requests an explicit tile. The final prompt
+    /// forces streaming; 2–128 requests an explicit tile. The final prompt
     /// token always computes the normal outputs.
     prefill_chunk: u8 = 0,
+    /// Expected prefix length for the automatic policy, if already known.
+    /// Large slabs amortize their wider auxiliary kernels over long prompts.
+    prefill_rows_hint: usize = 0,
     /// Allow a separate workgroup-parallel attention plan for decode replay.
     split_decode: bool = true,
 };
@@ -83,7 +86,7 @@ const Prefill = struct {
 const weighted_rms_msl =
     \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
     \\    device const float* gain [[buffer(2)]], device const float* inv_width [[buffer(3)]],
-    \\    device const float* eps [[buffer(4)]], uint t [[thread_index_in_threadgroup]],
+    \\    device const float* eps [[buffer(4)]] RMS_ARGUMENT, uint t [[thread_index_in_threadgroup]],
     \\    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     \\    #pragma clang fp contract(off)
     \\    threadgroup float parts[4];
@@ -94,7 +97,7 @@ const weighted_rms_msl =
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    float total = (parts[0] + parts[1]) + (parts[2] + parts[3]);
     \\    float scale = rsqrt(total * inv_width[0] + eps[0]);
-    \\    for (uint i = t; i < COUNT; i += 128u) out[i] = (x[i] * scale) * gain[i];
+    \\    for (uint i = t; i < COUNT; i += 128u) out[i] = RMS_OUTPUT((x[i] * scale) * gain[i]);
     \\}
 ;
 
@@ -119,6 +122,10 @@ const KeyContext = struct {
     }
 };
 
+fn padBindingSizes(sizes: [8]usize) [compiler.max_bindings]usize {
+    return sizes ++ @as([compiler.max_bindings - 8]usize, @splat(0));
+}
+
 const Compiled = struct {
     id: hal.KernelId,
     launch: hal.LaunchConfig,
@@ -140,10 +147,10 @@ const Compiled = struct {
 
     fn bindingBytes(self: *const Compiled) ![compiler.max_bindings]usize {
         return switch (self.spec) {
-            .legacy => |spec| (try tune.cpuBindingBytes(spec))[0..compiler.max_bindings].*,
-            .codegen => |spec| try tune.codegenBindingBytes(spec),
-            .factorized_scan => |spec| try spec.bindingBytes(),
-            .extra => |spec| try spec.bindingBytes(),
+            .legacy => |spec| padBindingSizes((try tune.cpuBindingBytes(spec))[0..8].*),
+            .codegen => |spec| padBindingSizes(try tune.codegenBindingBytes(spec)),
+            .factorized_scan => |spec| padBindingSizes(try spec.bindingBytes()),
+            .extra => |spec| padBindingSizes(try spec.bindingBytes()),
             .fused_dag => |plan| (try plan.layout()).sizes,
         };
     }
@@ -277,6 +284,7 @@ pub const Session = struct {
     prefill_tail: ?struct { rows: u8, plan: Prefill } = null,
     stream_prefill: ?struct { dispatches: []hal.DispatchDesc, prepared: ?hal.GraphId } = null,
     prefill_chunk: u8 = 0,
+    prefill_granularity: u8 = 1,
     lazy_prefill: bool = false,
     position: ?ir.ValueId = null,
     next_position: u64 = 0,
@@ -334,18 +342,21 @@ pub const Session = struct {
         self.prefill_chunk = if (options.prefill_chunk > 1) options.prefill_chunk else 0;
         const simple_inputs = self.token != null and g.graph_inputs.items.len == 1 + @as(usize, @intFromBool(self.position != null));
         if (self.prefill_chunk != 0 and !simple_inputs) return error.UnsupportedPrefillGraph;
-        if (options.prefill_chunk == 0 and simple_inputs and self.incremental and program.context >= 64 and
-            (dev.kind() == .metal or dev.kind() == .vulkan))
-        {
+        if (simple_inputs and self.incremental and (dev.kind() == .metal or dev.kind() == .vulkan)) {
             const trellis = for (program.kernels) |maybe| {
                 const k = maybe orelse continue;
                 const spec = k.effectiveSpec();
                 if (spec == .matvec_quant and @import("core/quant_codec.zig").exl3Rate(spec.matvec_quant.codec_id) != null) break true;
             } else false;
-            const rows: u8 = if (trellis) 16 else if (dev.kind() == .metal) 8 else 0;
-            if (rows != 0 and try compiler.bindingStride(program.scratch.arena.bytes) <= dev.storageLimit() / rows) {
-                self.prefill_chunk = rows;
-                self.lazy_prefill = true;
+            if (trellis) self.prefill_granularity = 8;
+            if (options.prefill_chunk == 0 and program.context >= 64) {
+                const stride = try compiler.bindingStride(program.scratch.arena.bytes);
+                var rows: u8 = if (trellis) (if (options.prefill_rows_hint >= 256) @as(u8, 32) else 16) else if (dev.kind() == .metal) 8 else 0;
+                if (rows == 32 and stride > dev.storageLimit() / rows) rows = 16;
+                if (rows != 0 and stride <= dev.storageLimit() / rows) {
+                    self.prefill_chunk = rows;
+                    self.lazy_prefill = true;
+                }
             }
         }
         try self.bindValues(source);
@@ -763,7 +774,9 @@ pub const Session = struct {
             const arg = &self.args[i];
             const binding_bytes: ?[compiler.max_bindings]usize = if (kernel.expression) |expr| switch (expr) {
                 .fused_dag => |plan| (try plan.layout()).sizes,
-                .weighted_rms => |plan| try plan.bindingBytes(),
+                .weighted_rms => |plan| padBindingSizes(try plan.bindingBytes()),
+                .q4k_siblings => |plan| try plan.bindingBytes(),
+                .q4k_swiglu => |plan| padBindingSizes(try plan.bindingBytes()),
                 .gathered_rotation => null,
             } else try object.bindingBytes();
             if (binding_bytes) |required| {
@@ -1012,7 +1025,18 @@ pub const Session = struct {
 
     fn compileExpression(self: *Session, spec: msl.KernelSpec, kind: compiler.Kernel.Expression) !tune.Compiled {
         const a = self.allocator;
-        if (kind == .weighted_rms and (kind.weighted_rms.rows != 1 or kind.weighted_rms.gain_period == 0)) {
+        if (kind == .q4k_siblings or kind == .q4k_swiglu) {
+            const d, const code = switch (kind) {
+                .q4k_siblings => |p| .{ try p.dispatch(), try msl.Q4KSiblings.emit(a, p) },
+                .q4k_swiglu => |p| .{ try p.dispatch(), try msl.Q4KSwiGlu.emit(a, p) },
+                else => unreachable,
+            };
+            defer a.free(code);
+            return .{ .id = try self.dev.compileKernel(.{ .msl_source = .{ .source = code, .entry = msl.entry_point } }), .spec = spec, .launch = .{ .grid = d.groups, .block = d.local } };
+        }
+        if (kind == .weighted_rms and (kind.weighted_rms.rows != 1 or kind.weighted_rms.gain_period == 0 or kind.weighted_rms.stable_rsqrt or
+            (kind.weighted_rms.residual != .none and self.dev.kind() == .vulkan)))
+        {
             const p = kind.weighted_rms;
             const dispatch = if (self.dev.kind() == .vulkan) try spirv.dispatchWeightedRms(p) else msl.Dispatch{
                 .groups = .{ p.rows, 1, 1 },
@@ -1033,7 +1057,7 @@ pub const Session = struct {
         const width = switch (kind) {
             .weighted_rms => |p| p.width,
             .gathered_rotation => |width| width,
-            .fused_dag => unreachable,
+            .fused_dag, .q4k_siblings, .q4k_swiglu => unreachable,
         };
         const groups = if (kind == .weighted_rms) 1 else count / 128 + @intFromBool(count % 128 != 0);
         const launch: hal.LaunchConfig = .{ .grid = .{ groups, 1, 1 }, .block = .{ 128, 1, 1 } };
@@ -1041,16 +1065,21 @@ pub const Session = struct {
             const code: []const u32 = switch (kind) {
                 .weighted_rms => &rms_spirv,
                 .gathered_rotation => &rotation_spirv,
-                .fused_dag => unreachable,
+                .fused_dag, .q4k_siblings, .q4k_swiglu => unreachable,
             };
             return .{ .id = try self.compileVulkanTemplate(code, width, count), .spec = spec, .launch = launch };
         }
         const prefix = try std.fmt.allocPrint(a, "#include <metal_stdlib>\nusing namespace metal;\nconstant uint COUNT = {d}u;\nconstant uint WIDTH = {d}u;\n", .{ count, width });
         defer a.free(prefix);
-        const source = try std.mem.concat(a, u8, &.{ prefix, switch (kind) {
+        const rms_defines = if (kind == .weighted_rms) switch (kind.weighted_rms.residual) {
+            .none => "#define RMS_ARGUMENT\n#define RMS_OUTPUT(v) (v)\n",
+            .lhs => "#define RMS_ARGUMENT , device const float* residual [[buffer(5)]]\n#define RMS_OUTPUT(v) (residual[i]+(v))\n",
+            .rhs => "#define RMS_ARGUMENT , device const float* residual [[buffer(5)]]\n#define RMS_OUTPUT(v) ((v)+residual[i])\n",
+        } else "";
+        const source = try std.mem.concat(a, u8, &.{ prefix, rms_defines, switch (kind) {
             .weighted_rms => weighted_rms_msl,
             .gathered_rotation => gathered_rotation_msl,
-            .fused_dag => unreachable,
+            .fused_dag, .q4k_siblings, .q4k_swiglu => unreachable,
         } });
         defer a.free(source);
         return .{
@@ -1300,6 +1329,7 @@ pub const Session = struct {
                 if (self.addresses[kernel.slots[0]].stride != stride or self.addresses[kernel.slots[1]].stride != stride or
                     (op.gain_period != 0 and stride / 4 % op.gain_period != 0)) break :rms;
                 for (kernel.slots[2..5]) |id| if (id != ir.invalid_id and self.addresses[id].stride != 0) break :rms;
+                if (op.residual != .none and self.addresses[kernel.slots[5]].stride != stride) break :rms;
                 op.rows = try std.math.mul(u32, op.rows, rows);
                 if (op.rows > 65535) break :rms;
                 const entry = try compiled.getOrPut(a, kernel.key);
@@ -1332,7 +1362,8 @@ pub const Session = struct {
                 continue;
             }
             if (kernel.codegen) |spec| if (spec == .orth_transform and (self.dev.kind() == .metal or self.dev.kind() == .vulkan)) orth: {
-                for (kernel.slots[0..kernel.count]) |id| if (self.addresses[id].stride != p.bytes[id]) break :orth;
+                for (kernel.slots[0..2]) |id| if (self.addresses[id].stride != p.bytes[id]) break :orth;
+                for (kernel.slots[2..kernel.count]) |id| if (self.addresses[id].stride != 0) break :orth;
                 var extended = spec;
                 extended.orth_transform.rows = try std.math.mul(u32, spec.orth_transform.rows, rows);
                 const entry = try compiled.getOrPut(a, kernel.key);
@@ -1345,6 +1376,84 @@ pub const Session = struct {
                 const obj = entry.value_ptr.*;
                 plan.dispatches[plan.used] = .{ .kernel = obj.id, .buffers = base.buffers, .offsets = base.offsets, .launch = obj.launch, .barrier_before = barrier };
                 plan.used += 1;
+                continue;
+            };
+            if (kernel.expression) |expr| if (expr == .q4k_swiglu) joint: {
+                const pair = expr.q4k_swiglu;
+                if (rows < 16 or self.addresses[kernel.slots[3]].stride != 0) break :joint;
+                var member = kernel;
+                member.spec = .{ .matvec_quant = .{ .k = pair.k, .n = pair.n, .codec_id = .gguf_q4_k } };
+                const spec = (try compiler.prefillMatmul(p, member, rows)) orelse break :joint;
+                const entry = try compiled.getOrPut(a, kernel.key);
+                if (!entry.found_existing) {
+                    try plan.kernels.ensureUnusedCapacity(a, 1);
+                    if (try tune.compileQ4KSwiGluPrefill(a, self.dev, p.device_caps, spec.matmul_tiled)) |obj| {
+                        plan.kernels.appendAssumeCapacity(obj.id);
+                        entry.value_ptr.* = obj;
+                    } else entry.value_ptr.* = .{ .id = 0, .spec = kernel.spec, .launch = .{} };
+                }
+                const obj = entry.value_ptr.*;
+                if (obj.id == 0) break :joint;
+                plan.dispatches[plan.used] = .{ .kernel = obj.id, .buffers = base.buffers, .offsets = base.offsets, .launch = obj.launch, .barrier_before = barrier };
+                plan.used += 1;
+                continue;
+            };
+            if (kernel.expression) |expr| if (expr == .q4k_siblings) projections: {
+                // Keep the siblings in one wide MMA dispatch when supported.
+                // Otherwise use independent GEMM tiles, or replay the fused
+                // GEMV for a small/padded slab.
+                const pack = expr.q4k_siblings;
+                if (rows < pack.count) break :projections;
+                const x = kernel.slots[pack.count];
+                var matmuls: [msl.Q4KSiblings.capacity]msl.KernelSpec = undefined;
+                for (matmuls[0..pack.count], 0..) |*matmul, j| {
+                    const w = kernel.slots[pack.count + 1 + j];
+                    var epilogue: msl.EpilogueChain = .{};
+                    if (pack.activations[j]) |kind| try epilogue.append(.{ .unary = kind });
+                    const member: compiler.Kernel = .{
+                        .spec = .{ .matvec_quant = .{ .n = pack.n[j], .k = pack.k, .codec_id = .gguf_q4_k, .epilogue = epilogue } },
+                        .slots = .{ kernel.slots[j], x, w } ++ @as([compiler.max_bindings - 3]ir.ValueId, @splat(ir.invalid_id)),
+                        .count = 3,
+                    };
+                    matmul.* = (try compiler.prefillMatmul(p, member, rows)) orelse break :projections;
+                }
+                const joint = try compiled.getOrPut(a, kernel.key);
+                if (!joint.found_existing) {
+                    try plan.kernels.ensureUnusedCapacity(a, 1);
+                    if (try tune.compileQ4KSiblingPrefill(a, self.dev, p.device_caps, pack, rows)) |obj| {
+                        plan.kernels.appendAssumeCapacity(obj.id);
+                        joint.value_ptr.* = obj;
+                    } else joint.value_ptr.* = .{ .id = 0, .spec = kernel.spec, .launch = .{} };
+                }
+                if (joint.value_ptr.id != 0) {
+                    const obj = joint.value_ptr.*;
+                    plan.dispatches[plan.used] = .{ .kernel = obj.id, .buffers = base.buffers, .offsets = base.offsets, .launch = obj.launch, .barrier_before = barrier };
+                    plan.used += 1;
+                    continue;
+                }
+                for (matmuls[0..pack.count], 0..) |spec, j| {
+                    var key = kernel.key;
+                    var hash = std.hash.Fnv1a_64.init();
+                    std.hash.autoHash(&hash, key.variant_hash);
+                    std.hash.autoHash(&hash, j);
+                    key.variant_hash = hash.final();
+                    const entry = try compiled.getOrPut(a, key);
+                    if (!entry.found_existing) {
+                        try plan.kernels.ensureUnusedCapacity(a, 1);
+                        entry.value_ptr.* = try tune.compileKernel(a, self.dev, p.device_caps, spec);
+                        plan.kernels.appendAssumeCapacity(entry.value_ptr.id);
+                    }
+                    const obj = entry.value_ptr.*;
+                    const arg = &plan.args[plan.used];
+                    const slots = [3]usize{ j, pack.count, pack.count + 1 + j };
+                    for (slots, 0..) |src, dst| {
+                        arg.ids[dst] = base.buffers[src];
+                        arg.offsets[dst] = base.offsets[src];
+                    }
+                    plan.dispatches[plan.used] = .{ .kernel = obj.id, .buffers = arg.ids[0..3], .offsets = arg.offsets[0..3], .launch = obj.launch, .barrier_before = barrier and j == 0 };
+                    plan.used += 1;
+                }
+                seen[node] = plan.used;
                 continue;
             };
             if (try compiler.prefillMatmul(p, kernel, rows)) |spec| gemm: {
@@ -1526,7 +1635,11 @@ pub const Session = struct {
             self.lazy_prefill = false;
         }
         if (self.prefill_plan == null or self.prefill_chunk < 32) return;
-        const rows: u8 = @intCast((len - 1) % self.prefill_chunk);
+        const remainder: u8 = @intCast((len - 1) % self.prefill_chunk);
+        // Keep a wide trellis tile in its batched matrix path. Stream the
+        // remaining few tokens rather than lowering every projection in a
+        // whole tail slab to independent GEMVs for a one-row misalignment.
+        const rows = remainder - remainder % self.prefill_granularity;
         if (rows < 16) return;
         if (self.prefill_tail) |*tail| {
             if (tail.rows == rows) return;
@@ -1579,7 +1692,7 @@ pub const Session = struct {
                 total.host_ns +|= timing.host_ns;
             }
         }
-        if (self.prefill_tail) |*tail| if (tail.rows == tokens.len - start - 1) {
+        if (self.prefill_tail) |*tail| if (tail.rows <= tokens.len - start - 1) {
             const timing = try self.runPrefillSlab(&tail.plan, tokens[start..][0..tail.rows]);
             total.gpu_ns +|= timing.gpu_ns;
             total.host_ns +|= timing.host_ns;

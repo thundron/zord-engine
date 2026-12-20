@@ -123,6 +123,14 @@ pub const ScratchPlan = struct {
     }
 
     pub fn initWithOutputs(allocator: Allocator, graph: *const ir.Graph, overrides: []const TensorOverride, outputs: []const CoProduced) Error!ScratchPlan {
+        return initLowered(allocator, graph, overrides, outputs, &.{});
+    }
+
+    /// Some lowered kernels have more dependencies than fit into one IR
+    /// node's operand list. These extra reads are indexed by NodeId and
+    /// participate in both dependencies and range lifetimes like IR reads.
+    pub fn initLowered(allocator: Allocator, graph: *const ir.Graph, overrides: []const TensorOverride, outputs: []const CoProduced, extra_reads: []const []const ir.ValueId) Error!ScratchPlan {
+        if (extra_reads.len != 0 and extra_reads.len != graph.nodes.items.len) return error.InvalidOperandCount;
         const values = try allocator.alloc(ValueInfo, graph.values.items.len);
         defer allocator.free(values);
         @memset(values, .{});
@@ -132,7 +140,7 @@ pub const ScratchPlan = struct {
         var deps: Dependencies = .{ .allocator = allocator, .values = values, .nodes = nodes };
         defer deps.edges.deinit(allocator);
         defer deps.readers.deinit(allocator);
-        try deps.index(graph, overrides, outputs);
+        try deps.index(graph, overrides, outputs, extra_reads);
 
         const order = try allocator.alloc(ir.NodeId, nodes.len);
         defer allocator.free(order);
@@ -275,7 +283,7 @@ const Dependencies = struct {
         if (info.producer != ir.invalid_id) try self.edge(info.producer, node);
     }
 
-    fn index(self: *Dependencies, graph: *const ir.Graph, overrides: []const TensorOverride, outputs: []const CoProduced) ScratchPlan.Error!void {
+    fn index(self: *Dependencies, graph: *const ir.Graph, overrides: []const TensorOverride, outputs: []const CoProduced, extra_reads: []const []const ir.ValueId) ScratchPlan.Error!void {
         for (graph.values.items, self.values, 0..) |desc, *value, i| {
             if (desc.id != i or desc.id == ir.invalid_id) return error.InvalidValueId;
             if (desc.shape.rank > ir.max_rank) return error.InvalidShape;
@@ -330,6 +338,7 @@ const Dependencies = struct {
             if (node.input_count > ir.max_inputs or node.epilogue.len > ir.max_epilogue_ops)
                 return error.InvalidOperandCount;
             for (node.inputSlice()) |value| try self.readValue(node.id, value);
+            if (extra_reads.len != 0) for (extra_reads[node.id]) |value| try self.readValue(node.id, value);
             for (node.epilogue.slice()) |op| switch (op) {
                 .add_bias, .mul_scale, .add_residual => |value| try self.readValue(node.id, value),
                 else => {},

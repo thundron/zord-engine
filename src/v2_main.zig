@@ -45,6 +45,7 @@ const usage =
     \\  --backend auto|metal|vulkan|cpu  Default auto (not used by inspect).
     \\  --context N                     Compile-time context capacity (except probe/inspect).
     \\  --attention auto|single          Allow two-pass Split-K, or use one workgroup per head.
+    \\  --profile-dispatches             Bench only: print lowered kernel counts and base barriers.
     \\  --prefill-chunk N                Incremental only: 0 auto, 1 streaming, 2–128 tiled.
     \\  --kv-dtype f16|bf16|f32          Incremental attention cache storage (default: f32).
     \\  --decode-mode incremental|replay Safetensors only; default incremental.
@@ -103,6 +104,7 @@ const Options = struct {
         backend,
         context,
         attention,
+        @"profile-dispatches",
         @"prefill-chunk",
         @"kv-dtype",
         @"decode-mode",
@@ -124,6 +126,7 @@ const Options = struct {
     backend: Backend = .auto,
     context: ?u32 = null,
     attention: ?Attention = null,
+    profile_dispatches: bool = false,
     prefill_chunk: ?u8 = null,
     kv_dtype: ?v2.compiler.KvDType = null,
     decode_mode: ?DecodeMode = null,
@@ -165,10 +168,15 @@ const Options = struct {
                 .seed => cmd.runs() and cmd != .@"run-gguf",
                 .@"prompt-ids", .@"max-tokens", .@"prefill-chunk", .attention, .@"kv-dtype" => cmd.runs() and cmd != .@"run-onnx",
                 .@"decode-mode" => cmd == .run or cmd == .bench,
+                .@"profile-dispatches" => cmd == .bench,
                 .@"gguf-embedding-norm", .@"gguf-post-norm-epsilon", .@"gguf-rope", .@"gguf-rope-layout" => cmd != .probe and cmd != .@"run-onnx",
             };
             if (!allowed or seen.contains(key)) return error.InvalidArguments;
             seen.insert(key);
+            if (key == .@"profile-dispatches") {
+                opt.profile_dispatches = true;
+                continue;
+            }
             i += 1;
             if (i == args.len) return error.InvalidArguments;
             const val = args[i];
@@ -178,6 +186,7 @@ const Options = struct {
                 .backend => opt.backend = std.meta.stringToEnum(Backend, val) orelse return error.InvalidArguments,
                 .context => opt.context = try nonzero(u32, val),
                 .attention => opt.attention = std.meta.stringToEnum(Attention, val) orelse return error.InvalidArguments,
+                .@"profile-dispatches" => unreachable,
                 .@"prefill-chunk" => {
                     const n = try decimal(u8, val);
                     if (n > v2.runtime.max_prefill_chunk) return error.InvalidArguments;
@@ -332,6 +341,23 @@ fn execute(init: std.process.Init, out: *Writer) !void {
             capacity,                    program.scratch.arena.bytes, program.scratch.arena.alignment, program.scratch.steps.len,
             program.placement.nodes.len, compile_ns,
         });
+    }
+
+    if (opt.profile_dispatches) {
+        var histogram: std.StringHashMapUnmanaged(usize) = .empty;
+        defer histogram.deinit(a);
+        for (program.kernels) |maybe| if (maybe) |k| {
+            const name = if (k.expression) |expr| @tagName(expr) else if (k.extra) |extra| @tagName(extra) else if (k.factorized_scan != null) "factorized_scan" else if (k.codegen != null) @tagName(k.codegen.?) else switch (k.spec) {
+                .tensor => |t| @tagName(t),
+                .elementwise => |e| @tagName(e.op),
+                else => @tagName(k.spec),
+            };
+            const entry = try histogram.getOrPut(a, name);
+            if (!entry.found_existing) entry.value_ptr.* = 0;
+            entry.value_ptr.* += 1;
+        };
+        var it = histogram.iterator();
+        while (it.next()) |entry| try out.print("kernel {s}: {d}\n", .{ entry.key_ptr.*, entry.value_ptr.* });
     }
 
     var cache = v2.verdict_cache.VerdictCache.init(a);
@@ -788,12 +814,18 @@ fn runDecode(
         .cache = cache,
         .budget_s = opt.budget_s,
         .prefill_chunk = prefill_chunk,
+        .prefill_rows_hint = prompt.len,
         .greedy = true,
         .split_decode = opt.attention != .single,
     });
     defer session.deinit();
     try session.preparePrefill(prompt.len);
     try reportSetup(out, &session, nowNs() -| setup_start);
+    if (opt.profile_dispatches) {
+        var barriers: usize = 0;
+        for (session.dispatches[0..session.dispatch_count]) |dispatch| barriers += @intFromBool(dispatch.barrier_before);
+        try out.print("base_decode_dispatches={d} base_dependency_barriers={d}\n", .{ session.dispatch_count, barriers });
+    }
     try out.flush();
     const iterations = @as(u64, opt.warmup) + opt.runs;
     var i: u64 = 0;
@@ -864,6 +896,8 @@ test "strict options reject duplicates, invalid integers and command mismatches"
     try std.testing.expectError(error.InvalidArguments, Options.parse(.run, &.{ "m", "--model", "n" }));
     try std.testing.expectError(error.InvalidArguments, Options.parse(.run, &.{ "m", "--max-tokens", "1", "--decode-tokens", "2" }));
     try std.testing.expectError(error.InvalidArguments, Options.parse(.run, &.{ "m", "--runs", "0" }));
+    try std.testing.expectError(error.InvalidArguments, Options.parse(.run, &.{ "m", "--profile-dispatches" }));
+    try std.testing.expectError(error.InvalidArguments, Options.parse(.bench, &.{ "m", "--profile-dispatches", "--profile-dispatches" }));
     try std.testing.expectError(error.InvalidArguments, Options.parse(.run, &.{ "m", "--seed", "0xff" }));
     try std.testing.expectError(error.InvalidArguments, Options.parse(.inspect, &.{ "m", "--backend", "cpu" }));
     try std.testing.expectError(error.InvalidArguments, Options.parse(.inspect, &.{ "m.gguf", "--gguf-post-norm-epsilon", "inf" }));
@@ -872,7 +906,8 @@ test "strict options reject duplicates, invalid integers and command mismatches"
     try std.testing.expect(gguf_opt.gguf_decode.embedding_rms_norm and gguf_opt.gguf_decode.rope_swa_only);
     try std.testing.expectEqual(@as(?f32, 1e-8), gguf_opt.gguf_decode.post_norm_epsilon);
     try std.testing.expectEqual(.split_half, gguf_opt.gguf_decode.rope_layout);
-    const opt = try Options.parse(.bench, &.{ "--model", "m", "--backend", "cpu", "--warmup", "0" });
+    const opt = try Options.parse(.bench, &.{ "--model", "m", "--profile-dispatches", "--backend", "cpu", "--warmup", "0" });
+    try std.testing.expect(opt.profile_dispatches);
     try std.testing.expectEqual(Backend.cpu, opt.backend);
     try std.testing.expectEqual(3, opt.runs);
     try std.testing.expectEqual(0, opt.warmup);

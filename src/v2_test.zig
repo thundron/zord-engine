@@ -504,6 +504,56 @@ test "compiler schedules two co-produced outputs before consumers, never across 
     }
 }
 
+test "wide DAG schedules activation reads beyond the IR operand array" {
+    const a = t.allocator;
+    const dev = try v2.runtime.openDevice(a, .cpu);
+    defer dev.deinit();
+    var src = testSource(.zgraph);
+    defer src.deinit();
+    const g = &src.graph;
+    var ids: [11]v2.ir.ValueId = undefined;
+    for (&ids) |*id| {
+        id.* = try tensor(g, .input, .f32, &.{4});
+        try g.graph_inputs.append(a, id.*);
+    }
+    const w = try tensor(g, .weight, .f32, &.{ 4, 4 });
+    const projected = try tensor(g, .activation, .f32, &.{4});
+    const producer = try g.addNode(.{ .matmul = .{} }, &.{ ids[0], w }, projected);
+    var sum = ids[1];
+    for (ids[2..].* ++ .{projected}) |id| {
+        const y = try tensor(g, .activation, .f32, &.{4});
+        _ = try g.addNode(.{ .binary = .add }, &.{ sum, id }, y);
+        sum = y;
+    }
+    try g.graph_outputs.appendSlice(a, &.{ sum, projected });
+    const binds = try src.arena.allocator().alloc(v2.source.Binding, g.values.items.len);
+    @memset(binds, .none);
+    binds[w] = .{ .inline_bytes = std.mem.asBytes(&[_]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 }) };
+    src.bindings = binds;
+    var program = try v2.compiler.compile(a, g, try dev.queryCaps(), .{});
+    defer program.deinit();
+    const producer_id = program.rewritten.node_map[producer];
+    const root = for (program.kernels, 0..) |maybe, i| {
+        const k = maybe orelse continue;
+        if (k.expression != null and k.expression.? == .fused_dag) {
+            try t.expectEqual(@as(u8, 12), k.count);
+            try t.expectEqual(program.rewritten.value_map[projected], k.slots[11]);
+            break i;
+        }
+    } else return error.MissingFusedDag;
+    for (program.scratch.steps) |step| if (step.node == root) {
+        try t.expect(std.mem.findScalar(v2.ir.NodeId, step.wait_for, producer_id) != null);
+    };
+    var session = try v2.runtime.Session.init(a, dev, &program, &src, .{ .budget_s = 0 });
+    defer session.deinit();
+    try t.expectEqual(@as(usize, 2), session.decodeDispatchCount());
+    for (ids, 1..) |id, j| try session.upload(id, std.mem.asBytes(&@as([4]f32, @splat(@floatFromInt(j)))));
+    _ = try session.step();
+    var actual: [4]f32 = undefined;
+    try session.download(sum, std.mem.asBytes(&actual));
+    try t.expectEqualSlices(f32, &.{ 66, 66, 66, 66 }, &actual);
+}
+
 fn checkDagGpu(backend: v2.runtime.Backend) !void {
     const a = t.allocator;
     const dev = v2.runtime.openDevice(a, backend) catch |err| switch (err) {
@@ -512,7 +562,7 @@ fn checkDagGpu(backend: v2.runtime.Backend) !void {
     };
     defer dev.deinit();
     const p = sampleDag();
-    const batch: dag_contract.Batch = .{ .rows = 2, .strides = .{ 16, 8, 16, 0, 0, 0, 0, 0 } };
+    const batch: dag_contract.Batch = .{ .rows = 2, .strides = .{ 16, 8, 16, 0 } ++ @as([dag_contract.bindings - 4]u32, @splat(0)) };
     var input: [32]u16 = @splat(0);
     dagInput(input[0..10], 1);
     dagInput(input[16..26], 2);
@@ -552,7 +602,7 @@ test "fused DAG and batched trellis SPIR-V and MSL pass offline validation" {
     const msl = @import("core/codegen/msl.zig");
     const spirv = @import("core/codegen/spirv.zig");
     const p = sampleDag();
-    const batch: dag_contract.Batch = .{ .rows = 2, .strides = .{ 16, 8, 16, 0, 0, 0, 0, 0 } };
+    const batch: dag_contract.Batch = .{ .rows = 2, .strides = .{ 16, 8, 16, 0 } ++ @as([dag_contract.bindings - 4]u32, @splat(0)) };
     const words = try spirv.emitDagBatch(a, &p, batch);
     defer a.free(words);
     const vk: []const []const u8 = &.{ "spirv-val", "--target-env", "vulkan1.1", "-" };
@@ -562,6 +612,14 @@ test "fused DAG and batched trellis SPIR-V and MSL pass offline validation" {
         defer a.free(w);
         try validateShader(vk, std.mem.sliceAsBytes(w));
     }
+    for ([_]u32{ 128, 512 }) |k| {
+        const w = try spirv.emitTrellisShuffle(a, .{ .matmul_tiled = .{ .m = 16, .k = k, .n = 32, .codec_id = .exl3_mul1_r8 } });
+        defer a.free(w);
+        try validateShader(vk, std.mem.sliceAsBytes(w));
+    }
+    const had = try spirv.emitOrthShuffle(a, .{ .rows = 2, .kind = .had128 });
+    defer a.free(had);
+    try validateShader(vk, std.mem.sliceAsBytes(had));
     if (@import("builtin").os.tag == .macos) {
         const code = try msl.emitDagBatch(a, &p, batch);
         defer a.free(code);

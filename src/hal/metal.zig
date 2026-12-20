@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const hal = @import("device.zig");
 const caps = @import("../core/caps.zig");
+const abi = @import("../core/codegen/metal_abi.zig");
 const pal = @import("../pal/pal.zig");
 const probes = @import("probes.zig");
 
@@ -118,7 +119,7 @@ const Mac = struct {
         return .{ size.width, size.height, size.depth };
     }
 
-    const max_buffers = 8;
+    const max_buffers = abi.storage_slots;
     const max_push_bytes = 4096;
     const Buffer = struct { raw: *anyopaque, bytes: []u8 };
     const Binding = struct { min_size: usize, alignment: usize, read_only: bool };
@@ -141,7 +142,7 @@ const Mac = struct {
         block: Size,
         scratch: usize,
         barrier_before: bool,
-        read_only_mask: u8 = 0,
+        read_only_mask: u16 = 0,
     };
 
     const indirect_chunk = 16_384;
@@ -508,13 +509,13 @@ const Mac = struct {
                     const pointer = send(Obj, arg, "bufferPointerType", .{});
                     if (pointer != null and yes(pointer, "elementIsArgumentBuffer", .{})) return error.UnsupportedKernelBinding;
                     const size = send(usize, arg, "bufferDataSize", .{});
-                    if (index < max_buffers) {
-                        kernel.storage[index] = .{
+                    if (abi.storageSlot(index)) |slot| {
+                        kernel.storage[slot] = .{
                             .min_size = size,
                             .alignment = @max(1, send(usize, arg, "bufferAlignment", .{})),
                             .read_only = send(usize, arg, "access", .{}) == 0, // MTLBindingAccessReadOnly
                         };
-                    } else if (index == max_buffers and send(usize, arg, "access", .{}) == 0 and size <= max_push_bytes) {
+                    } else if (index == abi.push_index and send(usize, arg, "access", .{}) == 0 and size <= max_push_bytes) {
                         kernel.push_min = @max(1, size);
                     } else return error.UnsupportedKernelBinding;
                 },
@@ -610,7 +611,7 @@ const Mac = struct {
             native.buffers[i] = ctx.buffers.get(id).?.raw;
             native.offsets[i] = @intCast(bindingOffset(desc, i));
             if (kernel.storage[i]) |binding| if (binding.read_only) {
-                native.read_only_mask |= @as(u8, 1) << @as(u3, @intCast(i));
+                native.read_only_mask |= @as(u16, 1) << @as(u4, @intCast(i));
             };
         }
         return native;
@@ -665,9 +666,9 @@ const Mac = struct {
         for (native) |*d| {
             if (d.push.len != 0 or d.scratch != 0 or !responds(d.pipeline, "supportIndirectCommandBuffers") or
                 !yes(d.pipeline, "supportIndirectCommandBuffers", .{})) return null;
-            bindings = @max(bindings, d.binding_count);
+            if (d.binding_count != 0) bindings = @max(bindings, abi.storageIndex(d.binding_count - 1) + 1);
             for (d.buffers[0..d.binding_count], 0..) |buffer, i| {
-                const read_only = d.read_only_mask & (@as(u8, 1) << @as(u3, @intCast(i))) != 0;
+                const read_only = d.read_only_mask & (@as(u16, 1) << @as(u4, @intCast(i))) != 0;
                 const entry = try resources.getOrPut(ctx.allocator, buffer.?);
                 entry.value_ptr.* = read_only and (!entry.found_existing or entry.value_ptr.*);
             }
@@ -706,7 +707,7 @@ const Mac = struct {
                 if (i != 0 and d.barrier_before) send(void, command, "setBarrier", .{});
                 send(void, command, "setComputePipelineState:", .{d.pipeline});
                 for (d.buffers[0..d.binding_count], d.offsets[0..d.binding_count], 0..) |buffer, offset, slot| {
-                    send(void, command, "setKernelBuffer:offset:atIndex:", .{ buffer, offset, slot });
+                    send(void, command, "setKernelBuffer:offset:atIndex:", .{ buffer, offset, abi.storageIndex(slot) });
                 }
                 send(void, command, "concurrentDispatchThreadgroups:threadsPerThreadgroup:", .{ d.grid, d.block });
             }
@@ -754,12 +755,14 @@ const Mac = struct {
             // Bind the new range and clear any stale tail in one call.
             const Range = extern struct { location: usize, length: usize };
             const count = @max(desc.binding_count, self.bound_buffers);
-            if (count != 0) send(void, raw, "setBuffers:offsets:withRange:", .{ &desc.buffers, &desc.offsets, Range{ .location = 0, .length = count } });
+            const prefix = @min(count, abi.push_index);
+            if (prefix != 0) send(void, raw, "setBuffers:offsets:withRange:", .{ &desc.buffers, &desc.offsets, Range{ .location = 0, .length = prefix } });
+            if (count > prefix) send(void, raw, "setBuffers:offsets:withRange:", .{ &desc.buffers[prefix], &desc.offsets[prefix], Range{ .location = abi.storageIndex(prefix), .length = count - prefix } });
             self.bound_buffers = desc.binding_count;
             if (desc.push.len != 0) {
-                send(void, raw, "setBytes:length:atIndex:", .{ desc.push.ptr, desc.push.len, @as(usize, max_buffers) });
+                send(void, raw, "setBytes:length:atIndex:", .{ desc.push.ptr, desc.push.len, @as(usize, abi.push_index) });
             } else if (self.has_push) {
-                send(void, raw, "setBuffer:offset:atIndex:", .{ @as(Obj, null), @as(usize, 0), @as(usize, max_buffers) });
+                send(void, raw, "setBuffer:offset:atIndex:", .{ @as(Obj, null), @as(usize, 0), @as(usize, abi.push_index) });
             }
             self.has_push = desc.push.len != 0;
             if (desc.scratch != 0 or self.has_scratch) {
