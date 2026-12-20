@@ -8,6 +8,7 @@ const model_family = @import("model_family.zig");
 const vulkan = @import("vulkan.zig");
 const quantize_cli = @import("quantize_cli.zig");
 const pack_hple = @import("pack_hple.zig");
+const kld_cli = @import("kld.zig");
 const vision_cli = @import("vision_cli.zig");
 const spec_cli = @import("spec_cli.zig");
 const service_cli = @import("service_cli.zig");
@@ -41,7 +42,7 @@ const usage = "zord-engine " ++ version ++ " (pure-zig)\n" ++
     \\                    [--temperature 0] [--top-p 1] (sampling: single lane, no profile/speculation)
     \\                    [--profile [--verify-router]] [--batch-size 1|4] [--speculative sam|tree [--draft-tokens 4]]
     \\
-++ service_cli.usage ++ quantize_cli.usage ++ pack_hple.usage;
+++ service_cli.usage ++ quantize_cli.usage ++ pack_hple.usage ++ kld_cli.usage;
 
 pub fn main(init: std.process.Init) u8 {
     var out_buf: [4096]u8 = undefined;
@@ -84,6 +85,7 @@ fn mainInner(init: std.process.Init, out: *Writer) !void {
     if (eq(cmd, "quantize")) return quantize_cli.execute(a, init.io, out, args[2..]);
     if (eq(cmd, "quantize-batch")) return quantize_cli.executeBatch(a, init.io, out, args[2..]);
     if (eq(cmd, "pack-hple")) return pack_hple.execute(a, init.io, out, args[2..]);
+    if (eq(cmd, "eval-kld")) return kld_cli.execute(a, init.io, out, args[2..]);
     if (eq(cmd, "serve")) return service_cli.execute(init, out, .serve, args[2..]);
     if (eq(cmd, "chat")) return service_cli.execute(init, out, .chat, args[2..]);
     const mode: Mode = std.meta.stringToEnum(Mode, cmd) orelse return error.InvalidArguments;
