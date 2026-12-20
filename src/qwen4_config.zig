@@ -8,6 +8,7 @@ const Value = std.json.Value;
 const Object = std.json.ObjectMap;
 
 pub const max_config_len = 8 * 1024 * 1024;
+pub const max_context = 1_048_576;
 pub const LayerType = enum { linear_attention, full_attention };
 
 pub const VisionConfig = struct {
@@ -147,7 +148,10 @@ pub const Config = struct {
             .hidden_size = try dimension(try required(text, "hidden_size")),
             .num_hidden_layers = n_layers,
             .layer_types = layer_types,
-            .max_position_embeddings = try dimDefault(text, "max_position_embeddings", 1_048_576),
+            .max_position_embeddings = if (text.get("max_position_embeddings") orelse root.get("max_position_embeddings")) |v|
+                try dimension(v)
+            else
+                max_context,
             .hc_count = try dimension(try required(text, "hc_count")),
             .hc_lowrank = try dimension(try required(text, "hc_lowrank")),
             .rms_norm_eps = if (text.get("rms_norm_eps")) |v| try positiveFloat(v) else 1e-6,
@@ -494,7 +498,7 @@ fn add(a: usize, b: usize) !usize {
 const testing = std.testing;
 const text_fixture =
     \\{"vocab_size":64,"hidden_size":16,"num_hidden_layers":2,
-    \\"layer_types":["linear_attention","full_attention"],"max_position_embeddings":128,
+    \\"layer_types":["linear_attention","full_attention"],
     \\"eos_token_id":[2,3],"hc_count":4,"hc_lowrank":8,"pad_token_id":null,
     \\"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":8,
     \\"linear_value_head_dim":6,"linear_conv_kernel_dim":4,"num_attention_heads":4,
@@ -504,12 +508,12 @@ const text_fixture =
 
 test "config parses valid flattened and nested Qwen4, deriving stage widths and PLE index" {
     const tail =
-        \\"ple_layer_ids":[2],"rope_theta":123,"rope_parameters":{"rope_theta":456,
+        \\"max_position_embeddings":128,"ple_layer_ids":[2],"rope_theta":123,"rope_parameters":{"rope_theta":456,
         \\"partial_rotary_factor":0.5,"mrope_interleaved":false,"mrope_section":[2,1,1]}}
     ;
     var flat = try Config.parse(testing.allocator, text_fixture ++ tail);
     defer flat.deinit();
-    var nested = try Config.parse(testing.allocator, "{\"model_type\":\"qwen4_moe\",\"image_token_id\":63,\"text_config\":" ++ text_fixture ++ tail ++ "}");
+    var nested = try Config.parse(testing.allocator, "{\"model_type\":\"qwen4_moe\",\"max_position_embeddings\":262144,\"image_token_id\":63,\"text_config\":" ++ text_fixture ++ tail ++ "}");
     defer nested.deinit();
     try testing.expectEqualSlices(LayerType, &.{ .linear_attention, .full_attention }, nested.layer_types);
     try testing.expectEqual(flat.rope_theta, nested.rope_theta);
@@ -520,6 +524,8 @@ test "config parses valid flattened and nested Qwen4, deriving stage widths and 
     try testing.expectEqual(null, nested.pad_token_id);
     try testing.expectEqual(1, nested.ple_layer_index.?);
     try testing.expectEqual(2048, nested.ple_embed_dim);
+    try testing.expectEqual(128, flat.max_position_embeddings);
+    try testing.expectEqual(128, nested.max_position_embeddings);
     try testing.expectEqual(64, nested.hcWidth());
     try testing.expectEqual(16, nested.linearKeyWidth());
     try testing.expectEqual(24, nested.linearValueWidth());
@@ -529,6 +535,17 @@ test "config parses valid flattened and nested Qwen4, deriving stage widths and 
     try testing.expectEqual(32, nested.kvWidth());
     try testing.expectEqual(8, nested.rotaryDim());
     try testing.expectEqual(12, nested.expertGateUpWidth());
+}
+
+test "Qwen4 context reads nested text first, then the root, and defaults to 1M" {
+    const text = text_fixture ++ "\"ple_layer_ids\":[2]}";
+    var default = try Config.parse(testing.allocator, text);
+    defer default.deinit();
+    try testing.expectEqual(max_context, default.max_position_embeddings);
+    var nested = try Config.parse(testing.allocator, "{\"max_position_embeddings\":262144,\"text_config\":" ++ text ++ "}");
+    defer nested.deinit();
+    try testing.expectEqual(262144, nested.max_position_embeddings);
+    try testing.expectError(error.InvalidDimension, Config.parse(testing.allocator, "{\"max_position_embeddings\":0,\"text_config\":" ++ text ++ "}"));
 }
 
 test "config rejects invalid PLE ids, geometry and duplicate keys" {

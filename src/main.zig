@@ -10,6 +10,7 @@ const quantize_cli = @import("quantize_cli.zig");
 const vision_cli = @import("vision_cli.zig");
 const spec_cli = @import("spec_cli.zig");
 const service_cli = @import("service_cli.zig");
+const serving = @import("service.zig");
 const vk_engine = @import("qwen4_vulkan.zig");
 const engine_mod = if (has_metal) @import("qwen4_metal.zig") else struct {};
 const Engine = if (has_metal) engine_mod.Engine else opaque {};
@@ -85,8 +86,11 @@ fn mainInner(init: std.process.Init, out: *Writer) !void {
         defer a.free(ids);
         return printIds(out, ids);
     }
-    const model = if (opt.model) |dir| try identifyModel(a, dir) else null;
-    if (mode == .vision) return vision_cli.extract(a, init.io, out, opt.model.?, model.?.family, opt.attachment.?, opt.output.?);
+    const model = if (opt.model) |dir| try identifyModel(init.io, a, dir) else null;
+    if (mode == .vision) {
+        try serving.checkVisionPath(init.io, a, opt.model.?);
+        return vision_cli.extract(a, init.io, out, opt.model.?, model.?.family, opt.attachment.?, opt.output.?);
+    }
     const backend = opt.backend.resolve(builtin.os.tag);
     if (backend == .metal and !has_metal) return error.MetalBackendUnavailable;
     if (mode == .info) {
@@ -121,11 +125,19 @@ fn mainInner(init: std.process.Init, out: *Writer) !void {
     }
 }
 
-fn identifyModel(a: Allocator, dir: []const u8) !model_family.Info {
+fn identifyModel(io: std.Io, a: Allocator, dir: []const u8) !model_family.Info {
+    const model_dir = std.Io.Dir.cwd().openDir(io, dir, .{}) catch |err| {
+        serving.reportPathError("model directory", dir, " (pass --model DIR)", err);
+        return err;
+    };
+    model_dir.close(io);
     const path = try std.Io.Dir.path.join(a, &.{ dir, "config.json" });
     defer a.free(path);
     const RegularFile = @import("safetensors.zig").RegularFile;
-    const file = try RegularFile.open(a, path);
+    const file = RegularFile.open(a, path) catch |err| {
+        serving.reportPathError("model config", path, " (pass --model DIR)", err);
+        return err;
+    };
     defer file.close();
     if (file.size > config.max_config_len) return error.ConfigTooLarge;
     const json = try file.map();
@@ -143,7 +155,7 @@ fn runDeepSeek(init: std.process.Init, out: *Writer, opt: Options) !void {
         .sam => .sam,
         .tree => .tree,
     } else .off;
-    var model = try @import("inference_backend.zig").Backend.init(init.io, a, .{
+    const backend_opt: serving.Options = .{
         .root = opt.model,
         .hple = opt.hple,
         .tokenizer = opt.tokenizer,
@@ -152,7 +164,12 @@ fn runDeepSeek(init: std.process.Init, out: *Writer, opt: Options) !void {
         .context = context,
         .slots = 1,
         .speculation = spec,
-    });
+    };
+    try serving.checkModelPaths(init.io, a, backend_opt);
+    var model = @import("inference_backend.zig").Backend.init(init.io, a, backend_opt) catch |err| {
+        serving.reportBackendOpenError(init.io, a, backend_opt, err);
+        return err;
+    };
     defer model.deinit();
     const original_eos = model.eos;
     defer model.eos = original_eos;
@@ -208,21 +225,26 @@ fn runMetal(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !voi
     var cfg = try config.Config.load(a, opt.model.?);
     defer cfg.deinit();
     try engine_mod.validateConfig(&cfg);
-    var quant = try config.QuantizationConfig.load(a, opt.model.?);
+    var quant = config.QuantizationConfig.load(a, opt.model.?) catch |err| {
+        const path = try std.fs.path.join(a, &.{ opt.model.?, "quantization_config.json" });
+        defer a.free(path);
+        serving.reportPathError("quantization config", path, " (pass --model DIR)", err);
+        return err;
+    };
     defer quant.deinit();
-    var hple = try Hple.openWithIo(a, init.io, opt.hple orelse return error.InvalidArguments);
+    var hple = try openHple(init.io, a, opt.hple orelse return error.InvalidArguments);
     defer hple.deinit();
 
     var prng = std.Random.DefaultPrng.init(opt.seed);
     var prompt = try Prompt.init(init, opt, &cfg, prng.random());
     defer prompt.deinit(a);
     const count = if (mode == .run) opt.max_tokens else opt.decode_tokens;
-    const max_context = @min(cfg.max_position_embeddings, 262144);
+    const max_context = @min(cfg.max_position_embeddings, config.max_context);
     if (count >= max_context) return error.InvalidContextLength;
-    var visual: ?vision_cli.Prepared = if (opt.attachment) |attachment|
-        try vision_cli.prepare(a, opt.model.?, &cfg, attachment, prompt.ids, max_context - count)
-    else
-        null;
+    var visual: ?vision_cli.Prepared = if (opt.attachment) |attachment| blk: {
+        try serving.checkVisionPath(init.io, a, opt.model.?);
+        break :blk try vision_cli.prepare(a, opt.model.?, &cfg, attachment, prompt.ids, max_context - count);
+    } else null;
     defer if (visual) |*p| p.deinit(a);
     const ids = if (visual) |p| p.tokens else prompt.ids;
     const capacity = try std.math.add(usize, ids.len, count);
@@ -282,7 +304,7 @@ fn runVulkan(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !vo
     var cfg = try config.Config.load(a, opt.model.?);
     defer cfg.deinit();
     try vk_engine.validateConfig(&cfg);
-    var hple = try Hple.openWithIo(a, init.io, opt.hple orelse return error.InvalidArguments);
+    var hple = try openHple(init.io, a, opt.hple orelse return error.InvalidArguments);
     defer hple.deinit();
     var prng = std.Random.DefaultPrng.init(opt.seed);
     var prompt = try Prompt.init(init, opt, &cfg, prng.random());
@@ -576,10 +598,20 @@ fn syntheticIds(a: Allocator, vocab: usize, eos: usize, count: usize, rng: std.R
     return ids;
 }
 
+fn openHple(io: std.Io, a: Allocator, path: []const u8) !Hple {
+    return Hple.openWithIo(a, io, path) catch |err| {
+        serving.reportPathError("HPLE", path, " (pass --hple FILE)", err);
+        return err;
+    };
+}
+
 fn openTokenizer(io: std.Io, a: Allocator, dir: []const u8) !Tokenizer {
     const path = try std.fs.path.join(a, &.{ dir, "tokenizer.json" });
     defer a.free(path);
-    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(128 * 1024 * 1024));
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(128 * 1024 * 1024)) catch |err| {
+        serving.reportPathError("tokenizer", path, " (pass --tokenizer DIR)", err);
+        return err;
+    };
     defer a.free(data);
     return Tokenizer.init(a, data);
 }

@@ -5,6 +5,23 @@ const Writer = std.Io.Writer;
 const Value = std.json.Value;
 
 pub const Family = enum { qwen4, deepseek_v4 };
+pub const ReasoningEffort = enum {
+    none,
+    minimal,
+    low,
+    medium,
+    high,
+
+    fn flashScore(effort: ReasoningEffort) u8 {
+        return switch (effort) {
+            .none => 0,
+            .minimal => 10,
+            .low => 30,
+            .medium => 50,
+            .high => 75,
+        };
+    }
+};
 pub const Role = enum { system, developer, user, assistant, tool };
 pub const Media = union(enum) { image: []const u8, video: []const []const u8 };
 pub const Message = struct {
@@ -27,6 +44,14 @@ const whitespace = " \t\r\n\x0b\x0c";
 /// `tools` is an OpenAI-shaped JSON array. JSON object mode adds a prompt instruction;
 /// it does not constrain decoding. Assistant content is the final answer, not reasoning.
 pub fn format(a: Allocator, family: Family, messages: []const Message, thinking: bool, tools: ?[]const u8, json_object: bool) ![]u8 {
+    return formatWithEffort(a, family, messages, thinking, null, tools, json_object);
+}
+
+/// The effort is a template instruction, not a separate decoding token budget.
+/// `thinking` controls whether the template actually opens a reasoning block.
+pub fn formatWithEffort(a: Allocator, family: Family, messages: []const Message, thinking: bool, effort: ?ReasoningEffort, tools: ?[]const u8, json_object: bool) ![]u8 {
+    const requested_effort = effort orelse .high;
+    const thinking_effort: ReasoningEffort = if (!thinking) .none else if (requested_effort == .none) .high else requested_effort;
     var seen_media = false;
     for (messages) |message| {
         if (message.media) |media| {
@@ -53,8 +78,8 @@ pub fn format(a: Allocator, family: Family, messages: []const Message, thinking:
     var output: Writer.Allocating = .init(a);
     defer output.deinit();
     switch (family) {
-        .qwen4 => try renderQwen(tmp, &output.writer, messages, thinking, definitions, json_object),
-        .deepseek_v4 => try renderDeepSeek(tmp, &output.writer, messages, thinking, definitions, json_object),
+        .qwen4 => try renderQwen(tmp, &output.writer, messages, thinking_effort, definitions, json_object),
+        .deepseek_v4 => try renderDeepSeek(tmp, &output.writer, messages, thinking_effort, definitions, json_object),
     }
     return output.toOwnedSlice();
 }
@@ -204,8 +229,9 @@ fn byPosition(_: void, a: OrderedTool, b: OrderedTool) bool {
 const qwen_tools_intro = "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
 const qwen_tools_suffix = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
 
-fn renderQwen(a: Allocator, w: *Writer, messages: []const Message, thinking: bool, tools: []const Value, json_object: bool) !void {
-    try w.print("<|im_start|>system\nReasoning effort is set to {s}.", .{if (thinking) "high" else "off"});
+fn renderQwen(a: Allocator, w: *Writer, messages: []const Message, effort: ReasoningEffort, tools: []const Value, json_object: bool) !void {
+    const thinking = effort != .none;
+    try w.print("<|im_start|>system\nReasoning effort is set to {s}.", .{if (thinking) @tagName(effort) else "off"});
     if (tools.len != 0) {
         try w.writeAll(qwen_tools_intro);
         try writeDefinitions(a, w, .qwen4, tools);
@@ -290,12 +316,13 @@ fn nextAssistant(messages: []const Message, i: usize) bool {
     return i == messages.len or messages[i].role == .assistant;
 }
 
-fn renderDeepSeek(a: Allocator, w: *Writer, messages: []const Message, thinking: bool, tools: []const Value, json_object: bool) !void {
+fn renderDeepSeek(a: Allocator, w: *Writer, messages: []const Message, effort: ReasoningEffort, tools: []const Value, json_object: bool) !void {
+    const thinking = effort != .none;
     try w.writeAll("<｜begin▁of▁sentence｜>");
     const leading_system = messages.len != 0 and isSystem(messages[0]);
     const synthetic_system = !leading_system and (tools.len != 0 or json_object);
     if (thinking or leading_system or synthetic_system) try w.writeAll("<｜System｜>");
-    if (thinking) try w.writeAll("Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
+    if (thinking) try w.print("Reasoning Effort: {d} (range 1-100, the higher the value, the more thorough the reasoning)\n\n", .{effort.flashScore()});
     if (synthetic_system) try writeDsSystemRules(a, w, tools, json_object);
 
     // Without declared tools, the reference drops historical reasoning across user turns.

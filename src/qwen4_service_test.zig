@@ -168,6 +168,93 @@ pub fn metalProof() !void {
     try testing.expectEqual(long_decode.tokens[1], batch.winnerLane(untouched_lane));
 }
 
+test "live Qwen4 Backend resolves checkpoint context and opens with Q4 KV" {
+    const root = std.mem.span(std.c.getenv("ZORD_QWEN4_CHECKPOINT") orelse return error.SkipZigTest);
+    const hple = std.mem.span(std.c.getenv("ZORD_NANO_HPLE") orelse return error.SkipZigTest);
+    const config = @import("qwen4_config.zig");
+    const a = testing.allocator;
+    var cfg = try config.Config.load(a, root);
+    defer cfg.deinit();
+    const opts: @import("inference_backend.zig").Options = .{ .root = root, .hple = hple, .backend = .metal, .slots = 4, .kv_bits = 4 };
+    var backend = try @import("inference_backend.zig").Backend.init(testing.io, a, opts);
+    defer backend.deinit();
+    try testing.expectEqual(@min(config.max_context, cfg.max_position_embeddings), backend.options.context);
+    try testing.expectEqual(4, backend.slots);
+    try backend.prefill(3, &.{ 12, 34, 56 }, .greedy);
+    const result = try backend.hidden(a, 3);
+    defer a.free(result);
+    try hiddenIsLive(result);
+}
+
+test "live Qwen4 1M grow-on-demand KV preserves independent lanes and prefix restores" {
+    const root = std.mem.span(std.c.getenv("ZORD_QWEN4_CHECKPOINT") orelse return error.SkipZigTest);
+    const hple_path = std.mem.span(std.c.getenv("ZORD_NANO_HPLE") orelse return error.SkipZigTest);
+    const a = testing.allocator;
+    const pool = metal.Pool.init();
+    defer pool.deinit();
+    const device = try metal.Device.init();
+    defer device.deinit();
+    var model = try Model.open(a, device, root);
+    defer model.deinit();
+    var hple = try Hple.openWithIo(a, testing.io, hple_path);
+    defer hple.deinit();
+
+    const lanes = 4;
+    const limit = @import("qwen4_config.zig").max_context;
+    const sample = [_]u32{ 3812, 5444, 411, 12654, 709, 310, 884, 913, 29642, 321 };
+    var prompt: [600]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = sample[i % sample.len];
+    for ([_]u8{ 16, 8, 4 }, [_]usize{ 20_480, 10_880, 5760 }) |bits, bytes_per_token| {
+        var engine = try native.Engine.initBatchWithKv(a, device, &model, limit, 16, lanes, bits);
+        defer engine.deinit();
+        engine.prefill_chunk = native.max_prefill_chunk;
+        const initial = engine.allocatedKvBytes();
+        const base = initial / lanes / bytes_per_token;
+        try testing.expectEqual(initial, base * lanes * bytes_per_token);
+        try testing.expect(base >= 2 and initial <= 16 * 1024 * 1024);
+        try testing.expectEqual(limit, engine.capacity);
+
+        // The first active step fills the last base-slab slot of lane 3. The
+        // next step must not reuse a preencoded command targeting that slab.
+        _ = try engine.prefillLane(&hple, 3, prompt[0 .. base - 1], .greedy);
+        _ = try engine.prefillLane(&hple, 0, prompt[0..3], .greedy);
+        _ = try engine.prefillLane(&hple, 1, prompt[0..3], .greedy);
+        const peer = engine.winnerLane(1);
+        const active = [_]native.LaneToken{ .{ .lane = 3, .token = prompt[base - 1] }, .{ .lane = 0, .token = 44 } };
+        _ = try engine.stepActive(&hple, &active);
+        try testing.expectEqual(initial, engine.allocatedKvBytes());
+        _ = try engine.stepActive(&hple, &.{ .{ .lane = 0, .token = 55 }, .{ .lane = 3, .token = prompt[base] } });
+        try testing.expectEqual(initial + 2 * base * bytes_per_token, engine.allocatedKvBytes());
+        try testing.expectEqual(peer, engine.winnerLane(1));
+
+        // Advance the detached lane into the long decode path, restore it
+        // directly into an idle lane, then verify both keep identical state.
+        _ = try engine.prefillLane(&hple, 3, prompt[base + 1 ..], .greedy);
+        var saved = try engine.snapshotLane(3, 128 * 1024 * 1024);
+        defer saved.deinit();
+        try testing.expectEqual(prompt.len, saved.tokenCount());
+        const before_restore = engine.allocatedKvBytes();
+        try engine.restoreLane(2, &saved);
+        try testing.expectEqual(2 * before_restore - initial, engine.allocatedKvBytes());
+        var copy = try engine.snapshotLane(2, saved.byteSize());
+        defer copy.deinit();
+        try testing.expectEqualSlices(u8, saved.data, copy.data);
+        try testing.expectEqual(engine.winnerLane(3), engine.winnerLane(2));
+        const next = engine.winnerLane(3).?;
+        _ = try engine.stepLane(&hple, 3, next, .greedy);
+        const mixed = try engine.stepActive(&hple, &.{ .{ .lane = 2, .token = next }, .{ .lane = 0, .token = 66 } });
+        try testing.expectEqual(engine.winnerLane(3), mixed.tokens[0]);
+        try testing.expectEqualSlices(f32, engine.hiddenStateLane(3).?, engine.hiddenStateLane(2).?);
+        try testing.expectEqual(peer, engine.winnerLane(1));
+        try engine.resetLane(2);
+        try testing.expectEqual(before_restore, engine.allocatedKvBytes());
+        try testing.expectError(error.EmptyPrefix, engine.snapshotBytes(2));
+        try engine.resetLane(3);
+        try testing.expectEqual(initial, engine.allocatedKvBytes());
+        try testing.expectEqual(peer, engine.winnerLane(1));
+    }
+}
+
 pub fn vulkanProof() !void {
     const vk = @import("vulkan.zig");
     if (comptime !vk.enabled) return error.SkipZigTest;

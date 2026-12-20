@@ -26,7 +26,7 @@ fn fill(out: []f32, row: usize, prime: usize, divisor: f32) void {
     }
 }
 
-fn metalLaunch(enc: metal.Encoder, pipe: metal.Pipeline, inputs: []const metal.Binding, params: [7]u32, groups: usize, threads: usize) void {
+fn metalLaunch(enc: metal.Encoder, pipe: metal.Pipeline, inputs: []const metal.Binding, params: [8]u32, groups: usize, threads: usize) void {
     enc.setPipeline(pipe);
     for (inputs, 0..) |b, i| enc.setBuffer(i, b);
     enc.setBytes(inputs.len, std.mem.asBytes(&params));
@@ -112,7 +112,7 @@ test "synthetic Qwen4 QSA including BF16 rounding and causal cache agrees across
         pack(std.mem.bytesAsSlice(u16, value.contents()), &v_values);
         const cmd = try queue.commandBuffer();
         const enc = try cmd.encoder();
-        const params = [7]u32{ heads, kv_heads, width, rotary, @intCast(row), @bitCast(pos), @bitCast(@as(f32, 1e-6)) };
+        const params = [8]u32{ heads, kv_heads, width, rotary, @intCast(row), @bitCast(pos), @bitCast(@as(f32, 1e-6)), 16 };
         metalLaunch(enc, prepare, &.{ qg.binding(), key.binding(), value.binding(), q_norm.binding(), k_norm.binding(), freq.binding(), q.binding(), k_cache.binding(), v_cache.binding() }, params, heads + kv_heads, 32);
         metalLaunch(enc, attend, &.{ qg.binding(), q.binding(), k_cache.binding(), v_cache.binding(), out.binding() }, params, heads, 128);
         enc.end();

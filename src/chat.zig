@@ -1,6 +1,9 @@
 //! Interactive chat frontend. The service owns inference and expands any visual slot.
 const std = @import("std");
+const builtin = @import("builtin");
+const qwen4_config = @import("qwen4_config.zig");
 const chat_prompt = @import("chat_prompt.zig");
+const service_api = @import("service.zig");
 const Message = chat_prompt.Message;
 const Media = chat_prompt.Media;
 const Allocator = std.mem.Allocator;
@@ -9,13 +12,15 @@ const Reader = std.Io.Reader;
 
 pub const Options = struct {
     prompt: ?[]const u8 = null,
-    max_tokens: usize = 64,
+    max_tokens: usize = 4096,
     thinking: bool = false,
 };
 
 const help =
     "/image PATH                 Attach a PNG, JPEG or PPM to the next turn\n" ++
     "/video DIR|FRAME1,FRAME2     Attach up to 64 ordered image frames (Qwen4)\n" ++
+    "/think [on|off]              Show or change thinking mode\n" ++
+    "/max-tokens N                Set the generation token limit\n" ++
     "/stats                      Show the last successful turn's statistics\n" ++
     "/reset                      Clear the conversation and attachments\n" ++
     "/quit                       Exit (EOF also exits)\n" ++
@@ -32,18 +37,23 @@ pub fn run(io: std.Io, a: Allocator, out: *Writer, service: anytype, options: Op
         if (std.mem.trim(u8, prompt, whitespace).len == 0) return error.EmptyPrompt;
         var history: History = .{};
         defer history.reset(a);
-        try history.turn(a, out, service, options, prompt);
+        var turn: Turn = .{ .terminal = true };
+        history.turn(a, out, service, options, prompt, &turn) catch |err| {
+            if (@as(anyerror, err) == error.ContextLengthExceeded) try turn.writeContext(out);
+            return err;
+        };
         return;
     }
     var buffer: [line_buffer_size]u8 = undefined;
     var stdin = std.Io.File.stdin().readerStreaming(io, &buffer);
-    try interactive(io, a, &stdin.interface, out, service, options);
+    try interactive(io, a, &stdin.interface, out, service, options, true);
 }
 
-fn interactive(io: std.Io, a: Allocator, in: *Reader, out: *Writer, service: anytype, options: Options) !void {
+fn interactive(io: std.Io, a: Allocator, in: *Reader, out: *Writer, service: anytype, initial: Options, terminal: bool) !void {
     var history: History = .{};
     defer history.reset(a);
-    try out.writeAll("Interactive chat. Type /help for commands.\n");
+    var options = initial;
+    try out.writeAll("Interactive chat. Type /help for commands. Ctrl+C cancels generation.\n");
     while (true) {
         try out.writeAll("You: ");
         try out.flush();
@@ -68,18 +78,227 @@ fn interactive(io: std.Io, a: Allocator, in: *Reader, out: *Writer, service: any
             if (std.mem.startsWith(u8, trimmed, "//")) {
                 prompt = trimmed[1..];
             } else {
-                if (try history.command(io, a, out, trimmed[1..])) return out.flush();
+                if (try history.command(io, a, out, &options, trimmed[1..])) return out.flush();
                 continue;
             }
         }
-        try out.writeAll("Assistant: ");
-        try out.flush();
-        history.turn(a, out, service, options, prompt) catch |err| switch (@as(anyerror, err)) {
-            error.WriteFailed, error.Canceled, error.OutOfMemory => return err,
+        var turn: Turn = .{ .terminal = terminal, .show_label = true };
+        history.turn(a, out, service, options, prompt, &turn) catch |err| switch (@as(anyerror, err)) {
+            error.WriteFailed, error.OutOfMemory, error.TerminalRestoreFailed => return err,
+            error.Canceled => try out.writeAll("\nGeneration canceled.\n"),
+            error.ContextLengthExceeded => {
+                try out.writeAll("\nGeneration failed: ContextLengthExceeded\n");
+                try turn.writeContext(out);
+            },
             else => try out.print("\nGeneration failed: {s}\n", .{@errorName(err)}),
         };
     }
 }
+
+const Turn = struct {
+    terminal: bool = false,
+    show_label: bool = false,
+    control: service_api.Control = .{},
+    usage: service_api.ContextUsage = .{},
+
+    fn writeContext(self: *const Turn, out: *Writer) Writer.Error!void {
+        if (self.usage.max_context == 0) return;
+        try self.usage.format(out);
+        try out.writeByte('\n');
+        try out.flush();
+    }
+};
+
+const Terminal = if (builtin.os.tag == .windows) WindowsTerminal else PosixTerminal;
+
+// Own the process's console controls only while generate borrows the request.
+// Signal handlers do not touch the request, its allocator, or any Zig I/O.
+const PosixTerminal = struct {
+    const posix = std.posix;
+    const signals = [_]posix.SIG{ .INT, .TERM, .HUP, .QUIT, .TSTP };
+    const Phase = enum(u8) { idle, changing, ready, terminating };
+    var phase: std.atomic.Value(Phase) = .init(.idle);
+    var interrupted: std.atomic.Value(bool) = .init(false);
+    var pending: std.atomic.Value(u32) = .init(0);
+    var saved: ?posix.termios = null;
+    var previous: [signals.len]posix.Sigaction = undefined;
+
+    fn readMode() !?posix.termios {
+        var mode: posix.termios = undefined;
+        while (true) switch (posix.errno(posix.system.tcgetattr(posix.STDIN_FILENO, &mode))) {
+            .SUCCESS => return mode,
+            .INTR => continue,
+            .BADF, .NODEV, .NOTTY => return null,
+            else => return error.TerminalModeUnavailable,
+        };
+    }
+
+    // Also called by the fatal signal handler: only use async-signal-safe POSIX
+    // operations. Blocking SIGTTOU lets us restore even if the TTY is no longer
+    // in the foreground (for example during shell job control).
+    fn setMode(mode: *const posix.termios) bool {
+        var block = posix.sigemptyset();
+        posix.sigaddset(&block, .TTOU);
+        var old: posix.sigset_t = undefined;
+        posix.sigprocmask(posix.SIG.BLOCK, &block, &old);
+        defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
+        while (true) switch (posix.errno(posix.system.tcsetattr(posix.STDIN_FILENO, .NOW, mode))) {
+            .SUCCESS => return true,
+            .INTR => continue,
+            else => return false,
+        };
+    }
+
+    fn restore() bool {
+        if (saved) |*mode| return setMode(mode);
+        return true;
+    }
+
+    fn cancelled(_: ?*anyopaque) bool {
+        return interrupted.load(.acquire) or pending.load(.acquire) != 0;
+    }
+
+    fn onSignal(sig: posix.SIG) callconv(.c) void {
+        if (sig == .INT) {
+            interrupted.store(true, .release);
+            return;
+        }
+        if (sig == .TSTP) {
+            // After cancellation, restore and suspend, unless we're terminating.
+            _ = pending.cmpxchgStrong(0, @backingInt(sig), .release, .monotonic);
+            return;
+        }
+        pending.store(@backingInt(sig), .release);
+        // If a terminal change is in progress, that owner restores and replays
+        // the signal. Otherwise, a fatal signal can restore even if generation
+        // is blocked in a backend or waiting on stdout.
+        if (phase.cmpxchgStrong(.ready, .terminating, .acq_rel, .acquire) != null) return;
+        const old = for (signals, previous) |s, action| {
+            if (s == sig) break action;
+        } else unreachable;
+        if (old.handler.handler != posix.SIG.DFL) {
+            phase.store(.ready, .release);
+            return;
+        }
+        _ = restore();
+        posix.sigaction(sig, &old, null);
+        var unblock = posix.sigemptyset();
+        posix.sigaddset(&unblock, sig);
+        posix.sigprocmask(posix.SIG.UNBLOCK, &unblock, null);
+        posix.raise(sig) catch {};
+        if (builtin.link_libc) std.c._exit(@as(c_int, @intCast(@backingInt(sig))) + 128);
+        std.process.exit(@as(u8, @intCast(@backingInt(sig))) + 128);
+    }
+
+    fn begin() !PosixTerminal {
+        if (phase.cmpxchgStrong(.idle, .changing, .acq_rel, .acquire) != null) return error.ChatTerminalBusy;
+        saved = readMode() catch |err| {
+            phase.store(.idle, .release);
+            return err;
+        };
+        interrupted.store(false, .monotonic);
+        pending.store(0, .monotonic);
+        var mask = posix.sigemptyset();
+        for (signals) |sig| posix.sigaddset(&mask, sig);
+        const action: posix.Sigaction = .{ .handler = .{ .handler = onSignal }, .mask = mask, .flags = 0 };
+        for (signals, &previous) |sig, *old| {
+            posix.sigaction(sig, &action, old);
+            if (sig != .INT and old.handler.handler == posix.SIG.IGN) posix.sigaction(sig, old, null);
+        }
+        const guard: PosixTerminal = .{};
+        if (saved) |mode| {
+            var quiet = mode;
+            quiet.lflag.ECHO = false;
+            quiet.lflag.ECHONL = false;
+            if (!setMode(&quiet)) {
+                _ = try guard.end();
+                return error.TerminalModeUnavailable;
+            }
+        }
+        phase.store(.ready, .release);
+        return guard;
+    }
+
+    fn end(_: PosixTerminal) !bool {
+        while (phase.cmpxchgStrong(.ready, .changing, .acq_rel, .acquire)) |current| switch (current) {
+            .terminating => std.atomic.spinLoopHint(),
+            .changing => break,
+            .idle, .ready => unreachable,
+        };
+        const restored = restore();
+        for (signals, &previous) |sig, *old| posix.sigaction(sig, old, null);
+        const signal = pending.load(.acquire);
+        // Restore the original OS behavior, including the exit status for a
+        // terminating signal or suspension until SIGCONT for SIGTSTP.
+        defer phase.store(.idle, .release);
+        if (signal != 0) try posix.raise(@fromBackingInt(@intCast(signal)));
+        if (!restored) return error.TerminalRestoreFailed;
+        return signal != 0 or interrupted.load(.acquire);
+    }
+};
+
+const WindowsTerminal = struct {
+    const win = std.os.windows;
+    const Console = struct { handle: win.HANDLE, mode: u32 };
+    const echo_input: u32 = 0x0004;
+    extern "kernel32" fn GetConsoleMode(win.HANDLE, *u32) callconv(.winapi) win.BOOL;
+    extern "kernel32" fn SetConsoleMode(win.HANDLE, u32) callconv(.winapi) win.BOOL;
+    extern "kernel32" fn SetConsoleCtrlHandler(*const fn (u32) callconv(.winapi) win.BOOL, win.BOOL) callconv(.winapi) win.BOOL;
+
+    var active: std.atomic.Value(bool) = .init(false);
+    var interrupted: std.atomic.Value(bool) = .init(false);
+    var console_lock: std.atomic.Mutex = .unlocked;
+    var console: ?Console = null;
+
+    fn cancelled(_: ?*anyopaque) bool {
+        return interrupted.load(.acquire);
+    }
+
+    fn restore() bool {
+        if (console) |c| {
+            if (!SetConsoleMode(c.handle, c.mode).toBool()) return false;
+            console = null;
+        }
+        return true;
+    }
+
+    fn onEvent(event: u32) callconv(.winapi) win.BOOL {
+        interrupted.store(true, .release);
+        if (event == 0 or event == 1) return .TRUE; // Ctrl+C or Ctrl+Break
+        // A console-close, logoff or shutdown event can terminate us when this
+        // returns; try to restore before passing it on to the default handler.
+        while (!console_lock.tryLock()) std.atomic.spinLoopHint();
+        defer console_lock.unlock();
+        _ = restore();
+        return .FALSE;
+    }
+
+    fn begin() !WindowsTerminal {
+        if (active.swap(true, .acq_rel)) return error.ChatTerminalBusy;
+        errdefer active.store(false, .release);
+        interrupted.store(false, .monotonic);
+        if (!SetConsoleCtrlHandler(onEvent, .TRUE).toBool()) return error.TerminalModeUnavailable;
+        errdefer _ = SetConsoleCtrlHandler(onEvent, .FALSE);
+        while (!console_lock.tryLock()) std.atomic.spinLoopHint();
+        defer console_lock.unlock();
+        const handle = std.Io.File.stdin().handle;
+        var mode: u32 = undefined;
+        if (GetConsoleMode(handle, &mode).toBool() and (mode & echo_input) != 0) {
+            if (!SetConsoleMode(handle, mode & ~echo_input).toBool()) return error.TerminalModeUnavailable;
+            console = .{ .handle = handle, .mode = mode };
+        }
+        return .{};
+    }
+
+    fn end(_: WindowsTerminal) !bool {
+        defer active.store(false, .release);
+        while (!console_lock.tryLock()) std.atomic.spinLoopHint();
+        const restored = restore();
+        console_lock.unlock();
+        if (!SetConsoleCtrlHandler(onEvent, .FALSE).toBool() or !restored) return error.TerminalRestoreFailed;
+        return interrupted.load(.acquire);
+    }
+};
 
 const Stats = struct {
     prompt_tokens: usize,
@@ -105,10 +324,12 @@ const Stats = struct {
 const Stream = struct {
     out: *Writer,
     wrote: bool = false,
+    control: ?*service_api.Control = null,
 
     fn write(context: *anyopaque, bytes: []const u8) anyerror!void {
-        if (bytes.len == 0) return;
         const self: *Stream = @ptrCast(@alignCast(context));
+        if (self.control) |control| if (control.isCancelled()) return error.Canceled;
+        if (bytes.len == 0) return;
         try self.out.writeAll(bytes);
         try self.out.flush();
         self.wrote = true;
@@ -133,7 +354,7 @@ const History = struct {
 
     // Build a borrowed request in a per-turn arena. Commit history only after
     // generation succeeds, leaving the old active attachment intact on failure.
-    fn turn(self: *History, a: Allocator, out: *Writer, service: anytype, options: Options, prompt: []const u8) !void {
+    fn turn(self: *History, a: Allocator, out: *Writer, service: anytype, options: Options, prompt: []const u8, state: *Turn) !void {
         var turn_arena = std.heap.ArenaAllocator.init(a);
         defer turn_arena.deinit();
         const tmp = turn_arena.allocator();
@@ -148,12 +369,32 @@ const History = struct {
         try self.messages.ensureUnusedCapacity(a, 2);
         const owned_prompt = try a.dupe(u8, prompt);
         errdefer a.free(owned_prompt);
-        var stream: Stream = .{ .out = out };
-        const result = try service.generate(tmp, .{
-            .messages = messages,
-            .max_tokens = options.max_tokens,
-            .thinking = options.thinking,
-        }, .{ .context = &stream, .write = Stream.write });
+        const Service = switch (@typeInfo(@TypeOf(service))) {
+            .pointer => |p| p.child,
+            else => @TypeOf(service),
+        };
+        const Request = @typeInfo(@TypeOf(Service.generate)).@"fn".param_types[2].?;
+        var request: Request = .{ .messages = messages, .max_tokens = options.max_tokens, .thinking = options.thinking };
+        if (@hasField(Request, "control")) request.control = &state.control;
+        if (@hasField(Request, "context_usage")) request.context_usage = &state.usage;
+        var stream: Stream = .{ .out = out, .control = &state.control };
+        const terminal = if (state.terminal) try Terminal.begin() else null;
+        if (terminal != null) state.control.probe = Terminal.cancelled;
+        // Keep all errors, including writes, as values until console cleanup.
+        const generation = blk: {
+            if (state.show_label) {
+                out.writeAll("Assistant: ") catch |err| break :blk err;
+                out.flush() catch |err| break :blk err;
+            }
+            if (state.control.isCancelled()) break :blk error.Canceled;
+            break :blk service.generate(tmp, request, .{ .context = &stream, .write = Stream.write });
+        };
+        if (terminal) |guard| {
+            if (try guard.end()) state.control.cancelled.store(true, .release);
+            state.control.probe = null;
+        }
+        const result = try generation;
+        if (state.control.isCancelled()) return error.Canceled;
         if (!stream.wrote) try out.writeAll(result.text);
         try out.writeByte('\n');
         try out.flush();
@@ -183,7 +424,7 @@ const History = struct {
         };
     }
 
-    fn command(self: *History, io: std.Io, a: Allocator, out: *Writer, line: []const u8) !bool {
+    fn command(self: *History, io: std.Io, a: Allocator, out: *Writer, options: *Options, line: []const u8) !bool {
         const end = std.mem.indexOfAny(u8, line, whitespace) orelse line.len;
         const cmd = line[0..end];
         const arg = std.mem.trim(u8, line[end..], whitespace);
@@ -205,6 +446,23 @@ const History = struct {
             if (media == .video) {
                 try out.print("Staged {d} video frame(s). Enter a prompt.\n", .{media.video.len});
             } else try out.writeAll("Staged image. Enter a prompt.\n");
+        } else if (std.mem.eql(u8, cmd, "think")) {
+            if (std.mem.eql(u8, arg, "on")) {
+                options.thinking = true;
+            } else if (std.mem.eql(u8, arg, "off")) {
+                options.thinking = false;
+            } else if (arg.len != 0) {
+                try out.writeAll("Usage: /think [on|off]\n");
+                return false;
+            }
+            try out.print("Thinking: {s}\n", .{if (options.thinking) "on" else "off"});
+        } else if (std.mem.eql(u8, cmd, "max-tokens")) {
+            const limit = parseTokenLimit(arg) orelse {
+                try out.writeAll("Usage: /max-tokens N (1..262143)\n");
+                return false;
+            };
+            options.max_tokens = limit;
+            try out.print("Max tokens: {d}\n", .{limit});
         } else if (arg.len == 0 and std.mem.eql(u8, cmd, "quit")) {
             return true;
         } else if (arg.len == 0 and std.mem.eql(u8, cmd, "reset")) {
@@ -218,6 +476,14 @@ const History = struct {
         return false;
     }
 };
+
+fn parseTokenLimit(arg: []const u8) ?usize {
+    if (arg.len == 0) return null;
+    for (arg) |c| if (!std.ascii.isDigit(c)) return null;
+    const n = std.fmt.parseInt(usize, arg, 10) catch return null;
+    // Keep the command's range aligned with the CLI flag.
+    return if (n != 0 and n < qwen4_config.max_context) n else null;
+}
 
 fn answerText(text: []const u8, thinking: bool) []const u8 {
     const close = "</think>";
@@ -305,6 +571,8 @@ fn loadAttachment(io: std.Io, a: Allocator, video: bool, path: []const u8) !Medi
 const Fake = struct {
     calls: usize = 0,
     verify: ?*const fn (usize, Request) anyerror!void = null,
+    after_first_chunk: ?*const fn (usize, Request) anyerror!void = null,
+    after_stream: ?*const fn (usize, Request) void = null,
 
     const Request = struct {
         messages: []const Message,
@@ -316,6 +584,8 @@ const Fake = struct {
         tools: ?[]const u8 = null,
         json_object: bool = false,
         thinking: bool = false,
+        control: ?*service_api.Control = null,
+        context_usage: ?*service_api.ContextUsage = null,
     };
     const Sink = struct {
         context: *anyopaque,
@@ -338,8 +608,10 @@ const Fake = struct {
         if (sink) |stream| {
             try stream.write(stream.context, "");
             try stream.write(stream.context, "live");
+            if (self.after_first_chunk) |after| try after(self.calls, req);
             try stream.write(stream.context, " answer");
         }
+        if (self.after_stream) |after| after(self.calls, req);
         return .{ .text = if (req.thinking) "reasoning</think> final answer" else "live answer" };
     }
 };
@@ -386,13 +658,96 @@ test "interactive history and stats reset, quit and unterminated EOF" {
             }
         }
     }.check };
-    try interactive(t.io, t.allocator, &in, &out.writer, &service, .{ .thinking = true });
+    try interactive(t.io, t.allocator, &in, &out.writer, &service, .{ .thinking = true }, false);
     try t.expectEqual(@as(usize, 3), service.calls);
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), "No completed turns."));
     try t.expect(std.mem.indexOf(u8, out.written(), "TTFT 125.0 ms, elapsed 0.500 s, 2.67 tokens/s, speculative 1/2 accepted") != null);
     var quit = Reader.fixed("/quit\nnot a turn\n");
-    try interactive(t.io, t.allocator, &quit, &out.writer, &service, .{});
+    try interactive(t.io, t.allocator, &quit, &out.writer, &service, .{}, false);
     try t.expectEqual(@as(usize, 3), service.calls);
+}
+
+test "server chat slash commands change subsequent requests, not history" {
+    const t = std.testing;
+    var out: Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var in = Reader.fixed("/think\nfirst\n/think on\n/max-tokens 12\nsecond\n/think maybe\n" ++
+        "/max-tokens 0\n/max-tokens -1\n/max-tokens 1048576\n/max-tokens 2 3\n/max-tokens\n" ++
+        "/max-tokens 999999999999999999999999\nthird\n/think off\nlast\n/quit\n");
+    var service: Fake = .{ .verify = struct {
+        fn check(call: usize, request: Fake.Request) !void {
+            try t.expectEqual(2 * call + 1, request.messages.len);
+            const prompt = request.messages[2 * call].content;
+            const expected = [_][]const u8{ "first", "second", "third", "last" };
+            try t.expectEqualStrings(expected[call], prompt);
+            try t.expectEqual(@as(usize, if (call == 0) 4096 else 12), request.max_tokens);
+            try t.expectEqual(call == 1 or call == 2, request.thinking);
+        }
+    }.check };
+    try interactive(t.io, t.allocator, &in, &out.writer, &service, .{}, false);
+    try t.expectEqual(@as(usize, 4), service.calls);
+    try t.expect(std.mem.indexOf(u8, out.written(), "Generation failed") == null);
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), "Thinking: off\n"));
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "Thinking: on\n"));
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "Usage: /think"));
+    try t.expectEqual(@as(usize, 6), std.mem.count(u8, out.written(), "Usage: /max-tokens"));
+}
+
+test "server chat cancellation reprompts without recording the streamed turn" {
+    const t = std.testing;
+    var out: Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var in = Reader.fixed("first\ncancel me\n/stats\nnext\n/quit\n");
+    var service: Fake = .{
+        .verify = struct {
+            fn check(call: usize, request: Fake.Request) !void {
+                try t.expect(!request.control.?.isCancelled());
+                try t.expectEqual(@as(usize, if (call == 0) 1 else 3), request.messages.len);
+                try t.expectEqualStrings("first", request.messages[0].content);
+                if (call == 2) {
+                    try t.expectEqualStrings("live answer", request.messages[1].content);
+                    try t.expectEqualStrings("next", request.messages[2].content);
+                }
+            }
+        }.check,
+        .after_first_chunk = struct {
+            fn interrupt(call: usize, request: Fake.Request) !void {
+                if (call != 1) return;
+                if (builtin.os.tag == .windows) {
+                    request.control.?.cancelled.store(true, .release);
+                } else {
+                    try std.posix.raise(.INT);
+                }
+                try t.expect(request.control.?.isCancelled());
+                // The next stream write must fail rather than print a second chunk.
+            }
+        }.interrupt,
+    };
+    try interactive(t.io, t.allocator, &in, &out.writer, &service, .{}, builtin.os.tag != .windows);
+    try t.expectEqual(@as(usize, 3), service.calls);
+    try t.expect(std.mem.indexOf(u8, out.written(), "Generation failed") == null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "Assistant: live\nGeneration canceled.\nYou: Last turn:") != null);
+}
+
+test "server chat context rejection reports budget and preserves history" {
+    const t = std.testing;
+    var out: Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var in = Reader.fixed("too long\nshort\n/quit\n");
+    var service: Fake = .{ .verify = struct {
+        fn check(call: usize, request: Fake.Request) !void {
+            try t.expectEqual(@as(usize, 1), request.messages.len);
+            if (call == 0) {
+                request.context_usage.?.* = .{ .prompt_tokens = 13, .requested_max_tokens = request.max_tokens, .max_context = 12 };
+                return error.ContextLengthExceeded;
+            }
+            try t.expectEqualStrings("short", request.messages[0].content);
+        }
+    }.check };
+    try interactive(t.io, t.allocator, &in, &out.writer, &service, .{}, false);
+    try t.expectEqual(@as(usize, 2), service.calls);
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "Generation failed"));
+    try t.expect(std.mem.indexOf(u8, out.written(), "prompt_tokens (13) >= max_context (12); requested_max_tokens (4096)") != null);
 }
 
 test "stream callback flushes each nonempty chunk before returning" {
@@ -440,7 +795,7 @@ test "overlong stdin lines are discarded without losing the next turn" {
             try t.expectEqualStrings("OK", request.messages[0].content);
         }
     }.check };
-    try interactive(t.io, t.allocator, &in.interface, &out.writer, &service, .{});
+    try interactive(t.io, t.allocator, &in.interface, &out.writer, &service, .{}, false);
     try t.expectEqual(@as(usize, 1), service.calls);
     try t.expect(std.mem.indexOf(u8, out.written(), "Input line is too long.") != null);
 }
@@ -469,40 +824,51 @@ test "video directory order is lexical; explicit lists keep supplied order" {
     try t.expectError(error.NotRegularFile, loadAttachment(t.io, t.allocator, false, dir));
 }
 
-test "failed generation preserves history and pending replacement; follow-ups keep one visual" {
+test "server chat failure or late cancellation preserves pending visual replacement" {
     const t = std.testing;
     var out: Writer.Allocating = .init(t.allocator);
     defer out.deinit();
     var history: History = .{ .pending = .{ .image = try t.allocator.dupe(u8, "first.png") } };
     defer history.reset(t.allocator);
-    var service: Fake = .{ .verify = struct {
-        fn check(call: usize, request: Fake.Request) !void {
-            const m = request.messages;
-            switch (call) {
-                0 => try t.expectEqualStrings("first.png", m[0].media.?.image),
-                1, 2 => {
-                    try t.expectEqual(@as(usize, 3), m.len);
-                    try t.expectEqualStrings("first question", m[0].content);
-                    try t.expect(m[0].media == null);
-                    try t.expectEqualStrings("second.png", m[2].media.?.image);
-                    if (call == 1) return error.ModelRejected;
-                },
-                3 => {
-                    try t.expectEqual(@as(usize, 5), m.len);
-                    try t.expect(m[0].media == null and m[4].media == null);
-                    try t.expectEqualStrings("second.png", m[2].media.?.image);
-                },
-                else => return error.UnexpectedRequest,
+    var service: Fake = .{
+        .verify = struct {
+            fn check(call: usize, request: Fake.Request) !void {
+                const m = request.messages;
+                switch (call) {
+                    0 => try t.expectEqualStrings("first.png", m[0].media.?.image),
+                    1, 2, 3 => {
+                        try t.expectEqual(@as(usize, 3), m.len);
+                        try t.expectEqualStrings("first question", m[0].content);
+                        try t.expect(m[0].media == null);
+                        try t.expectEqualStrings("second.png", m[2].media.?.image);
+                        if (call == 1) return error.ModelRejected;
+                    },
+                    4 => {
+                        try t.expectEqual(@as(usize, 5), m.len);
+                        try t.expect(m[0].media == null and m[4].media == null);
+                        try t.expectEqualStrings("second.png", m[2].media.?.image);
+                    },
+                    else => return error.UnexpectedRequest,
+                }
             }
-        }
-    }.check };
-    try history.turn(t.allocator, &out.writer, &service, .{}, "first question");
+        }.check,
+        .after_stream = struct {
+            fn interrupt(call: usize, request: Fake.Request) void {
+                // Simulate cancellation racing with a successful generate return.
+                if (call == 2) request.control.?.cancelled.store(true, .release);
+            }
+        }.interrupt,
+    };
+    var state: Turn = .{};
+    try history.turn(t.allocator, &out.writer, &service, .{}, "first question", &state);
     history.pending = .{ .image = try t.allocator.dupe(u8, "second.png") };
-    try t.expectError(error.ModelRejected, history.turn(t.allocator, &out.writer, &service, .{}, "failed question"));
+    try t.expectError(error.ModelRejected, history.turn(t.allocator, &out.writer, &service, .{}, "failed question", &state));
+    try t.expectError(error.Canceled, history.turn(t.allocator, &out.writer, &service, .{}, "canceled question", &state));
+    state = .{};
     try t.expectEqual(@as(usize, 2), history.messages.items.len);
     try t.expectEqualStrings("first.png", history.messages.items[0].media.?.image);
     try t.expectEqualStrings("second.png", history.pending.?.image);
-    try history.turn(t.allocator, &out.writer, &service, .{}, "second question");
+    try history.turn(t.allocator, &out.writer, &service, .{}, "second question", &state);
     try t.expect(history.pending == null);
-    try history.turn(t.allocator, &out.writer, &service, .{}, "follow-up");
+    try history.turn(t.allocator, &out.writer, &service, .{}, "follow-up", &state);
 }

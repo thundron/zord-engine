@@ -2,6 +2,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const api = @import("http_api.zig");
+const serving = @import("service.zig");
+const version = @import("version.zig").number;
 const net = std.Io.net;
 const Allocator = std.mem.Allocator;
 
@@ -9,6 +11,8 @@ pub const Options = struct {
     host: []const u8 = "127.0.0.1",
     port: u16 = 8000,
     workers: usize = 24,
+    quiet: bool = false,
+    config_source: []const u8 = "built-in defaults",
 };
 
 pub const max_head_bytes = 16 * 1024;
@@ -57,7 +61,9 @@ pub fn run(io: std.Io, a: Allocator, service: anytype, options: Options) !void {
     var queue: std.Io.Queue(net.Stream) = .init(pending);
     var group: std.Io.Group = .init;
     const Worker = PoolWorker(@TypeOf(service));
-    var ctx: Worker = .{ .io = io, .allocator = a, .queue = &queue, .service = service };
+    var counters: Lifecycle = .{};
+    var ctx: Worker = .{ .io = io, .allocator = a, .queue = &queue, .service = service, .lifecycle = if (options.quiet) null else &counters };
+    var started = false;
     defer {
         stopping.store(true, .monotonic);
         queue.close(io);
@@ -68,9 +74,36 @@ pub fn run(io: std.Io, a: Allocator, service: anytype, options: Options) !void {
         if (comptime @hasDecl(Service, "shutdown")) service.shutdown();
         group.cancel(io);
         while (queue.getOneUncancelable(io)) |stream| stream.close(io) else |_| {}
+        if (started and !options.quiet) logEvent("shutdown", .{
+            .completed = counters.completed.load(.monotonic),
+            .cancelled = counters.cancelled.load(.monotonic),
+            .errors = counters.errors.load(.monotonic),
+        });
     }
     for (0..options.workers) |_| try group.concurrent(io, Worker.work, .{&ctx});
-    std.log.info("zord-engine HTTP listening on {f} ({d} workers)", .{ listener.socket.address, options.workers });
+    started = true;
+    if (!options.quiet) {
+        var url_buf: [128]u8 = undefined;
+        const url = std.fmt.bufPrint(&url_buf, "http://{f}", .{listener.socket.address}) catch unreachable;
+        const Service = switch (@typeInfo(@TypeOf(service))) {
+            .pointer => |p| p.child,
+            else => @TypeOf(service),
+        };
+        logEvent("startup", .{
+            .version = version,
+            .backend = service.backend,
+            .model = service.model_id,
+            .model_path = if (comptime @hasField(Service, "model")) service.model.options.root else null,
+            .max_context = if (comptime @hasField(Service, "model")) service.model.options.context else 0,
+            .max_batch_size = if (comptime @hasField(Service, "model")) service.model.slots else 0,
+            .prefix_cache_size = if (comptime @hasField(Service, "model")) service.model.options.prefix_cache_size else 0,
+            .prefix_cache_mb = if (comptime @hasField(Service, "model")) service.model.options.prefix_cache_mb else 0,
+            .prefill_chunk = if (comptime @hasField(Service, "prefill_chunk")) service.prefill_chunk else serving.default_prefill_chunk,
+            .listening = url,
+            .workers = options.workers,
+            .config_source = options.config_source,
+        });
+    }
 
     while (!stopping.load(.monotonic)) {
         if (has_signals) {
@@ -91,9 +124,79 @@ pub fn run(io: std.Io, a: Allocator, service: anytype, options: Options) !void {
             var buf: [1024]u8 = undefined;
             var writer = ConnectionWriter.init(io, stream, &buf, .fromMilliseconds(200));
             api.sendRawError(&writer.interface, .unavailable) catch {};
+            if (!options.quiet) counters.record("-", "-", .{ .status = .service_unavailable }, false, null);
         }
     }
 }
+
+fn logEvent(event: []const u8, data: anytype) void {
+    std.debug.print("zord-engine {s} {f}\n", .{ event, std.json.fmt(data, .{}) });
+}
+
+const Lifecycle = struct {
+    completed: std.atomic.Value(usize) = .init(0),
+    cancelled: std.atomic.Value(usize) = .init(0),
+    errors: std.atomic.Value(usize) = .init(0),
+    writer: ?*std.Io.Writer = null,
+
+    fn log(self: *const Lifecycle, event: []const u8, data: anytype) void {
+        if (self.writer) |w| {
+            w.print("zord-engine {s} {f}\n", .{ event, std.json.fmt(data, .{}) }) catch return;
+            w.flush() catch {};
+        } else logEvent(event, data);
+    }
+
+    fn record(self: *Lifecycle, method: []const u8, path: []const u8, obs: api.Observation, disconnect: bool, err: ?anyerror) void {
+        const status = @backingInt(obs.status);
+        const event = if (disconnect or (if (err) |e| e == error.Canceled else false)) blk: {
+            _ = self.cancelled.fetchAdd(1, .monotonic);
+            break :blk if (disconnect) "cancelled (client disconnect)" else "cancelled";
+        } else if (status >= 400 or err != null or obs.failure != null) blk: {
+            _ = self.errors.fetchAdd(1, .monotonic);
+            break :blk "error";
+        } else blk: {
+            _ = self.completed.fetchAdd(1, .monotonic);
+            break :blk "complete";
+        };
+        self.log(event, .{
+            .method = method,
+            .path = path,
+            .status = status,
+            .prompt_tokens = obs.prompt_tokens,
+            .prefix_cache_hit = obs.prefix_matched_tokens != 0,
+            .prefix_matched_tokens = obs.prefix_matched_tokens,
+            .prefix_cache_skipped = obs.prefix_cache_skipped,
+            .prefill_ms = obs.prefill_elapsed * 1000,
+            .prefill_tok_per_s = obs.prefill_tok_per_s,
+            .requested_max_tokens = obs.requested_max_tokens,
+            .finish_reason = obs.finish_reason,
+            .ttft_ms = obs.ttft * 1000,
+            .generated_tokens = obs.generated,
+            .decode_tok_per_s = obs.decode_tps,
+            .tool_calls = obs.tool_calls,
+            .failure = obs.failure orelse if (err) |e| @errorName(e) else null,
+        });
+    }
+};
+
+const RequestLog = struct {
+    lifecycle: *Lifecycle,
+    method: []const u8,
+    path: []const u8,
+
+    fn start(ctx: *const anyopaque, obs: api.Observation.Start) void {
+        const self: *const RequestLog = @ptrCast(@alignCast(ctx));
+        self.lifecycle.log("request", .{
+            .method = self.method,
+            .path = self.path,
+            .prompt_tokens = obs.inference.prompt_tokens,
+            .prefix_matched_tokens = obs.inference.prefix_matched_tokens,
+            .max_tokens = obs.inference.max_tokens,
+            .stream = obs.stream,
+            .tools = obs.tools,
+        });
+    }
+};
 
 fn PoolWorker(comptime Service: type) type {
     return struct {
@@ -101,6 +204,7 @@ fn PoolWorker(comptime Service: type) type {
         allocator: Allocator,
         queue: *std.Io.Queue(net.Stream),
         service: Service,
+        lifecycle: ?*Lifecycle,
 
         fn work(self: *@This()) std.Io.Cancelable!void {
             while (!stopping.load(.monotonic)) {
@@ -110,20 +214,71 @@ fn PoolWorker(comptime Service: type) type {
                 };
                 defer stream.close(self.io);
                 if (stopping.load(.monotonic)) break;
-                var read_buf: [max_head_bytes]u8 = undefined;
-                var write_buf: [4096]u8 = undefined;
-                var reader = ConnectionReader.init(self.io, stream, &read_buf);
-                var writer = ConnectionWriter.init(self.io, stream, &write_buf, .fromSeconds(10));
-                var http: std.http.Server = .init(&reader.interface, &writer.interface);
-                serveHttp(self.io, self.allocator, self.service, &http) catch |err| {
-                    if (err == error.Canceled or
-                        (if (writer.err) |e| e == error.Canceled else false) or
-                        (if (reader.err) |e| e == error.Canceled else false)) return error.Canceled;
-                    if (err != error.WriteFailed) std.log.debug("HTTP connection: {s}", .{@errorName(err)});
+                serveStreamImpl(self.io, self.allocator, self.service, stream, self.lifecycle) catch {
+                    // A client abort only ends this exchange; keep the worker.
+                    if (stopping.load(.monotonic)) return error.Canceled;
                 };
             }
         }
     };
+}
+
+/// The worker keeps the socket open until the service has released its ticket.
+/// The inference thread only peeks; the HTTP worker is the sole reader/writer.
+const Peer = struct {
+    fd: net.Socket.Handle,
+    disconnected: std.atomic.Value(bool) = .init(false),
+    control: serving.Control = .{ .probe = probe },
+
+    fn cancel(self: *Peer) void {
+        self.disconnected.store(true, .release);
+        self.control.cancelled.store(true, .release);
+    }
+
+    fn probe(ctx: ?*anyopaque) bool {
+        const self: *Peer = @ptrCast(@alignCast(ctx.?));
+        if (self.disconnected.load(.acquire)) return true;
+        if (!has_signals) return false;
+        const poll = std.posix.POLL;
+        const rdhup = if (builtin.os.tag == .linux) 0x2000 else 0; // Linux POLLRDHUP.
+        var fds = [_]std.posix.pollfd{.{ .fd = self.fd, .events = poll.IN | poll.HUP | poll.ERR | rdhup, .revents = 0 }};
+        if ((std.posix.poll(&fds, 0) catch return false) == 0) return false;
+        const ready = fds[0].revents;
+        if (ready & (poll.HUP | poll.ERR | poll.NVAL | rdhup) == 0) {
+            if (ready & poll.IN == 0) return false;
+            var byte: [1]u8 = undefined;
+            const flags = std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT;
+            const got = if (builtin.link_libc)
+                std.c.recv(self.fd, &byte, byte.len, flags)
+            else if (builtin.os.tag == .linux)
+                std.os.linux.recvfrom(self.fd, &byte, byte.len, flags, null, null)
+            else
+                return false;
+            if (got != 0) switch (std.posix.errno(got)) {
+                .CONNRESET, .CONNABORTED, .NOTCONN, .PIPE, .TIMEDOUT => {},
+                else => return false,
+            };
+        }
+        self.cancel();
+        return true;
+    }
+};
+
+/// One real socket exchange; the caller owns the stream and closes it afterwards.
+pub fn serveStream(io: std.Io, a: Allocator, service: anytype, stream: net.Stream) !void {
+    return serveStreamImpl(io, a, service, stream, null);
+}
+
+fn serveStreamImpl(io: std.Io, a: Allocator, service: anytype, stream: net.Stream, lifecycle: ?*Lifecycle) !void {
+    var peer: Peer = .{ .fd = stream.socket.handle };
+    peer.control.ctx = &peer;
+    var read_buf: [max_head_bytes]u8 = undefined;
+    var write_buf: [4096]u8 = undefined;
+    var reader = ConnectionReader.init(io, stream, &read_buf);
+    var writer = ConnectionWriter.init(io, stream, &write_buf, .fromSeconds(10));
+    writer.peer = &peer;
+    var http: std.http.Server = .init(&reader.interface, &writer.interface);
+    return serveHttpImpl(io, a, service, &http, &peer, lifecycle);
 }
 
 const ConnectionReader = struct {
@@ -132,7 +287,6 @@ const ConnectionReader = struct {
     stream: net.Stream,
     deadline: std.Io.Clock.Timestamp,
     remaining: usize = max_wire_bytes,
-    err: ?anyerror = null,
 
     fn init(io: std.Io, stream: net.Stream, buffer: []u8) ConnectionReader {
         return .{
@@ -150,14 +304,8 @@ const ConnectionReader = struct {
         const dest = limit.slice(try out.writableSliceGreedy(1));
         var vec = [_][]u8{dest[0..@min(dest.len, self.remaining)]};
         const op: std.Io.Operation = .{ .net_read = .{ .socket_handle = self.stream.socket.handle, .data = &vec } };
-        const result = operateTimed(self.io, op, .{ .deadline = self.deadline }) catch |err| {
-            self.err = err;
-            return error.ReadFailed;
-        };
-        const got = result.net_read catch |err| {
-            self.err = err;
-            return error.ReadFailed;
-        };
+        const result = operateTimed(self.io, op, .{ .deadline = self.deadline }) catch return error.ReadFailed;
+        const got = result.net_read catch return error.ReadFailed;
         if (got.data_len == 0) return error.EndOfStream;
         self.remaining -= got.data_len;
         out.advance(got.data_len);
@@ -170,7 +318,15 @@ const ConnectionWriter = struct {
     io: std.Io,
     stream: net.Stream,
     timeout: std.Io.Duration,
-    err: ?anyerror = null,
+    peer: ?*Peer = null,
+
+    fn failed(self: *ConnectionWriter, err: anyerror) error{WriteFailed} {
+        if (self.peer) |peer| switch (err) {
+            error.BrokenPipe, error.ConnectionResetByPeer, error.SocketUnconnected, error.ConnectionTimedOut => peer.cancel(),
+            else => {},
+        };
+        return error.WriteFailed;
+    }
 
     fn init(io: std.Io, stream: net.Stream, buffer: []u8, timeout: std.Io.Duration) ConnectionWriter {
         return .{ .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer }, .io = io, .stream = stream, .timeout = timeout };
@@ -192,15 +348,9 @@ const ConnectionWriter = struct {
             .data = &.{src[0..@min(src.len, 1024)]},
             .splat = 1,
         } };
-        const result = operateTimed(self.io, op, .{ .duration = .{ .raw = self.timeout, .clock = .awake } }) catch |err| {
-            self.err = err;
-            return error.WriteFailed;
-        };
-        const n = result.net_write catch |err| {
-            self.err = err;
-            return error.WriteFailed;
-        };
-        if (n == 0) return error.WriteFailed;
+        const result = operateTimed(self.io, op, .{ .duration = .{ .raw = self.timeout, .clock = .awake } }) catch |err| return self.failed(err);
+        const n = result.net_write catch |err| return self.failed(err);
+        if (n == 0) return self.failed(error.BrokenPipe);
         return w.consume(n);
     }
 };
@@ -218,34 +368,76 @@ fn operateTimed(io: std.Io, op: std.Io.Operation, timeout: std.Io.Timeout) !std.
 
 /// Single-exchange HTTP seam; `http`'s input buffer bounds the request head.
 pub fn serveHttp(io: std.Io, allocator: Allocator, service: anytype, http: *std.http.Server) !void {
-    var req = http.receiveHead() catch |err| switch (err) {
-        error.HttpConnectionClosing => return,
-        error.HttpHeadersOversize => return api.sendRawError(http.out, .headers_too_large),
-        else => return api.sendRawError(http.out, .bad_framing),
+    return serveHttpImpl(io, allocator, service, http, null, null);
+}
+
+/// The supplied log writer is used by one thread at a time during this exchange.
+pub fn serveHttpLogged(io: std.Io, allocator: Allocator, service: anytype, http: *std.http.Server, writer: *std.Io.Writer) !void {
+    var lifecycle: Lifecycle = .{ .writer = writer };
+    return serveHttpImpl(io, allocator, service, http, null, &lifecycle);
+}
+
+fn serveHttpImpl(io: std.Io, allocator: Allocator, service: anytype, http: *std.http.Server, peer: ?*Peer, lifecycle: ?*Lifecycle) !void {
+    var req = http.receiveHead() catch |err| {
+        if (err == error.HttpConnectionClosing) return;
+        const failure: api.Failure = if (err == error.HttpHeadersOversize) .headers_too_large else .bad_framing;
+        if (lifecycle) |log| log.record("-", "-", .{ .status = failure.status, .failure = failure.code }, false, null);
+        return api.sendRawError(http.out, failure);
     };
-    if (req.head_buffer.len > max_head_bytes) return api.sendRawError(http.out, .headers_too_large);
+    const path = req.head.target[0 .. std.mem.findScalar(u8, req.head.target, '?') orelse req.head.target.len];
+    const method = @tagName(req.head.method);
+    // Parsing the body and sending the response may overwrite the head buffer.
+    var log_buf: [max_head_bytes]u8 = undefined;
+    const log_path = if (lifecycle != null and path.len <= log_buf.len and std.unicode.utf8ValidateSlice(path)) blk: {
+        @memcpy(log_buf[0..path.len], path);
+        break :blk log_buf[0..path.len];
+    } else "-";
+    const request_log: ?RequestLog = if (lifecycle) |log| .{ .lifecycle = log, .method = method, .path = log_path } else null;
+    var observation: api.Observation = .{};
+    if (request_log) |*log| observation.on_start = .{ .context = log, .notify = RequestLog.start };
+    var failure: ?anyerror = null;
+    defer if (lifecycle) |log| log.record(method, log_path, observation, if (peer) |p| p.disconnected.load(.acquire) else false, failure);
+    return serveRequest(io, allocator, service, &req, path, if (peer) |p| &p.control else null, &observation) catch |err| {
+        failure = err;
+        return err;
+    };
+}
+
+fn observedError(req: *std.http.Server.Request, style: api.ErrorStyle, obs: *api.Observation, failure: api.Failure) !void {
+    obs.status = failure.status;
+    obs.failure = failure.code;
+    return api.sendError(req, style, failure);
+}
+
+fn serveRequest(io: std.Io, allocator: Allocator, service: anytype, req: *std.http.Server.Request, path: []const u8, control: ?*serving.Control, obs: *api.Observation) !void {
+    if (req.head_buffer.len > max_head_bytes) {
+        obs.status = .request_header_fields_too_large;
+        return api.sendRawError(req.server.out, .headers_too_large);
+    }
     const expect = req.head.expect;
     req.head.expect = null; // Only send 100 after validating framing and routing.
-    if (!validFraming(&req)) return api.sendError(&req, .openai, .bad_framing);
-    const path = req.head.target[0 .. std.mem.findScalar(u8, req.head.target, '?') orelse req.head.target.len];
-    const route = api.Route.parse(path) orelse return api.sendError(&req, .openai, .not_found);
+    if (!validFraming(req)) return observedError(req, .openai, obs, .bad_framing);
+    const route = api.Route.parse(path) orelse return observedError(req, .openai, obs, .not_found);
     const style = route.errorStyle();
-    if (route.method() != req.head.method) return api.methodError(&req, style, route.method());
-    if (req.head.transfer_compression != .identity) return api.sendError(&req, style, .unsupported_encoding);
-    if ((req.head.content_length orelse 0) > max_body_bytes) return api.sendError(&req, style, .body_too_large);
+    if (route.method() != req.head.method) {
+        obs.status = .method_not_allowed;
+        return api.methodError(req, style, route.method());
+    }
+    if (req.head.transfer_compression != .identity) return observedError(req, style, obs, .unsupported_encoding);
+    if ((req.head.content_length orelse 0) > max_body_bytes) return observedError(req, style, obs, .body_too_large);
     if (expect) |value| {
-        if (!std.ascii.eqlIgnoreCase(value, "100-continue")) return api.sendError(&req, style, .expectation_failed);
+        if (!std.ascii.eqlIgnoreCase(value, "100-continue")) return observedError(req, style, obs, .expectation_failed);
     }
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const body = if (route.method() == .POST) readBody(a, &req, expect != null) catch |err| switch (err) {
+    const body = if (route.method() == .POST) readBody(a, req, expect != null) catch |err| switch (err) {
         error.WriteFailed => return error.WriteFailed,
-        error.OutOfMemory => return api.sendError(&req, style, .internal),
-        error.StreamTooLong => return api.sendError(&req, style, .body_too_large),
-        error.ReadFailed => return api.sendError(&req, style, .bad_framing),
+        error.OutOfMemory => return observedError(req, style, obs, .internal),
+        error.StreamTooLong => return observedError(req, style, obs, .body_too_large),
+        error.ReadFailed => return observedError(req, style, obs, .bad_framing),
     } else "";
-    try api.handle(io, a, service, &req, route, body);
+    try api.handle(io, a, service, req, route, body, control, obs);
 }
 
 fn readBody(a: Allocator, req: *std.http.Server.Request, expect: bool) ![]const u8 {

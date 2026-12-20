@@ -7,12 +7,48 @@ const scheduler_mod = @import("scheduler.zig");
 const sampling = @import("sampling.zig");
 const stream = @import("text_stream.zig");
 const speculative = @import("speculative.zig");
+const vision = @import("vision_cli.zig");
+const builtin = @import("builtin");
+const has_metal = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 const Allocator = std.mem.Allocator;
 const Clock = std.Io.Clock.Timestamp;
 const Backend = backend_mod.Backend;
 
 pub const Options = backend_mod.Options;
 pub const Metrics = scheduler_mod.Metrics;
+pub const default_prefill_chunk = 256;
+const keepalive_interval = std.Io.Duration.fromSeconds(3);
+const peer_poll_interval = std.Io.Duration.fromMilliseconds(100);
+
+/// The probe must be nonblocking and safe on both the caller and inference threads.
+/// Its context lives until generate/embedControlled returns (including cancellation).
+pub const Control = struct {
+    cancelled: std.atomic.Value(bool) = .init(false),
+    probe: ?*const fn (?*anyopaque) bool = null,
+    ctx: ?*anyopaque = null,
+
+    pub fn isCancelled(self: *Control) bool {
+        if (self.cancelled.load(.acquire)) return true;
+        if (self.probe) |probe| if (probe(self.ctx)) {
+            self.cancelled.store(true, .release);
+            return true;
+        };
+        return false;
+    }
+};
+
+pub const ContextUsage = struct {
+    prompt_tokens: usize = 0,
+    requested_max_tokens: usize = 0,
+    max_context: usize = 0,
+
+    pub fn format(self: ContextUsage, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("prompt_tokens ({d}) >= max_context ({d}); requested_max_tokens ({d}). Shorten your prompt or increase --max-context.", .{
+            self.prompt_tokens, self.max_context, self.requested_max_tokens,
+        });
+    }
+};
+
 pub const Request = struct {
     messages: []const chat.Message,
     max_tokens: usize = 64,
@@ -23,13 +59,43 @@ pub const Request = struct {
     tools: ?[]const u8 = null,
     json_object: bool = false,
     thinking: bool = false,
+    reasoning_effort: ?chat.ReasoningEffort = null,
+    control: ?*Control = null,
+    context_usage: ?*ContextUsage = null,
+    progress: ?*Progress = null,
+    on_start: ?StartObserver = null,
+};
+pub const Start = struct {
+    prompt_tokens: usize,
+    prefix_matched_tokens: usize,
+    max_tokens: usize,
+};
+/// Runs once on the inference thread, after prefix restore and before uncached
+/// prefill. The context must live through generate() and be safe on that thread.
+pub const StartObserver = struct {
+    context: *const anyopaque,
+    notify: *const fn (*const anyopaque, Start) void,
 };
 pub const Sink = struct {
     context: *anyopaque,
     write: *const fn (*anyopaque, []const u8) anyerror!void,
+    start: ?*const fn (*anyopaque) anyerror!void = null,
+    idle: ?*const fn (*anyopaque) anyerror!void = null,
 };
-pub const Stats = struct { ttft: f64 = 0, elapsed: f64 = 0, accepted: usize = 0, proposed: usize = 0 };
+pub const PrefixBudgetSkip = Backend.PrefixBudgetSkip;
+pub const Stats = struct {
+    ttft: f64 = 0,
+    elapsed: f64 = 0,
+    accepted: usize = 0,
+    proposed: usize = 0,
+    prefix_matched_tokens: usize = 0,
+    prefix_cache_skipped: ?PrefixBudgetSkip = null,
+    prefilled_tokens: usize = 0,
+    // Seconds spent processing uncached prefill slices, excluding cache I/O.
+    prefill_elapsed: f64 = 0,
+};
 pub const Finish = enum { stop, length };
+pub const Progress = struct { completion_tokens: usize = 0, stats: Stats = .{}, finish_reason: ?Finish = null };
 pub const Result = struct {
     text: []const u8,
     prompt_tokens: usize,
@@ -38,6 +104,158 @@ pub const Result = struct {
     stats: Stats,
 };
 pub const Embedding = struct { embedding: []const f32, prompt_tokens: usize };
+
+/// Explicit paths for diagnostics belong at the user-facing boundary; the
+/// backend also serves programmatic callers which receive the original errors.
+const PathError = struct {
+    label: []const u8,
+    path: []const u8,
+    hint: []const u8,
+    err: anyerror,
+
+    pub fn format(d: PathError, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (d.err) {
+            error.OutOfMemory, error.Canceled => {},
+            error.FileNotFound => try writer.print("error: {s} not found at {s}{s}\n", .{ d.label, d.path, d.hint }),
+            else => try writer.print("error: cannot open {s} at {s} ({s}){s}\n", .{ d.label, d.path, @errorName(d.err), d.hint }),
+        }
+    }
+};
+
+pub fn reportPathError(label: []const u8, path: []const u8, hint: []const u8, err: anyerror) void {
+    std.debug.print("{f}", .{PathError{ .label = label, .path = path, .hint = hint, .err = err }});
+}
+
+fn pathFailure(diag: *std.Io.Writer, label: []const u8, path: []const u8, hint: []const u8, err: anyerror) anyerror {
+    (PathError{ .label = label, .path = path, .hint = hint, .err = err }).format(diag) catch {};
+    return err;
+}
+
+fn checkFile(io: std.Io, path: []const u8) !void {
+    const dir = std.Io.Dir.cwd();
+    const stat = try dir.statFile(io, path, .{});
+    if (stat.kind != .file) return error.NotRegularFile;
+    const file = try dir.openFile(io, path, .{});
+    file.close(io);
+}
+
+pub fn checkVisionPath(io: std.Io, a: Allocator, root: []const u8) !void {
+    var buf: [1024]u8 = undefined;
+    var stderr = std.Io.File.stderr().writerStreaming(io, &buf);
+    defer stderr.interface.flush() catch {};
+    return checkVisionPathWithDiagnostics(io, a, root, &stderr.interface);
+}
+
+fn checkVisionPathWithDiagnostics(io: std.Io, a: Allocator, root: []const u8, diag: *std.Io.Writer) !void {
+    const path = try std.fs.path.join(a, &.{ root, "vision.safetensors" });
+    defer a.free(path);
+    checkFile(io, path) catch |err| return pathFailure(diag, "vision shard", path, " (install the vision weights in --model DIR)", err);
+}
+
+pub fn checkModelPaths(io: std.Io, a: Allocator, opt: Options) !void {
+    var buf: [1024]u8 = undefined;
+    var stderr = std.Io.File.stderr().writerStreaming(io, &buf);
+    defer stderr.interface.flush() catch {};
+    return checkModelPathsWithDiagnostics(io, a, opt, &stderr.interface);
+}
+
+pub fn checkModelPathsWithDiagnostics(io: std.Io, a: Allocator, opt: Options, diag: *std.Io.Writer) !void {
+    const root = opt.root orelse return;
+    const cwd = std.Io.Dir.cwd();
+    const dir = cwd.openDir(io, root, .{}) catch |err| return pathFailure(diag, "model directory", root, " (pass --model DIR)", err);
+    dir.close(io);
+    const config_path = try std.fs.path.join(a, &.{ root, "config.json" });
+    defer a.free(config_path);
+    checkFile(io, config_path) catch |err| return pathFailure(diag, "model config", config_path, " (pass --model DIR)", err);
+    const tok = opt.tokenizer orelse root;
+    const explicit_file = std.mem.endsWith(u8, tok, ".json");
+    const tokenizer_path = if (explicit_file) try a.dupe(u8, tok) else try std.fs.path.join(a, &.{ tok, "tokenizer.json" });
+    defer a.free(tokenizer_path);
+    checkFile(io, tokenizer_path) catch |err| {
+        if (err != error.FileNotFound or explicit_file) return pathFailure(diag, "tokenizer", tokenizer_path, " (pass --tokenizer DIR or FILE)", err);
+        const alternate = try std.fs.path.join(a, &.{ tok, "tokenizer-compat", "tokenizer.json" });
+        defer a.free(alternate);
+        checkFile(io, alternate) catch |alt_err| {
+            if (alt_err == error.FileNotFound) (PathError{
+                .label = "tokenizer",
+                .path = tokenizer_path,
+                .hint = " (pass --tokenizer DIR or FILE)",
+                .err = err,
+            }).format(diag) catch {};
+            return pathFailure(diag, "tokenizer fallback", alternate, " (pass --tokenizer DIR or FILE)", alt_err);
+        };
+    };
+    if (opt.hple) |path| {
+        // Qwen expects a file; DeepSeek expects its directory of layer HPLEs.
+        const stat = cwd.statFile(io, path, .{}) catch |err| return pathFailure(diag, "HPLE", path, " (pass --hple PATH)", err);
+        if (stat.kind != .directory) checkFile(io, path) catch |err| return pathFailure(diag, "HPLE", path, " (pass --hple PATH)", err);
+    }
+    if (opt.vision_enabled) try checkVisionPathWithDiagnostics(io, a, root, diag);
+}
+
+pub fn reportBackendOpenError(io: std.Io, a: Allocator, opt: Options, err: anyerror) void {
+    const root = opt.root orelse return;
+    switch (err) {
+        error.MissingHple, error.AmbiguousHple => reportPathError("HPLE", root, " (pass --hple FILE)", err),
+        error.MissingEngramHple, error.AmbiguousEngramHple => reportPathError("Engram HPLE directory", opt.hple orelse root, " (pass --hple DIR with the layer .hple files)", err),
+        error.FileNotFound, error.AccessDenied, error.NotDir, error.IsDir, error.NotRegularFile => {
+            // Look for the precise failing resource when the backend selected
+            // an HPLE by scanning a directory rather than from an explicit file.
+            if (diagnoseSelectedResources(io, a, opt) catch false) return;
+            std.debug.print("error: cannot open model resources under {s} ({s}); check --model DIR and --hple PATH\n", .{ root, @errorName(err) });
+        },
+        else => {},
+    }
+}
+
+fn diagnoseSelectedResources(io: std.Io, a: Allocator, opt: Options) !bool {
+    const root = opt.root.?;
+    const cwd = std.Io.Dir.cwd();
+    const model_config = @import("qwen4_config.zig");
+    const config_path = try std.fs.path.join(a, &.{ root, "config.json" });
+    defer a.free(config_path);
+    const bytes = cwd.readFileAlloc(io, config_path, a, .limited(model_config.max_config_len)) catch |err| {
+        reportPathError("model config", config_path, " (pass --model DIR)", err);
+        return true;
+    };
+    defer a.free(bytes);
+    const family = (try @import("model_family.zig").identify(a, bytes)).family;
+    if (family == .qwen4_moe) {
+        if (has_metal and opt.backend != .vulkan) {
+            const quant = try std.fs.path.join(a, &.{ root, "quantization_config.json" });
+            defer a.free(quant);
+            checkFile(io, quant) catch |err| {
+                reportPathError("quantization config", quant, " (pass --model DIR)", err);
+                return true;
+            };
+        }
+        if (opt.hple) |path| {
+            checkFile(io, path) catch |err| {
+                reportPathError("HPLE", path, " (pass --hple FILE)", err);
+                return true;
+            };
+            return false;
+        }
+    }
+    const directory = opt.hple orelse root;
+    const dir = cwd.openDir(io, directory, .{ .iterate = true }) catch |err| {
+        reportPathError("HPLE directory", directory, " (pass --hple PATH)", err);
+        return true;
+    };
+    defer dir.close(io);
+    var scan = dir.iterate();
+    while (try scan.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".hple") or (entry.kind != .file and entry.kind != .sym_link)) continue;
+        if (family == .deepseek_v4 and !std.mem.startsWith(u8, entry.name, "engram_L")) continue;
+        const path = try std.fs.path.join(a, &.{ directory, entry.name });
+        defer a.free(path);
+        checkFile(io, path) catch |err| {
+            reportPathError("HPLE", path, " (check --hple PATH)", err);
+            return true;
+        };
+    }
+    return false;
+}
 
 pub const Service = struct {
     a: Allocator,
@@ -49,9 +267,15 @@ pub const Service = struct {
     thread: ?std.Thread = null,
     running: [scheduler_mod.max_slots]?*Job = @splat(null),
     candidates: []sampling.Candidate,
+    // Set during CLI setup, before publishing the service to request workers.
+    prefill_chunk: usize = default_prefill_chunk,
 
     pub fn open(io: std.Io, a: Allocator, opt: Options, max_queue: usize) !*Service {
-        var model = try Backend.init(io, a, opt);
+        try checkModelPaths(io, a, opt);
+        var model = Backend.init(io, a, opt) catch |err| {
+            reportBackendOpenError(io, a, opt, err);
+            return err;
+        };
         errdefer model.deinit();
         const self = try a.create(Service);
         errdefer a.destroy(self);
@@ -95,91 +319,200 @@ pub const Service = struct {
     /// callback; returning an error cancels inference and drains the ticket.
     pub fn generate(self: *Service, a: Allocator, request: Request, sink: ?Sink) !Result {
         const started = Clock.now(self.queue.io, .awake);
+        var local_control: Control = .{};
+        const control = request.control orelse &local_control;
+        if (control.isCancelled()) return error.Canceled;
         const opts: sampling.Options = .{ .temperature = request.temperature, .top_p = request.top_p, .top_k = request.top_k };
         try sampling.validate(opts);
         if (request.messages.len == 0) return error.EmptyPrompt;
-        if (request.max_tokens == 0 or request.max_tokens >= self.model.options.context) return error.InvalidContextLength;
+        if (request.max_tokens == 0) return error.InvalidMaxTokens;
         if (request.stop.len > 16) return error.TooManyStopSequences;
         for (request.stop) |s| if (s.len == 0 or s.len > 256 or !std.unicode.utf8ValidateSlice(s)) return error.InvalidStopSequence;
         const prompt_family: chat.Family = switch (self.model.model_family) {
             .qwen4_moe => .qwen4,
             .deepseek_v4 => .deepseek_v4,
         };
-        const prompt = try chat.format(a, prompt_family, request.messages, request.thinking, request.tools, request.json_object);
+        const prompt = try chat.formatWithEffort(a, prompt_family, request.messages, request.thinking, request.reasoning_effort, request.tools, request.json_object);
         defer a.free(prompt);
-        const ids = try self.model.encode(a, prompt);
-        defer a.free(ids);
-        try self.validateIds(ids, request.max_tokens);
+        const text_ids = try self.model.encode(a, prompt);
+        defer a.free(text_ids);
+        if (control.isCancelled()) return error.Canceled;
         var media: ?chat.Media = null;
         for (request.messages) |message| if (message.media) |attachment| {
             if (media != null) return error.MultipleMediaAttachments;
             media = attachment;
         };
-        if (media != null and !self.model.options.vision_enabled) return error.UnsupportedVisionOption;
+        var prepared: ?Visual = if (media) |attachment| self.prepareVisual(a, text_ids, attachment) catch |err| {
+            switch (@as(anyerror, err)) {
+                error.FileNotFound, error.AccessDenied, error.NotDir, error.NotRegularFile => {
+                    if (self.model.options.root) |root| checkVisionPath(self.queue.io, a, root) catch {};
+                },
+                else => {},
+            }
+            return err;
+        } else null;
+        defer if (prepared) |*p| p.deinit(a);
+        if (control.isCancelled()) return error.Canceled;
+        const ids = if (prepared) |p| p.tokens() else text_ids;
+        try self.validateIds(ids, request.max_tokens, request.context_usage);
+        const limit = @min(request.max_tokens, self.model.options.context - ids.len);
         var job: Job = .{
+            .control = control,
             .arena = std.heap.ArenaAllocator.init(self.a),
             .started = started,
             .ids = ids,
-            .prompt_tokens = ids.len,
-            .kind = .{ .generation = .{ .sampling = opts, .limit = request.max_tokens, .stops = request.stop, .media = media, .streaming = sink != null } },
+            .kind = .{ .generation = .{ .sampling = opts, .limit = limit, .stops = request.stop, .media = if (prepared) |*p| p else null, .streaming = sink != null, .on_start = request.on_start } },
         };
         defer job.arena.deinit();
-        try self.submit(&job, sink);
+        if (sink) |s| if (s.start) |start| start(s.context) catch |err| {
+            if (err == error.WriteFailed or err == error.Canceled) control.cancelled.store(true, .release);
+            return err;
+        };
+        const submitted = self.submit(&job, sink);
         const gen = &job.kind.generation;
-        return .{ .text = try a.dupe(u8, gen.text.bytes.items), .prompt_tokens = job.prompt_tokens, .completion_tokens = gen.count, .finish_reason = gen.finish, .stats = gen.stats };
+        if (request.progress) |progress| progress.* = .{ .completion_tokens = gen.count, .stats = gen.stats, .finish_reason = gen.finish };
+        try submitted;
+        return .{ .text = try a.dupe(u8, gen.text.bytes.items), .prompt_tokens = ids.len, .completion_tokens = gen.count, .finish_reason = gen.finish.?, .stats = gen.stats };
     }
 
     pub fn embed(self: *Service, a: Allocator, input: []const u8) !Embedding {
+        return self.embedControlled(a, input, null, null);
+    }
+
+    pub fn embedControlled(self: *Service, a: Allocator, input: []const u8, provided: ?*Control, usage: ?*ContextUsage) !Embedding {
+        var local_control: Control = .{};
+        const control = provided orelse &local_control;
+        if (control.isCancelled()) return error.Canceled;
         const ids = try self.model.encode(a, input);
         defer a.free(ids);
-        try self.validateIds(ids, 0);
+        try self.validateIds(ids, 0, usage);
         var job: Job = .{
+            .control = control,
             .arena = std.heap.ArenaAllocator.init(self.a),
             .started = Clock.now(self.queue.io, .awake),
             .ids = ids,
-            .prompt_tokens = ids.len,
             .kind = .{ .embedding = &.{} },
         };
         defer job.arena.deinit();
         try self.submit(&job, null);
-        return .{ .embedding = try a.dupe(f32, job.kind.embedding), .prompt_tokens = job.prompt_tokens };
+        return .{ .embedding = try a.dupe(f32, job.kind.embedding), .prompt_tokens = ids.len };
     }
 
-    fn validateIds(self: *const Service, ids: []const u32, decode: usize) !void {
+    fn validateIds(self: *const Service, ids: []const u32, decode: usize, usage: ?*ContextUsage) !void {
+        const context = self.model.options.context;
+        if (usage) |u| u.* = .{ .prompt_tokens = ids.len, .requested_max_tokens = decode, .max_context = context };
         if (ids.len == 0) return error.EmptyPrompt;
-        if (ids.len > self.model.options.context - decode) return error.InvalidContextLength;
+        if (ids.len > context or (decode != 0 and ids.len == context)) return error.ContextLengthExceeded;
         for (ids) |id| if (id >= self.model.vocab) return error.TokenOutOfRange;
     }
 
     fn submit(self: *Service, job: *Job, sink: ?Sink) !void {
+        if (job.control.isCancelled()) return error.Canceled;
         try self.queue.submit(&job.ticket);
-        self.queue.acquire();
-        defer self.queue.release();
+        const io = self.queue.io;
+        var last_idle = Clock.now(io, .awake);
         var cursor: usize = 0;
         var callback_failure: ?anyerror = null;
         while (true) {
+            if (callback_failure == null and job.control.isCancelled()) callback_failure = error.Canceled;
+            self.queue.acquire();
+            if (callback_failure != null and job.ticket.phase == .pending) self.unlinkPendingLocked(&job.ticket);
+            if (callback_failure == null and job.ticket.phase != .finished) {
+                // A tool parser may buffer callbacks without writing to the
+                // wire. Send heartbeats on wall time, not token activity.
+                if (sink) |s| if (s.idle) |idle| {
+                    const now = Clock.now(io, .awake);
+                    if (last_idle.durationTo(now).raw.nanoseconds >= keepalive_interval.nanoseconds) {
+                        self.queue.release();
+                        idle(s.context) catch |err| {
+                            callback_failure = err;
+                            job.control.cancelled.store(true, .release);
+                        };
+                        last_idle = Clock.now(io, .awake);
+                        continue;
+                    }
+                };
+            }
             if (sink != null and callback_failure == null and cursor < job.chunks.items.len) {
                 const next = job.chunks.items[cursor];
                 cursor += 1;
                 self.queue.release();
-                var failure: ?anyerror = null;
                 sink.?.write(sink.?.context, next) catch |err| {
-                    failure = err;
-                };
-                self.queue.acquire();
-                if (failure) |err| {
                     callback_failure = err;
-                    job.ticket.cancelled = true;
-                }
+                    job.control.cancelled.store(true, .release);
+                };
                 continue;
             }
             if (job.ticket.phase == .finished) {
+                self.queue.release();
                 if (callback_failure) |err| return err;
                 if (job.ticket.failure) |err| return err;
                 return;
             }
-            self.queue.waitChangedLocked();
+            const sequence = job.changed.load(.monotonic);
+            self.queue.release();
+            if (callback_failure != null) {
+                // The active lane still owns this stack job. Wait for its release
+                // even if the IO task was itself canceled.
+                io.futexWaitUncancelable(u32, &job.changed.raw, sequence);
+                continue;
+            }
+            io.futexWaitTimeout(u32, &job.changed.raw, sequence, .{ .duration = .{ .raw = peer_poll_interval, .clock = .awake } }) catch |err| {
+                callback_failure = err;
+                job.control.cancelled.store(true, .release);
+            };
         }
+    }
+
+    // Scheduler has no remove operation: update its FIFO under the same lock as
+    // take/submit so disconnected queued clients cannot consume admission capacity.
+    fn unlinkPendingLocked(self: *Service, ticket: *scheduler_mod.Ticket) void {
+        var prev: ?*scheduler_mod.Ticket = null;
+        var it = self.queue.head;
+        while (it) |p| : (it = p.next) {
+            if (p == ticket) {
+                if (prev) |before| before.next = p.next else self.queue.head = p.next;
+                if (self.queue.tail == p) self.queue.tail = prev;
+                self.queue.state.queued -= 1;
+                p.next = null;
+                p.failure = error.Canceled;
+                p.phase = .finished;
+                return;
+            }
+            prev = p;
+        }
+        unreachable;
+    }
+
+    fn notifyLocked(self: *Service, job: *Job) void {
+        _ = job.changed.fetchAdd(1, .monotonic);
+        self.queue.io.futexWake(u32, &job.changed.raw, 1);
+    }
+
+    // Finish and notify atomically with respect to the waiter, which owns the
+    // ticket and can free it as soon as it sees .finished.
+    fn finish(self: *Service, job: *Job, failure: ?anyerror) void {
+        self.queue.acquire();
+        defer self.queue.release();
+        std.debug.assert(job.ticket.phase == .active);
+        job.ticket.failure = failure;
+        job.ticket.phase = .finished;
+        self.queue.state.active -= 1;
+        self.notifyLocked(job);
+    }
+
+    fn cancelled(self: *Service, job: *Job) bool {
+        return job.control.isCancelled() or self.queue.cancelled(&job.ticket);
+    }
+
+    fn releaseSlot(self: *Service, slot: *?*Job, lane: usize, failure: ?anyerror) void {
+        const job = slot.*.?;
+        slot.* = null;
+        if (failure != null) {
+            if (job.kind == .generation) job.kind.generation.stats.elapsed = seconds(job.started, Clock.now(self.queue.io, .awake));
+            self.model.reset(lane) catch {}; // Admission also resets before reuse.
+        }
+        self.finish(job, failure);
     }
 
     fn run(self: *Service) void {
@@ -188,8 +521,12 @@ pub const Service = struct {
                 if (slot.* != null) continue;
                 const ticket = self.queue.take() orelse break;
                 const job: *Job = @alignCast(@fieldParentPtr("ticket", ticket));
+                if (self.cancelled(job)) {
+                    self.finish(job, error.Canceled);
+                    continue;
+                }
                 self.model.reset(lane) catch |err| {
-                    self.queue.finish(ticket, err);
+                    self.finish(job, err);
                     continue;
                 };
                 slot.* = job;
@@ -199,9 +536,9 @@ pub const Service = struct {
             var active = false;
             for (self.running[0..self.model.slots], 0..) |*slot, lane| {
                 const job = slot.* orelse continue;
-                const done = if (self.queue.cancelled(&job.ticket)) error.Canceled else self.tick(job, lane);
-                if (done) |finish| {
-                    if (!finish) {
+                const done = if (self.cancelled(job)) error.Canceled else self.tick(job, lane);
+                if (done) |finished| {
+                    if (!finished) {
                         if (job.advance) |step| {
                             work[count] = step;
                             count += 1;
@@ -209,10 +546,22 @@ pub const Service = struct {
                         } else active = true;
                         continue;
                     }
-                    self.queue.finish(&job.ticket, null);
-                } else |err| self.queue.finish(&job.ticket, err);
-                slot.* = null;
+                    self.releaseSlot(slot, lane, null);
+                } else |err| self.releaseSlot(slot, lane, err);
             }
+            // A later lane's prefill may have run since these decode rows were
+            // gathered. Check again before submitting the batch to the backend.
+            var live: usize = 0;
+            for (work[0..count]) |step| {
+                const slot = &self.running[step.lane];
+                if (self.cancelled(slot.*.?)) {
+                    self.releaseSlot(slot, step.lane, error.Canceled);
+                } else {
+                    work[live] = step;
+                    live += 1;
+                }
+            }
+            count = live;
             const step_error: ?anyerror = blk: {
                 if (count == 0) break :blk null;
                 self.queue.setBatchSize(count);
@@ -224,14 +573,11 @@ pub const Service = struct {
                 const slot = &self.running[step.lane];
                 const job = slot.*.?;
                 const gen = &job.kind.generation;
-                const next = if (step_error) |err| err else self.model.select(step.lane, self.candidates, gen.sampling, gen.random.random());
+                const next = if (self.cancelled(job)) error.Canceled else if (step_error) |err| err else self.model.select(step.lane, self.candidates, gen.sampling, gen.random.random());
                 if (next) |token| {
                     gen.next = token;
                     active = true;
-                } else |err| {
-                    self.queue.finish(&job.ticket, err);
-                    slot.* = null;
-                }
+                } else |err| self.releaseSlot(slot, step.lane, err);
             }
             if (!active and !self.queue.waitForWork()) return;
         }
@@ -244,26 +590,29 @@ pub const Service = struct {
                 .embedding => .hidden,
                 .generation => |gen| gen.output(),
             };
-            const has_media = job.kind == .generation and job.kind.generation.media != null;
-            if (job.cursor == 0 and !has_media) {
-                job.cursor = try self.model.restorePrefix(lane, job.ids, out);
+            const media = if (job.kind == .generation) job.kind.generation.media else null;
+            if (job.cursor == 0) {
+                if (media == null) job.cursor = try self.model.restorePrefix(lane, job.ids, out);
                 if (job.cursor != 0) self.queue.recordPrefixHit();
+                if (job.kind == .generation) {
+                    const gen = &job.kind.generation;
+                    gen.stats.prefix_matched_tokens = job.cursor;
+                    if (gen.on_start) |observer| observer.notify(observer.context, .{
+                        .prompt_tokens = job.ids.len,
+                        .prefix_matched_tokens = job.cursor,
+                        .max_tokens = gen.limit,
+                    });
+                }
             }
-            const end = @min(job.cursor + 32, job.ids.len);
-            if (has_media) {
-                const gen = &job.kind.generation;
-                const attachment: @import("vision_cli.zig").Sources = switch (gen.media.?) {
-                    .image => |path| .{ .image = path },
-                    .video => |frames| .{ .video = frames },
-                };
-                job.prompt_tokens = try self.model.prefillMedia(a, lane, job.ids, attachment, self.model.options.context - gen.limit, out);
-                job.cursor = job.ids.len;
-            } else if (job.cursor < end) {
-                try self.model.prefill(lane, job.ids[job.cursor..end], if (end == job.ids.len) out else .none);
-                job.cursor = end;
-            }
+            if (job.cursor < job.ids.len) try self.prefillSlice(job, lane, media, out);
+            if (self.cancelled(job)) return error.Canceled;
             if (job.cursor < job.ids.len) return false;
-            if (!has_media) self.model.rememberPrefix(lane, job.ids, out);
+            if (media == null) {
+                // Best-effort cache write, but report a budget rejection on the request.
+                const outcome = self.model.rememberPrefix(lane, job.ids, out) catch .disabled;
+                if (outcome == .skipped_budget and job.kind == .generation)
+                    job.kind.generation.stats.prefix_cache_skipped = outcome.skipped_budget;
+            }
             switch (job.kind) {
                 .embedding => {
                     const h = try self.model.hidden(a, lane);
@@ -293,6 +642,7 @@ pub const Service = struct {
                     defer self.queue.setBatchSize(0);
                     break :verified try self.model.verify(lane, &tree, budget);
                 };
+                if (self.cancelled(job)) return error.Canceled;
                 gen.stats.accepted += verified.accepted;
                 gen.stats.proposed += verified.proposed;
                 for (verified.tokens[0..verified.count]) |token| if (try self.emit(job, token)) return true;
@@ -306,6 +656,79 @@ pub const Service = struct {
         if (gen.draft) |*draft| try draft.commit(&.{token});
         job.advance = .{ .lane = lane, .token = token, .output = gen.output() };
         return false;
+    }
+
+    fn prefillSlice(self: *Service, job: *Job, lane: usize, media: ?*const Visual, out: Backend.Output) !void {
+        const initial = job.cursor;
+        const stats = if (job.kind == .generation) &job.kind.generation.stats else null;
+        const start = if (stats != null) Clock.now(self.queue.io, .awake) else undefined;
+        defer if (stats) |s| {
+            s.prefilled_tokens += job.cursor - initial;
+            s.prefill_elapsed += seconds(start, Clock.now(self.queue.io, .awake));
+        };
+        const end = @min(job.cursor + std.math.clamp(self.prefill_chunk, 1, default_prefill_chunk), job.ids.len);
+        if (media) |visual| {
+            job.cursor = try self.prefillVisual(job, lane, visual, end, out);
+        } else while (job.cursor < end) {
+            if (self.cancelled(job)) return error.Canceled;
+            // Native GPU dispatches may be smaller than a serving slice.
+            // Put a cancellation point at that boundary too. Qwen Vulkan's
+            // row matrix takes at most 64 rows per submission.
+            const native_end = switch (self.model.data) {
+                .metal => @min(end, job.cursor + @import("qwen4_native.zig").max_prefill_chunk),
+                .vulkan => @min(end, job.cursor + 64),
+                else => end,
+            };
+            try self.model.prefill(lane, job.ids[job.cursor..native_end], if (native_end == job.ids.len) out else .none);
+            job.cursor = native_end;
+        }
+    }
+
+    // Expand media before sizing the context: one text placeholder can become
+    // many tokens. The encoder has its own image/grid limits; this limit must
+    // not hide the actual expanded count from the context error.
+    fn prepareVisual(self: *const Service, a: Allocator, ids: []const u32, media: chat.Media) !Visual {
+        if (!self.model.options.vision_enabled) return error.UnsupportedVisionOption;
+        const root = self.model.options.root.?;
+        const attachment: vision.Sources = switch (media) {
+            .image => |path| .{ .image = path },
+            .video => |frames| .{ .video = frames },
+        };
+        return switch (self.model.data) {
+            .flash_cpu => |engine| .{ .flash = try vision.prepareFlash(a, root, engine.graph.config, attachment, ids, std.math.maxInt(usize)) },
+            .metal => |resources| if (comptime has_metal)
+                .{ .qwen = try vision.prepareSources(a, root, &resources.cfg, attachment, ids, std.math.maxInt(usize)) }
+            else
+                unreachable,
+            else => error.UnsupportedVisionOption,
+        };
+    }
+
+    fn prefillVisual(self: *Service, job: *Job, lane: usize, visual: *const Visual, end: usize, out: Backend.Output) !usize {
+        if (self.cancelled(job)) return error.Canceled;
+        switch (visual.*) {
+            .flash => |p| {
+                const engine = self.model.data.flash_cpu;
+                const width = p.features.width;
+                const start = @max(job.cursor, p.image_start);
+                const stop = @min(end, p.image_start + p.features.rows);
+                const output = if (end == job.ids.len) out else .none;
+                if (start < stop) {
+                    const features = p.features.values[(start - p.image_start) * width .. (stop - p.image_start) * width];
+                    try engine.prefillImage(lane, job.ids[job.cursor..end], start - job.cursor, features, output);
+                } else try self.model.prefill(lane, job.ids[job.cursor..end], output);
+                return end;
+            },
+            .qwen => |p| {
+                if (comptime !has_metal) unreachable;
+                // The current Metal vision API takes a full fresh lane with
+                // M-RoPE coordinates. Check before and after that backend call.
+                const resources = self.model.data.metal;
+                const engine = &resources.engines[lane / resources.width];
+                _ = try engine.prefillVisionLane(&resources.hple, lane % resources.width, job.ids, p.prompt(), out);
+                return job.ids.len;
+            },
+        }
     }
 
     fn emit(self: *Service, job: *Job, token: u32) !bool {
@@ -337,7 +760,24 @@ pub const Service = struct {
         self.queue.acquire();
         defer self.queue.release();
         try job.chunks.append(a, owned);
-        self.queue.signalChangedLocked();
+        self.notifyLocked(job);
+    }
+};
+
+const Visual = union(enum) {
+    flash: vision.FlashPrepared,
+    qwen: vision.Prepared,
+
+    fn tokens(self: Visual) []const u32 {
+        return switch (self) {
+            inline else => |p| p.tokens,
+        };
+    }
+
+    fn deinit(self: *Visual, a: Allocator) void {
+        switch (self.*) {
+            inline else => |*p| p.deinit(a),
+        }
     }
 };
 
@@ -346,7 +786,8 @@ const Job = struct {
     arena: std.heap.ArenaAllocator,
     started: Clock,
     ids: []const u32,
-    prompt_tokens: usize,
+    control: *Control,
+    changed: std.atomic.Value(u32) = .init(0),
     cursor: usize = 0,
     advance: ?Backend.Advance = null,
     chunks: std.ArrayList([]const u8) = .empty,
@@ -357,15 +798,16 @@ const Generation = struct {
     sampling: sampling.Options,
     limit: usize,
     stops: []const []const u8,
-    media: ?chat.Media,
+    media: ?*const Visual,
     streaming: bool,
+    on_start: ?StartObserver,
     text: stream.Text = .{},
     next: u32 = undefined,
     count: usize = 0,
     random: std.Random.DefaultPrng = std.Random.DefaultPrng.init(42),
     stats: Stats = .{},
     last: ?Clock = null,
-    finish: Finish = .length,
+    finish: ?Finish = null,
     draft: ?speculative.Drafter = null,
 
     fn output(self: Generation) Backend.Output {
