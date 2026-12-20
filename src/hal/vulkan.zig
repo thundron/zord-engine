@@ -208,9 +208,29 @@ const BoundDescriptors = struct {
     mapped: bool = false,
 };
 
-const Prepared = struct {
+const ResolvedDispatch = struct {
     pipeline: vk.Handle,
     set: vk.Handle,
+};
+
+const DescriptorCache = struct {
+    pools: std.ArrayList(vk.Handle) = .empty,
+    pool_index: usize = 0,
+    pool_used: u32 = 0,
+    sets: std.AutoHashMapUnmanaged(DescriptorKey, BoundDescriptors) = .empty,
+};
+
+const PreparedBatch = struct {
+    command: vk.Dispatch = null,
+    pools: std.ArrayList(vk.Handle) = .empty,
+    // Buffer and kernel IDs come from the same monotonically increasing space.
+    resources: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+    fn deinit(self: *PreparedBatch, state: *State) void {
+        if (self.command != null) state.api.vkFreeCommandBuffers(state.logical, state.command_pool, 1, &self.command);
+        state.destroyDescriptorPools(&self.pools);
+        self.resources.deinit(state.allocator);
+    }
 };
 
 const State = struct {
@@ -239,12 +259,11 @@ const State = struct {
     command: vk.Dispatch = null,
     fence: vk.Handle = vk.nil,
     timestamps: vk.Handle = vk.nil,
-    pools: std.ArrayList(vk.Handle) = .empty,
-    pool_index: usize = 0,
-    pool_used: u32 = 0,
-    descriptors: std.AutoHashMapUnmanaged(DescriptorKey, BoundDescriptors) = .empty,
+    transient_descriptors: DescriptorCache = .{},
     descriptors_dirty: bool = false,
-    prepared: std.ArrayList(Prepared) = .empty,
+    resolved: std.ArrayList(ResolvedDispatch) = .empty,
+    // null means a referenced resource was destroyed before the graph.
+    graphs: std.AutoHashMapUnmanaged(hal.GraphId, ?PreparedBatch) = .empty,
     buffers: std.AutoHashMapUnmanaged(hal.BufferId, Buffer) = .empty,
     pipelines: std.AutoHashMapUnmanaged(hal.KernelId, vk.Handle) = .empty,
     staging: ?Buffer = null,
@@ -470,10 +489,12 @@ const State = struct {
                 }
             }
             // Release command/descriptor references before destroying resources.
+            var graphs = self.graphs.valueIterator();
+            while (graphs.next()) |entry| if (entry.*) |*graph| graph.deinit(self);
             if (self.command_pool != vk.nil) api.vkDestroyCommandPool(logical, self.command_pool, null);
             if (self.fence != vk.nil) api.vkDestroyFence(logical, self.fence, null);
             if (self.timestamps != vk.nil) api.vkDestroyQueryPool(logical, self.timestamps, null);
-            for (self.pools.items) |pool| api.vkDestroyDescriptorPool(logical, pool, null);
+            self.destroyDescriptorPools(&self.transient_descriptors.pools);
             var pipelines = self.pipelines.valueIterator();
             while (pipelines.next()) |pipeline| api.vkDestroyPipeline(logical, pipeline.*, null);
             if (self.pipeline_layout != vk.nil) api.vkDestroyPipelineLayout(logical, self.pipeline_layout, null);
@@ -483,9 +504,9 @@ const State = struct {
             if (self.staging) |buffer| self.destroyBuffer(buffer);
             api.vkDestroyDevice(logical, null);
         }
-        self.prepared.deinit(a);
-        self.descriptors.deinit(a);
-        self.pools.deinit(a);
+        self.graphs.deinit(a);
+        self.resolved.deinit(a);
+        self.transient_descriptors.sets.deinit(a);
         self.buffers.deinit(a);
         self.pipelines.deinit(a);
         if (self.instance != null) self.instance_api.vkDestroyInstance(self.instance, null);
@@ -627,10 +648,9 @@ const State = struct {
         try self.checkRun(self.api.vkBeginCommandBuffer(self.command, &info));
     }
 
-    fn submit(self: *State) !void {
-        try self.checkRun(self.api.vkEndCommandBuffer(self.command));
+    fn submit(self: *State, command: vk.Dispatch) !void {
         try self.checkRun(self.api.vkResetFences(self.logical, 1, &self.fence));
-        const request: vk.SubmitInfo = .{ .command_count = 1, .commands = &self.command };
+        const request: vk.SubmitInfo = .{ .command_count = 1, .commands = &command };
         try self.checkRun(self.api.vkQueueSubmit(self.queue, 1, &request, self.fence));
         self.pending = true;
         self.checkRun(self.api.vkWaitForFences(self.logical, 1, &self.fence, 1, whole_size)) catch |err| {
@@ -641,48 +661,68 @@ const State = struct {
         self.pending = false;
     }
 
-    fn barrier(self: *const State, src_stage: u32, dst_stage: u32, src_access: u32, dst_access: u32) void {
+    fn barrier(self: *const State, command: vk.Dispatch, src_stage: u32, dst_stage: u32, src_access: u32, dst_access: u32) void {
         const memory: vk.MemoryBarrier = .{ .src = src_access, .dst = dst_access };
-        self.api.vkCmdPipelineBarrier(self.command, src_stage, dst_stage, 0, 1, &memory, 0, null, 0, null);
+        self.api.vkCmdPipelineBarrier(command, src_stage, dst_stage, 0, 1, &memory, 0, null, 0, null);
     }
 
     fn copy(self: *State, src: vk.Handle, src_offset: u64, dst: vk.Handle, dst_offset: u64, bytes: u64, to_device: bool) !void {
         try self.begin();
+        const command = self.command;
         // Also orders earlier queue work when a transfer follows a batch.
-        self.barrier(vk.compute_stage | vk.transfer_stage, vk.transfer_stage, vk.shader_write | vk.transfer_write, if (to_device) vk.transfer_write else vk.transfer_read);
+        self.barrier(command, vk.compute_stage | vk.transfer_stage, vk.transfer_stage, vk.shader_write | vk.transfer_write, if (to_device) vk.transfer_write else vk.transfer_read);
         const region: vk.BufferCopy = .{ .src_offset = src_offset, .dst_offset = dst_offset, .size = bytes };
-        self.api.vkCmdCopyBuffer(self.command, src, dst, 1, &region);
+        self.api.vkCmdCopyBuffer(command, src, dst, 1, &region);
         if (to_device) {
-            self.barrier(vk.transfer_stage, vk.compute_stage, vk.transfer_write, vk.shader_read | vk.shader_write);
+            self.barrier(command, vk.transfer_stage, vk.compute_stage, vk.transfer_write, vk.shader_read | vk.shader_write);
         } else {
-            self.barrier(vk.transfer_stage, vk.host_stage, vk.transfer_write, vk.host_read);
+            self.barrier(command, vk.transfer_stage, vk.host_stage, vk.transfer_write, vk.host_read);
         }
-        try self.submit();
+        try self.checkRun(self.api.vkEndCommandBuffer(command));
+        try self.submit(command);
+    }
+
+    fn destroyDescriptorPools(self: *State, pools: *std.ArrayList(vk.Handle)) void {
+        for (pools.items) |pool| self.api.vkDestroyDescriptorPool(self.logical, pool, null);
+        pools.deinit(self.allocator);
+    }
+
+    fn invalidateGraphs(self: *State, resource: u64) void {
+        if (self.graphs.count() == 0) return;
+        var graphs = self.graphs.valueIterator();
+        while (graphs.next()) |entry| {
+            if (entry.*) |*graph| {
+                if (!graph.resources.contains(resource)) continue;
+                graph.deinit(self);
+                entry.* = null;
+            }
+        }
     }
 
     fn resetDescriptors(self: *State) !void {
-        if (!self.descriptors_dirty and self.descriptors.count() < max_cached_sets) return;
-        // No command is pending. Recycle the small working set, and avoid
-        // retaining an unbounded pool footprint after a very large batch.
-        self.descriptors.clearRetainingCapacity();
-        self.pool_index = 0;
-        self.pool_used = 0;
+        const cache = &self.transient_descriptors;
+        if (!self.descriptors_dirty and cache.sets.count() < max_cached_sets) return;
+        // No command is pending. Only recycle the transient sets; executable
+        // prepared command buffers may still reference their own sets.
+        cache.sets.clearRetainingCapacity();
+        cache.pool_index = 0;
+        cache.pool_used = 0;
         self.descriptors_dirty = true; // also safe if a reset fails mid-loop
-        while (self.pools.items.len > max_cached_sets / sets_per_pool) {
-            self.api.vkDestroyDescriptorPool(self.logical, self.pools.pop().?, null);
+        while (cache.pools.items.len > max_cached_sets / sets_per_pool) {
+            self.api.vkDestroyDescriptorPool(self.logical, cache.pools.pop().?, null);
         }
-        for (self.pools.items) |pool| try self.checkRun(self.api.vkResetDescriptorPool(self.logical, pool, 0));
+        for (cache.pools.items) |pool| try self.checkRun(self.api.vkResetDescriptorPool(self.logical, pool, 0));
         self.descriptors_dirty = false;
     }
 
-    fn descriptorsFor(self: *State, dispatch: hal.DispatchDesc) !BoundDescriptors {
+    fn descriptorsFor(self: *State, cache: *DescriptorCache, dispatch: hal.DispatchDesc) !BoundDescriptors {
         if (dispatch.buffers.len > binding_count) return error.TooManyBufferBindings;
         if (dispatch.offsets.len != 0 and dispatch.offsets.len != dispatch.buffers.len) return error.InvalidOffsets;
         if (dispatch.buffers.len == 0) return .{};
         var key: DescriptorKey = .{};
         @memcpy(key.ids[0..dispatch.buffers.len], dispatch.buffers);
         @memcpy(key.offsets[0..dispatch.offsets.len], dispatch.offsets);
-        if (self.descriptors.get(key)) |set| return set;
+        if (cache.sets.get(key)) |set| return set;
 
         var infos: [binding_count]vk.DescriptorBufferInfo = undefined;
         var mapped = false;
@@ -696,23 +736,23 @@ const State = struct {
             if (range > self.limits.max_storage_range) return error.StorageBufferRangeTooLarge;
             infos[i] = .{ .buffer = buffer.handle, .offset = offset, .range = range };
         }
-        try self.descriptors.ensureUnusedCapacity(self.allocator, 1);
-        if (self.pool_used == sets_per_pool) {
-            self.pool_index += 1;
-            self.pool_used = 0;
+        try cache.sets.ensureUnusedCapacity(self.allocator, 1);
+        if (cache.pool_used == sets_per_pool) {
+            cache.pool_index += 1;
+            cache.pool_used = 0;
         }
-        if (self.pool_index == self.pools.items.len) {
-            try self.pools.ensureUnusedCapacity(self.allocator, 1);
+        if (cache.pool_index == cache.pools.items.len) {
+            try cache.pools.ensureUnusedCapacity(self.allocator, 1);
             const size: vk.DescriptorPoolSize = .{ .count = binding_count * sets_per_pool };
             const create: vk.DescriptorPoolCreateInfo = .{ .max_sets = sets_per_pool, .size_count = 1, .sizes = &size };
             var pool: vk.Handle = vk.nil;
             try self.checkRun(self.api.vkCreateDescriptorPool(self.logical, &create, null, &pool));
-            self.pools.appendAssumeCapacity(pool);
+            cache.pools.appendAssumeCapacity(pool);
         }
-        const request: vk.DescriptorSetAllocateInfo = .{ .pool = self.pools.items[self.pool_index], .count = 1, .layouts = &self.set_layout };
+        const request: vk.DescriptorSetAllocateInfo = .{ .pool = cache.pools.items[cache.pool_index], .count = 1, .layouts = &self.set_layout };
         var set: vk.Handle = vk.nil;
         try self.checkRun(self.api.vkAllocateDescriptorSets(self.logical, &request, &set));
-        self.pool_used += 1;
+        cache.pool_used += 1;
         var writes: [binding_count]vk.WriteDescriptorSet = undefined;
         for (writes[0..dispatch.buffers.len], 0..) |*write, i| {
             write.* = .{ .set = set, .binding = @intCast(i), .buffers = &infos[i] };
@@ -720,7 +760,7 @@ const State = struct {
         // Unwritten bindings are valid only if the shader does not use them.
         self.api.vkUpdateDescriptorSets(self.logical, @intCast(dispatch.buffers.len), &writes, 0, null);
         const bound: BoundDescriptors = .{ .set = set, .mapped = mapped };
-        self.descriptors.putAssumeCapacityNoClobber(key, bound);
+        cache.sets.putAssumeCapacityNoClobber(key, bound);
         return bound;
     }
 };
@@ -835,6 +875,7 @@ fn freeBuffer(ctx: *anyopaque, id: hal.BufferId) void {
     const self = stateOf(ctx);
     if (self.pending) return;
     const buffer = self.buffers.fetchRemove(id) orelse return;
+    self.invalidateGraphs(id);
     self.descriptors_dirty = true;
     self.destroyBuffer(buffer.value);
 }
@@ -938,6 +979,7 @@ fn destroyKernel(ctx: *anyopaque, id: hal.KernelId) void {
     const self = stateOf(ctx);
     if (self.pending) return;
     const pipeline = self.pipelines.fetchRemove(id) orelse return;
+    self.invalidateGraphs(id);
     self.api.vkDestroyPipeline(self.logical, pipeline.value, null);
 }
 
@@ -947,38 +989,99 @@ fn submitBatch(ctx: *anyopaque, dispatches: []const hal.DispatchDesc) !hal.Submi
     if (dispatches.len == 0) return .{};
     const start = self.clock.nowNs();
     try self.resetDescriptors();
-    try self.prepared.resize(self.allocator, dispatches.len);
+    const needs_host_visibility = try resolveBatch(self, &self.transient_descriptors, dispatches);
+    try self.begin();
+    try recordBatch(self, self.command, dispatches, needs_host_visibility, false);
+    return submitRecorded(self, self.command, start);
+}
+
+fn prepareBatch(ctx: *anyopaque, dispatches: []const hal.DispatchDesc) !hal.GraphId {
+    const self = stateOf(ctx);
+    try self.usable();
+    try self.graphs.ensureUnusedCapacity(self.allocator, 1);
+    const id = try self.newId();
+    var graph: PreparedBatch = .{};
+    errdefer graph.deinit(self);
+    if (dispatches.len != 0) {
+        var cache: DescriptorCache = .{};
+        defer cache.sets.deinit(self.allocator);
+        const needs_host_visibility = resolveBatch(self, &cache, dispatches) catch |err| {
+            self.destroyDescriptorPools(&cache.pools);
+            return err;
+        };
+        graph.pools = cache.pools;
+        for (dispatches) |dispatch| {
+            try graph.resources.put(self.allocator, dispatch.kernel, {});
+            for (dispatch.buffers) |buffer| try graph.resources.put(self.allocator, buffer, {});
+        }
+        const allocate: vk.CommandBufferAllocateInfo = .{ .pool = self.command_pool, .count = 1 };
+        try self.checkRun(self.api.vkAllocateCommandBuffers(self.logical, &allocate, &graph.command));
+        // Recording consumes the borrowed dispatch metadata and push bytes.
+        // Unlike the scratch command buffer, this one stays executable after
+        // submission. The HAL is synchronous, so no SIMULTANEOUS_USE is needed.
+        try self.checkRun(self.api.vkBeginCommandBuffer(graph.command, &.{}));
+        try recordBatch(self, graph.command, dispatches, needs_host_visibility, true);
+    }
+    self.graphs.putAssumeCapacityNoClobber(id, graph);
+    return id;
+}
+
+fn submitPrepared(ctx: *anyopaque, id: hal.GraphId) !hal.SubmitTiming {
+    const self = stateOf(ctx);
+    try self.usable();
+    const entry = self.graphs.getPtr(id) orelse return error.InvalidGraph;
+    const graph = if (entry.*) |*graph| graph else return error.InvalidGraph;
+    if (graph.command == null) return .{}; // An empty batch, like submitBatch.
+    return submitRecorded(self, graph.command, self.clock.nowNs());
+}
+
+fn destroyPrepared(ctx: *anyopaque, id: hal.GraphId) void {
+    const self = stateOf(ctx);
+    if (self.pending) return;
+    var removed = self.graphs.fetchRemove(id) orelse return;
+    if (removed.value) |*graph| graph.deinit(self);
+}
+
+fn resolveBatch(self: *State, cache: *DescriptorCache, dispatches: []const hal.DispatchDesc) !bool {
+    try self.resolved.resize(self.allocator, dispatches.len);
     var needs_host_visibility = false;
-    for (dispatches, self.prepared.items) |dispatch, *prepared| {
+    for (dispatches, self.resolved.items) |dispatch, *resolved| {
         const pipeline = self.pipelines.get(dispatch.kernel) orelse return error.InvalidKernel;
         if (dispatch.push_constants.len > push_bytes) return error.PushConstantsTooLarge;
         if (dispatch.launch.shared_mem_bytes != 0) return error.UnsupportedDynamicSharedMemory;
         for (dispatch.launch.grid, self.limits.max_workgroup_count) |count, limit| {
             if (count > limit) return error.DispatchGridTooLarge;
         }
-        const bound = try self.descriptorsFor(dispatch);
+        const bound = try self.descriptorsFor(cache, dispatch);
         needs_host_visibility = needs_host_visibility or bound.mapped;
-        prepared.* = .{ .pipeline = pipeline, .set = bound.set };
+        resolved.* = .{ .pipeline = pipeline, .set = bound.set };
     }
+    return needs_host_visibility;
+}
 
-    try self.begin();
+fn recordBatch(self: *State, command: vk.Dispatch, dispatches: []const hal.DispatchDesc, needs_host_visibility: bool, reusable: bool) !void {
     const api = &self.api;
-    const command = self.command;
+    // The device runs only one batch at a time and consumes its timestamp
+    // results before another submit can reset the shared queries.
     if (self.timestamps != vk.nil) {
         api.vkCmdResetQueryPool(command, self.timestamps, 0, 2);
         api.vkCmdWriteTimestamp(command, vk.top_stage, self.timestamps, 0);
     }
     var last_pipeline = vk.nil;
     var last_set = vk.nil;
-    for (dispatches, self.prepared.items) |dispatch, prepared| {
-        if (dispatch.barrier_before) self.barrier(vk.compute_stage, vk.compute_stage, vk.shader_write, vk.shader_read | vk.shader_write);
-        if (prepared.pipeline != last_pipeline) {
-            api.vkCmdBindPipeline(command, vk.compute_bind_point, prepared.pipeline);
-            last_pipeline = prepared.pipeline;
+    for (dispatches, self.resolved.items, 0..) |dispatch, resolved, i| {
+        // A replay can consume preceding submissions' shader writes even
+        // when there are no intra-batch dependencies before its first node.
+        if (dispatch.barrier_before or (reusable and i == 0)) {
+            self.barrier(command, vk.compute_stage, vk.compute_stage, vk.shader_write, vk.shader_read | vk.shader_write);
         }
-        if (prepared.set != vk.nil and prepared.set != last_set) {
-            api.vkCmdBindDescriptorSets(command, vk.compute_bind_point, self.pipeline_layout, 0, 1, &prepared.set, 0, null);
-            last_set = prepared.set;
+        if (resolved.pipeline != last_pipeline) {
+            api.vkCmdBindPipeline(command, vk.compute_bind_point, resolved.pipeline);
+            last_pipeline = resolved.pipeline;
+        }
+        if (resolved.set != vk.nil and resolved.set != last_set) {
+            api.vkCmdBindDescriptorSets(command, vk.compute_bind_point, self.pipeline_layout, 0, 1, &resolved.set, 0, null);
+            last_set = resolved.set;
         }
         var push: [push_bytes]u8 = @splat(0);
         @memcpy(push[0..dispatch.push_constants.len], dispatch.push_constants);
@@ -990,13 +1093,16 @@ fn submitBatch(ctx: *anyopaque, dispatches: []const hal.DispatchDesc) !hal.Submi
     // Host visibility is independent of the requested compute→compute
     // barriers. Fence completion alone does not make shader writes visible
     // to mapped host memory; exclude this final dependency from GPU timing.
-    if (needs_host_visibility) self.barrier(vk.compute_stage, vk.host_stage, vk.shader_write, vk.host_read | vk.host_write);
-    try self.submit();
+    if (needs_host_visibility) self.barrier(command, vk.compute_stage, vk.host_stage, vk.shader_write, vk.host_read | vk.host_write);
+    try self.checkRun(api.vkEndCommandBuffer(command));
+}
 
+fn submitRecorded(self: *State, command: vk.Dispatch, start: u64) !hal.SubmitTiming {
+    try self.submit(command);
     var gpu_ns: u64 = 0;
     if (self.timestamps != vk.nil) {
         var values: [2]u64 = undefined;
-        const result = api.vkGetQueryPoolResults(self.logical, self.timestamps, 0, 2, @sizeOf(@TypeOf(values)), &values, @sizeOf(u64), 1); // QUERY_RESULT_64_BIT
+        const result = self.api.vkGetQueryPoolResults(self.logical, self.timestamps, 0, 2, @sizeOf(@TypeOf(values)), &values, @sizeOf(u64), 1); // QUERY_RESULT_64_BIT
         if (result != vk.not_ready) {
             try self.checkRun(result);
             const bits = self.selected.timestamp_bits;
@@ -1019,6 +1125,9 @@ const vtable: hal.Device.VTable = .{
     .compile_kernel = compileKernel,
     .destroy_kernel = destroyKernel,
     .submit_batch = submitBatch,
+    .prepare_batch = prepareBatch,
+    .submit_prepared = submitPrepared,
+    .destroy_prepared = destroyPrepared,
     .deinit = deinit,
 };
 
@@ -1138,6 +1247,7 @@ const vk = struct {
         vkCreateCommandPool: *const fn (Dispatch, *const CommandPoolCreateInfo, AllocCb, *Handle) callconv(cc) i32,
         vkDestroyCommandPool: *const fn (Dispatch, Handle, AllocCb) callconv(cc) void,
         vkAllocateCommandBuffers: *const fn (Dispatch, *const CommandBufferAllocateInfo, [*c]Dispatch) callconv(cc) i32,
+        vkFreeCommandBuffers: *const fn (Dispatch, Handle, u32, [*c]const Dispatch) callconv(cc) void,
         vkResetCommandBuffer: *const fn (Dispatch, u32) callconv(cc) i32,
         vkBeginCommandBuffer: *const fn (Dispatch, *const CommandBufferBeginInfo) callconv(cc) i32,
         vkEndCommandBuffer: *const fn (Dispatch) callconv(cc) i32,
@@ -1610,4 +1720,128 @@ const vk = struct {
         base_pipeline: Handle = nil,
         base_index: i32 = -1,
     };
+};
+
+// For a focused run, use hal_test.zig's module mappings with this file as root.
+test "Vulkan prepared batches capture inputs and survive interleaved submits" {
+    const t = std.testing;
+    const clock = @import("../pal/host_os.zig").platform().clock;
+    const dev = init(t.allocator, clock) catch |err| switch (err) {
+        error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.deinit();
+    const state = stateOf(dev.ctx);
+    const kernel = try dev.compileKernel(.{ .spirv_words = .{ .words = &replay_test_shader, .entry = "main" } });
+    defer dev.destroyKernel(kernel);
+    const offset = @max(@sizeOf(u32), state.limits.storage_offset_alignment);
+    const src = try dev.allocBuffer(offset + @sizeOf(u32), .device_local);
+    defer dev.freeBuffer(src);
+    const intermediate = try dev.allocBuffer(@sizeOf(u32), .device_local);
+    defer dev.freeBuffer(intermediate);
+    const dst = try dev.allocBuffer(@sizeOf(u32), .host_shared);
+    defer dev.freeBuffer(dst);
+    const sentinel: u32 = 0xdeadbeef;
+    try dev.upload(dst, 0, std.mem.asBytes(&sentinel));
+    var bindings = [_]hal.BufferId{ src, intermediate };
+    var offsets = [_]u64{ offset, 0 };
+    var delta: u32 = 7;
+    const input: hal.DispatchDesc = .{
+        .kernel = kernel,
+        .buffers = &bindings,
+        .offsets = &offsets,
+        .push_constants = std.mem.asBytes(&delta),
+        .launch = .{},
+        .barrier_before = false,
+    };
+    var output = input;
+    output.buffers = &.{ intermediate, dst };
+    output.offsets = &.{};
+    output.barrier_before = true;
+    var batch = [_]hal.DispatchDesc{ input, output };
+    batch[1].kernel = 0;
+    try t.expectError(error.InvalidKernel, dev.prepareBatch(&batch));
+    batch[1] = output;
+    const first = (try dev.prepareBatch(&batch)) orelse return error.ExpectedPreparedBatch;
+    defer dev.destroyPrepared(first);
+
+    bindings = .{ src, dst };
+    delta = 9;
+    const second = (try dev.prepareBatch(&.{input})) orelse return error.ExpectedPreparedBatch;
+    defer dev.destroyPrepared(second);
+    bindings = .{ 0, 0 };
+    offsets = .{ 0, 0 };
+    delta = 1;
+    batch[0].launch.grid = .{ 0, 0, 0 };
+    var result: u32 = undefined;
+    try dev.download(dst, 0, std.mem.asBytes(&result));
+    try t.expectEqual(sentinel, result); // Preparing does not execute the batch.
+
+    const empty = (try dev.prepareBatch(&.{})) orelse return error.ExpectedPreparedBatch;
+    defer dev.destroyPrepared(empty);
+    try t.expectEqual(hal.SubmitTiming{}, try dev.submitPrepared(empty));
+
+    // Exercise the scratch copy command even on UMA devices, where the normal
+    // upload path may use mapped device-local memory instead of staging.
+    const staging = try state.stagingBuffer(@sizeOf(u32));
+    const source_buffer = state.buffers.get(src).?;
+    const dst_buffer = state.buffers.get(dst).?;
+    for ([_]u32{ 10, 20 }) |value| {
+        try state.mappedUpload(staging, 0, std.mem.asBytes(&value));
+        try state.copy(staging.handle, 0, source_buffer.handle, offset, @sizeOf(u32), true);
+        _ = try dev.submitPrepared(first);
+        try dev.download(dst, 0, std.mem.asBytes(&result));
+        try t.expectEqual(value + 14, result);
+
+        _ = try dev.submitBatch(&.{output});
+        try state.copy(dst_buffer.handle, 0, staging.handle, 0, @sizeOf(u32), false);
+        try state.mappedDownload(staging, 0, std.mem.asBytes(&result));
+        try t.expectEqual(value + 8, result);
+        state.descriptors_dirty = true;
+        try state.resetDescriptors();
+
+        _ = try dev.submitPrepared(second);
+        try dev.download(dst, 0, std.mem.asBytes(&result));
+        try t.expectEqual(value + 9, result);
+    }
+    dev.freeBuffer(intermediate);
+    try t.expectError(error.InvalidGraph, dev.submitPrepared(first));
+    _ = try dev.submitPrepared(second);
+    dev.destroyPrepared(second);
+    try t.expectError(error.InvalidGraph, dev.submitPrepared(second));
+}
+
+// glslangValidator --stdin -S comp -V --target-env vulkan1.1 -g0 -Os
+// #version 450
+// layout(local_size_x=1) in;
+// layout(push_constant) uniform Params { uint delta; } p;
+// layout(set=0, binding=0, std430) readonly buffer Src { uint src; };
+// layout(set=0, binding=1, std430) writeonly buffer Dst { uint dst; };
+// void main() { dst = src + p.delta; }
+const replay_test_shader = [_]u32{
+    0x07230203, 0x00010300, 0x0008000b, 0x0000001d, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0005000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x00060010, 0x00000004, 0x00000011,
+    0x00000001, 0x00000001, 0x00000001, 0x00030047, 0x00000007, 0x00000002, 0x00040048, 0x00000007,
+    0x00000000, 0x00000019, 0x00050048, 0x00000007, 0x00000000, 0x00000023, 0x00000000, 0x00030047,
+    0x00000009, 0x00000019, 0x00040047, 0x00000009, 0x00000021, 0x00000001, 0x00040047, 0x00000009,
+    0x00000022, 0x00000000, 0x00030047, 0x0000000c, 0x00000002, 0x00040048, 0x0000000c, 0x00000000,
+    0x00000018, 0x00050048, 0x0000000c, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000000e,
+    0x00000018, 0x00040047, 0x0000000e, 0x00000021, 0x00000000, 0x00040047, 0x0000000e, 0x00000022,
+    0x00000000, 0x00030047, 0x00000012, 0x00000002, 0x00050048, 0x00000012, 0x00000000, 0x00000023,
+    0x00000000, 0x00040047, 0x0000001c, 0x0000000b, 0x00000019, 0x00020013, 0x00000002, 0x00030021,
+    0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x0003001e, 0x00000007,
+    0x00000006, 0x00040020, 0x00000008, 0x0000000c, 0x00000007, 0x0004003b, 0x00000008, 0x00000009,
+    0x0000000c, 0x00040015, 0x0000000a, 0x00000020, 0x00000001, 0x0004002b, 0x0000000a, 0x0000000b,
+    0x00000000, 0x0003001e, 0x0000000c, 0x00000006, 0x00040020, 0x0000000d, 0x0000000c, 0x0000000c,
+    0x0004003b, 0x0000000d, 0x0000000e, 0x0000000c, 0x00040020, 0x0000000f, 0x0000000c, 0x00000006,
+    0x0003001e, 0x00000012, 0x00000006, 0x00040020, 0x00000013, 0x00000009, 0x00000012, 0x0004003b,
+    0x00000013, 0x00000014, 0x00000009, 0x00040020, 0x00000015, 0x00000009, 0x00000006, 0x00040017,
+    0x0000001a, 0x00000006, 0x00000003, 0x0004002b, 0x00000006, 0x0000001b, 0x00000001, 0x0006002c,
+    0x0000001a, 0x0000001c, 0x0000001b, 0x0000001b, 0x0000001b, 0x00050036, 0x00000002, 0x00000004,
+    0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x00050041, 0x0000000f, 0x00000010, 0x0000000e,
+    0x0000000b, 0x0004003d, 0x00000006, 0x00000011, 0x00000010, 0x00050041, 0x00000015, 0x00000016,
+    0x00000014, 0x0000000b, 0x0004003d, 0x00000006, 0x00000017, 0x00000016, 0x00050080, 0x00000006,
+    0x00000018, 0x00000011, 0x00000017, 0x00050041, 0x0000000f, 0x00000019, 0x00000009, 0x0000000b,
+    0x0003003e, 0x00000019, 0x00000018, 0x000100fd, 0x00010038,
 };

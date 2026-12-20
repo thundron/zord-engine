@@ -12,22 +12,22 @@ const std = @import("std");
 const quant = @import("../quant_codec.zig");
 const codec = @import("registry.zig").descriptor;
 
-// Register the eight standardized rates in the current IR and tile encoder
-// from 1.5 through 6 bits per weight; rates 9 and 11 are not EXL3 formats.
-
+// Match the tile encoder's supported rates, including the 1 bpw extension.
 pub const all = [_]quant.QuantCodec{
-    descriptor(.exl3_mul1_r3, "exl3_mul1_r3", 3),
-    descriptor(.exl3_mul1_r4, "exl3_mul1_r4", 4),
-    descriptor(.exl3_mul1_r5, "exl3_mul1_r5", 5),
-    descriptor(.exl3_mul1_r6, "exl3_mul1_r6", 6),
-    descriptor(.exl3_mul1_r7, "exl3_mul1_r7", 7),
-    descriptor(.exl3_mul1_r8, "exl3_mul1_r8", 8),
-    descriptor(.exl3_mul1_r10, "exl3_mul1_r10", 10),
-    descriptor(.exl3_mul1_r12, "exl3_mul1_r12", 12),
+    descriptor(.exl3_mul1_r2),
+    descriptor(.exl3_mul1_r3),
+    descriptor(.exl3_mul1_r4),
+    descriptor(.exl3_mul1_r5),
+    descriptor(.exl3_mul1_r6),
+    descriptor(.exl3_mul1_r7),
+    descriptor(.exl3_mul1_r8),
+    descriptor(.exl3_mul1_r10),
+    descriptor(.exl3_mul1_r12),
 };
 
-fn descriptor(id: quant.CodecId, name: []const u8, comptime rate: usize) quant.QuantCodec {
-    var result = codec(id, .codebook_trellis, name, 256, rate * 16, Tile(rate).decode);
+fn descriptor(comptime id: quant.CodecId) quant.QuantCodec {
+    const rate = comptime quant.exl3Rate(id) orelse @compileError("not an EXL3 mul1 codec");
+    var result = codec(id, .codebook_trellis, @tagName(id), 256, rate * 16, Tile(rate).decode);
     result.input_transform = .had128;
     result.output_transform = .had128;
     return result;
@@ -88,9 +88,11 @@ test "EXL3 mul1 half bits match the independent FMA over all states" {
 }
 
 test "EXL3 projection-reference tile vectors cover every rate and per-tile wrap" {
-    // Goldens from the projection reference's branchy hi/lo/extra extraction
-    // (also compared its dedicated rate-8 extraction), not Tile.decode.
+    // The rate-2 golden uses the encoder oracle's sequential shift register,
+    // then permutes from ring order to tile-local k-major order. The other
+    // goldens also match the projection reference's hi/lo/extra extraction.
     const expected = [_][2]u32{
+        .{ 0x85f6a682, 0x45008066 },
         .{ 0xee8f0534, 0xee866c7e },
         .{ 0x03c0eca5, 0xd47ed6a5 },
         .{ 0x1d40b47b, 0xc084c979 },

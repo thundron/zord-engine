@@ -59,6 +59,11 @@ pub const Device = struct {
         compile_kernel: *const fn (ctx: *anyopaque, src: KernelSource) anyerror!KernelId,
         destroy_kernel: *const fn (ctx: *anyopaque, id: KernelId) void,
         submit_batch: *const fn (ctx: *anyopaque, dispatches: []const DispatchDesc) anyerror!SubmitTiming,
+        // These three hooks are implemented together. Preparation snapshots
+        // dispatch metadata; referenced buffers and kernels must outlive the graph.
+        prepare_batch: ?*const fn (ctx: *anyopaque, dispatches: []const DispatchDesc) anyerror!GraphId = null,
+        submit_prepared: ?*const fn (ctx: *anyopaque, id: GraphId) anyerror!SubmitTiming = null,
+        destroy_prepared: ?*const fn (ctx: *anyopaque, id: GraphId) void = null,
         deinit: *const fn (ctx: *anyopaque) void,
     };
 
@@ -88,6 +93,20 @@ pub const Device = struct {
     }
     pub fn submitBatch(self: Device, dispatches: []const DispatchDesc) !SubmitTiming {
         return self.vtable.submit_batch(self.ctx, dispatches);
+    }
+    /// Returns null on devices that only implement immediate submission.
+    pub fn prepareBatch(self: Device, dispatches: []const DispatchDesc) !?GraphId {
+        const prepare = self.vtable.prepare_batch orelse return null;
+        if (self.vtable.submit_prepared == null or self.vtable.destroy_prepared == null) return error.IncompletePreparedBatchSupport;
+        return try prepare(self.ctx, dispatches);
+    }
+    /// A replay is synchronous: output is ready to read when this returns.
+    pub fn submitPrepared(self: Device, id: GraphId) !SubmitTiming {
+        const submit = self.vtable.submit_prepared orelse return error.UnsupportedPreparedBatch;
+        return submit(self.ctx, id);
+    }
+    pub fn destroyPrepared(self: Device, id: GraphId) void {
+        if (self.vtable.destroy_prepared) |destroy| destroy(self.ctx, id);
     }
     pub fn deinit(self: Device) void {
         self.vtable.deinit(self.ctx);

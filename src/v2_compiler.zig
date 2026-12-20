@@ -13,9 +13,18 @@ const A = std.mem.Allocator;
 
 pub const Options = struct { context: u32 = 256 };
 pub const max_bindings = 8;
+// Storage-buffer offsets must satisfy both the GPU ABI and the scratch planner.
+pub const binding_alignment = 256;
+
+pub fn bindingStride(bytes: u64) !u64 {
+    return (try std.math.add(u64, bytes, binding_alignment - 1)) & ~@as(u64, binding_alignment - 1);
+}
 
 pub const Kernel = struct {
+    pub const Expression = union(enum) { weighted_rms, gathered_rotation: u32 };
+
     spec: msl.KernelSpec,
+    expression: ?Expression = null,
     key: sched.ShapeKey = undefined,
     slots: [max_bindings]ir.ValueId = @splat(ir.invalid_id),
     count: u8 = 0,
@@ -34,6 +43,8 @@ pub const Program = struct {
     /// Indexed by rewritten NodeId. State reads and explicit fences have no kernel.
     kernels: []const ?Kernel,
     bytes: []const u64,
+    /// A contiguous reshape is a different descriptor for the same bytes.
+    aliases: []const ?ir.ValueId,
     state_slots: []const ?u32,
     fingerprint: caps.HardwareFingerprint,
     device_caps: caps.DeviceCaps,
@@ -41,6 +52,7 @@ pub const Program = struct {
 
     pub fn deinit(self: *Program) void {
         self.allocator.free(self.state_slots);
+        self.allocator.free(self.aliases);
         self.allocator.free(self.bytes);
         self.allocator.free(self.kernels);
         self.placement.deinit(self.allocator);
@@ -98,6 +110,9 @@ pub fn compile(a: A, graph: *const ir.Graph, device: caps.DeviceCaps, options: O
     errdefer a.free(kernels);
     const bytes = try a.alloc(u64, vals.len);
     errdefer a.free(bytes);
+    const aliases = try a.alloc(?ir.ValueId, vals.len);
+    errdefer a.free(aliases);
+    @memset(aliases, null);
     const state_slots = try a.alloc(?u32, vals.len);
     errdefer a.free(state_slots);
     @memset(state_slots, null);
@@ -152,18 +167,59 @@ pub fn compile(a: A, graph: *const ir.Graph, device: caps.DeviceCaps, options: O
         if (k.*) |*kernel| {
             const expected = if (n.op == .state_write) bytes[n.output] / 4 else try elems(vals[n.output]);
             if (try kernel.spec.outputLen() != expected) return error.ShapeMismatch;
-            kernel.key = try shapeKey(&rewritten, n, kernel.spec, options.context);
+            if (n.op == .pad_slice_reshape and n.op.pad_slice_reshape.kind == .reshape) {
+                // Lowering already checked equal dtype/volume and contiguous
+                // flat copy semantics. Preserve both logical descriptors.
+                aliases[n.output] = n.inputs[0];
+                k.* = null;
+            } else {
+                if (device.fingerprint.backend == .metal and device.warp_size.value == 32 and device.max_workgroup_threads.value >= 128 and kernel.spec == .matvec_quant) {
+                    const mv = &kernel.spec.matvec_quant;
+                    if (mv.n >= 512 and (mv.codec_id == .gguf_q4_k or mv.codec_id == .gguf_q6_k)) mv.rows_per_wg = 4;
+                }
+                kernel.key = try shapeKey(&rewritten, n, kernel.spec, options.context);
+            }
         }
     }
+    for (aliases) |*alias| if (alias.*) |direct| {
+        var root = direct;
+        var hops: usize = 0;
+        while (aliases[root]) |prior| : (hops += 1) {
+            if (hops >= aliases.len) return error.Cycle;
+            root = prior;
+        }
+        alias.* = root;
+    };
+    if (device.max_workgroup_threads.value >= 128 and (device.fingerprint.backend == .vulkan or
+        (device.fingerprint.backend == .metal and device.warp_size.value == 32)))
+        try fuseExpressions(&rewritten, kernels, producers, token_counts, options.context);
+    // Plan physical reads against the root so all alias consumers (including
+    // graph output readback) extend its scratch lifetime. Lowering still sees
+    // the original shapes; neither source maps nor kernel bindings change.
+    var physical = g.*;
+    physical.nodes.items = try temp.dupe(ir.Node, nodes);
+    physical.graph_outputs.items = try temp.dupe(ir.ValueId, g.graph_outputs.items);
+    for (physical.nodes.items, kernels) |*n, k| {
+        if (k) |kernel| if (kernel.expression != null) {
+            n.input_count = kernel.count - 1;
+            @memcpy(n.inputs[0..n.input_count], kernel.slots[1..kernel.count]);
+        };
+        for (n.inputs[0..n.input_count]) |*id| id.* = aliases[id.*] orelse id.*;
+        for (n.epilogue.ops[0..n.epilogue.len]) |*ep| switch (ep.*) {
+            .add_bias, .add_residual, .mul_scale => |*id| id.* = aliases[id.*] orelse id.*,
+            else => {},
+        };
+    }
+    for (physical.graph_outputs.items) |*id| id.* = aliases[id.*] orelse id.*;
     const overrides = try temp.alloc(exec.TensorOverride, vals.len);
     for (overrides, bytes, state_slots, 0..) |*over, size, state, i| over.* = .{
         .value = @intCast(i),
         .bytes = size,
         // Satisfies Metal vector ABI and Vulkan's guaranteed worst-case storage alignment.
-        .alignment = 256,
-        .lifetime = if (state != null or size == 0) .external else .inferred,
+        .alignment = binding_alignment,
+        .lifetime = if (state != null or size == 0 or aliases[i] != null) .external else .inferred,
     };
-    var scratch = try exec.ScratchPlan.init(a, g, overrides);
+    var scratch = try exec.ScratchPlan.init(a, &physical, overrides);
     errdefer scratch.deinit();
     const domain: placement.MemoryDomain = if (device.unified_memory.value or device.fingerprint.backend == .cpu) .host_ram else .{ .device = 0 };
     const pinned = try temp.alloc(?placement.MemoryDomain, vals.len);
@@ -171,7 +227,7 @@ pub fn compile(a: A, graph: *const ir.Graph, device: caps.DeviceCaps, options: O
     const sizes = try temp.alloc(?u64, vals.len);
     const reserved = scratch.arena.bytes;
     for (sizes, bytes, vals, state_slots) |*bound, size, v, state| {
-        bound.* = if (scratch.range(v.id) != null or (state != null and slots.get(state.?) != v.id)) 0 else size;
+        bound.* = if (aliases[v.id] != null or scratch.range(v.id) != null or (state != null and slots.get(state.?) != v.id)) 0 else size;
     }
     const node_times = try temp.alloc(placement.NodeTimings, nodes.len);
     const costs = try temp.alloc([1]?placement.NodeTiming, nodes.len);
@@ -201,11 +257,162 @@ pub fn compile(a: A, graph: *const ir.Graph, device: caps.DeviceCaps, options: O
         .placement = homes,
         .kernels = kernels,
         .bytes = bytes,
+        .aliases = aliases,
         .state_slots = state_slots,
         .fingerprint = device.fingerprint,
         .device_caps = device,
         .context = options.context,
     };
+}
+
+/// State-only prefix of a decode step. The final prompt token still executes
+/// the full graph, including the graph outputs. Build liveness in reverse
+/// topological order, including already-fused epilogue operands.
+pub fn prefillLive(a: A, program: *const Program) ![]bool {
+    const graph = &program.rewritten.graph;
+    const values = try a.alloc(bool, graph.values.items.len);
+    defer a.free(values);
+    @memset(values, false);
+    const live = try a.alloc(bool, graph.nodes.items.len);
+    errdefer a.free(live);
+    var i = program.scratch.steps.len;
+    while (i != 0) {
+        i -= 1;
+        const node = graph.nodes.items[program.scratch.steps[i].node];
+        live[node.id] = node.op == .state_write or node.op == .barrier_sync or values[node.output];
+        if (!live[node.id]) continue;
+        if (program.kernels[node.id]) |kernel| {
+            for (kernel.slots[1..kernel.count]) |id| {
+                if (id != ir.invalid_id) values[program.aliases[id] orelse id] = true;
+            }
+        }
+    }
+    return live;
+}
+
+/// Legalize a tile of independent matvecs to GEMM when token rows are packed.
+/// The original epilogue is applied with the same per-token semantics.
+pub fn prefillMatmul(program: *const Program, kernel: Kernel, rows: u32) !?msl.KernelSpec {
+    if (kernel.spec != .matvec_quant) return null;
+    const p = kernel.spec.matvec_quant;
+    switch (program.fingerprint.backend) {
+        .metal => {},
+        // Q4_K amortizes unpacking across the eight rows. On the measured
+        // Vulkan device, Q6_K is better as replicated subgroup GEMV.
+        .vulkan => if (rows != 8 or p.codec_id != .gguf_q4_k) return null,
+        else => return null,
+    }
+    const g = &program.rewritten.graph;
+    const weights = g.values.items[kernel.slots[2]];
+    if (weights.kind != .weight and weights.kind != .constant) return null;
+    for (kernel.slots[0..2]) |id| {
+        if (program.scratch.range(program.aliases[id] orelse id) == null or program.bytes[id] % binding_alignment != 0) return null;
+    }
+    for (p.epilogue.slice()) |ep| {
+        const id = msl.bindingValue(ep) orelse continue;
+        if (ep == .add_residual) {
+            if (program.scratch.range(program.aliases[id] orelse id) == null or program.bytes[id] != 4 * @as(u64, p.n)) return null;
+        } else if (g.values.items[id].kind != .constant and g.values.items[id].kind != .weight) return null;
+    }
+    return .{ .matmul_tiled = .{ .m = rows, .k = p.k, .n = p.n, .codec_id = p.codec_id, .epilogue = p.epilogue, .tile_m = rows, .tile_n = 16, .tile_k = 32 } };
+}
+
+const Pattern = struct {
+    graph: *const ir.Graph,
+    kernels: []const ?Kernel,
+    producers: []const ?ir.NodeId,
+    uses: []const u32,
+
+    fn single(self: Pattern, id: ir.ValueId) ?ir.Node {
+        if (self.uses[id] != 1) return null;
+        const node = self.graph.nodes.items[self.producers[id] orelse return null];
+        const k = self.kernels[node.id] orelse return null;
+        if (k.expression != null or node.epilogue.len != 0) return null;
+        return node;
+    }
+
+    fn binary(self: Pattern, id: ir.ValueId, op: ir.BinaryKind) ?ir.Node {
+        const n = self.single(id) orelse return null;
+        return if (n.op == .binary and n.op.binary == op) n else null;
+    }
+
+    fn scalar(self: Pattern, id: ir.ValueId) bool {
+        return (elems(self.graph.values.items[id]) catch 0) == 1;
+    }
+
+    fn sameOutput(self: Pattern, n: ir.Node, a: ir.ValueId) bool {
+        return sameShape(self.graph.values.items[n.output], self.graph.values.items[a]);
+    }
+};
+
+const ExpressionMatch = struct {
+    kind: Kernel.Expression,
+    inputs: [4]ir.ValueId,
+    dead: [6]ir.NodeId,
+};
+
+// Match algebra and lifetime, not tensor names, constant payloads, or a model
+// family. Match only the unambiguous operand order produced by the graph.
+fn matchRms(p: Pattern, n: ir.Node) ?ExpressionMatch {
+    if (n.op != .binary or n.op.binary != .mul or n.epilogue.len != 0) return null;
+    const norm = p.binary(n.inputs[0], .mul) orelse return null;
+    const x = norm.inputs[0];
+    const weight = n.inputs[1];
+    if (p.graph.values.items[x].shape.rank != 1 or !p.sameOutput(n, x) or !p.sameOutput(n, weight) or !p.sameOutput(n, norm.output)) return null;
+    const scale = p.single(norm.inputs[1]) orelse return null;
+    if (scale.op != .unary or scale.op.unary != .rsqrt or !p.scalar(scale.output)) return null;
+    const eps_add = p.binary(scale.inputs[0], .add) orelse return null;
+    const eps = eps_add.inputs[1];
+    const mean = p.binary(eps_add.inputs[0], .mul) orelse return null;
+    const inv = mean.inputs[1];
+    const sum = p.single(mean.inputs[0]) orelse return null;
+    if (sum.op != .reduce_sum or !p.scalar(sum.output) or !p.scalar(eps) or !p.scalar(inv)) return null;
+    const square = p.binary(sum.inputs[0], .mul) orelse return null;
+    if (square.inputs[0] != x or square.inputs[1] != x or !p.sameOutput(n, square.output)) return null;
+    return .{ .kind = .weighted_rms, .inputs = .{ x, weight, inv, eps }, .dead = .{ norm.id, scale.id, eps_add.id, mean.id, sum.id, square.id } };
+}
+
+fn matchRotation(p: Pattern, n: ir.Node) ?ExpressionMatch {
+    if (n.op != .binary or n.op.binary != .add or n.epilogue.len != 0) return null;
+    const left = p.binary(n.inputs[0], .mul) orelse return null;
+    const right = p.binary(n.inputs[1], .mul) orelse return null;
+    const gather = p.single(right.inputs[0]) orelse return null;
+    const spec = p.kernels[gather.id].?.spec;
+    if (spec != .tensor or spec.tensor != .gather_last) return null;
+    const g = spec.tensor.gather_last;
+    const x = left.inputs[0];
+    if (g.width != g.count or g.inner != 1 or gather.inputs[0] != x or !p.sameOutput(n, left.output) or !p.sameOutput(n, right.output) or !p.sameOutput(n, x) or !p.sameOutput(n, gather.output)) return null;
+    const coefficient_shape = ir.Shape.fromStatic(&.{g.width});
+    const vals = p.graph.values.items;
+    const cos = vals[left.inputs[1]];
+    const sin = vals[right.inputs[1]];
+    if (cos.shape.rank != 1 or sin.shape.rank != 1 or !cos.shape.dims[0].eql(coefficient_shape.dims[0]) or !sin.shape.dims[0].eql(coefficient_shape.dims[0])) return null;
+    if (g.signed) return null;
+    return .{ .kind = .{ .gathered_rotation = g.width }, .inputs = .{ x, cos.id, sin.id, gather.inputs[1] }, .dead = .{ left.id, right.id, gather.id, ir.invalid_id, ir.invalid_id, ir.invalid_id } };
+}
+
+fn fuseExpressions(rewritten: *const fusion.Rewritten, kernels: []?Kernel, producers: []const ?ir.NodeId, uses: []const u32, context: u32) !void {
+    const graph = &rewritten.graph;
+    const p: Pattern = .{ .graph = graph, .kernels = kernels, .producers = producers, .uses = uses };
+    for (graph.nodes.items) |n| {
+        if (kernels[n.id] == null) continue;
+        const expr = matchRms(p, n) orelse matchRotation(p, n) orelse continue;
+        const original = kernels[n.id].?.spec;
+        // 65,535 workgroups in X is the Vulkan portable minimum.
+        if (try original.outputLen() > 65_535 * 128) continue;
+        var k: Kernel = .{ .spec = original, .expression = expr.kind };
+        k.bind(0, n.output);
+        for (expr.inputs, 1..) |id, slot| k.bind(@intCast(slot), id);
+        k.key = try shapeKey(rewritten, n, k.spec, context);
+        var hash = std.hash.Fnv1a_64.init();
+        hashScalar(&hash, k.key.variant_hash);
+        hashScalar(&hash, expr.kind);
+        k.key.variant_hash = hash.final();
+        kernels[n.id] = k;
+        for (expr.dead) |id| if (id != ir.invalid_id) {
+            kernels[id] = null;
+        };
+    }
 }
 
 fn roughTime(a: A, device: *const caps.DeviceCaps, key: sched.ShapeKey) f64 {
@@ -563,7 +770,7 @@ fn shapeKey(rewritten: *const fusion.Rewritten, n: ir.Node, spec: msl.KernelSpec
     };
     var h = std.hash.Fnv1a_64.init();
     // Change the revision on semantic/ABI changes to reject old measurements.
-    hashScalar(&h, @as(u32, 2));
+    hashScalar(&h, @as(u32, 4));
     if (n.op == .state_write) {
         hashScalar(&h, std.meta.activeTag(n.op));
     } else hashScalar(&h, n.op);

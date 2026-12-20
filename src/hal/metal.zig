@@ -131,6 +131,32 @@ const Mac = struct {
         scratch_min: usize = 0,
     };
 
+    const NativeDispatch = struct {
+        pipeline: *anyopaque,
+        buffers: [max_buffers]Obj = @splat(null),
+        offsets: [max_buffers]usize = @splat(0),
+        binding_count: usize,
+        push: []const u8,
+        grid: Size,
+        block: Size,
+        scratch: usize,
+        barrier_before: bool,
+    };
+
+    const PreparedBatch = struct {
+        dispatches: []const NativeDispatch,
+        push_bytes: []const u8,
+
+        fn deinit(self: PreparedBatch, allocator: std.mem.Allocator) void {
+            for (self.dispatches) |desc| {
+                release(desc.pipeline);
+                for (desc.buffers[0..desc.binding_count]) |buffer| release(buffer);
+            }
+            allocator.free(self.dispatches);
+            allocator.free(self.push_bytes);
+        }
+    };
+
     // HAL operations on a device and its resources are serial. IDs are unique
     // across devices too, so another device's handle cannot alias a live one.
     var next_id: std.atomic.Value(u64) = .init(1);
@@ -154,6 +180,7 @@ const Mac = struct {
         max_shared: usize,
         buffers: std.AutoHashMapUnmanaged(hal.BufferId, Buffer) = .{},
         kernels: std.AutoHashMapUnmanaged(hal.KernelId, Kernel) = .{},
+        prepared: std.AutoHashMapUnmanaged(hal.GraphId, PreparedBatch) = .{},
         cached_caps: ?caps.DeviceCaps = null,
     };
 
@@ -500,46 +527,130 @@ const Mac = struct {
             return error.InvalidThreadgroupMemory;
     }
 
+    fn nativeDispatch(ctx: *const Context, desc: hal.DispatchDesc) NativeDispatch {
+        // The entire batch has already been validated.
+        var native: NativeDispatch = .{
+            .pipeline = ctx.kernels.getPtr(desc.kernel).?.pipeline,
+            .binding_count = desc.buffers.len,
+            .push = desc.push_constants,
+            .grid = Size.from(desc.launch.grid),
+            .block = Size.from(desc.launch.block),
+            .scratch = scratchLength(desc.launch.shared_mem_bytes),
+            .barrier_before = desc.barrier_before,
+        };
+        for (desc.buffers, 0..) |id, i| {
+            native.buffers[i] = ctx.buffers.get(id).?.raw;
+            native.offsets[i] = @intCast(bindingOffset(desc, i));
+        }
+        return native;
+    }
+
+    fn prepareBatch(ptr: *anyopaque, dispatches: []const hal.DispatchDesc) !hal.GraphId {
+        const ctx = context(ptr);
+        const allocator = ctx.allocator;
+        var push_size: usize = 0;
+        for (dispatches) |desc| {
+            try validateDispatch(ctx, desc);
+            push_size = try std.math.add(usize, push_size, desc.push_constants.len);
+        }
+        const native = try allocator.alloc(NativeDispatch, dispatches.len);
+        errdefer allocator.free(native);
+        const push = try allocator.alloc(u8, push_size);
+        errdefer allocator.free(push);
+        var offset: usize = 0;
+        for (dispatches, native) |desc, *resolved| {
+            resolved.* = nativeDispatch(ctx, desc);
+            const bytes = push[offset..][0..desc.push_constants.len];
+            @memcpy(bytes, desc.push_constants);
+            resolved.push = bytes;
+            offset += bytes.len;
+        }
+        const id = try resourceId();
+        try ctx.prepared.put(allocator, id, .{ .dispatches = native, .push_bytes = push });
+        // Retain native resources so stored pointers cannot dangle, even if a
+        // HAL handle is removed before its graph. Buffer contents remain live.
+        for (native) |*desc| {
+            _ = send(Obj, desc.pipeline, "retain", .{});
+            for (desc.buffers[0..desc.binding_count]) |buffer| _ = send(Obj, buffer, "retain", .{});
+        }
+        return id;
+    }
+
+    fn destroyPrepared(ptr: *anyopaque, id: hal.GraphId) void {
+        const ctx = context(ptr);
+        const entry = ctx.prepared.fetchRemove(id) orelse return;
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        entry.value.deinit(ctx.allocator);
+    }
+
+    const Encoder = struct {
+        raw: *anyopaque,
+        bound_buffers: usize = 0,
+        has_push: bool = false,
+        has_scratch: bool = false,
+
+        fn init(command: Obj) !Encoder {
+            // MTLDispatchTypeConcurrent: preserve explicit barriers while
+            // allowing independent dispatches to overlap.
+            return .{ .raw = send(Obj, command, "computeCommandEncoderWithDispatchType:", .{@as(usize, 1)}) orelse return error.MetalEncoderUnavailable };
+        }
+
+        fn encode(self: *Encoder, desc: *const NativeDispatch) void {
+            const raw = self.raw;
+            if (desc.barrier_before) send(void, raw, "memoryBarrierWithScope:", .{@as(usize, 1)}); // MTLBarrierScopeBuffers
+            send(void, raw, "setComputePipelineState:", .{desc.pipeline});
+            // Bind the new range and clear any stale tail in one call.
+            const Range = extern struct { location: usize, length: usize };
+            const count = @max(desc.binding_count, self.bound_buffers);
+            if (count != 0) send(void, raw, "setBuffers:offsets:withRange:", .{ &desc.buffers, &desc.offsets, Range{ .location = 0, .length = count } });
+            self.bound_buffers = desc.binding_count;
+            if (desc.push.len != 0) {
+                send(void, raw, "setBytes:length:atIndex:", .{ desc.push.ptr, desc.push.len, @as(usize, max_buffers) });
+            } else if (self.has_push) {
+                send(void, raw, "setBuffer:offset:atIndex:", .{ @as(Obj, null), @as(usize, 0), @as(usize, max_buffers) });
+            }
+            self.has_push = desc.push.len != 0;
+            if (desc.scratch != 0 or self.has_scratch) {
+                send(void, raw, "setThreadgroupMemoryLength:atIndex:", .{ desc.scratch, @as(usize, 0) });
+            }
+            self.has_scratch = desc.scratch != 0;
+            send(void, raw, "dispatchThreadgroups:threadsPerThreadgroup:", .{ desc.grid, desc.block });
+        }
+    };
+
     fn submitBatch(ptr: *anyopaque, dispatches: []const hal.DispatchDesc) !hal.SubmitTiming {
         if (dispatches.len == 0) return .{};
         const ctx = context(ptr);
         const start_ns = ctx.clock.nowNs();
         // Reject the whole batch before constructing any GPU work.
         for (dispatches) |desc| try validateDispatch(ctx, desc);
-
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         const command = send(Obj, ctx.queue, "commandBuffer", .{}) orelse return error.MetalCommandBufferUnavailable;
-        const encoder = send(Obj, command, "computeCommandEncoderWithDispatchType:", .{@as(usize, 1)}) orelse return error.MetalEncoderUnavailable; // MTLDispatchTypeConcurrent
-        var bound_buffers: usize = 0;
-        var has_push = false;
-        var has_scratch = false;
-        for (dispatches) |desc| {
-            const kernel = ctx.kernels.getPtr(desc.kernel).?;
-            if (desc.barrier_before) send(void, encoder, "memoryBarrierWithScope:", .{@as(usize, 1)}); // MTLBarrierScopeBuffers
-            send(void, encoder, "setComputePipelineState:", .{kernel.pipeline});
-            for (desc.buffers, 0..) |id, i| {
-                const buffer = ctx.buffers.get(id).?;
-                send(void, encoder, "setBuffer:offset:atIndex:", .{ buffer.raw, @as(usize, @intCast(bindingOffset(desc, i))), i });
-            }
-            if (desc.buffers.len < bound_buffers) {
-                for (desc.buffers.len..bound_buffers) |i|
-                    send(void, encoder, "setBuffer:offset:atIndex:", .{ @as(Obj, null), @as(usize, 0), i });
-            }
-            bound_buffers = desc.buffers.len;
-            if (desc.push_constants.len != 0) {
-                send(void, encoder, "setBytes:length:atIndex:", .{ desc.push_constants.ptr, desc.push_constants.len, @as(usize, max_buffers) });
-            } else if (has_push) {
-                send(void, encoder, "setBuffer:offset:atIndex:", .{ @as(Obj, null), @as(usize, 0), @as(usize, max_buffers) });
-            }
-            has_push = desc.push_constants.len != 0;
-            if (desc.launch.shared_mem_bytes != 0 or has_scratch) {
-                send(void, encoder, "setThreadgroupMemoryLength:atIndex:", .{ scratchLength(desc.launch.shared_mem_bytes), @as(usize, 0) });
-            }
-            has_scratch = desc.launch.shared_mem_bytes != 0;
-            send(void, encoder, "dispatchThreadgroups:threadsPerThreadgroup:", .{ Size.from(desc.launch.grid), Size.from(desc.launch.block) });
-        }
-        send(void, encoder, "endEncoding", .{});
+        var encoder = try Encoder.init(command);
+        for (dispatches) |desc| encoder.encode(&nativeDispatch(ctx, desc));
+        return finishBatch(ctx, command, encoder, start_ns);
+    }
+
+    fn submitPrepared(ptr: *anyopaque, id: hal.GraphId) !hal.SubmitTiming {
+        const ctx = context(ptr);
+        const start_ns = ctx.clock.nowNs();
+        const graph = ctx.prepared.get(id) orelse return error.InvalidGraphId;
+        if (graph.dispatches.len == 0) return .{};
+        // ICBs require compatible pipelines, explicit residency declarations,
+        // and backing buffers for inline bytes. Replay cached native bindings
+        // directly to preserve the same buffer barriers and launch ABI.
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        const command = send(Obj, ctx.queue, "commandBuffer", .{}) orelse return error.MetalCommandBufferUnavailable;
+        var encoder = try Encoder.init(command);
+        for (graph.dispatches) |*desc| encoder.encode(desc);
+        return finishBatch(ctx, command, encoder, start_ns);
+    }
+
+    fn finishBatch(ctx: *const Context, command: Obj, encoder: Encoder, start_ns: u64) !hal.SubmitTiming {
+        send(void, encoder.raw, "endEncoding", .{});
         send(void, command, "commit", .{});
         send(void, command, "waitUntilCompleted", .{});
         const host_ns = ctx.clock.nowNs() -| start_ns;
@@ -559,6 +670,9 @@ const Mac = struct {
         const ctx = context(ptr);
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
+        var prepared = ctx.prepared.valueIterator();
+        while (prepared.next()) |graph| graph.deinit(ctx.allocator);
+        ctx.prepared.deinit(ctx.allocator);
         var kernels = ctx.kernels.valueIterator();
         while (kernels.next()) |kernel| release(kernel.pipeline);
         var buffers = ctx.buffers.valueIterator();
@@ -581,6 +695,107 @@ const Mac = struct {
         .compile_kernel = compileKernel,
         .destroy_kernel = destroyKernel,
         .submit_batch = submitBatch,
+        .prepare_batch = prepareBatch,
+        .submit_prepared = submitPrepared,
+        .destroy_prepared = destroyPrepared,
         .deinit = deinit,
     };
 };
+
+test "Metal prepared batches own descriptors and replay dependent dispatches" {
+    if (builtin.os.tag != .macos) return;
+    const t = std.testing;
+    const clock = @import("../pal/host_os.zig").platform().clock;
+    const device = try init(t.allocator, clock);
+    defer device.deinit();
+
+    const source =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void produce(device const uint* in [[buffer(0)]], device uint* tmp [[buffer(1)]],
+        \\                    device uint* pad [[buffer(2)]], constant uint& delta [[buffer(8)]],
+        \\                    threadgroup uint* scratch [[threadgroup(0)]],
+        \\                    uint lane [[thread_index_in_threadgroup]]) {
+        \\    scratch[lane] = in[lane] + delta;
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    tmp[lane] = scratch[(lane + 1) & 3];
+        \\    pad[lane] = 0;
+        \\}
+        \\kernel void consume(device const uint* tmp [[buffer(0)]], device uint* out [[buffer(1)]],
+        \\                    uint i [[thread_position_in_grid]]) { out[i] = tmp[i] * 2; }
+    ;
+    const produce = try device.compileKernel(.{ .msl_source = .{ .source = source, .entry = "produce" } });
+    defer device.destroyKernel(produce);
+    const consume = try device.compileKernel(.{ .msl_source = .{ .source = source, .entry = "consume" } });
+    defer device.destroyKernel(consume);
+    const offset = 256;
+    const input = try device.allocBuffer(offset + 16, .host_shared);
+    defer device.freeBuffer(input);
+    const tmp = try device.allocBuffer(offset + 16, .host_shared);
+    defer device.freeBuffer(tmp);
+    const out = try device.allocBuffer(16, .host_shared);
+    defer device.freeBuffer(out);
+    const pad = try device.allocBuffer(16, .host_shared);
+    defer device.freeBuffer(pad);
+
+    var delta: u32 = 3;
+    var bindings = [_]hal.BufferId{ input, tmp, pad };
+    var offsets = [_]u64{ offset, offset, 0 };
+    var descs = [_]hal.DispatchDesc{
+        .{
+            .kernel = produce,
+            .buffers = &bindings,
+            .offsets = &offsets,
+            .push_constants = std.mem.asBytes(&delta),
+            .launch = .{ .block = .{ 4, 1, 1 }, .shared_mem_bytes = 16 },
+            .barrier_before = false,
+        },
+        .{
+            .kernel = consume,
+            .buffers = &.{ tmp, out },
+            .offsets = &.{ offset, 0 },
+            .launch = .{ .block = .{ 4, 1, 1 } },
+        },
+    };
+    const values: [4]u32 = .{ 1, 2, 4, 8 };
+    try device.upload(input, offset, std.mem.asBytes(&values));
+    const zero: [4]u32 = @splat(0);
+    try device.upload(out, 0, std.mem.asBytes(&zero));
+    var invalid = descs[1];
+    invalid.kernel = 0;
+    try t.expectError(error.InvalidKernelId, device.prepareBatch(&.{ descs[0], invalid }));
+    const first = (try device.prepareBatch(&descs)) orelse return error.MissingPreparedBatchSupport;
+    defer device.destroyPrepared(first);
+    delta = 13;
+    const second = (try device.prepareBatch(&descs)) orelse return error.MissingPreparedBatchSupport;
+    defer device.destroyPrepared(second);
+    try t.expect(first != second);
+    var result: [4]u32 = undefined;
+    try device.download(out, 0, std.mem.asBytes(&result));
+    try t.expectEqual(zero, result); // Preparing does not execute GPU work.
+    _ = try device.submitBatch(&descs);
+    try device.download(out, 0, std.mem.asBytes(&result));
+    try t.expectEqual([4]u32{ 30, 34, 42, 28 }, result);
+
+    // Invalidate all the original caller storage without affecting replay.
+    delta = 99;
+    bindings[0] = 0;
+    offsets[1] = 0;
+    descs[1].launch.block = .{ 0, 0, 0 };
+    _ = try device.submitPrepared(first);
+    try device.download(out, 0, std.mem.asBytes(&result));
+    try t.expectEqual([4]u32{ 10, 14, 22, 8 }, result);
+    _ = try device.submitPrepared(second);
+    try device.download(out, 0, std.mem.asBytes(&result));
+    try t.expectEqual([4]u32{ 30, 34, 42, 28 }, result);
+    const updated: [4]u32 = .{ 5, 6, 7, 8 };
+    try device.upload(input, offset, std.mem.asBytes(&updated));
+    _ = try device.submitPrepared(first);
+    try device.download(out, 0, std.mem.asBytes(&result));
+    try t.expectEqual([4]u32{ 18, 20, 22, 16 }, result);
+
+    const empty = (try device.prepareBatch(&.{})) orelse return error.MissingPreparedBatchSupport;
+    try t.expectEqual(hal.SubmitTiming{}, try device.submitPrepared(empty));
+    device.destroyPrepared(empty);
+    try t.expectError(error.InvalidGraphId, device.submitPrepared(empty));
+}

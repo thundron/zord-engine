@@ -131,6 +131,76 @@ pub const Sdpa = struct {
         return if (self.scale == 0) 1 / @sqrt(@as(f32, @floatFromInt(self.head_dim))) else self.scale;
     }
 };
+/// X[tokens,K], indices[tokens,top_k], and (if weighted) route weights
+/// [tokens,top_k]. Bank is [experts,N,K] in the codec's matrix layout.
+/// Slots 1/2/3/4 respectively bind X/bank/indices/route weights.
+/// Invalid expert indices contribute zero. Repeated experts are additive.
+pub const GroupedMatmul = struct {
+    tokens: u32 = 1,
+    n: u32,
+    k: u32,
+    experts: u32,
+    top_k: u32,
+    codec_id: CodecId,
+    /// true: weighted sum [tokens,N]; false: raw [tokens,top_k,N].
+    weighted_reduce: bool = true,
+};
+
+pub const OrthTransform = struct {
+    kind: ir.OrthTransformKind,
+    rows: u32,
+    /// The normalized natural-order transform is its own inverse.
+    inverse: bool = false,
+
+    pub fn width(self: OrthTransform) u32 {
+        return switch (self.kind) {
+            .had128 => 128,
+            .fwht64 => 64,
+            else => 0,
+        };
+    }
+};
+
+/// Lowered contiguous time-major scan. State starts at zero; reverse scans
+/// traverse the steps backwards without changing the output layout [steps,C].
+/// Diagonal blocks (one per channel): slots 1/2/3 = X[t,c], ABC[t,c,j,3], D[c].
+/// Delta: slots 1/2/3 = K[t,j], V[t,c], decay[t]. The update predicts V from
+/// the prior state, applies decay and the rank-one correction, and outputs
+/// the updated state projected against K. State columns belong to channels.
+pub const ScanLinear = struct {
+    pub const max_state_width = 256;
+    steps: u32,
+    channels: u32,
+    state_width: u32,
+    delta_rule: bool = false,
+    reverse: bool = false,
+};
+
+/// Q[query,head,dim] at slot 1 and packed K/V[token,kv_head,dim] at slots
+/// 2/3. Causal query q sees keys through query_base+q, inclusive.
+/// Complete emits [query,head,dim]. For Split-K, dispatch partial, then
+/// bind its output to slot 1 and dispatch combine (with a device barrier
+/// between passes). The scratch ABI is [query,head,split,dim+2] containing
+/// unnormalized numerators, max logit, and exponential sum, in that order.
+/// For an empty split these are respectively zero, -infinity, and zero.
+pub const Attention = struct {
+    head_dim: u32,
+    q_heads: u32,
+    kv_heads: u32,
+    queries: u32 = 1,
+    tokens: u32,
+    query_base: u32 = 0,
+    causal: bool = true,
+    scale: f32 = 0,
+    kv_codec: CodecId = .bf16,
+    splits: u32 = 1,
+    pass: enum { complete, partial, combine } = .complete,
+
+    pub fn factor(self: Attention) f32 {
+        return if (self.scale == 0) 1 / @sqrt(@as(f32, @floatFromInt(self.head_dim))) else self.scale;
+    }
+};
+
 pub const Gather = struct { rows: u32, width: u32, count: u32 };
 pub const TensorReduce = struct { outer: u32, width: u32, inner: u32 };
 
@@ -185,18 +255,9 @@ pub const Tensor = union(enum) {
 };
 pub const ProbeFma = struct { count: u32, iterations: u32 = 128 };
 
-/// Tensor buffers are row-major, dense, and zero-based. GPU slot 0 is output
-/// (usually f32), 1 is input, 2 is RHS / K / weights, and 3 is V or u32
-/// indices. Argmax outputs u32; copy treats input/output as raw 32-bit words.
-/// Linear weight rows are [N,K] and little-endian;
-/// for SPIR-V, pad only the *end of the weight buffer* to a multiple of four
-/// bytes. Align Metal weight bindings to at least 8 bytes for half4 loads.
-/// Slots 4+ are f32 epilogue tensors, in first-use order by IR ValueId (except
-/// the optional SDPA parameter, which has its own ABI). Bias and scale use the
-/// output channel (N for linear, C for convolution, periodic for elementwise);
-/// residual uses the flat output index. Argmax takes the first tie.
-/// GPU callers bind all buffers declared by the template and use the backend's
-/// dispatch geometry. No output may alias an input.
+/// Stable runtime/tuner launch contract. Those consumers switch over the
+/// complete tag set and serialize it in CPU launch parameters. Extend it
+/// explicitly at the codegen boundary instead of changing that ABI.
 pub const KernelSpec = union(enum) {
     matvec_quant: Matvec,
     matmul_tiled: Matmul,
@@ -209,7 +270,50 @@ pub const KernelSpec = union(enum) {
     probe_bandwidth: u32,
     probe_fma: ProbeFma,
 
+    pub fn codegen(self: KernelSpec) CodegenSpec {
+        return switch (self) {
+            inline else => |p, tag| @unionInit(CodegenSpec, @tagName(tag), p),
+        };
+    }
+
     pub fn epilogue(self: KernelSpec) EpilogueChain {
+        return self.codegen().epilogue();
+    }
+
+    pub fn outputLen(self: KernelSpec) Error!u32 {
+        return self.codegen().outputLen();
+    }
+};
+
+/// Tensor buffers are row-major, dense, and zero-based. GPU slot 0 is output
+/// (usually f32), 1 is input, 2 is RHS / K / weights, and 3 is V or u32
+/// indices. Argmax outputs u32; copy treats input/output as raw 32-bit words.
+/// Linear weight rows are [N,K] and little-endian;
+/// for SPIR-V, pad only the *end of the weight buffer* to a multiple of four
+/// bytes. Align Metal weight bindings to at least 8 bytes for half4 loads.
+/// Slots 4+ are f32 epilogue tensors, in first-use order by IR ValueId (except
+/// the optional SDPA parameter, which has its own ABI). Bias and scale use the
+/// output channel (N for linear, C for convolution, periodic for elementwise);
+/// residual uses the flat output index. Argmax takes the first tie.
+/// GPU callers bind all buffers declared by the template and use the backend's
+/// dispatch geometry. No output may alias an input.
+pub const CodegenSpec = union(enum) {
+    matvec_quant: Matvec,
+    matmul_tiled: Matmul,
+    conv2d_direct: Conv2d,
+    elementwise: Elementwise,
+    reduce_norm: Reduce,
+    sdpa_decode: Sdpa,
+    grouped_matmul: GroupedMatmul,
+    scan_linear: ScanLinear,
+    orth_transform: OrthTransform,
+    sdpa: Attention,
+    gather: Gather,
+    tensor: Tensor,
+    probe_bandwidth: u32,
+    probe_fma: ProbeFma,
+
+    pub fn epilogue(self: CodegenSpec) EpilogueChain {
         return switch (self) {
             .matvec_quant => |p| p.epilogue,
             .matmul_tiled => |p| p.epilogue,
@@ -220,7 +324,7 @@ pub const KernelSpec = union(enum) {
     }
 
     /// Logical output elements, after validating all indexing and codec limits.
-    pub fn outputLen(self: KernelSpec) Error!u32 {
+    pub fn outputLen(self: CodegenSpec) Error!u32 {
         try validateEpilogue(self.epilogue());
         return switch (self) {
             .matvec_quant => |p| blk: {
@@ -278,6 +382,40 @@ pub const KernelSpec = union(enum) {
                     (p.runtime_visible and (!p.causal or p.position_slot)) or !std.math.isFinite(p.scale)) return error.InvalidShape;
                 break :blk try product(&.{ p.q_heads, p.head_dim });
             },
+            .grouped_matmul => |p| blk: {
+                _ = try product(&.{ p.tokens, p.k });
+                _ = try product(&.{ p.tokens, p.top_k });
+                const bank_bytes = try matrixBytes(p.codec_id, p.k, p.n);
+                if (p.experts == 0 or @as(u64, bank_bytes) * p.experts > std.math.maxInt(u32) - 3) return error.InvalidShape;
+                _ = try product(&.{ p.experts, p.n, p.k });
+                break :blk try product(&.{ p.tokens, if (p.weighted_reduce) 1 else p.top_k, p.n });
+            },
+            .scan_linear => |p| blk: {
+                if (p.state_width == 0 or p.state_width > ScanLinear.max_state_width) return error.InvalidShape;
+                if (p.delta_rule) {
+                    _ = try product(&.{ p.steps, p.state_width });
+                } else {
+                    _ = try product(&.{ p.steps, p.channels, p.state_width, 3 });
+                }
+                break :blk try product(&.{ p.steps, p.channels });
+            },
+            .orth_transform => |p| try product(&.{ p.rows, p.width() }),
+            .sdpa => |p| blk: {
+                const rows = try product(&.{ p.tokens, p.kv_heads });
+                if (p.q_heads % p.kv_heads != 0 or p.head_dim > 1024 or !std.math.isFinite(p.scale) or
+                    (p.causal and @as(u64, p.query_base) + p.queries > p.tokens) or
+                    p.splits == 0 or p.splits > p.tokens or (p.pass == .complete and p.splits != 1)) return error.InvalidShape;
+                switch (p.kv_codec) {
+                    .f32, .bf16, .gguf_q4_0, .gguf_q8_0 => try weightsFit(p.kv_codec, p.head_dim, rows),
+                    else => return error.UnsupportedCodec,
+                }
+                const len = try product(&.{ p.queries, p.q_heads, p.head_dim });
+                if (p.pass != .complete) {
+                    const scratch = try product(&.{ p.queries, p.q_heads, p.splits, p.head_dim + 2 });
+                    if (p.pass == .partial) break :blk scratch;
+                }
+                break :blk len;
+            },
             .gather => |p| blk: {
                 _ = try product(&.{ p.rows, p.width });
                 break :blk try product(&.{ p.count, p.width });
@@ -310,22 +448,45 @@ fn product(values: []const u32) Error!u32 {
 }
 
 pub fn geometry(codec: CodecId) Error!core.quant_codec.BlockGeometry {
-    const elems: u32, const bytes: u32 = switch (codec) {
-        .f32 => .{ 1, 4 },
-        .f16, .bf16 => .{ 1, 2 },
-        .gguf_q4_0 => .{ 32, 18 },
-        .gguf_q8_0 => .{ 32, 34 },
-        .gguf_q4_k => .{ 256, 144 },
-        .gguf_q6_k => .{ 256, 210 },
-        else => return error.UnsupportedCodec,
-    };
-    return .{ .block_elems = elems, .block_bytes = bytes };
+    // A reference descriptor need not have executable lowerings (for
+    // example, a format whose auxiliary table must be supplied externally).
+    switch (codec) {
+        .f32,
+        .f16,
+        .bf16,
+        .gguf_q4_0,
+        .gguf_q8_0,
+        .gguf_q4_k,
+        .gguf_q6_k,
+        .fp8_e4m3,
+        .fp8_e5m2,
+        .nvfp4_e2m1,
+        .mxfp4_e2m1,
+        .ternary_i2_s,
+        .ternary_tq1_0,
+        .ternary_tq2_0,
+        => {},
+        else => if (core.quant_codec.exl3Rate(codec) == null) return error.UnsupportedCodec,
+    }
+    return (core.quant_codec.lookup(codec) orelse return error.UnsupportedCodec).geometry;
+}
+
+/// Byte count of a single [N,K] matrix (no inter-row or inter-matrix padding).
+/// Trellis codecs are laid out in [K/16,N/16] tiles, not logical rows.
+/// Reserve up to three bytes at the end for an aligned SPIR-V word load.
+pub fn matrixBytes(codec: CodecId, k: u32, n: u32) Error!u32 {
+    const g = try geometry(codec);
+    const elements = try product(&.{ k, n });
+    const bytes = if (core.quant_codec.exl3Rate(codec) != null) blk: {
+        if (k % 16 != 0 or n % 16 != 0) return error.InvalidShape;
+        break :blk g.rowBytes(elements) catch return error.InvalidShape;
+    } else (g.rowBytes(k) catch return error.InvalidShape) * n;
+    if (bytes > std.math.maxInt(u32) - 3) return error.InvalidShape;
+    return @intCast(bytes);
 }
 
 fn weightsFit(codec: CodecId, k: u32, n: u32) Error!void {
-    const row = (try geometry(codec)).rowBytes(k) catch return error.InvalidShape;
-    _ = try product(&.{ k, n });
-    if (row * n > std.math.maxInt(u32) - 3) return error.InvalidShape;
+    _ = try matrixBytes(codec, k, n);
 }
 
 pub fn bindingValue(op: ir.EpilogueOp) ?ir.ValueId {
@@ -381,10 +542,21 @@ fn ceilDiv(x: u32, y: u32) u32 {
     return x / y + @intFromBool(x % y != 0);
 }
 
+fn matrixTile(p: Matmul) bool {
+    // Include the default runtime schedule, padding the four-row tile to
+    // the native extent. Leave the other tile choices on the generic path.
+    return p.tile_n == 8 and ((p.tile_m == 8 and p.tile_k == 8) or
+        (p.m >= 4 and p.tile_m == 4 and p.tile_k == 32));
+}
+
 /// Use dispatchThreadgroups (full groups), not a non-uniform dispatchThreads.
 /// simd_width is the pipeline's threadExecutionWidth; check local size against
 /// maxTotalThreadsPerThreadgroup before launching an autotuning candidate.
 pub fn dispatch(spec: KernelSpec, simd_width: u32) Error!Dispatch {
+    return dispatchCodegen(spec.codegen(), simd_width);
+}
+
+pub fn dispatchCodegen(spec: CodegenSpec, simd_width: u32) Error!Dispatch {
     const n = try spec.outputLen();
     if (simd_width != 32 and simd_width != 64) return error.InvalidShape;
     switch (spec) {
@@ -398,12 +570,19 @@ pub fn dispatch(spec: KernelSpec, simd_width: u32) Error!Dispatch {
             const gx = ceilDiv(p.n, p.tile_n);
             const gy = ceilDiv(p.m, p.tile_m);
             if (@as(u64, gx) * p.tile_n > 1 << 32 or @as(u64, gy) * p.tile_m > 1 << 32) return error.InvalidShape;
-            return .{ .groups = .{ gx, gy, 1 }, .local = .{ p.tile_n, p.tile_m, 1 } };
+            return .{ .groups = .{ gx, gy, 1 }, .local = if (matrixTile(p)) .{ simd_width, 1, 1 } else .{ p.tile_n, p.tile_m, 1 } };
         },
         .reduce_norm => |p| if (p.kind != .max_pool2d) return .{ .groups = .{ p.rows, 1, 1 }, .local = .{ simd_width, 1, 1 } },
         .sdpa_decode => |p| {
             if (p.head_dim > 1024) return error.InvalidShape;
             return .{ .groups = .{ p.q_heads, 1, 1 }, .local = .{ simd_width, 1, 1 } };
+        },
+        .grouped_matmul => return .{ .groups = .{ n, 1, 1 }, .local = .{ simd_width, 1, 1 } },
+        .scan_linear => |p| return .{ .groups = .{ p.channels, 1, 1 }, .local = .{ simd_width, 1, 1 } },
+        .orth_transform => |p| return .{ .groups = .{ p.rows, 1, 1 }, .local = .{ p.width(), 1, 1 } },
+        .sdpa => |p| return .{
+            .groups = .{ p.queries * p.q_heads, if (p.pass == .partial) p.splits else 1, 1 },
+            .local = .{ simd_width, 1, 1 },
         },
         .probe_bandwidth => return .{ .groups = .{ ceilDiv(ceilDiv(n, 4), simd_width), 1, 1 }, .local = .{ simd_width, 1, 1 } },
         .tensor => |p| return .{ .groups = .{ ceilDiv(p.workItems(n), simd_width), 1, 1 }, .local = .{ simd_width, 1, 1 } },
@@ -429,7 +608,12 @@ const Source = struct {
 
 /// The returned source is owned by the caller. No subprocess or device is used.
 pub fn emit(allocator: std.mem.Allocator, spec: KernelSpec) (Error || std.mem.Allocator.Error)![]u8 {
-    _ = try dispatch(spec, 32);
+    return emitCodegen(allocator, spec.codegen());
+}
+
+/// In-memory emission for the full v2.1 operator contract.
+pub fn emitCodegen(allocator: std.mem.Allocator, spec: CodegenSpec) (Error || std.mem.Allocator.Error)![]u8 {
+    _ = try dispatchCodegen(spec, 32);
     var s: Source = .{ .allocator = allocator };
     defer s.bytes.deinit(allocator);
     try s.write(
@@ -454,6 +638,10 @@ pub fn emit(allocator: std.mem.Allocator, spec: KernelSpec) (Error || std.mem.Al
         .elementwise => |p| try emitElementwise(&s, p),
         .reduce_norm => |p| try emitReduce(&s, p),
         .sdpa_decode => |p| try emitSdpa(&s, p),
+        .grouped_matmul => |p| try emitGroupedMatmul(&s, p),
+        .scan_linear => |p| try emitScan(&s, p),
+        .orth_transform => |p| try emitOrth(&s, p),
+        .sdpa => |p| try emitAttention(&s, p),
         .tensor => |p| try emitTensor(&s, p),
         .gather => |p| {
             try s.constant("WIDTH", p.width);
@@ -567,17 +755,62 @@ fn weightType(codec: CodecId) []const u8 {
     };
 }
 
-fn emitWeight(s: *Source, codec: CodecId, k: u32) !void {
+fn emitWeight(s: *Source, codec: CodecId, k: u32, n: u32) !void {
     try s.constant("K", k);
+    if (core.quant_codec.exl3Rate(codec)) |rate| {
+        try s.constant("TILE_COLS", n / 16);
+        try s.constant("RATE", rate);
+        try s.write(
+            \\inline uint word_le(device const uchar* p) {
+            \\    return uint(p[0]) | (uint(p[1]) << 8u) | (uint(p[2]) << 16u) | (uint(p[3]) << 24u);
+            \\}
+            \\inline float weight(device const uchar* w, uint row, uint j) {
+            \\    uint nt = row / 16u, n = row % 16u, k = j % 16u;
+            \\    uint tile = (nt / TILE_COLS) * (K / 16u) * TILE_COLS + (j/16u)*TILE_COLS + nt%TILE_COLS;
+            \\    device const uchar* b = w + tile * (16u*RATE);
+            \\    uint lane = (n % 8u)*4u + (k/2u)%4u;
+            \\    uint elem = (n/8u)*4u + (k/8u)*2u + k%2u;
+            \\    uint start = (lane*4u*RATE + (elem+1u)*RATE/2u + 128u*RATE - 16u) % (128u*RATE);
+            \\    uint index = start/32u, shift = start%32u;
+            \\    uint a = word_le(b + 4u*index), z = word_le(b + 4u*((index+1u)%(4u*RATE)));
+            \\    uint state = ((a << shift) | select(z >> ((32u-shift)&31u), 0u, shift==0u)) >> 16u;
+            \\    uint x = state * 0x83dcd12du;
+            \\    uint sum = (x&255u) + ((x>>8u)&255u) + ((x>>16u)&255u) + (x>>24u);
+            \\    int numerator = int(1024u+sum)*1774 - 1329*2048;
+            \\    return float(half(float(numerator)*0x1p-18f));
+            \\}
+            \\
+        );
+        return;
+    }
+    if (codec == .fp8_e4m3 or codec == .nvfp4_e2m1) try s.write(
+        \\inline float e4m3(uint byte) {
+        \\    uint e = (byte >> 3u) & 15u, m = byte & 7u;
+        \\    uint normal = ((e+120u) << 23u) | (m << 20u);
+        \\    uint bits = select(normal, as_type<uint>(float(m)*0x1p-9f), e==0u);
+        \\    bits = select(bits, 0x7fc00000u, (byte&127u)==127u);
+        \\    return as_type<float>(bits | ((byte&128u)<<24u));
+        \\}
+        \\
+    );
+    if (codec == .nvfp4_e2m1 or codec == .mxfp4_e2m1) try s.write(
+        \\constant uint E2M1[8] = {0u, 0x3f000000u, 0x3f800000u, 0x3fc00000u,
+        \\    0x40000000u, 0x40400000u, 0x40800000u, 0x40c00000u};
+        \\inline float e2m1(uint nibble) {
+        \\    return as_type<float>(E2M1[nibble&7u] | ((nibble&8u)<<28u));
+        \\}
+        \\
+    );
+    if (codec == .ternary_tq1_0) try s.write("constant uint POW3[5] = {1u, 3u, 9u, 27u, 81u};\n");
     switch (codec) {
         .f32 => try s.write("inline float weight(device const float* w, uint row, uint j) { return w[row*K+j]; }\n"),
         .f16 => try s.write("inline float weight(device const half* w, uint row, uint j) { return float(w[row*K+j]); }\n"),
         .bf16 => try s.write("inline float weight(device const ushort* w, uint row, uint j) { return as_type<float>(uint(w[row*K+j]) << 16u); }\n"),
         else => {
             const g = try geometry(codec);
-            try s.constant("ROW_BYTES", @intCast(g.rowBytes(k) catch unreachable));
             try s.constant("BLOCK_BYTES", g.block_bytes);
             try s.constant("BLOCK_ELEMS", g.block_elems);
+            try s.write("constant uint ROW_BYTES = (K/BLOCK_ELEMS)*BLOCK_BYTES;\n");
             try s.write(
                 \\inline float half_le(device const uchar* p) {
                 \\    return float(as_type<half>(ushort(uint(p[0]) | (uint(p[1]) << 8u))));
@@ -588,6 +821,40 @@ fn emitWeight(s: *Source, codec: CodecId, k: u32) !void {
                 \\
             );
             try s.write(switch (codec) {
+                .fp8_e4m3 => "    return e4m3(b[i]);\n",
+                .fp8_e5m2 => "    return float(as_type<half>(ushort(uint(b[i])<<8u)));\n",
+                .nvfp4_e2m1 =>
+                \\    uint q = uint(b[1u+i/2u]) >> (4u*(i%2u));
+                \\    return e4m3(b[0]) * e2m1(q);
+                \\
+                ,
+                .mxfp4_e2m1 =>
+                \\    uint e = b[0], q = uint(b[1u+i%16u]) >> (4u*(i/16u));
+                \\    uint bits = select((e-1u)<<23u, 0x00200000u << (e&1u), e<2u);
+                \\    float value = (as_type<float>(bits)*2.0f)*e2m1(q);
+                \\    return select(value, as_type<float>(0x7fc00000u), e==255u);
+                \\
+                ,
+                .ternary_i2_s =>
+                \\    uint q = (uint(b[i%32u]) >> (6u-2u*(i/32u))) & 3u;
+                \\    return select(float(int(q)-1), as_type<float>(0x7fc00000u), q==3u);
+                \\
+                ,
+                .ternary_tq1_0 =>
+                \\    uint offset = select(i, i-160u, i>=160u);
+                \\    uint digit = select(offset/32u, offset/16u, i>=160u);
+                \\    uint pos = select(i%32u, 32u+offset%16u, i>=160u);
+                \\    digit = select(digit, (i-240u)/4u, i>=240u);
+                \\    pos = select(pos, 48u+i%4u, i>=240u);
+                \\    uint q = (uint(b[pos])*POW3[digit]) & 255u;
+                \\    return half_le(b+52u)*float(int((q*3u)>>8u)-1);
+                \\
+                ,
+                .ternary_tq2_0 =>
+                \\    uint q = (uint(b[(i/128u)*32u+i%32u]) >> (2u*((i/32u)%4u))) & 3u;
+                \\    return half_le(b+64u)*float(int(q)-1);
+                \\
+                ,
                 .gguf_q4_0 =>
                 \\    uint q = (uint(b[2u+i%16u]) >> (4u*(i/16u))) & 15u;
                 \\    return half_le(b) * float(int(q)-8);
@@ -623,12 +890,13 @@ fn emitWeight(s: *Source, codec: CodecId, k: u32) !void {
 }
 
 fn emitMatvec(s: *Source, p: Matvec) !void {
-    try emitWeight(s, p.codec_id, p.k);
+    try emitWeight(s, p.codec_id, p.k, p.n);
     try s.constant("N", p.n);
     try s.constant("ROWS", p.rows_per_wg);
     try s.constant("SPLIT", p.split_k);
-    const vector = (p.codec_id == .f32 or p.codec_id == .f16) and p.k % 4 == 0 and p.split_k <= p.k / 4;
-    try s.write(if (vector) "constant uint UNITS = K / 4u;\n" else "constant uint UNITS = K;\n");
+    const vector = (p.codec_id == .f32 or p.codec_id == .f16 or p.codec_id == .bf16) and p.k % 4 == 0 and p.split_k <= p.k / 4;
+    const q4k_vector = p.codec_id == .gguf_q4_k and p.split_k <= p.k / 16;
+    try s.constant("UNITS", p.k / @as(u32, if (vector) 4 else if (q4k_vector) 16 else 1));
     const b = try epilogueBindings(p.epilogue);
     try s.print("kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]], device const {s}* w [[buffer(2)]]", .{weightType(p.codec_id)});
     try epiArguments(s, b);
@@ -645,18 +913,41 @@ fn emitMatvec(s: *Source, p: Matvec) !void {
         \\
     );
     if (vector) {
-        const vtype = if (p.codec_id == .f32) "packed_float4" else "half4";
+        const vtype, const load4 = switch (p.codec_id) {
+            .f32 => .{ "packed_float4", "float4(row4[j])" },
+            .f16 => .{ "half4", "float4(row4[j])" },
+            .bf16 => .{ "ushort4", "as_type<float4>(uint4(row4[j]) << 16u)" },
+            else => unreachable,
+        };
         try s.print(
             \\        device const {s}* row4 = (device const {s}*)w + row * UNITS;
             \\        device const packed_float4* x4 = (device const packed_float4*)x;
             \\        for (uint j = begin + lane; j < end;) {{
-            \\            total += dot(float4(row4[j]), float4(x4[j]));
+            \\            total += dot({s}, float4(x4[j]));
             \\            if (end - j <= lanes) break;
             \\            j += lanes;
             \\        }}
             \\
-        , .{ vtype, vtype });
-    } else try s.write(
+        , .{ vtype, vtype, load4 });
+    } else if (q4k_vector) try s.write(
+        \\        device const packed_float4* x4 = (device const packed_float4*)x;
+        \\        for (uint j = begin + lane; j < end;) {
+        \\            device const uchar* b = w + row*ROW_BYTES + (j/16u)*BLOCK_BYTES;
+        \\            uint i = j%16u, g = i/2u, qshift = 4u*(g%2u);
+        \\            uint lo = b[4u+g%4u], hi = b[8u+g%4u], mid = b[12u+g%4u];
+        \\            uint sc = g < 4u ? lo & 63u : (mid & 15u) | ((lo >> 6u) << 4u);
+        \\            uint mn = g < 4u ? hi & 63u : (mid >> 4u) | ((hi >> 6u) << 4u);
+        \\            float d = half_le(b)*float(sc), m = half_le(b+2u)*float(mn);
+        \\            uint4 bits = uint4(*((device const packed_uint4*)(b+16u+(g/2u)*32u+(i%2u)*16u)));
+        \\            for (uint u = 0u; u < 4u; ++u) {
+        \\                float4 q = float4((uint4(bits[u]) >> (uint4(0u,8u,16u,24u)+qshift)) & 15u);
+        \\                total += dot(d*q-m, float4(x4[4u*j+u]));
+        \\            }
+        \\            if (end - j <= lanes) break;
+        \\            j += lanes;
+        \\        }
+        \\
+    ) else try s.write(
         \\        for (uint j = begin + lane; j < end;) {
         \\            total = fma(weight(w, row, j), x[j], total);
         \\            if (end - j <= lanes) break;
@@ -678,7 +969,8 @@ fn emitMatvec(s: *Source, p: Matvec) !void {
 }
 
 fn emitMatmul(s: *Source, p: Matmul) !void {
-    try emitWeight(s, p.codec_id, p.k);
+    if (matrixTile(p)) return emitCooperativeMatmul(s, p);
+    try emitWeight(s, p.codec_id, p.k, p.n);
     try s.constant("M", p.m);
     try s.constant("N", p.n);
     try s.constant("TM", p.tile_m);
@@ -713,6 +1005,48 @@ fn emitMatmul(s: *Source, p: Matmul) !void {
         \\
     );
     try finish(s, p.epilogue, b, "i", "n");
+}
+
+fn emitCooperativeMatmul(s: *Source, p: Matmul) !void {
+    try s.write("#include <metal_simdgroup_matrix>\n");
+    try emitWeight(s, p.codec_id, p.k, p.n);
+    try s.constant("M", p.m);
+    try s.constant("N", p.n);
+    try s.constant("TM", p.tile_m);
+    const b = try epilogueBindings(p.epilogue);
+    try s.print("kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]], device const {s}* w [[buffer(2)]]", .{weightType(p.codec_id)});
+    try epiArguments(s, b);
+    try s.write(
+        \\, uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]]) {
+        \\    threadgroup float a[8*9], b[8*9];
+        \\    simdgroup_float8x8 sum = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+        \\    for (uint k = 0u; k < K;) {
+        \\        uint span = min(8u, K-k);
+        \\        for (uint t = lane; t < 64u; t += lanes) {
+        \\            uint major = t/8u, minor = t%8u;
+        \\            uint m = group.y*TM+major, n = group.x*8u+major;
+        \\            a[major*9u+minor] = major < TM && m < M && minor < span ? x[m*K+k+minor] : 0.0f;
+        \\            b[major*9u+minor] = n < N && minor < span ? weight(w, n, k+minor) : 0.0f;
+        \\        }
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        simdgroup_float8x8 lhs, rhs;
+        \\        simdgroup_load(lhs, a, 9u);
+        \\        simdgroup_load(rhs, b, 9u, ulong2(0), true);
+        \\        simdgroup_multiply_accumulate(sum, lhs, rhs, sum);
+        \\        simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\        k += span;
+        \\    }
+        \\    simdgroup_store(sum, a, 9u);
+        \\    simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\    for (uint t = lane; t < 8u*TM; t += lanes) {
+        \\        uint m = group.y*TM+t/8u, n = group.x*8u+t%8u;
+        \\        if (m >= M || n >= N) continue;
+        \\        uint i = m*N+n;
+        \\        float v = a[t/8u*9u+t%8u];
+        \\
+    );
+    try finish(s, p.epilogue, b, "i", "n");
+    try s.write("}\n");
 }
 
 fn spatialConstants(s: *Source, ih: u32, iw: u32, kh: u32, kw: u32, stride: [2]u32, pad: [2]u32, out: [2]u32) !void {
@@ -820,7 +1154,7 @@ fn emitTensor(s: *Source, t: Tensor) !void {
         .decode, .gather_rows => {
             const codec = if (t == .decode) t.decode.codec_id else t.gather_rows.codec_id;
             const width = if (t == .decode) t.decode.width else t.gather_rows.width;
-            try emitWeight(s, codec, width);
+            try emitWeight(s, codec, width, if (t == .decode) t.decode.rows else t.gather_rows.rows);
             if (t == .gather_rows) try s.constant("ROWS", t.gather_rows.rows);
             try s.print("kernel void zord_kernel(device float* out [[buffer(0)]], device const {s}* x [[buffer(1)]],\n", .{weightType(codec)});
             if (t == .gather_rows) try s.write("                        device const uint* indices [[buffer(3)]],\n");
@@ -976,6 +1310,197 @@ fn emitReduce(s: *Source, p: Reduce) !void {
         },
         .max_pool2d => unreachable,
     }
+    try s.write("}\n");
+}
+
+fn emitGroupedMatmul(s: *Source, p: GroupedMatmul) !void {
+    try emitWeight(s, p.codec_id, p.k, p.n);
+    try s.constant("N", p.n);
+    try s.constant("EXPERTS", p.experts);
+    try s.constant("TOP_K", p.top_k);
+    try s.print("kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]], device const {s}* bank [[buffer(2)]], device const uint* indices [[buffer(3)]],\n", .{weightType(p.codec_id)});
+    if (p.weighted_reduce) try s.write("    device const float* weights [[buffer(4)]],\n");
+    try s.write(
+        \\    uint i [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]]) {
+        \\    uint row = i % N;
+        \\
+    );
+    if (p.weighted_reduce) try s.write(
+        \\    uint token = i / N;
+        \\    uint first = token * TOP_K, last = first + TOP_K;
+        \\
+    ) else try s.write(
+        \\    uint first = i / N, last = first + 1u;
+        \\    uint token = first / TOP_K;
+        \\
+    );
+    try s.write(
+        \\    float sum = 0.0f;
+        \\    for (uint route = first; route < last; ++route) {
+        \\        uint expert = indices[route];
+        \\        if (expert >= EXPERTS) continue;
+        \\        float partial = 0.0f;
+        \\        for (uint j = lane; j < K; j += min(lanes, K-j))
+        \\            partial = fma(x[token*K+j], weight(bank, expert*N+row, j), partial);
+        \\        float dot = simd_sum(partial);
+        \\
+    );
+    try s.write(if (p.weighted_reduce) "        sum = fma(dot, weights[route], sum);\n" else "        sum = dot;\n");
+    try s.write("    }\n    if (lane == 0u) out[i] = sum;\n}\n");
+}
+
+fn emitOrth(s: *Source, p: OrthTransform) !void {
+    try s.constant("WIDTH", p.width());
+    try s.print("constant float NORMALIZE = {e}f;\n", .{1 / @sqrt(@as(f32, @floatFromInt(p.width())))});
+    try s.write(
+        \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
+        \\    uint row [[threadgroup_position_in_grid]], uint j [[thread_index_in_threadgroup]]) {
+        \\    threadgroup float stage[WIDTH];
+        \\    uint i = row*WIDTH+j;
+        \\    float v = x[i];
+        \\    stage[j] = v;
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    for (uint stride = 1u; stride < WIDTH; stride *= 2u) {
+        \\        float other = stage[j ^ stride];
+        \\        v = (j & stride) ? other-v : v+other;
+        \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        stage[j] = v;
+        \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    }
+        \\    out[i] = v*NORMALIZE;
+        \\}
+        \\
+    );
+}
+
+fn emitScan(s: *Source, p: ScanLinear) !void {
+    try s.constant("STEPS", p.steps);
+    try s.constant("CHANNELS", p.channels);
+    try s.constant("WIDTH", p.state_width);
+    try s.constant("CHUNKS", ceilDiv(p.state_width, 32));
+    try s.write(
+        \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
+        \\    device const float* rhs [[buffer(2)]], device const float* coeff [[buffer(3)]],
+        \\    uint channel [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]]) {
+        \\    float state[CHUNKS] = {};
+        \\    for (uint i = 0u; i < STEPS; ++i) {
+        \\
+    );
+    try s.write(if (p.reverse) "        uint t = STEPS-1u-i;\n" else "        uint t = i;\n");
+    try s.write("        uint base = t*CHANNELS+channel;\n        float y = 0.0f;\n");
+    if (p.delta_rule) try s.write(
+        \\        float predicted = 0.0f;
+        \\        for (uint j = lane, c = 0u; j < WIDTH; j += lanes, ++c)
+        \\            predicted = fma(state[c], x[t*WIDTH+j], predicted);
+        \\        float delta = rhs[base] - simd_sum(predicted);
+        \\        for (uint j = lane, c = 0u; j < WIDTH; j += lanes, ++c) {
+        \\            float k = x[t*WIDTH+j];
+        \\            state[c] = fma(k, delta, coeff[t]*state[c]);
+        \\            y = fma(state[c], k, y);
+        \\        }
+        \\        y = simd_sum(y);
+        \\
+    ) else try s.write(
+        \\        float input = x[base];
+        \\        for (uint j = lane, c = 0u; j < WIDTH; j += lanes, ++c) {
+        \\            uint iabc = (base*WIDTH+j)*3u;
+        \\            state[c] = fma(rhs[iabc], state[c], rhs[iabc+1u]*input);
+        \\            y = fma(rhs[iabc+2u], state[c], y);
+        \\        }
+        \\        y = fma(coeff[channel], input, simd_sum(y));
+        \\
+    );
+    try s.write("        if (lane == 0u) out[base] = y;\n    }\n}\n");
+}
+
+fn emitAttention(s: *Source, p: Attention) !void {
+    try s.constant("D", p.head_dim);
+    try s.constant("SPLITS", p.splits);
+    try s.write("inline float shifted_exp(float score, float top) { return exp(score == top ? 0.0f : score-top); }\n");
+    if (p.pass == .combine) {
+        try s.write(
+            \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* partials [[buffer(1)]],
+            \\    uint qh [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]]) {
+            \\    uint base = qh*SPLITS*(D+2u);
+            \\    float top = -INFINITY;
+            \\    for (uint s = 0u; s < SPLITS; ++s) {
+            \\        uint b = base+s*(D+2u);
+            \\        if (partials[b+D+1u] > 0.0f) top = max(top, partials[b+D]);
+            \\    }
+            \\    float acc[(D+31u)/32u] = {}, den = 0.0f;
+            \\    for (uint s = 0u; s < SPLITS; ++s) {
+            \\        uint b = base+s*(D+2u);
+            \\        float l = partials[b+D+1u];
+            \\        if (l > 0.0f) {
+            \\            float factor = shifted_exp(partials[b+D], top);
+            \\            den = fma(l, factor, den);
+            \\            for (uint d = lane, c = 0u; d < D; d += lanes, ++c)
+            \\                acc[c] = fma(partials[b+d], factor, acc[c]);
+            \\        }
+            \\    }
+            \\    for (uint d = lane, c = 0u; d < D; d += lanes, ++c) out[qh*D+d] = den > 0.0f ? acc[c]/den : 0.0f;
+            \\}
+            \\
+        );
+        return;
+    }
+    try emitWeight(s, p.kv_codec, p.head_dim, p.tokens * p.kv_heads);
+    try s.constant("QH", p.q_heads);
+    try s.constant("KV", p.kv_heads);
+    try s.constant("KEYS", p.tokens);
+    try s.constant("CHUNKS", ceilDiv(p.head_dim, 32));
+    if (p.causal) try s.constant("QUERY_BASE", p.query_base);
+    try s.print("constant float SCALE = {e}f;\n", .{p.factor()});
+    try s.print(
+        \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* q [[buffer(1)]],
+        \\    device const {s}* k [[buffer(2)]], device const {s}* v [[buffer(3)]],
+        \\    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]]) {{
+        \\    uint qh = group.x, split = group.y, kvh = (qh % QH)/(QH/KV);
+        \\    uint size = KEYS/SPLITS, extra = KEYS%SPLITS;
+        \\    uint begin = split*size + min(split, extra);
+        \\    uint end = begin + size + uint(split < extra);
+        \\
+    , .{ weightType(p.kv_codec), weightType(p.kv_codec) });
+    if (p.causal) try s.write("    end = min(end, QUERY_BASE + qh/QH + 1u);\n");
+    try s.write(
+        \\    float acc[CHUNKS] = {}, query[CHUNKS] = {};
+        \\    for (uint d = lane, c = 0u; d < D; d += lanes, ++c) query[c] = q[qh*D+d];
+        \\    float top = -INFINITY, den = 0.0f;
+        \\    for (uint t = begin; t < end;) {
+        \\        uint steps = min(8u, end-t);
+        \\        float logits[8], next = top;
+        \\        for (uint i = 0u; i < steps; ++i) {
+        \\            uint key = (t+i)*KV+kvh;
+        \\            float dot = 0.0f;
+        \\            for (uint d = lane, c = 0u; d < D; d += lanes, ++c)
+        \\                dot = fma(query[c], weight(k, key, d), dot);
+        \\            logits[i] = simd_sum(dot)*SCALE;
+        \\            next = max(next, logits[i]);
+        \\        }
+        \\        float old = t == begin ? 0.0f : shifted_exp(top, next);
+        \\        den *= old;
+        \\        for (uint d = lane, c = 0u; d < D; d += lanes, ++c) acc[c] *= old;
+        \\        for (uint i = 0u; i < steps; ++i) {
+        \\            float w = shifted_exp(logits[i], next);
+        \\            den += w;
+        \\            uint key = (t+i)*KV+kvh;
+        \\            for (uint d = lane, c = 0u; d < D; d += lanes, ++c)
+        \\                acc[c] = fma(w, weight(v, key, d), acc[c]);
+        \\        }
+        \\        top = next;
+        \\        t += steps;
+        \\    }
+        \\
+    );
+    if (p.pass == .partial) try s.write(
+        \\    uint base = (qh*SPLITS+split)*(D+2u);
+        \\    for (uint d = lane, c = 0u; d < D; d += lanes, ++c) out[base+d] = acc[c];
+        \\    if (lane == 0u) { out[base+D] = top; out[base+D+1u] = den; }
+        \\
+    ) else try s.write(
+        \\    for (uint d = lane, c = 0u; d < D; d += lanes, ++c) out[qh*D+d] = den > 0.0f ? acc[c]/den : 0.0f;
+        \\
+    );
     try s.write("}\n");
 }
 

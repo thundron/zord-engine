@@ -1,5 +1,5 @@
-//! Header-only safetensors to ZordIR weight bindings. No payload reads, mappings,
-//! model topology, or decoder setup. The caller retains access to each shard.
+//! Safetensors/HPLE structural ingestion. Headers describe immutable file
+//! ranges; topology lowering does not decode or copy any weight payload.
 const std = @import("std");
 const v2 = @import("v2");
 const ir = v2.ir;
@@ -25,6 +25,9 @@ pub const Weight = struct {
     /// As declared in the file; these can differ from desc's logical shape/type.
     storage_shape: ir.Shape,
     storage_dtype: ir.DType,
+    /// The IR lacks i64. Preserve these wire values as little-endian pairs
+    /// of u32 words (only the external HPLE address generation uses them).
+    wire_i64: bool = false,
     /// id is invalid until inserted in a graph. Offsets are absolute file byte offsets.
     desc: ir.TensorDesc,
 };
@@ -176,22 +179,30 @@ const fields = std.StaticStringMap(TensorField).initComptime(.{
     .{ "dtype", .dtype }, .{ "shape", .shape }, .{ "data_offsets", .data_offsets },
 });
 
-const dtypes = std.StaticStringMap(ir.DType).initComptime(.{
-    .{ "BOOL", .bool_ },
-    .{ "U8", .u8 },
-    .{ "I8", .i8 },
-    .{ "U16", .u16 },
-    .{ "I16", .i16 },
-    .{ "U32", .u32 },
-    .{ "I32", .i32 },
-    .{ "F16", .f16 },
-    .{ "BF16", .bf16 },
-    .{ "F32", .f32 },
-    .{ "F8_E4M3", .f8_e4m3 },
-    .{ "F8_E4M3FN", .f8_e4m3 },
-    .{ "F8_E5M2", .f8_e5m2 },
-    .{ "F4", .f4_e2m1 },
-    .{ "F4_E2M1", .f4_e2m1 },
+const WireType = enum { BOOL, U8, I8, U16, I16, U32, I32, I64, F16, BF16, F32, F8_E4M3, F8_E4M3FN, F8_E5M2, F4, F4_E2M1 };
+const dtypes = std.enums.EnumFieldStruct(WireType, ir.DType, null){
+    .BOOL = .bool_,
+    .U8 = .u8,
+    .I8 = .i8,
+    .U16 = .u16,
+    .I16 = .i16,
+    .U32 = .u32,
+    .I32 = .i32,
+    .I64 = .u32,
+    .F16 = .f16,
+    .BF16 = .bf16,
+    .F32 = .f32,
+    .F8_E4M3 = .f8_e4m3,
+    .F8_E4M3FN = .f8_e4m3,
+    .F8_E5M2 = .f8_e5m2,
+    .F4 = .f4_e2m1,
+    .F4_E2M1 = .f4_e2m1,
+};
+const wire_types = std.StaticStringMap(WireType).initComptime(blk: {
+    const tags = std.enums.values(WireType);
+    var names: [tags.len]struct { []const u8, WireType } = undefined;
+    for (tags, 0..) |tag, i| names[i] = .{ @tagName(tag), tag };
+    break :blk names;
 });
 
 fn nextMappedString(comptime T: type, map: anytype, scanner: *std.json.Scanner, allocator: Allocator, max_len: usize) !?T {
@@ -208,14 +219,14 @@ fn nextMappedString(comptime T: type, map: anytype, scanner: *std.json.Scanner, 
 
 fn parseTensor(scanner: *std.json.Scanner, allocator: Allocator, header_len: usize, name: []const u8, data_offset: u64, file_size: u64, shard: u32) !Weight {
     try expectToken(scanner, .object_begin);
-    var dtype: ?ir.DType = null;
+    var dtype: ?WireType = null;
     var shape: ?ir.Shape = null;
     var offsets: ?[2]u64 = null;
     while (try scanner.peekNextTokenType() != .object_end) {
         switch (try nextMappedString(TensorField, fields, scanner, allocator, header_len) orelse return error.UnknownTensorField) {
             .dtype => {
                 if (dtype != null) return error.DuplicateField;
-                dtype = try nextMappedString(ir.DType, dtypes, scanner, allocator, header_len) orelse return error.UnsupportedDType;
+                dtype = try nextMappedString(WireType, wire_types, scanner, allocator, header_len) orelse return error.UnsupportedDType;
             },
             .shape => {
                 if (shape != null) return error.DuplicateField;
@@ -239,16 +250,26 @@ fn parseTensor(scanner: *std.json.Scanner, allocator: Allocator, header_len: usi
         }
     }
     try expectToken(scanner, .object_end);
-    const dt = dtype orelse return error.MissingTensorField;
-    const dims = shape orelse return error.MissingTensorField;
+    const wire = dtype orelse return error.MissingTensorField;
+    const dt: ir.DType = switch (wire) {
+        inline else => |tag| @field(dtypes, @tagName(tag)),
+    };
+    const storage_dims = shape orelse return error.MissingTensorField;
+    var dims = storage_dims;
+    if (wire == .I64) {
+        if (dims.rank >= ir.max_rank) return error.UnsupportedRank;
+        dims.dims[dims.rank] = .{ .static = 2 };
+        dims.rank += 1;
+    }
     const range = offsets orelse return error.MissingTensorField;
     if (range[0] > range[1] or range[1] > file_size - data_offset) return error.InvalidOffsets;
     const bytes = range[1] - range[0];
     if (bytes != try storageBytes(dt, dims)) return error.SizeMismatch;
     return .{
         .name = name,
-        .storage_shape = dims,
+        .storage_shape = storage_dims,
         .storage_dtype = dt,
+        .wire_i64 = wire == .I64,
         .desc = .{
             .id = ir.invalid_id,
             .dtype = dt,
@@ -385,10 +406,1103 @@ fn maybeEXL3(weights: *const Weights, entry: *Weight, allocator: Allocator, scra
     const suh = try part(weights, allocator, scratch, stem, ".suh") orelse return;
     const svh = try part(weights, allocator, scratch, stem, ".svh") orelse return;
     if (!scaleMatches(suh, k) or !scaleMatches(svh, n)) return;
+    if (try part(weights, allocator, scratch, stem, ".out_scales")) |out|
+        if (!scaleMatches(out, n)) return error.InvalidTrellisScaleShape;
     const logical = ir.Shape.fromStatic(&.{ n, k });
     if (logical.staticElems() == null) return error.ShapeOverflow;
     setCodec(entry, codec, logical);
 }
+
+/// One constant, in canonical little-endian wire order. The bytes are owned
+/// by Checkpoint; the source copies them into its small inline binding arena.
+pub const Literal = struct { id: ir.ValueId, bytes: []const u8 };
+pub const Topology = struct { layers: usize, literals: []const Literal = &.{} };
+
+/// Aggregate headers before recognizing codecs, so partners can live in
+/// different shards. Weight IDs follow insertion order; physical ranges do not
+/// change when the graph uses a different logical shape or layout.
+pub const Checkpoint = struct {
+    weights: Weights,
+    mul1: std.StringHashMapUnmanaged(bool) = .empty,
+    tied_head: ?[]const u8 = null,
+    hple: ?HpleTable = null,
+
+    pub fn init(allocator: Allocator) Checkpoint {
+        return .{ .weights = .{ .arena = .init(allocator) } };
+    }
+
+    pub fn deinit(self: *Checkpoint) void {
+        self.weights.deinit();
+        self.* = undefined;
+    }
+
+    pub fn addShard(self: *Checkpoint, weights: *const Weights) !void {
+        const a = self.weights.arena.allocator();
+        if (weights.metadata("lm_head.weight")) |name| {
+            if (self.tied_head) |previous| if (!eql(previous, name)) return error.ConflictingTensorAlias;
+            self.tied_head = try a.dupe(u8, name);
+        }
+        const codebook = weights.metadata("codebook");
+        for (weights.entries()) |weight| {
+            if (self.weights.get(weight.name) != null) return error.DuplicateTensorAcrossShards;
+            var copy = weight;
+            copy.name = try a.dupe(u8, weight.name);
+            try self.weights.by_name.putNoClobber(a, copy.name, copy);
+            if (codebook) |mode| if (std.mem.endsWith(u8, copy.name, ".trellis"))
+                try self.mul1.put(a, copy.name, eql(mode, "mul1"));
+        }
+    }
+
+    pub fn setHple(self: *Checkpoint, files: FileIo, path: []const u8, shard: u32) !void {
+        if (self.hple != null) return error.AmbiguousHple;
+        self.hple = try HpleTable.read(self.weights.arena.child_allocator, files, path, shard);
+    }
+
+    /// A named token embedding plus its sibling layer stack opts into text
+    /// lowering. An unknown inventory remains weights-only. An incomplete
+    /// recognized stack fails rather than yielding a truncated executable graph.
+    pub fn build(self: *Checkpoint, graph: *ir.Graph, config: ?std.json.Value, quant_config: ?std.json.Value) !?Topology {
+        if (graph.values.items.len != 0 or graph.nodes.items.len != 0 or
+            graph.graph_inputs.items.len != 0 or graph.graph_outputs.items.len != 0) return error.ExpectedEmptyGraph;
+        errdefer {
+            graph.values.clearRetainingCapacity();
+            graph.nodes.clearRetainingCapacity();
+            graph.graph_inputs.clearRetainingCapacity();
+            graph.graph_outputs.clearRetainingCapacity();
+        }
+        const text_cfg = member(config, "text_config");
+        const quant = quant_config orelse member(config, "quantization_config") orelse member(text_cfg, "quantization_config");
+        try self.classify(member(quant, "quantization") orelse quant);
+        _ = try self.weights.addToGraph(graph);
+        const schema = try Schema.discover(self.weights.entries()) orelse {
+            if (self.hple != null) return error.UnusedHple;
+            return null;
+        };
+        var b: Lower = .{
+            .g = graph,
+            .checkpoint = self,
+            .cfg = text_cfg orelse config,
+            .tie_embeddings = try flag(text_cfg, "tie_word_embeddings", try flag(config, "tie_word_embeddings", false)),
+        };
+        const result = try b.lower(schema);
+        try verifySsa(graph);
+        return result;
+    }
+
+    fn classify(self: *Checkpoint, quant: ?std.json.Value) !void {
+        const a = self.weights.arena.child_allocator;
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(a);
+        const declared_mul1 = eql(jsonText(quant, "codebook") orelse "", "mul1");
+        const nvfp4 = eql(jsonText(quant, "quant_algo") orelse "", "NVFP4") or
+            eql(jsonText(quant, "quant_method") orelse "", "nvfp4");
+        const ternary = eql(jsonText(quant, "linear_class") orelse "", "autobitlinear") or
+            eql(jsonText(quant, "quant_method") orelse "", "i2_s") or
+            eql(jsonText(quant, "quant_method") orelse "", "ternary_158");
+        for (self.weights.by_name.values()) |*w| {
+            if ((w.storage_dtype == .i16 or w.storage_dtype == .u16) and std.mem.endsWith(u8, w.name, ".trellis")) {
+                if (self.mul1.get(w.name)) |allowed| {
+                    if (!allowed) continue;
+                }
+                try maybeEXL3(&self.weights, w, a, &scratch, self.mul1.get(w.name) orelse declared_mul1);
+            }
+            if (!std.mem.endsWith(u8, w.name, ".weight") or w.storage_shape.rank != 2) continue;
+            const stem = w.name[0 .. w.name.len - ".weight".len];
+            const scale = try part(&self.weights, a, &scratch, stem, ".weight_scale");
+            const inv = try part(&self.weights, a, &scratch, stem, ".weight_scale_inv");
+            if (w.storage_dtype == .u8 or w.storage_dtype == .f4_e2m1) {
+                if (scale orelse inv) |s| {
+                    if (s.storage_dtype == .f8_e4m3 or (nvfp4 and s.storage_shape.rank == 2)) {
+                        try setNVFP4(w);
+                        const block_shape = ir.Shape.fromStatic(&.{ sizeAt(w.desc.shape, 0), sizeAt(w.desc.shape, 1) / 16 });
+                        if (!sameShape(s.storage_shape, block_shape)) return error.InvalidNVFP4ScaleShape;
+                    } else if (w.storage_dtype == .u8 and scale != null and scalarScale(s) and
+                        (ternary or try self.ternaryRoles(a, &scratch, stem)))
+                    {
+                        // Four 2-bit lanes are packed down the *output* axis,
+                        // not across each input row. Keep the on-disk bytes;
+                        // the scalar operand identifies this packing variant.
+                        var logical = w.storage_shape;
+                        logical.dims[0].static = try std.math.mul(u64, sizeAt(logical, 0), 4);
+                        if (logical.staticElems() == null) return error.ShapeOverflow;
+                        setCodec(w, .ternary_i2_s, logical);
+                    }
+                }
+            }
+        }
+    }
+
+    fn ternaryRoles(self: *const Checkpoint, a: Allocator, scratch: *std.ArrayList(u8), stem: []const u8) !bool {
+        // A per-tensor scale by itself is not evidence that arbitrary U8
+        // is row-packed ternary. Without a declaration require the matching
+        // output subnorm role in this attention or feed-forward namespace.
+        const dot = std.mem.lastIndexOfScalar(u8, stem, '.') orelse return false;
+        return (try part(&self.weights, a, scratch, stem[0..dot], ".attn_sub_norm.weight")) != null or
+            (try part(&self.weights, a, scratch, stem[0..dot], ".ffn_sub_norm.weight")) != null;
+    }
+};
+
+fn scalarScale(w: *const Weight) bool {
+    return switch (w.storage_dtype) {
+        .f16, .bf16, .f32 => w.storage_shape.staticElems() == 1,
+        else => false,
+    };
+}
+
+const HpleTable = struct {
+    desc: ir.TensorDesc,
+    width: u64,
+
+    fn read(a: Allocator, files: FileIo, path: []const u8, shard: u32) !HpleTable {
+        const file = try files.openRead(path);
+        defer files.close(file);
+        const size = try files.fileSize(file);
+        var prefix: [12]u8 = undefined;
+        if (size < prefix.len) return error.TruncatedHple;
+        try files.preadAll(file, 0, &prefix);
+        if (!eql(prefix[0..8], "HPLE0001")) return error.InvalidHpleMagic;
+        const len = std.mem.readInt(u32, prefix[8..12], .little);
+        const end = @as(u64, prefix.len) + len;
+        if (len == 0 or len > 64 * 1024 or end > size) return error.InvalidHpleHeader;
+        const header = try a.alloc(u8, len);
+        defer a.free(header);
+        try files.preadAll(file, prefix.len, header);
+        const json = try std.json.parseFromSlice(std.json.Value, a, header, .{});
+        defer json.deinit();
+        const h = json.value;
+        const bpw = try number(h, "bpw", 0);
+        const codec: CodecId, const code_bytes: u64 = if (bpw == 2) .{ .hple_2b, 32 } else if (bpw == 2.5) .{ .hple_2_5b, 43 } else if (bpw == 3) .{ .hple_3b, 48 } else if (bpw == 4) .{ .hple_4b, 64 } else return error.UnsupportedHpleRate;
+        const width = try requiredInteger(h, "dim");
+        const blocks = try requiredInteger(h, "n_blocks");
+        const rows = try requiredInteger(h, "num_rows");
+        const row_bytes = try requiredInteger(h, "row_bytes");
+        const offset = try requiredInteger(h, "data_offset");
+        if (try requiredInteger(h, "seed") != 777) return error.UnsupportedHpleSeed;
+        if (rows == 0 or width == 0 or width % 128 != 0 or blocks != width / 128 or
+            try requiredInteger(h, "block_size") != 128 or
+            try requiredInteger(h, "code_bytes_per_row") != try std.math.mul(u64, blocks, code_bytes) or
+            try requiredInteger(h, "scale_bytes_per_row") != try std.math.mul(u64, blocks, 2) or
+            row_bytes != try std.math.mul(u64, blocks, code_bytes + 2) or
+            offset < end or offset % 64 != 0 or offset > size or
+            size - offset != try std.math.mul(u64, rows, row_bytes)) return error.InvalidHpleLayout;
+        return .{ .width = width, .desc = .{
+            .id = ir.invalid_id,
+            .kind = .weight,
+            .dtype = .packed_quant,
+            .codec_id = @backingInt(codec),
+            .shape = .fromStatic(&.{ rows, width }),
+            .storage_shard = shard,
+            .storage_offset = offset,
+            .storage_bytes = size - offset,
+        } };
+    }
+};
+
+/// Validate canonical IDs, source ownership, single definition and dominance.
+/// Graph.validate currently checks references but not use-before-definition.
+pub fn verifySsa(g: *const ir.Graph) !void {
+    try g.validate();
+    const defined = try g.allocator.alloc(bool, g.values.items.len);
+    defer g.allocator.free(defined);
+    for (g.values.items, defined, 0..) |v, *d, i| {
+        if (v.id != i) return error.NonCanonicalValueIds;
+        d.* = v.kind == .weight or v.kind == .constant;
+    }
+    for (g.graph_inputs.items) |id| {
+        if (defined[id] or g.values.items[id].kind != .input) return error.InvalidGraphInput;
+        defined[id] = true;
+    }
+    for (g.nodes.items, 0..) |node, i| {
+        if (node.id != i or defined[node.output] or g.values.items[node.output].kind != .activation)
+            return error.DuplicateOutputDef;
+        for (node.inputSlice()) |id| if (!defined[id]) return error.UseBeforeDefinition;
+        for (node.epilogue.slice()) |ep| switch (ep) {
+            .add_bias, .mul_scale, .add_residual => |id| if (id >= defined.len or !defined[id]) return error.UseBeforeDefinition,
+            else => {},
+        };
+        defined[node.output] = true;
+    }
+    for (defined) |d| if (!d) return error.MissingDefinition;
+}
+
+fn member(object: ?std.json.Value, key: []const u8) ?std.json.Value {
+    const value = object orelse return null;
+    return if (value == .object) value.object.get(key) else null;
+}
+
+fn jsonText(object: ?std.json.Value, key: []const u8) ?[]const u8 {
+    const value = member(object, key) orelse return null;
+    return if (value == .string) value.string else null;
+}
+
+fn integer(object: ?std.json.Value, key: []const u8) !?u64 {
+    const value = member(object, key) orelse return null;
+    if (value == .null) return null;
+    if (value != .integer or value.integer < 0) return error.InvalidModelMetadata;
+    return @intCast(value.integer);
+}
+
+fn requiredInteger(object: ?std.json.Value, key: []const u8) !u64 {
+    return try integer(object, key) orelse error.MissingModelMetadata;
+}
+
+fn number(object: ?std.json.Value, key: []const u8, default: f64) !f64 {
+    const value = member(object, key) orelse return default;
+    const n: f64 = switch (value) {
+        .integer => |x| @floatFromInt(x),
+        .float => |x| x,
+        else => return error.InvalidModelMetadata,
+    };
+    if (!std.math.isFinite(n)) return error.InvalidModelMetadata;
+    return n;
+}
+
+fn flag(object: ?std.json.Value, key: []const u8, default: bool) !bool {
+    const value = member(object, key) orelse return default;
+    if (value != .bool) return error.InvalidModelMetadata;
+    return value.bool;
+}
+
+fn sizeAt(s: ir.Shape, i: usize) u64 {
+    return if (i < s.rank and s.dims[i] == .static) s.dims[i].static else 0;
+}
+
+fn sameShape(a: ir.Shape, b: ir.Shape) bool {
+    if (a.rank != b.rank) return false;
+    for (a.slice(), b.slice()) |x, y| if (!x.eql(y)) return false;
+    return true;
+}
+
+fn nonzero(n: u64) !u64 {
+    return if (n != 0) n else error.InvalidTensorShape;
+}
+
+fn exactDiv(n: u64, d: u64) !u64 {
+    if (d == 0 or n == 0 or n % d != 0) return error.InvalidTensorShape;
+    return n / d;
+}
+
+const Schema = struct {
+    embedding: []const u8,
+    root: []const u8,
+    layers: usize,
+
+    fn discover(entries: []const Weight) !?Schema {
+        var candidate: ?Schema = null;
+        for (entries) |e| {
+            const suffix = for ([_][]const u8{ "embed_tokens.weight", "embeddings.weight" }) |s| {
+                if (std.mem.endsWith(u8, e.name, s) and (e.name.len == s.len or e.name[e.name.len - s.len - 1] == '.')) break s;
+            } else continue;
+            const root = e.name[0 .. e.name.len - suffix.len];
+            var layers: usize = 0;
+            for (entries) |w| {
+                if (!std.mem.startsWith(u8, w.name, root)) continue;
+                const rest = w.name[root.len..];
+                if (!std.mem.startsWith(u8, rest, "layers.")) continue;
+                const tail = rest["layers.".len..];
+                const dot = std.mem.findScalar(u8, tail, '.') orelse continue;
+                if (dot == 0 or (dot > 1 and tail[0] == '0')) continue;
+                const decimal = for (tail[0..dot]) |c| {
+                    if (!std.ascii.isDigit(c)) break false;
+                } else true;
+                if (!decimal) continue;
+                const layer = std.fmt.parseInt(usize, tail[0..dot], 10) catch continue;
+                if (layer >= entries.len) return error.InvalidLayerIndex;
+                layers = @max(layers, layer + 1);
+            }
+            if (layers == 0) continue;
+            if (candidate != null) return error.AmbiguousTextBackbone;
+            candidate = .{ .embedding = e.name, .root = root, .layers = layers };
+        }
+        return candidate;
+    }
+};
+
+const Id = ir.ValueId;
+const seq = 0; // Shape helper sentinel for the full input sequence (symbol 0).
+
+fn sequenceShape(dims: []const u64) ir.Shape {
+    var s = ir.Shape.fromStatic(dims);
+    for (s.dims[0..s.rank]) |*d| if (d.static == seq) {
+        d.* = .{ .symbolic = 0 };
+    };
+    return s;
+}
+
+fn shapeFactors(s: ir.Shape) !struct { elements: u64, symbols: usize } {
+    var elements: u64 = 1;
+    var symbols: usize = 0;
+    for (s.slice()) |d| switch (d) {
+        .static => |n| elements = try std.math.mul(u64, elements, n),
+        .symbolic => |symbol| {
+            if (symbol != 0) return error.InvalidReshape;
+            symbols += 1;
+        },
+    };
+    return .{ .elements = elements, .symbols = symbols };
+}
+
+const Lower = struct {
+    g: *ir.Graph,
+    checkpoint: *Checkpoint,
+    cfg: ?std.json.Value,
+    tie_embeddings: bool,
+    literals: std.ArrayList(Literal) = .empty,
+    scalars: std.AutoHashMapUnmanaged(u32, Id) = .empty,
+    indices: std.AutoHashMapUnmanaged(struct { u32, u32 }, Id) = .empty,
+    epsilon: f32 = 1e-5,
+    width: u64 = 0,
+    streams: u64 = 1,
+    position: ?Id = null,
+    used_hple: bool = false,
+
+    fn arena(b: *Lower) Allocator {
+        return b.checkpoint.weights.arena.allocator();
+    }
+
+    fn shape(b: *const Lower, id: Id) ir.Shape {
+        return b.g.values.items[id].shape;
+    }
+
+    fn find(b: *const Lower, name: []const u8) ?Id {
+        const index = b.checkpoint.weights.by_name.getIndex(name) orelse return null;
+        return @intCast(index);
+    }
+
+    fn input(b: *Lower) !Id {
+        const id = try b.g.addValue(.{ .id = undefined, .kind = .input, .dtype = .u32, .shape = sequenceShape(&.{seq}) });
+        try b.g.graph_inputs.append(b.g.allocator, id);
+        return id;
+    }
+
+    fn pos(b: *Lower) !Id {
+        if (b.position) |id| return id;
+        const id = try b.input();
+        b.position = id;
+        return id;
+    }
+
+    fn literal(b: *Lower, comptime T: type, values: []const T, dims: []const u64) !Id {
+        const bytes = try b.arena().alloc(u8, 4 * values.len);
+        for (values, 0..) |v, i| std.mem.writeInt(u32, bytes[4 * i ..][0..4], @bitCast(v), .little);
+        const id = try b.g.addValue(.{ .id = undefined, .kind = .constant, .dtype = if (T == u32) .u32 else .f32, .shape = .fromStatic(dims) });
+        try b.literals.append(b.arena(), .{ .id = id, .bytes = bytes });
+        return id;
+    }
+
+    fn scalar(b: *Lower, x: f32) !Id {
+        const key: u32 = @bitCast(x);
+        if (b.scalars.get(key)) |id| return id;
+        const id = try b.literal(f32, &.{x}, &.{});
+        try b.scalars.put(b.arena(), key, id);
+        return id;
+    }
+
+    fn range(b: *Lower, start: u64, count: u64) !Id {
+        // Bound generated indices independently of declared payload length.
+        if (count == 0 or count > 1_048_576 or start > std.math.maxInt(u32) - count) return error.InvalidSlice;
+        const key = .{ @as(u32, @intCast(start)), @as(u32, @intCast(count)) };
+        if (b.indices.get(key)) |id| return id;
+        const a = b.checkpoint.weights.arena.child_allocator;
+        const ints = try a.alloc(u32, @intCast(count));
+        defer a.free(ints);
+        for (ints, 0..) |*x, i| x.* = @intCast(start + i);
+        const id = try b.literal(u32, ints, &.{count});
+        try b.indices.put(b.arena(), key, id);
+        return id;
+    }
+
+    fn emit(b: *Lower, op: ir.Op, inputs: []const Id, dtype: ir.DType, s: ir.Shape) !Id {
+        if (b.g.values.items.len >= ir.invalid_id or b.g.nodes.items.len >= ir.invalid_id) return error.TooManyGraphValues;
+        const id = try b.g.addValue(.{ .id = undefined, .dtype = dtype, .shape = s });
+        _ = try b.g.addNode(op, inputs, id);
+        return id;
+    }
+
+    fn fop(b: *Lower, op: ir.Op, inputs: []const Id, dims: []const u64) !Id {
+        return b.emit(op, inputs, .f32, sequenceShape(dims));
+    }
+
+    fn float(b: *Lower, x: Id) !Id {
+        const d = b.g.values.items[x];
+        if (d.dtype == .f32) return x;
+        if (d.dtype == .packed_quant) return b.emit(.{ .codec_unpack = .{ .codec_id = d.codec_id } }, &.{x}, .f32, d.shape);
+        return b.emit(.{ .unary = .cast }, &.{x}, .f32, d.shape);
+    }
+
+    fn u(b: *Lower, op: ir.UnaryKind, x: Id) !Id {
+        return b.emit(.{ .unary = op }, &.{x}, .f32, b.shape(x));
+    }
+
+    fn bin(b: *Lower, op: ir.BinaryKind, x: Id, y: Id) !Id {
+        const lhs = b.shape(x);
+        const rhs = b.shape(y);
+        if (rhs.rank > lhs.rank) return error.InvalidBroadcast;
+        for (lhs.slice()[lhs.rank - rhs.rank ..], rhs.slice()) |l, r|
+            if (!(r == .static and r.static == 1) and !l.eql(r)) return error.InvalidBroadcast;
+        return b.emit(.{ .binary = op }, &.{ x, y }, .f32, lhs);
+    }
+
+    fn reshape(b: *Lower, x: Id, dims: []const u64) !Id {
+        const s = sequenceShape(dims);
+        const old = b.shape(x);
+        if (sameShape(s, old)) return x;
+        const a = try shapeFactors(s);
+        const z = try shapeFactors(old);
+        if (a.elements != z.elements or a.symbols != z.symbols) return error.InvalidReshape;
+        return b.emit(.{ .pad_slice_reshape = .{ .kind = .reshape } }, &.{x}, b.g.values.items[x].dtype, s);
+    }
+
+    fn transpose(b: *Lower, x: Id, perm: []const u8) !Id {
+        const old = b.shape(x);
+        var s = old;
+        var p: [ir.max_rank]u8 = .{ 0, 1, 2, 3, 4, 5 };
+        for (perm, 0..) |i, j| {
+            p[j] = i;
+            s.dims[j] = old.dims[i];
+        }
+        return b.emit(.{ .pad_slice_reshape = .{ .kind = .transpose, .perm = p } }, &.{x}, b.g.values.items[x].dtype, s);
+    }
+
+    fn slice(b: *Lower, x: Id, start: u64, len: u64) !Id {
+        var s = b.shape(x);
+        const last = s.rank - 1;
+        const width = sizeAt(s, last);
+        if (start > width or len > width - start or len == 0) return error.InvalidSlice;
+        if (start == 0 and len == width) return x;
+        s.dims[last] = .{ .static = len };
+        return b.emit(.{ .gather = .{ .axis = -1 } }, &.{ x, try b.range(start, len) }, .f32, s);
+    }
+
+    fn reduce(b: *Lower, x: Id, axis: u8, keep: bool, max: bool) !Id {
+        var s = b.shape(x);
+        if (keep) {
+            s.dims[axis] = .{ .static = 1 };
+        } else {
+            for (axis..s.rank - 1) |i| s.dims[i] = s.dims[i + 1];
+            s.rank -= 1;
+            s.dims[s.rank] = .{ .static = 1 };
+        }
+        const attr: ir.ReduceAttr = .{ .axis = @intCast(axis), .keep_dims = keep };
+        return b.emit(if (max) .{ .reduce_max = attr } else .{ .reduce_sum = attr }, &.{x}, .f32, s);
+    }
+
+    fn normalize(b: *Lower, x: Id, w: ?Id, add_one: bool) !Id {
+        const s = b.shape(x);
+        const width = try nonzero(sizeAt(s, s.rank - 1));
+        const sum = try b.reduce(try b.bin(.mul, x, x), s.rank - 1, true, false);
+        const mean = try b.bin(.mul, sum, try b.scalar(1 / @as(f32, @floatFromInt(width))));
+        const inv = try b.u(.rsqrt, try b.bin(.add, mean, try b.scalar(b.epsilon)));
+        const norm = try b.bin(.mul, x, inv);
+        const weight = try b.float(w orelse return norm);
+        const ws = b.shape(weight);
+        if (ws.rank == 0 or sizeAt(ws, ws.rank - 1) != width) return error.InvalidNormShape;
+        return b.bin(.mul, norm, if (add_one) try b.bin(.add, weight, try b.scalar(1)) else weight);
+    }
+
+    fn perStreamNorm(b: *Lower, x: Id, w: Id) !Id {
+        const normalized = try b.normalize(try b.reshape(x, &.{ seq, b.streams, b.width }), try b.reshape(try b.float(w), &.{ b.streams, b.width }), true);
+        return b.reshape(normalized, &.{ seq, try std.math.mul(u64, b.streams, b.width) });
+    }
+
+    fn matrix(b: *Lower, x: Id, p: Projection) !Id {
+        const s = b.shape(x);
+        const w = b.shape(p.weight);
+        const cols = try nonzero(sizeAt(w, 1));
+        const rows = try nonzero(sizeAt(w, 0));
+        if (w.rank != 2 or cols != sizeAt(s, s.rank - 1)) return error.InvalidProjectionShape;
+        var out = s;
+        out.dims[s.rank - 1] = .{ .static = rows };
+        var args: Operands = .{};
+        args.add(x);
+        args.add(p.weight);
+        p.addPartners(&args);
+        const y = try b.emit(.{ .matmul = .{} }, args.slice(), .f32, out);
+        if (p.bias) |id| {
+            if (!sameShape(b.shape(id), .fromStatic(&.{rows}))) return error.InvalidProjectionShape;
+            return b.bin(.add, y, try b.float(id));
+        }
+        return y;
+    }
+
+    fn depthwise(b: *Lower, x: Id, w: Id, bias: ?Id, dilation: u32) !Id {
+        const s = b.shape(w);
+        const channels = try nonzero(sizeAt(s, 0));
+        const xs = b.shape(x);
+        const taps = std.math.cast(u32, try nonzero(sizeAt(s, 2))) orelse return error.InvalidConvolutionShape;
+        if (s.rank != 3 or sizeAt(s, 1) != 1 or xs.rank != 2 or sizeAt(xs, 1) != channels) return error.InvalidConvolutionShape;
+        const dims = &.{ 1, channels, seq };
+        const input_ncs = try b.reshape(try b.transpose(x, &.{ 1, 0 }), dims);
+        const pad = try std.math.mul(u32, taps - 1, dilation);
+        var args: Operands = .{};
+        args.add(input_ncs);
+        args.add(w);
+        if (bias) |id| {
+            if (!sameShape(b.shape(id), .fromStatic(&.{channels}))) return error.InvalidConvolutionShape;
+            args.add(id);
+        }
+        const conv = try b.fop(.{ .conv_nd = .{ .spatial_rank = 1, .groups = std.math.cast(u32, channels) orelse return error.InvalidConvolutionShape, .pads = .{ pad, 0, 0, 0, 0, 0 }, .dilations = .{ dilation, 1, 1 } } }, args.slice(), dims);
+        return b.transpose(try b.reshape(conv, &.{ channels, seq }), &.{ 1, 0 });
+    }
+
+    fn lower(b: *Lower, schema: Schema) !Topology {
+        if (try integer(b.cfg, "num_hidden_layers")) |n| if (n != schema.layers) return error.InvalidLayerCount;
+        const eps = try number(b.cfg, "rms_norm_eps", try number(b.cfg, "layer_norm_epsilon", try number(b.cfg, "norm_eps", 1e-5)));
+        if (eps <= 0 or eps > 1) return error.InvalidModelMetadata;
+        b.epsilon = @floatCast(eps);
+        const root = Scope{ .b = b, .name = schema.root };
+        const emb = b.find(schema.embedding).?;
+        const es = b.shape(emb);
+        if (es.rank != 2) return error.InvalidTensorShape;
+        const vocab = try nonzero(sizeAt(es, 0));
+        b.width = try nonzero(sizeAt(es, 1));
+        if (try integer(b.cfg, "hidden_size")) |n| if (n != b.width) return error.InvalidTensorShape;
+        if (try integer(b.cfg, "vocab_size")) |n| if (n != vocab) return error.InvalidTensorShape;
+        const merge = try root.child("hyper_connection_mixer.");
+        if (merge.get("hc_norm.weight")) |w| b.streams = try exactDiv(sizeAt(b.shape(w), 0), b.width);
+        if (try integer(b.cfg, "hc_count")) |n| if (n != b.streams) return error.InvalidTensorShape;
+        const token = try b.input();
+        var x = try b.fop(.{ .gather = .{} }, &.{ emb, token }, &.{ seq, b.width });
+        if (b.streams > 1) {
+            const full_width = try std.math.mul(u64, b.width, b.streams);
+            if (full_width > 1_048_576) return error.InvalidTensorShape;
+            const a = b.checkpoint.weights.arena.child_allocator;
+            const indices = try a.alloc(u32, @intCast(full_width));
+            defer a.free(indices);
+            for (indices, 0..) |*i, j| i.* = @intCast(j % b.width);
+            x = try b.fop(.{ .gather = .{ .axis = -1 } }, &.{ x, try b.literal(u32, indices, &.{full_width}) }, &.{ seq, full_width });
+        }
+        for (0..schema.layers) |i| {
+            const layer = try root.numbered("layers.", i);
+            if (b.streams > 1) {
+                if (layer.get("ple.key_proj.weight") != null) x = try layer.ple(x, token);
+                const attn_mix = try layer.child("attn_hyper_connection.");
+                const attn = try attn_mix.hyper(x, true);
+                const delta = try layer.operator(attn.mixed, i);
+                x = try b.inject(x, delta, attn.inject.?);
+                const ff_mix = try layer.child("mlp_hyper_connection.");
+                const ff = try ff_mix.hyper(x, true);
+                x = try b.inject(x, try layer.feedForward(ff.mixed, i), ff.inject.?);
+            } else if (layer.get("mixer.A_log") != null and layer.get("mixer.D") != null) {
+                const in = try b.normalize(x, try layer.require("norm.weight"), false);
+                const mixer = try layer.child("mixer.");
+                x = try b.bin(.add, x, try mixer.selectiveScan(in));
+            } else {
+                const attn_norm = layer.get("input_layernorm.weight") orelse layer.get("operator_norm.weight") orelse return error.MissingOperatorNorm;
+                var delta = try layer.operator(try b.normalize(x, attn_norm, false), i);
+                if (layer.get("post_operator_norm.weight")) |w| delta = try b.normalize(delta, w, false);
+                x = try b.bin(.add, x, delta);
+                const ff_norm = layer.get("post_attention_layernorm.weight") orelse layer.get("ffn_norm.weight") orelse return error.MissingFeedForwardNorm;
+                delta = try layer.feedForward(try b.normalize(x, ff_norm, false), i);
+                if (layer.get("post_ffn_norm.weight")) |w| delta = try b.normalize(delta, w, false);
+                x = try b.bin(.add, x, delta);
+            }
+        }
+        if (b.used_hple != (b.checkpoint.hple != null)) return error.UnusedHple;
+        if (b.streams > 1) {
+            x = (try merge.hyper(x, false)).mixed;
+        } else {
+            const norm = root.get("norm.weight") orelse root.get("norm_f.weight") orelse root.get("embedding_norm.weight") orelse return error.MissingFinalNorm;
+            x = try b.normalize(x, norm, false);
+        }
+        const head = (try Scope.from(b, "").projectionOptional("lm_head")) orelse (try root.projectionOptional("lm_head")) orelse blk: {
+            const tied = if (b.checkpoint.tied_head) |name| eql(name, schema.embedding) else false;
+            if (!tied and !b.tie_embeddings) return error.MissingOutputProjection;
+            break :blk Projection{ .weight = emb };
+        };
+        if (sizeAt(b.shape(head.weight), 0) != vocab) return error.InvalidProjectionShape;
+        try b.g.graph_outputs.append(b.g.allocator, try b.matrix(x, head));
+        return .{ .layers = schema.layers, .literals = b.literals.items };
+    }
+
+    fn inject(b: *Lower, residual: Id, delta: Id, gate: Id) !Id {
+        const expanded = try b.fop(.{ .binary = .mul }, &.{ try b.reshape(delta, &.{ seq, 1, b.width }), gate }, &.{ seq, b.streams, b.width });
+        return b.bin(.add, residual, try b.reshape(expanded, &.{ seq, sizeAt(b.shape(residual), 1) }));
+    }
+};
+
+const Operands = struct {
+    items: [ir.max_inputs]Id = undefined,
+    len: usize = 0,
+
+    fn add(args: *Operands, id: Id) void {
+        args.items[args.len] = id;
+        args.len += 1;
+    }
+
+    fn slice(args: *const Operands) []const Id {
+        return args.items[0..args.len];
+    }
+};
+
+const Projection = struct {
+    weight: Id,
+    bias: ?Id = null,
+    sidecars: [4]Id = undefined,
+    n_sidecars: usize = 0,
+
+    fn add(p: *Projection, id: ?Id) void {
+        if (id) |v| {
+            p.sidecars[p.n_sidecars] = v;
+            p.n_sidecars += 1;
+        }
+    }
+
+    fn addPartners(p: Projection, args: *Operands) void {
+        for (p.sidecars[0..p.n_sidecars]) |id| args.add(id);
+    }
+};
+
+/// Names are structural roles relative to the discovered embedding/layer
+/// namespace. Neither a repository name nor a model_type participates.
+const Scope = struct {
+    b: *Lower,
+    name: []const u8,
+
+    fn from(b: *Lower, name: []const u8) Scope {
+        return .{ .b = b, .name = name };
+    }
+
+    fn child(s: Scope, suffix: []const u8) !Scope {
+        return from(s.b, try std.fmt.allocPrint(s.b.arena(), "{s}{s}", .{ s.name, suffix }));
+    }
+
+    fn numbered(s: Scope, prefix: []const u8, index: usize) !Scope {
+        return from(s.b, try std.fmt.allocPrint(s.b.arena(), "{s}{s}{d}.", .{ s.name, prefix, index }));
+    }
+
+    fn get(s: Scope, suffix: []const u8) ?Id {
+        var buf: [1024]u8 = undefined;
+        return s.b.find(std.fmt.bufPrint(&buf, "{s}{s}", .{ s.name, suffix }) catch return null);
+    }
+
+    fn require(s: Scope, suffix: []const u8) !Id {
+        return s.get(suffix) orelse error.MissingStructuralTensor;
+    }
+
+    fn projectionOptional(s: Scope, stem: []const u8) !?Projection {
+        var buf: [512]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&buf, "{s}.", .{stem}) catch return error.InvalidTensorName;
+        const sub = try s.child(prefix);
+        if (sub.get("trellis")) |id| {
+            if (s.b.g.values.items[id].dtype != .packed_quant) return error.UnsupportedTrellis;
+            var p: Projection = .{ .weight = id, .bias = sub.get("bias") };
+            // EXL3 operand ABI: trellis, input/output Hadamard scales,
+            // optional postscale, optional codebook marker (if present).
+            p.add(try sub.require("suh"));
+            p.add(try sub.require("svh"));
+            p.add(sub.get("out_scales"));
+            p.add(sub.get("mcg") orelse sub.get("mul1"));
+            return p;
+        }
+        const id = sub.get("weight") orelse return null;
+        var p: Projection = .{ .weight = id, .bias = sub.get("bias") };
+        const d = s.b.g.values.items[id];
+        if (d.dtype == .packed_quant) switch (@as(CodecId, @fromBackingInt(@intCast(d.codec_id)))) {
+            .ternary_i2_s => p.add(try sub.require("weight_scale")),
+            .nvfp4_e2m1, .fp8_e4m3, .fp8_e5m2 => {
+                p.add(sub.get("weight_scale") orelse sub.get("weight_scale_inv"));
+                p.add(sub.get("weight_scale_2"));
+                p.add(sub.get("input_scale"));
+            },
+            else => {},
+        } else if (d.dtype == .u8 or d.dtype == .f4_e2m1) return error.UnsupportedProjectionPacking;
+        return p;
+    }
+
+    fn projection(s: Scope, stem: []const u8) !Projection {
+        return try s.projectionOptional(stem) orelse error.MissingProjection;
+    }
+
+    fn project(s: Scope, x: Id, stem: []const u8) !Id {
+        return s.b.matrix(x, try s.projection(stem));
+    }
+
+    fn operator(layer: Scope, x: Id, i: usize) !Id {
+        const conv = layer.get("conv.conv.weight");
+        const delta = layer.get("linear_attn.A_log");
+        const has_attn = layer.get("self_attn.q_proj.weight") != null or layer.get("self_attn.q_proj.trellis") != null;
+        const forms = @as(u8, @intFromBool(conv != null)) + @intFromBool(delta != null) + @intFromBool(has_attn);
+        if (forms != 1) return error.UnsupportedOperatorStructure;
+        if (conv != null) return (try layer.child("conv.")).shortConv(x);
+        if (delta != null) return (try layer.child("linear_attn.")).deltaScan(x);
+        return (try layer.child("self_attn.")).attention(x, i);
+    }
+
+    fn shortConv(s: Scope, x: Id) !Id {
+        const b = s.b;
+        const n = b.width;
+        const p = try s.project(x, "in_proj");
+        if (sizeAt(b.shape(p), 1) != try std.math.mul(u64, n, 3)) return error.InvalidProjectionShape;
+        const B = try b.slice(p, 0, n);
+        const C = try b.slice(p, n, n);
+        const X = try b.slice(p, n * 2, n);
+        const y = try b.depthwise(try b.bin(.mul, B, X), try s.require("conv.weight"), s.get("conv.bias"), 1);
+        return s.project(try b.bin(.mul, y, C), "out_proj");
+    }
+
+    fn selectiveScan(s: Scope, x: Id) !Id {
+        const b = s.b;
+        const w_norm = try s.require("norm.weight");
+        const inner = try nonzero(sizeAt(b.shape(w_norm), 0));
+        const A = try b.float(try s.require("A_log"));
+        const D = try b.float(try s.require("D"));
+        const dt_bias = try b.float(try s.require("dt_bias"));
+        const heads = try nonzero(sizeAt(b.shape(A), 0));
+        if (!sameShape(b.shape(A), .fromStatic(&.{heads})) or !sameShape(b.shape(A), b.shape(D)) or !sameShape(b.shape(A), b.shape(dt_bias))) return error.InvalidScanShape;
+        const head = try exactDiv(inner, heads);
+        if (try integer(b.cfg, "head_dim")) |n| if (head != n) return error.InvalidScanShape;
+        if (try integer(b.cfg, "num_heads")) |n| if (heads != n) return error.InvalidScanShape;
+        const w_conv = try s.require("conv1d.weight");
+        const channels = sizeAt(b.shape(w_conv), 0);
+        if (channels <= inner) return error.InvalidScanShape;
+        const state_channels = try exactDiv(channels - inner, 2);
+        const groups = try integer(b.cfg, "n_groups") orelse 1;
+        const state = try exactDiv(state_channels, groups);
+        _ = try exactDiv(heads, groups);
+        if (try integer(b.cfg, "state_size")) |n| if (state != n) return error.InvalidScanShape;
+        const p = try s.project(x, "in_proj");
+        const dt_start = try std.math.add(u64, inner, channels);
+        if (sizeAt(b.shape(p), 1) != try std.math.add(u64, dt_start, heads)) return error.InvalidScanShape;
+        const z = try b.slice(p, 0, inner);
+        const conv = try b.u(.silu, try b.depthwise(try b.slice(p, inner, channels), w_conv, s.get("conv1d.bias"), 1));
+        const X = try b.reshape(try b.slice(conv, 0, inner), &.{ seq, heads, head });
+        const B = try b.reshape(try b.slice(conv, inner, state_channels), &.{ seq, groups, state });
+        const C = try b.reshape(try b.slice(conv, inner + state_channels, state_channels), &.{ seq, groups, state });
+        var dt = try b.u(.softplus, try b.bin(.add, try b.slice(p, dt_start, heads), dt_bias));
+        if (member(b.cfg, "time_step_limit")) |limits| {
+            if (limits != .array or limits.array.items.len != 2) return error.InvalidModelMetadata;
+            for (limits.array.items, [_]ir.BinaryKind{ .max, .min }) |limit, op| {
+                const value: f32 = switch (limit) {
+                    .integer => |n| @floatFromInt(n),
+                    .float => |n| @floatCast(n),
+                    .number_string => |n| std.fmt.parseFloat(f32, n) catch return error.InvalidModelMetadata,
+                    .null => continue, // Unbounded end of an interval.
+                    else => return error.InvalidModelMetadata,
+                };
+                if (value == (if (op == .max) -std.math.inf(f32) else std.math.inf(f32))) continue;
+                if (!std.math.isFinite(value)) return error.InvalidModelMetadata;
+                if (op == .max and value == 0) continue; // Softplus is nonnegative.
+                dt = try b.bin(op, dt, try b.scalar(value));
+            }
+        }
+        const decay = try b.u(.exp, try b.bin(.mul, dt, try b.u(.neg, try b.u(.exp, A))));
+        // Factorized selective scan (sequence axis 0): S' = decay*S +
+        // (dt*X) outer B; y = S' dot C + D*X. B/C heads are grouped.
+        const y = try b.fop(.{ .scan_linear = .{ .axis = 0 } }, &.{ X, decay, dt, B, C, D }, &.{ seq, heads, head });
+        const gwidth = try exactDiv(inner, groups);
+        const gated = try b.bin(.mul, try b.reshape(y, &.{ seq, inner }), try b.u(.silu, z));
+        const norm = try b.normalize(try b.reshape(gated, &.{ seq, groups, gwidth }), try b.reshape(try b.float(w_norm), &.{ groups, gwidth }), false);
+        return s.project(try b.reshape(norm, &.{ seq, inner }), "out_proj");
+    }
+
+    fn deltaScan(s: Scope, x: Id) !Id {
+        const b = s.b;
+        const norm = try s.require("norm.weight");
+        const dv = try nonzero(sizeAt(b.shape(norm), 0));
+        const A = try b.float(try s.require("A_log"));
+        const dt = try b.float(try s.require("dt_bias"));
+        const vh = try nonzero(sizeAt(b.shape(A), 0));
+        const zd = try std.math.mul(u64, vh, dv);
+        const qkv = try s.project(x, "in_proj_qkv");
+        const total = sizeAt(b.shape(qkv), 1);
+        if (total <= zd or !sameShape(b.shape(A), .fromStatic(&.{vh})) or !sameShape(b.shape(A), b.shape(dt))) return error.InvalidScanShape;
+        const qw = try exactDiv(total - zd, 2);
+        const dk = try integer(b.cfg, "linear_key_head_dim") orelse dv;
+        const kh = try exactDiv(qw, dk);
+        _ = try exactDiv(vh, kh);
+        if (try integer(b.cfg, "linear_num_key_heads")) |n| if (kh != n) return error.InvalidScanShape;
+        if (try integer(b.cfg, "linear_num_value_heads")) |n| if (vh != n) return error.InvalidScanShape;
+        if (try integer(b.cfg, "linear_value_head_dim")) |n| if (dv != n) return error.InvalidScanShape;
+        const c = try b.u(.silu, try b.depthwise(qkv, try s.require("conv1d.weight"), s.get("conv1d.bias"), 1));
+        const q = try b.reshape(try b.slice(c, 0, qw), &.{ seq, kh, dk });
+        const k = try b.reshape(try b.slice(c, qw, qw), &.{ seq, kh, dk });
+        const v = try b.reshape(try b.slice(c, 2 * qw, zd), &.{ seq, vh, dv });
+        // L2 normalize Q/K and scale Q by 1/sqrt(key_dim).
+        const qn = try s.l2(q, 1 / @sqrt(@as(f32, @floatFromInt(dk))));
+        const kn = try s.l2(k, 1);
+        const beta = try b.u(.sigmoid, try s.project(x, "in_proj_b"));
+        const a = try s.project(x, "in_proj_a");
+        if (!sameShape(b.shape(a), sequenceShape(&.{ seq, vh })) or !sameShape(b.shape(a), b.shape(beta))) return error.InvalidScanShape;
+        const decay = try b.u(.exp, try b.bin(.mul, try b.u(.softplus, try b.bin(.add, a, dt)), try b.u(.neg, try b.u(.exp, A))));
+        // Delta scan: r=decay*S; S'=r + beta*K outer (V-Kᵀr); y=QᵀS'.
+        const y = try b.fop(.{ .scan_linear = .{ .axis = 0, .delta_rule = true } }, &.{ qn, kn, v, decay, beta }, &.{ seq, vh, dv });
+        const gate = try b.u(.sigmoid, try b.reshape(try s.project(x, "in_proj_z"), &.{ seq, vh, dv }));
+        const gated = try b.bin(.mul, try b.normalize(y, norm, false), gate);
+        return s.project(try b.reshape(gated, &.{ seq, zd }), "out_proj");
+    }
+
+    fn l2(s: Scope, x: Id, scale: f32) !Id {
+        const b = s.b;
+        const sum = try b.reduce(try b.bin(.mul, x, x), b.shape(x).rank - 1, true, false);
+        const rsqrt = try b.u(.rsqrt, try b.bin(.add, sum, try b.scalar(b.epsilon)));
+        return b.bin(.mul, x, if (scale == 1) rsqrt else try b.bin(.mul, rsqrt, try b.scalar(scale)));
+    }
+
+    fn attention(s: Scope, x: Id, layer_index: usize) !Id {
+        const b = s.b;
+        const q0 = try s.project(x, "q_proj");
+        const k0 = try s.project(x, "k_proj");
+        const v0 = try s.project(x, "v_proj");
+        const qnorm = s.get("q_norm.weight");
+        const knorm = s.get("k_norm.weight");
+        const qn_width = if (qnorm) |w| sizeAt(b.shape(w), 0) else 0;
+        const qwidth = sizeAt(b.shape(q0), 1);
+        const kwidth = sizeAt(b.shape(k0), 1);
+        const vw = sizeAt(b.shape(v0), 1);
+        const dim = try integer(b.cfg, "head_dim") orelse if (qn_width != 0) qn_width else try exactDiv(qwidth, try requiredInteger(b.cfg, "num_attention_heads"));
+        const kv = try exactDiv(kwidth, dim);
+        const hd = try integer(b.cfg, "num_attention_heads") orelse try exactDiv(qwidth, dim);
+        if (try integer(b.cfg, "num_key_value_heads")) |n| if (kv != n) return error.InvalidAttentionShape;
+        _ = try exactDiv(hd, kv);
+        const value_dim = try exactDiv(vw, kv);
+        const q_per_head = try exactDiv(qwidth, hd);
+        const gate_proj = try s.projectionOptional("gate_proj");
+        const doubled = q_per_head == try std.math.mul(u64, dim, 2);
+        if ((!doubled and q_per_head != dim) or (doubled and gate_proj != null)) return error.InvalidAttentionShape;
+        const qg = try b.reshape(q0, &.{ seq, hd, q_per_head });
+        var q = if (doubled) try b.slice(qg, 0, dim) else qg;
+        var k = try b.reshape(k0, &.{ seq, kv, dim });
+        const v = try b.reshape(v0, &.{ seq, kv, value_dim });
+        if (qnorm) |w| q = try b.normalize(q, w, b.streams > 1);
+        if (knorm) |w| k = try b.normalize(k, w, b.streams > 1);
+        const typ = try layerType(b.cfg, layer_index);
+        const rope = try Rotary.init(b, dim, typ);
+        if (rope) |r| {
+            q = try r.apply(b, q, hd);
+            k = try r.apply(b, k, kv);
+        }
+        const window = if (eql(typ, "sliding_attention")) try requiredInteger(b.cfg, "sliding_window") else 0;
+        const ctx = try b.fop(.{ .sdpa = .{
+            .kv_heads = std.math.cast(u32, kv) orelse return error.InvalidAttentionShape,
+            .sliding_window = std.math.cast(u32, window) orelse return error.InvalidAttentionShape,
+        } }, &.{ try b.transpose(q, &.{ 1, 0, 2 }), try b.transpose(k, &.{ 1, 0, 2 }), try b.transpose(v, &.{ 1, 0, 2 }) }, &.{ hd, seq, value_dim });
+        var y = try b.transpose(ctx, &.{ 1, 0, 2 });
+        if (doubled) {
+            if (dim != value_dim) return error.InvalidAttentionShape;
+            y = try b.bin(.mul, y, try b.u(.sigmoid, try b.slice(qg, dim, dim)));
+        }
+        if (gate_proj) |p| {
+            const gate = try b.matrix(x, p);
+            if (sizeAt(b.shape(gate), 1) != hd) return error.InvalidAttentionShape;
+            y = try b.bin(.mul, y, try b.reshape(try b.u(.sigmoid, gate), &.{ seq, hd, 1 }));
+        }
+        const flat = try b.reshape(y, &.{ seq, try std.math.mul(u64, hd, value_dim) });
+        return s.project(if (s.get("attn_sub_norm.weight")) |w| try b.normalize(flat, w, false) else flat, "o_proj");
+    }
+
+    fn feedForward(layer: Scope, x: Id, i: usize) !Id {
+        if (layer.get("mlp.gate.weight") != null) return layer.moe(x, i);
+        if (layer.get("feed_forward.w1.weight") != null) return (try layer.child("feed_forward.")).dense(x, "w1", "w3", "w2", false);
+        const mlp = try layer.child("mlp.");
+        return mlp.dense(x, "gate_proj", "up_proj", "down_proj", eql(jsonText(layer.b.cfg, "hidden_act") orelse "", "relu2") or mlp.get("ffn_sub_norm.weight") != null);
+    }
+
+    fn dense(s: Scope, x: Id, gate_name: []const u8, up_name: []const u8, down_name: []const u8, relu2: bool) !Id {
+        const b = s.b;
+        const gate = try s.project(x, gate_name);
+        var h = if (relu2) try b.u(.relu, gate) else try b.u(.silu, gate);
+        if (relu2) h = try b.bin(.mul, h, h);
+        if (try s.projectionOptional(up_name)) |p| {
+            const up = try b.matrix(x, p);
+            if (!sameShape(b.shape(up), b.shape(h))) return error.InvalidFeedForwardShape;
+            h = try b.bin(.mul, h, up);
+        } else if (!relu2) return error.MissingProjection;
+        if (s.get("ffn_sub_norm.weight")) |w| h = try b.normalize(h, w, false);
+        return s.project(h, down_name);
+    }
+
+    fn hyper(s: Scope, x: Id, inject: bool) !struct { mixed: Id, inject: ?Id } {
+        const b = s.b;
+        const norm = try b.perStreamNorm(x, try s.require("hc_norm.weight"));
+        const inv = try b.scalar(1 / @as(f32, @floatFromInt(b.streams)));
+        const lo = try b.u(.silu, try b.bin(.mul, try s.project(norm, "input_mix_weight_down"), inv));
+        const hi = try b.u(.sigmoid, try s.project(lo, "input_mix_weight_up"));
+        if (!sameShape(b.shape(hi), b.shape(norm))) return error.InvalidResidualShape;
+        const stream_values = try b.reshape(try b.bin(.mul, norm, hi), &.{ seq, b.streams, b.width });
+        const mixed = try b.bin(.mul, try b.reduce(stream_values, 1, false, false), inv);
+        const weight = if (inject) try s.project(norm, "block_inject_weight") else return .{ .mixed = mixed, .inject = null };
+        if (sizeAt(b.shape(weight), 1) != b.streams) return error.InvalidResidualShape;
+        const gain = try b.bin(.mul, try b.u(.sigmoid, try b.bin(.mul, weight, inv)), try b.scalar(2));
+        return .{ .mixed = mixed, .inject = try b.reshape(gain, &.{ seq, b.streams, 1 }) };
+    }
+
+    fn ple(layer: Scope, residual: Id, token: Id) !Id {
+        const b = layer.b;
+        const table = b.checkpoint.hple orelse return error.MissingHple;
+        if (b.used_hple) return error.MultipleHpleConsumers;
+        b.used_hple = true;
+        const s = try layer.child("ple.");
+        const multipliers = try s.require("ple_embedding.layer_multipliers");
+        const offsets = try s.require("ple_embedding.ngram_heads_offsets");
+        const moduli = try s.require("ple_embedding.ngram_heads_vocab_sizes");
+        const weights = b.checkpoint.weights.entries();
+        for ([_]Id{ multipliers, offsets, moduli }) |id| if (!weights[id].wire_i64 or weights[id].storage_shape.rank != 1) return error.InvalidHpleIndexShape;
+        const heads = try nonzero(sizeAt(weights[offsets].storage_shape, 0));
+        const order = try nonzero(sizeAt(weights[multipliers].storage_shape, 0));
+        if (order < 2 or !sameShape(weights[offsets].storage_shape, weights[moduli].storage_shape)) return error.InvalidHpleIndexShape;
+        if (try integer(b.cfg, "heads_per_ngram")) |n| if (heads != try std.math.mul(u64, order - 1, n)) return error.InvalidHpleIndexShape;
+        const tw = try std.math.mul(u64, table.width, heads);
+        const table_id = try b.g.addValue(table.desc);
+        const eos = try integer(b.cfg, "eos_token_id") orelse 0;
+        const pad = try b.literal(u32, &.{std.math.cast(u32, eos) orelse return error.InvalidModelMetadata}, &.{});
+        // HPLE gather variant, selected by its table codec: n-gram gather
+        // over the token sequence with signed (little-endian i64) multipliers,
+        // offsets and moduli. EOS terminates lookback; row payloads stay mapped.
+        const raw = try b.fop(.{ .gather = .{} }, &.{ table_id, token, multipliers, offsets, moduli, pad }, &.{ seq, tw });
+        const key = try b.perStreamNorm(try s.project(raw, "key_proj"), try s.require("norm_key.weight"));
+        const query = try b.perStreamNorm(residual, try s.require("norm_query.weight"));
+        const full = try std.math.mul(u64, b.width, b.streams);
+        const dot = try b.reduce(try b.reshape(try b.bin(.mul, key, query), &.{ seq, b.streams, b.width }), 2, true, false);
+        const score = try b.bin(.mul, dot, try b.scalar(1 / @sqrt(@as(f32, @floatFromInt(b.width)))));
+        // Sign-preserving square root with the exported floor for nonzero
+        // scores. Use a safe denominator so a zero score yields exactly zero.
+        const abs = try b.u(.abs, score);
+        const nz = try b.emit(.{ .unary = .cast }, &.{abs}, .bool_, b.shape(score));
+        const safe_abs = try b.emit(.{ .where = {} }, &.{ nz, abs, try b.scalar(1) }, .f32, b.shape(score));
+        const sign = try b.bin(.div, score, safe_abs);
+        const root = try b.u(.sqrt, try b.bin(.max, abs, try b.scalar(1e-6)));
+        const gain = try b.u(.sigmoid, try b.bin(.mul, sign, root));
+        const val = try b.reshape(try s.project(raw, "value_proj"), &.{ seq, 1, b.width });
+        const gated = try b.fop(.{ .binary = .mul }, &.{ gain, val }, &.{ seq, b.streams, b.width });
+        const flat = try b.reshape(gated, &.{ seq, full });
+        const norm = try b.perStreamNorm(flat, try s.require("norm_conv.weight"));
+        const conv = try b.depthwise(norm, try s.require("conv1d.weight"), s.get("conv1d.bias"), std.math.cast(u32, order) orelse return error.InvalidHpleIndexShape);
+        return b.bin(.add, try b.bin(.add, residual, flat), try b.u(.silu, conv));
+    }
+
+    fn moe(layer: Scope, x: Id, layer_index: usize) !Id {
+        const b = layer.b;
+        const mlp = try layer.child("mlp.");
+        const logits = try mlp.project(x, "gate");
+        const experts = try nonzero(sizeAt(b.shape(logits), 1));
+        const used = try nonzero(try requiredInteger(b.cfg, "num_experts_per_tok"));
+        if (used > experts or experts > b.checkpoint.weights.entries().len or experts > std.math.maxInt(u32)) return error.InvalidExpertCount;
+        if (try integer(b.cfg, "num_experts")) |n| if (n != experts) return error.InvalidExpertCount;
+        const max = try b.reduce(logits, 1, true, true);
+        const exps = try b.u(.exp, try b.bin(.sub, logits, max));
+        const router = try b.bin(.div, exps, try b.reduce(exps, 1, true, false));
+        const ids = try b.emit(.{ .topk = .{ .k = @intCast(used) } }, &.{router}, .u32, sequenceShape(&.{ seq, used }));
+        // Row-wise gather: the leading sequence dimension of ids selects
+        // within the matching router row, rather than forming an outer batch.
+        var scores = try b.fop(.{ .gather = .{ .axis = -1 } }, &.{ router, ids }, &.{ seq, used });
+        if (try flag(b.cfg, "norm_topk_prob", true)) scores = try b.bin(.div, scores, try b.bin(.max, try b.reduce(scores, 1, true, false), try b.scalar(1e-12)));
+        const routes = try b.reshape(scores, &.{ seq, used, 1 });
+        const rooted = try mlp.child("experts.");
+        const flat = try from(b, "").numbered("layers.", layer_index);
+        const separate = try flat.child("experts.");
+        const bank = if (rooted.get("0.gate_up.trellis") != null) rooted else separate;
+        const first = try (try bank.numbered("", 0)).projection("gate_up");
+        const ff = try exactDiv(sizeAt(b.shape(first.weight), 0), 2);
+        if (try integer(b.cfg, "moe_intermediate_size")) |n| if (n != ff) return error.InvalidExpertShape;
+        // Keep every physical expert as a distinct, codec-tagged weight.
+        // grouped_matmul(x, matrix, route_ids, expert_index, ...) contributes
+        // only at matching routes (zeros otherwise). This encodes a mixed-rate
+        // bank without concatenating or copying differently packed matrices.
+        var fused: ?Id = null;
+        for (0..experts) |i| {
+            const e = try bank.numbered("", i);
+            const w = try e.projection("gate_up");
+            const y = try e.routed(x, w, ids, i, used, ff * 2);
+            fused = if (fused) |acc| try b.bin(.add, acc, y) else y;
+        }
+        const gate = try b.u(.silu, try b.slice(fused.?, 0, ff));
+        const gated = try b.bin(.mul, gate, try b.slice(fused.?, ff, ff));
+        var combined: ?Id = null;
+        for (0..experts) |i| {
+            const e = try bank.numbered("", i);
+            const y = try e.routed(gated, try e.projection("down"), ids, i, used, b.width);
+            combined = if (combined) |acc| try b.bin(.add, acc, y) else y;
+        }
+        const routed_sum = try b.reduce(try b.bin(.mul, combined.?, routes), 1, false, false);
+        if (try mlp.projectionOptional("shared_expert_gate")) |p| {
+            const shared = try (try mlp.child("shared_expert.")).dense(x, "gate_proj", "up_proj", "down_proj", false);
+            const strength = try b.matrix(x, p);
+            if (!sameShape(b.shape(strength), sequenceShape(&.{ seq, 1 }))) return error.InvalidExpertShape;
+            return b.bin(.add, routed_sum, try b.bin(.mul, shared, try b.u(.sigmoid, strength)));
+        }
+        return routed_sum;
+    }
+
+    fn routed(s: Scope, x: Id, w: Projection, routes: Id, expert: usize, k: u64, out: u64) !Id {
+        const b = s.b;
+        const xs = b.shape(x);
+        if (w.bias != null or !sameShape(b.shape(w.weight), .fromStatic(&.{ out, sizeAt(xs, xs.rank - 1) }))) return error.InvalidExpertShape;
+        const expert_id = try b.range(expert, 1);
+        var args: Operands = .{};
+        args.add(x);
+        args.add(w.weight);
+        args.add(routes);
+        args.add(expert_id);
+        w.addPartners(&args);
+        return b.fop(.{ .grouped_matmul = .{ .groups_axis = 1 } }, args.slice(), &.{ seq, k, out });
+    }
+};
+
+fn layerType(config: ?std.json.Value, i: usize) ![]const u8 {
+    const types = member(config, "layer_types") orelse return "full_attention";
+    if (types != .array or i >= types.array.items.len or types.array.items[i] != .string) return error.InvalidModelMetadata;
+    return types.array.items[i].string;
+}
+
+const Rotary = struct {
+    size: u64,
+    rotated: u64,
+    partner: Id,
+    cos: Id,
+    sin: Id,
+
+    fn init(b: *Lower, dim: u64, layer_type: []const u8) !?Rotary {
+        const all = member(b.cfg, "rope_parameters");
+        const specific = member(all, layer_type);
+        const params = specific orelse all orelse b.cfg;
+        const factor = try number(params, "partial_rotary_factor", try number(b.cfg, "partial_rotary_factor", 1));
+        const base = try number(params, "rope_theta", try number(b.cfg, "rope_theta", 10_000));
+        if (factor < 0 or factor > 1 or base <= 0 or dim > 65_536) return error.InvalidRope;
+        if (jsonText(params, "rope_type")) |kind| if (!eql(kind, "default")) return error.UnsupportedRope;
+        const active: u64 = @intFromFloat(@as(f64, @floatFromInt(dim)) * factor);
+        if (active == 0) return null;
+        if (active % 2 != 0 or dim % 2 != 0) return error.InvalidRope;
+        // Per-layer RoPE settings use full-head half-pairs, with zero
+        // frequency on the unused pairs. A global partial factor instead
+        // rotates a contiguous prefix and leaves the tail unmodified.
+        const span = if (specific != null) dim else active;
+        const half = span / 2;
+        const a = b.checkpoint.weights.arena.child_allocator;
+        const freqs = try a.alloc(f32, @intCast(span));
+        defer a.free(freqs);
+        const signs = try a.alloc(f32, @intCast(span));
+        defer a.free(signs);
+        const partner = try a.alloc(u32, @intCast(span));
+        defer a.free(partner);
+        for (freqs, signs, partner, 0..) |*f, *sign, *p, j| {
+            const bin = j % half;
+            const exponent = -@as(f64, @floatFromInt(bin)) / @as(f64, @floatFromInt(half));
+            f.* = if (bin >= active / 2) 0 else @floatCast(std.math.pow(f64, base, exponent));
+            if (!std.math.isFinite(f.*)) return error.InvalidRope;
+            sign.* = if (j < half) -1 else 1;
+            p.* = @intCast((j + half) % span);
+        }
+        const pos = try b.reshape(try b.float(try b.pos()), &.{ seq, 1, 1 });
+        const angle = try b.fop(.{ .binary = .mul }, &.{ pos, try b.literal(f32, freqs, &.{span}) }, &.{ seq, 1, span });
+        return .{
+            .size = dim,
+            .rotated = span,
+            .partner = try b.literal(u32, partner, &.{span}),
+            .cos = try b.u(.cos, angle),
+            .sin = try b.bin(.mul, try b.u(.sin, angle), try b.literal(f32, signs, &.{span})),
+        };
+    }
+
+    fn apply(r: Rotary, b: *Lower, x: Id, heads: u64) !Id {
+        const prefix = try b.slice(x, 0, r.rotated);
+        const paired = try b.fop(.{ .gather = .{ .axis = -1 } }, &.{ prefix, r.partner }, &.{ seq, heads, r.rotated });
+        const rotated = try b.bin(.add, try b.bin(.mul, prefix, r.cos), try b.bin(.mul, paired, r.sin));
+        if (r.rotated == r.size) return rotated;
+        const tail = try b.slice(x, r.rotated, r.size - r.rotated);
+        return b.fop(.{ .pad_slice_reshape = .{ .kind = .concat, .axis = -1 } }, &.{ rotated, tail }, &.{ seq, heads, r.size });
+    }
+};
 
 const testing = std.testing;
 
@@ -531,6 +1645,54 @@ test "FP8 and explicit NVFP4 codecs preserve raw scales and unmarked bytes" {
     try testing.expectEqual(ir.DType.f32, weights.get("x.weight_scale_2").?.desc.dtype);
     try testing.expectEqual(ir.DType.u8, weights.get("raw").?.desc.dtype);
     try testing.expectEqual(ir.DType.f4_e2m1, weights.get("f4").?.desc.dtype);
+}
+
+test "checkpoint recognizes cross-shard trellis scales without guessing the encoding of generic U8" {
+    const trellis_header =
+        \\{"__metadata__":{"codebook":"mul1"},"proj.trellis":{"dtype":"I16","shape":[1,1,32],"data_offsets":[0,64]}}
+    ;
+    const sidecar_header =
+        \\{"proj.suh":{"dtype":"F16","shape":[16],"data_offsets":[0,32]},"proj.svh":{"dtype":"F16","shape":[16],"data_offsets":[32,64]},"ordinary.weight":{"dtype":"U8","shape":[2,8],"data_offsets":[64,80]},"ordinary.weight_scale":{"dtype":"F32","shape":[],"data_offsets":[80,84]}}
+    ;
+    var a = try parseHeader(testing.allocator, trellis_header, 8 + trellis_header.len + 64, .{ .storage_shard = 3 });
+    defer a.deinit();
+    var b = try parseHeader(testing.allocator, sidecar_header, 8 + sidecar_header.len + 84, .{ .storage_shard = 7 });
+    defer b.deinit();
+    try testing.expectEqual(.i16, a.entries()[0].desc.dtype);
+    var checkpoint = Checkpoint.init(testing.allocator);
+    defer checkpoint.deinit();
+    try checkpoint.addShard(&a);
+    try checkpoint.addShard(&b);
+    var graph = ir.Graph.init(testing.allocator);
+    defer graph.deinit();
+    try testing.expectEqual(null, try checkpoint.build(&graph, null, null));
+    const values = graph.values.items;
+    try testing.expectEqual(.packed_quant, values[0].dtype);
+    try testing.expectEqual(ir.Shape.fromStatic(&.{ 16, 16 }), values[0].shape);
+    try testing.expectEqual(@backingInt(CodecId.exl3_mul1_r4), values[0].codec_id);
+    try testing.expectEqual(3, values[0].storage_shard);
+    try testing.expectEqual(64, values[0].storage_bytes);
+    try testing.expectEqual(7, values[1].storage_shard);
+    try testing.expectEqual(.u8, values[3].dtype);
+    try verifySsa(&graph);
+}
+
+test "structural SSA verification rejects a forward reference and duplicate producer" {
+    var graph = ir.Graph.init(testing.allocator);
+    defer graph.deinit();
+    const x = try graph.addValue(.{ .id = undefined, .kind = .input, .dtype = .f32, .shape = .{} });
+    const y = try graph.addValue(.{ .id = undefined, .dtype = .f32, .shape = .{} });
+    const z = try graph.addValue(.{ .id = undefined, .dtype = .f32, .shape = .{} });
+    try graph.graph_inputs.append(graph.allocator, x);
+    try graph.graph_outputs.append(graph.allocator, z);
+    _ = try graph.addNode(.{ .unary = .neg }, &.{y}, z);
+    _ = try graph.addNode(.{ .unary = .abs }, &.{x}, y);
+    try testing.expectError(error.UseBeforeDefinition, verifySsa(&graph));
+    std.mem.swap(ir.Node, &graph.nodes.items[0], &graph.nodes.items[1]);
+    for (graph.nodes.items, 0..) |*n, i| n.id = @intCast(i);
+    try verifySsa(&graph);
+    _ = try graph.addNode(.{ .unary = .relu }, &.{x}, z);
+    try testing.expectError(error.DuplicateOutputDef, verifySsa(&graph));
 }
 
 test "reject malformed header, overflowing or invalid spans and non-contiguous payload" {

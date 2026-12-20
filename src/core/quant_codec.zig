@@ -37,6 +37,7 @@ pub const CodecId = enum(u16) {
     exl3_mul1_r8 = 45, // 4.0 bpw
     exl3_mul1_r10 = 46, // 5.0 bpw
     exl3_mul1_r12 = 47, // 6.0 bpw
+    exl3_mul1_r2 = 48, // 1.0 bpw
     // Hadamard block-affine
     affine_gs32_b2 = 50,
     affine_gs32_b3 = 51,
@@ -45,6 +46,8 @@ pub const CodecId = enum(u16) {
     affine_gs64_b8 = 54,
     // Ternary / 1.58-bit
     ternary_i2_s = 60,
+    ternary_tq1_0 = 61,
+    ternary_tq2_0 = 62,
     // External folded-rotation table (.hple)
     hple_2b = 70,
     hple_2_5b = 71,
@@ -52,6 +55,22 @@ pub const CodecId = enum(u16) {
     hple_4b = 73,
     _,
 };
+
+/// The EXL3 mul1 rate in half-bits per weight, or null for any other ID.
+pub fn exl3Rate(id: CodecId) ?u32 {
+    return switch (id) {
+        .exl3_mul1_r2 => 2,
+        .exl3_mul1_r3 => 3,
+        .exl3_mul1_r4 => 4,
+        .exl3_mul1_r5 => 5,
+        .exl3_mul1_r6 => 6,
+        .exl3_mul1_r7 => 7,
+        .exl3_mul1_r8 => 8,
+        .exl3_mul1_r10 => 10,
+        .exl3_mul1_r12 => 12,
+        else => null,
+    };
+}
 
 pub const CodecFamily = enum(u8) {
     uncompressed,
@@ -80,6 +99,12 @@ pub const BlockGeometry = struct {
         return @as(f32, @floatFromInt(self.block_bytes * 8)) / @as(f32, @floatFromInt(self.block_elems));
     }
 };
+
+/// Resolve a built-in descriptor without requiring a separate module import
+/// from consumers of the freestanding core API.
+pub fn lookup(id: CodecId) ?*const QuantCodec {
+    return @import("codecs/registry.zig").lookup(id);
+}
 
 pub const QuantCodec = struct {
     id: CodecId,

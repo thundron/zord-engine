@@ -12,7 +12,7 @@ pub const CodecId = quant.CodecId;
 pub const QuantCodec = quant.QuantCodec;
 
 /// The immutable registry. Iteration order is not part of the ABI.
-pub const all = gguf.all ++ microscaling.all ++ exl3.all ++ .{ternary.descriptor} ++ hple.all;
+pub const all = gguf.all ++ microscaling.all ++ exl3.all ++ ternary.all ++ hple.all;
 
 pub fn lookup(id: CodecId) ?*const QuantCodec {
     for (&all) |*c| if (c.id == id) return c;
@@ -83,6 +83,7 @@ test "registry exposes exactly the requested IDs and geometry" {
         .{ .id = .fp8_e5m2, .family = .microscaling_float, .elems = 1, .bytes = 1, .host = true, .hw_fp = true },
         .{ .id = .nvfp4_e2m1, .family = .microscaling_float, .elems = 16, .bytes = 9, .host = true, .hw_fp = true },
         .{ .id = .mxfp4_e2m1, .family = .microscaling_float, .elems = 32, .bytes = 17, .host = true },
+        .{ .id = .exl3_mul1_r2, .family = .codebook_trellis, .elems = 256, .bytes = 32, .host = true },
         .{ .id = .exl3_mul1_r3, .family = .codebook_trellis, .elems = 256, .bytes = 48, .host = true },
         .{ .id = .exl3_mul1_r4, .family = .codebook_trellis, .elems = 256, .bytes = 64, .host = true },
         .{ .id = .exl3_mul1_r5, .family = .codebook_trellis, .elems = 256, .bytes = 80, .host = true },
@@ -92,6 +93,8 @@ test "registry exposes exactly the requested IDs and geometry" {
         .{ .id = .exl3_mul1_r10, .family = .codebook_trellis, .elems = 256, .bytes = 160, .host = true },
         .{ .id = .exl3_mul1_r12, .family = .codebook_trellis, .elems = 256, .bytes = 192, .host = true },
         .{ .id = .ternary_i2_s, .family = .ternary, .elems = 128, .bytes = 32, .host = true },
+        .{ .id = .ternary_tq1_0, .family = .ternary, .elems = 256, .bytes = 54, .host = true },
+        .{ .id = .ternary_tq2_0, .family = .ternary, .elems = 256, .bytes = 66, .host = true },
         .{ .id = .hple_2b, .family = .external_table, .elems = 128, .bytes = 34, .host = false },
         .{ .id = .hple_2_5b, .family = .external_table, .elems = 128, .bytes = 45, .host = false },
         .{ .id = .hple_3b, .family = .external_table, .elems = 128, .bytes = 50, .host = false },
@@ -120,6 +123,23 @@ test "registry exposes exactly the requested IDs and geometry" {
     for ([_]CodecId{ .none, .gguf_iq1_m, .affine_gs32_b2, .mxfp6, @fromBackingInt(@intCast(0xffff)) }) |id| {
         try expect(lookup(id) == null);
     }
+}
+
+test "v2.1 codec IDs and EXL3 half-bit rates match the serialized ABI" {
+    const equal = std.testing.expectEqual;
+    try equal(CodecId.exl3_mul1_r2, @as(CodecId, @fromBackingInt(48)));
+    try equal(CodecId.ternary_tq1_0, @as(CodecId, @fromBackingInt(61)));
+    try equal(CodecId.ternary_tq2_0, @as(CodecId, @fromBackingInt(62)));
+    for ([_]u32{ 3, 4, 5, 6, 7, 8, 10, 12, 2 }, 40..) |rate, raw_id| {
+        const id: CodecId = @fromBackingInt(@intCast(raw_id));
+        try equal(@as(?u32, rate), quant.exl3Rate(id));
+        try equal(16 * rate, lookup(id).?.geometry.block_bytes);
+    }
+    for (all) |c| {
+        if (c.family != .codebook_trellis) try equal(@as(?u32, null), quant.exl3Rate(c.id));
+    }
+    try equal(@as(?u32, null), quant.exl3Rate(.none));
+    try equal(@as(?u32, null), quant.exl3Rate(@fromBackingInt(49)));
 }
 
 test "every reference decoder rejects invalid lengths before writing" {

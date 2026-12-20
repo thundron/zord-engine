@@ -2,7 +2,10 @@
 //! is required; outputs and inputs must not alias (see KernelSpec).
 const std = @import("std");
 const contract = @import("msl.zig");
+const core = @import("zord_core");
+const quant = core.quant_codec;
 pub const KernelSpec = contract.KernelSpec;
+pub const CodegenSpec = contract.CodegenSpec;
 pub const CodecId = contract.CodecId;
 const ir = contract.ir;
 const Vec = @Vector(8, f32);
@@ -20,7 +23,11 @@ pub const Buffers = struct {
     values: []const f32 = &.{},
     /// Packed weights, including slot-1 tensor decode and non-f32 gather_rows.
     weights: []const u8 = &.{},
-    /// Gather indices, or scalar position for cache_append and Sdpa.position_slot.
+    /// SDPA K/V [token,kv_head,dim], packed little-endian even for f32.
+    /// The legacy sdpa_decode tag still reads rhs and values as f32 slices.
+    packed_k: []const u8 = &.{},
+    packed_v: []const u8 = &.{},
+    /// Gather/expert indices, or scalar position for cache_append and Sdpa.position_slot.
     indices: []const u32 = &.{},
     /// Runtime key count for a kernel compiled with Sdpa.runtime_visible.
     visible: ?u32 = null,
@@ -50,16 +57,34 @@ fn signed(x: u8) f32 {
     return @floatFromInt(@as(i8, @bitCast(x)));
 }
 
-/// The ABI stores whole little-endian blocks without padding between blocks or rows.
+const Decoder = *const fn ([]const u8, []f32) error{InvalidBufferSize}!void;
+
+fn referenceDecoder(codec: CodecId) Error!Decoder {
+    const descriptor = quant.lookup(codec) orelse return error.UnsupportedCodec;
+    return descriptor.dequant_row orelse return error.UnsupportedCodec;
+}
+
+/// The ABI stores whole little-endian blocks without padding between blocks or
+/// rows. EXL3 accepts a stream of complete tiles here; use Tensor.decode to
+/// convert a whole EXL3 matrix into logical [N,K] rows.
 pub fn decodeRow(codec: CodecId, packed_bytes: []const u8, dst: []f32) Error!void {
-    const row_bytes = (try contract.geometry(codec)).rowBytes(dst.len) catch return error.InvalidShape;
+    const row_bytes = try packedRowBytes(codec, dst.len);
     if (packed_bytes.len < row_bytes) return error.InvalidBufferSize;
     switch (codec) {
         inline .f32, .f16, .bf16, .gguf_q4_0, .gguf_q8_0, .gguf_q4_k, .gguf_q6_k => |c| {
             for (dst, 0..) |*x, j| x.* = weight(c, packed_bytes, j);
         },
-        else => unreachable,
+        else => try (try referenceDecoder(codec))(packed_bytes[0..row_bytes], dst),
     }
+}
+
+fn packedRowBytes(codec: CodecId, width: usize) Error!usize {
+    const bytes = (try contract.geometry(codec)).rowBytes(width) catch return error.InvalidShape;
+    return std.math.cast(usize, bytes) orelse return error.InvalidShape;
+}
+
+fn bufferProduct(a: usize, b: usize) Error!usize {
+    return std.math.mul(usize, a, b) catch error.InvalidBufferSize;
 }
 
 fn weight(comptime codec: CodecId, row: []const u8, j: usize) f32 {
@@ -197,7 +222,7 @@ const Epilogue = struct {
     bindings: contract.Bindings,
     buffers: []const []const f32,
 
-    fn init(spec: KernelSpec, buffers: Buffers, output_count: usize, channels: usize) Error!Epilogue {
+    fn init(spec: CodegenSpec, buffers: Buffers, output_count: usize, channels: usize) Error!Epilogue {
         const chain = spec.epilogue();
         const bindings = try contract.epilogueBindings(chain);
         if (buffers.epilogue.len < bindings.len) return error.InvalidBufferSize;
@@ -236,6 +261,11 @@ const Epilogue = struct {
 /// Execute one validated kernel into caller-owned slices. Short buffers or
 /// unsupported lowering operations are rejected before any output is written.
 pub fn run(spec: KernelSpec, b: Buffers) Error!void {
+    return runCodegen(spec.codegen(), b);
+}
+
+/// Execute the full v2.1 operator contract with caller-owned buffers.
+pub fn runCodegen(spec: CodegenSpec, b: Buffers) Error!void {
     const n: usize = try spec.outputLen();
     if (spec == .tensor) return tensor(spec.tensor, b, n);
     if (spec == .reduce_norm and spec.reduce_norm.kind == .argmax) {
@@ -251,21 +281,32 @@ pub fn run(spec: KernelSpec, b: Buffers) Error!void {
     const ep = try Epilogue.init(spec, b, n, ch);
     switch (spec) {
         .matvec_quant => |p| {
-            const row_bytes: usize = @intCast((try contract.geometry(p.codec_id)).rowBytes(p.k) catch unreachable);
-            if (b.weights.len < row_bytes * p.n or b.input.len < p.k) return error.InvalidBufferSize;
-            switch (p.codec_id) {
-                inline .f32, .f16, .bf16, .gguf_q4_0, .gguf_q8_0, .gguf_q4_k, .gguf_q6_k => |c| matvec(c, p, row_bytes, b, ep),
-                else => unreachable,
+            const layout = try MatrixLayout.init(p.codec_id, p.k, p.n);
+            if (b.weights.len < layout.bytes or b.input.len < p.k) return error.InvalidBufferSize;
+            if (layout.exl3) |tiles| {
+                tiles.project(1, b.weights, b.input, b.out, ep, null);
+            } else switch (p.codec_id) {
+                inline .f32, .f16, .bf16, .gguf_q4_0, .gguf_q8_0, .gguf_q4_k, .gguf_q6_k, .ternary_i2_s, .ternary_tq1_0, .ternary_tq2_0, .fp8_e4m3, .fp8_e5m2, .nvfp4_e2m1, .mxfp4_e2m1 => |c| matvec(c, p, layout.row_bytes, b, ep),
+                else => return error.UnsupportedCodec,
             }
         },
         .matmul_tiled => |p| {
-            const row_bytes: usize = @intCast((try contract.geometry(p.codec_id)).rowBytes(p.k) catch unreachable);
-            if (b.weights.len < row_bytes * p.n or b.input.len < @as(usize, p.m) * p.k) return error.InvalidBufferSize;
-            switch (p.codec_id) {
-                inline .f32, .f16, .bf16, .gguf_q4_0, .gguf_q8_0, .gguf_q4_k, .gguf_q6_k => |c| matmul(c, p, row_bytes, b, ep),
-                else => unreachable,
+            const layout = try MatrixLayout.init(p.codec_id, p.k, p.n);
+            if (b.weights.len < layout.bytes or b.input.len < try bufferProduct(p.m, p.k)) return error.InvalidBufferSize;
+            if (layout.exl3) |tiles| {
+                tiles.project(p.m, b.weights, b.input, b.out, ep, null);
+            } else switch (p.codec_id) {
+                inline .f32, .f16, .bf16, .gguf_q4_0, .gguf_q8_0, .gguf_q4_k, .gguf_q6_k, .ternary_i2_s, .ternary_tq1_0, .ternary_tq2_0, .fp8_e4m3, .fp8_e5m2, .nvfp4_e2m1, .mxfp4_e2m1 => |c| matmul(c, p, layout.row_bytes, b, ep),
+                else => return error.UnsupportedCodec,
             }
         },
+        .grouped_matmul => |p| try groupedMatmul(p, b),
+        .orth_transform => |p| {
+            if (b.input.len < n) return error.InvalidBufferSize;
+            orthTransform(p, b);
+        },
+        .scan_linear => |p| try scan(p, b, n),
+        .sdpa => |p| try attention(p, b),
         .conv2d_direct => |p| {
             if (b.input.len < @as(usize, p.batch) * p.in_c * p.in_h * p.in_w or
                 b.rhs.len < @as(usize, p.out_c) * (p.in_c / p.groups) * p.kh * p.kw) return error.InvalidBufferSize;
@@ -345,23 +386,33 @@ fn tensor(t: contract.Tensor, b: Buffers, n: usize) Error!void {
             for (i..n) |j| b.out[j] = @floatFromInt(b.input_u32[j]);
         },
         .decode => |p| {
-            const row_bytes = try tensorRowBytes(p.codec_id, p.width);
-            if (b.weights.len < row_bytes * p.rows) return error.InvalidBufferSize;
-            for (0..p.rows) |i| try decodeRow(p.codec_id, b.weights[i * row_bytes ..][0..row_bytes], b.out[i * p.width ..][0..p.width]);
+            const layout = try MatrixLayout.init(p.codec_id, p.width, p.rows);
+            if (b.weights.len < layout.bytes) return error.InvalidBufferSize;
+            if (layout.exl3) |tiles| {
+                tiles.decodeMatrix(b.weights, b.out);
+            } else for (0..p.rows) |i| {
+                try decodeRow(p.codec_id, b.weights[i * layout.row_bytes ..][0..layout.row_bytes], b.out[i * p.width ..][0..p.width]);
+            }
         },
         .gather_rows => |p| {
             if (b.indices.len < p.count) return error.InvalidBufferSize;
-            const row_bytes = if (p.codec_id == .f32) 0 else try tensorRowBytes(p.codec_id, p.width);
-            if (p.codec_id == .f32) {
-                if (b.input.len < @as(usize, p.rows) * p.width) return error.InvalidBufferSize;
-            } else if (b.weights.len < row_bytes * p.rows) return error.InvalidBufferSize;
+            const dense = p.codec_id == .f32;
+            const layout = if (dense) null else try MatrixLayout.init(p.codec_id, p.width, p.rows);
+            if (dense) {
+                if (b.input.len < try bufferProduct(p.rows, p.width)) return error.InvalidBufferSize;
+            } else if (b.weights.len < layout.?.bytes) return error.InvalidBufferSize;
             for (b.indices[0..p.count], 0..) |row, i| {
                 const dst = b.out[i * p.width ..][0..p.width];
                 if (row >= p.rows) {
                     @memset(dst, 0);
-                } else if (p.codec_id == .f32) {
+                } else if (dense) {
                     @memcpy(dst, b.input[@as(usize, row) * p.width ..][0..p.width]);
-                } else try decodeRow(p.codec_id, b.weights[@as(usize, row) * row_bytes ..][0..row_bytes], dst);
+                } else if (layout.?.exl3) |tiles| {
+                    tiles.decodeLogicalRow(b.weights, row, dst);
+                } else {
+                    const row_bytes = layout.?.row_bytes;
+                    try decodeRow(p.codec_id, b.weights[@as(usize, row) * row_bytes ..][0..row_bytes], dst);
+                }
             }
         },
         .gather_last => |p| {
@@ -399,10 +450,6 @@ fn tensor(t: contract.Tensor, b: Buffers, n: usize) Error!void {
     }
 }
 
-fn tensorRowBytes(codec: CodecId, width: u32) Error!usize {
-    return @intCast((try contract.geometry(codec)).rowBytes(width) catch unreachable);
-}
-
 fn tensorReduce(p: contract.TensorReduce, b: Buffers, comptime maximum: bool) void {
     const init = if (maximum) -std.math.inf(f32) else 0;
     const stride: usize = p.inner;
@@ -433,14 +480,170 @@ fn tensorReduce(p: contract.TensorReduce, b: Buffers, comptime maximum: bool) vo
     }
 }
 
+const MatrixLayout = struct {
+    bytes: usize,
+    row_bytes: usize = 0,
+    exl3: ?Exl3 = null,
+
+    fn init(codec: CodecId, k: u32, n: u32) Error!MatrixLayout {
+        const bytes = try contract.matrixBytes(codec, k, n);
+        if (quant.exl3Rate(codec)) |rate| {
+            return .{ .bytes = bytes, .exl3 = .{
+                .k = k,
+                .n = n,
+                .tile_bytes = Exl3.side * @as(usize, rate),
+                .decode = try referenceDecoder(codec),
+            } };
+        }
+        return .{ .bytes = bytes, .row_bytes = bytes / n };
+    }
+};
+
+const Exl3 = struct {
+    const side = 16;
+    const Tile = [side * side]f32;
+
+    k: usize,
+    n: usize,
+    tile_bytes: usize,
+    decode: Decoder,
+
+    fn readTile(s: Exl3, packed_bytes: []const u8, kb: usize, nb: usize, tile: *Tile) void {
+        const offset = (kb * (s.n / side) + nb) * s.tile_bytes;
+        s.decode(packed_bytes[offset..][0..s.tile_bytes], tile) catch unreachable;
+    }
+
+    fn decodeMatrix(s: Exl3, packed_bytes: []const u8, dst: []f32) void {
+        var tile: Tile = undefined;
+        for (0..s.k / side) |kb| for (0..s.n / side) |nb| {
+            s.readTile(packed_bytes, kb, nb, &tile);
+            for (0..side) |n| for (0..side) |k| {
+                dst[(nb * side + n) * s.k + kb * side + k] = tile[k * side + n];
+            };
+        };
+    }
+
+    fn decodeLogicalRow(s: Exl3, packed_bytes: []const u8, row: usize, dst: []f32) void {
+        var tile: Tile = undefined;
+        for (0..s.k / side) |kb| {
+            s.readTile(packed_bytes, kb, row / side, &tile);
+            for (0..side) |k| dst[kb * side + k] = tile[k * side + row % side];
+        }
+    }
+
+    fn project(s: Exl3, m: usize, packed_bytes: []const u8, input: []const f32, out: []f32, ep: ?Epilogue, route: ?f32) void {
+        // Decode one [K=16,N=16] tile at a time, reusing it for up to four
+        // activation rows. SIMD lanes are contiguous output channels.
+        const batch_rows = 4;
+        const vectors = side / lanes;
+        var tile: Tile = undefined;
+        var mb: usize = 0;
+        while (mb < m) : (mb += @min(batch_rows, m - mb)) {
+            const rows = @min(batch_rows, m - mb);
+            for (0..s.n / side) |nb| {
+                var acc: [batch_rows][vectors]Vec = @splat(@splat(broadcast(0)));
+                for (0..s.k / side) |kb| {
+                    s.readTile(packed_bytes, kb, nb, &tile);
+                    for (0..side) |k| {
+                        inline for (0..vectors) |v| {
+                            const w = load(&tile, k * side + v * lanes);
+                            for (0..rows) |r| {
+                                const x = input[(mb + r) * s.k + kb * side + k];
+                                acc[r][v] = @mulAdd(Vec, broadcast(x), w, acc[r][v]);
+                            }
+                        }
+                    }
+                }
+                for (0..rows) |r| {
+                    inline for (0..vectors) |v| {
+                        const ch = nb * side + v * lanes;
+                        const i = (mb + r) * s.n + ch;
+                        if (route) |a| {
+                            store(out, i, @mulAdd(Vec, broadcast(a), acc[r][v], load(out, i)));
+                        } else if (ep != null and ep.?.chain.len != 0) {
+                            inline for (0..lanes) |l| out[i + l] = ep.?.apply(acc[r][v][l], i + l, ch + l);
+                        } else store(out, i, acc[r][v]);
+                    }
+                }
+            }
+        }
+    }
+};
+
+fn groupedMatmul(p: contract.GroupedMatmul, b: Buffers) Error!void {
+    const layout = try MatrixLayout.init(p.codec_id, p.k, p.n);
+    const routes = try bufferProduct(p.tokens, p.top_k);
+    if (b.input.len < try bufferProduct(p.tokens, p.k) or b.weights.len < try bufferProduct(p.experts, layout.bytes) or
+        b.indices.len < routes or (p.weighted_reduce and b.rhs.len < routes)) return error.InvalidBufferSize;
+    if (layout.exl3 != null) {
+        grouped(null, p, layout, b);
+    } else switch (p.codec_id) {
+        inline .f32, .f16, .bf16, .gguf_q4_0, .gguf_q8_0, .gguf_q4_k, .gguf_q6_k, .ternary_i2_s, .ternary_tq1_0, .ternary_tq2_0, .fp8_e4m3, .fp8_e5m2, .nvfp4_e2m1, .mxfp4_e2m1 => |c| grouped(c, p, layout, b),
+        else => return error.UnsupportedCodec,
+    }
+}
+
+fn grouped(comptime c: ?CodecId, p: contract.GroupedMatmul, layout: MatrixLayout, b: Buffers) void {
+    for (0..p.tokens) |t| {
+        const x = b.input[t * p.k ..][0..p.k];
+        if (p.weighted_reduce) @memset(b.out[t * p.n ..][0..p.n], 0);
+        for (0..p.top_k) |r| {
+            const i = t * p.top_k + r;
+            const dst = b.out[(if (p.weighted_reduce) t else i) * p.n ..][0..p.n];
+            const expert = b.indices[i];
+            if (expert >= p.experts) {
+                if (!p.weighted_reduce) @memset(dst, 0);
+                continue;
+            }
+            const route = if (p.weighted_reduce) b.rhs[i] else null;
+            const packed_bytes = b.weights[@as(usize, expert) * layout.bytes ..][0..layout.bytes];
+            if (c) |codec| {
+                for (dst, 0..) |*y, n| {
+                    const w = packed_bytes[n * layout.row_bytes ..][0..layout.row_bytes];
+                    const v = weightDot(codec, x, w, 0, p.k);
+                    y.* = if (route) |a| @mulAdd(f32, a, v, y.*) else v;
+                }
+            } else layout.exl3.?.project(1, packed_bytes, x, dst, null, route);
+        }
+    }
+}
+
+fn referenceBlocks(comptime c: CodecId) bool {
+    return switch (c) {
+        .ternary_i2_s, .ternary_tq1_0, .ternary_tq2_0, .fp8_e4m3, .fp8_e5m2, .nvfp4_e2m1, .mxfp4_e2m1 => true,
+        else => false,
+    };
+}
+
+fn weightVec(comptime c: CodecId, w: []const u8, j: usize) Vec {
+    var q: Vec = undefined;
+    inline for (0..lanes) |l| q[l] = weight(c, w, j + l);
+    return q;
+}
+
 fn weightDot(comptime c: CodecId, x: []const f32, w: []const u8, begin: usize, end: usize) f32 {
+    if (comptime referenceBlocks(c)) {
+        const desc = comptime quant.lookup(c).?;
+        const elems = desc.geometry.block_elems;
+        const bytes = desc.geometry.block_bytes;
+        const chunk = ((lanes + elems - 1) / elems) * elems;
+        var decoded: [chunk]f32 = undefined;
+        var sum: f32 = 0;
+        var j = begin;
+        while (j < end) {
+            const block = j / elems * bytes;
+            const offset = j % elems;
+            const span = @min(end - j, chunk - offset);
+            const blocks = (offset + span + elems - 1) / elems;
+            desc.dequant_row.?(w[block..][0 .. blocks * bytes], decoded[0 .. blocks * elems]) catch unreachable;
+            sum += dot(x[j..][0..span], decoded[offset..][0..span]);
+            j += span;
+        }
+        return sum;
+    }
     var accum = broadcast(0);
     var j = begin;
-    while (end - j >= lanes) : (j += lanes) {
-        var q: Vec = undefined;
-        inline for (0..lanes) |l| q[l] = weight(c, w, j + l);
-        accum = @mulAdd(Vec, load(x, j), q, accum);
-    }
+    while (end - j >= lanes) : (j += lanes) accum = @mulAdd(Vec, load(x, j), weightVec(c, w, j), accum);
     var sum = @reduce(.Add, accum);
     while (j < end) : (j += 1) sum = @mulAdd(f32, x[j], weight(c, w, j), sum);
     return sum;
@@ -455,6 +658,17 @@ fn matvec(comptime c: CodecId, p: contract.Matvec, row_bytes: usize, b: Buffers,
 }
 
 fn matmul(comptime c: CodecId, p: contract.Matmul, row_bytes: usize, b: Buffers, ep: Epilogue) void {
+    // Reference decoding works on whole blocks. Avoid repeatedly decoding
+    // a block when the supplied GPU tile_k is smaller than the block.
+    if (comptime referenceBlocks(c)) {
+        for (0..p.m) |m| for (0..p.n) |n| {
+            const x = b.input[m * p.k ..][0..p.k];
+            const w = b.weights[n * row_bytes ..][0..row_bytes];
+            const i = m * p.n + n;
+            b.out[i] = ep.apply(weightDot(c, x, w, 0, p.k), i, n);
+        };
+        return;
+    }
     var mb: usize = 0;
     while (mb < p.m) {
         const me = mb + @min(p.tile_m, p.m - mb);
@@ -504,6 +718,123 @@ fn conv(p: contract.Conv2d, b: Buffers, ep: Epilogue) void {
         const i = ((batch * p.out_c + oc) * oh + oy) * ow + ox;
         b.out[i] = ep.apply(@reduce(.Add, acc) + tail, i, oc);
     };
+}
+
+fn orthTransform(p: contract.OrthTransform, b: Buffers) void {
+    const width: usize = p.width();
+    const norm = broadcast(1 / @sqrt(float(width)));
+    // Normalized Walsh-Hadamard is its own inverse, in natural order.
+    for (0..p.rows) |r| {
+        const x = b.input[r * width ..][0..width];
+        const y = b.out[r * width ..][0..width];
+        var j: usize = 0;
+        while (j < width) : (j += lanes) {
+            var v = load(x, j);
+            inline for (0..comptime std.math.log2_int(usize, lanes)) |stage| {
+                const stride = 1 << stage;
+                const shuffle, const upper = comptime blk: {
+                    var mask: @Vector(lanes, i32) = undefined;
+                    var select: @Vector(lanes, bool) = undefined;
+                    for (0..lanes) |l| {
+                        mask[l] = @intCast(l ^ stride);
+                        select[l] = l & stride != 0;
+                    }
+                    break :blk .{ mask, select };
+                };
+                const other = @shuffle(f32, v, undefined, shuffle);
+                v = @select(f32, upper, other - v, v + other);
+            }
+            store(y, j, v);
+        }
+        var stride: usize = lanes;
+        while (stride < width) : (stride *= 2) {
+            const f = if (stride * 2 == width) norm else broadcast(1);
+            var base: usize = 0;
+            while (base < width) : (base += 2 * stride) {
+                j = base;
+                while (j < base + stride) : (j += lanes) {
+                    const a = load(y, j);
+                    const z = load(y, j + stride);
+                    store(y, j, (a + z) * f);
+                    store(y, j + stride, (a - z) * f);
+                }
+            }
+        }
+    }
+}
+
+fn scan(p: contract.ScanLinear, b: Buffers, output_count: usize) Error!void {
+    if (p.delta_rule) {
+        if (b.input.len < try bufferProduct(p.steps, p.state_width) or b.rhs.len < output_count or b.values.len < p.steps)
+            return error.InvalidBufferSize;
+        scanImpl(p, b, true);
+    } else {
+        const coefficients = try bufferProduct(try bufferProduct(output_count, p.state_width), 3);
+        if (b.input.len < output_count or b.rhs.len < coefficients or b.values.len < p.channels)
+            return error.InvalidBufferSize;
+        scanImpl(p, b, false);
+    }
+}
+
+fn scanImpl(p: contract.ScanLinear, b: Buffers, comptime delta_rule: bool) void {
+    const width: usize = p.state_width;
+    for (0..p.channels) |c| {
+        var state_buf: [contract.ScanLinear.max_state_width]f32 = undefined;
+        const state = state_buf[0..width];
+        @memset(state, 0);
+        for (0..p.steps) |time| {
+            const t = if (p.reverse) p.steps - 1 - time else time;
+            const cell = t * p.channels + c;
+            b.out[cell] = if (delta_rule)
+                scanDelta(state, b.input[t * width ..][0..width], b.rhs[cell], b.values[t])
+            else
+                scanDiagonal(state, b.input[cell], b.rhs[cell * width * 3 ..][0 .. width * 3], b.values[c]);
+        }
+    }
+}
+
+fn scanDelta(state: []f32, k: []const f32, value: f32, decay: f32) f32 {
+    const err = value - dot(state, k);
+    var acc = broadcast(0);
+    var i: usize = 0;
+    while (state.len - i >= lanes) : (i += lanes) {
+        const key = load(k, i);
+        const h = @mulAdd(Vec, load(state, i), broadcast(decay), key * broadcast(err));
+        store(state, i, h);
+        acc = @mulAdd(Vec, h, key, acc);
+    }
+    var sum = @reduce(.Add, acc);
+    while (i < state.len) : (i += 1) {
+        const h = @mulAdd(f32, state[i], decay, k[i] * err);
+        state[i] = h;
+        sum = @mulAdd(f32, h, k[i], sum);
+    }
+    return sum;
+}
+
+fn scanDiagonal(state: []f32, x: f32, coeff: []const f32, d: f32) f32 {
+    var acc = broadcast(0);
+    var i: usize = 0;
+    while (state.len - i >= lanes) : (i += lanes) {
+        var a: Vec = undefined;
+        var b: Vec = undefined;
+        var c: Vec = undefined;
+        inline for (0..lanes) |j| {
+            a[j] = coeff[(i + j) * 3];
+            b[j] = coeff[(i + j) * 3 + 1];
+            c[j] = coeff[(i + j) * 3 + 2];
+        }
+        const h = @mulAdd(Vec, a, load(state, i), b * broadcast(x));
+        store(state, i, h);
+        acc = @mulAdd(Vec, c, h, acc);
+    }
+    var sum = @reduce(.Add, acc);
+    while (i < state.len) : (i += 1) {
+        const h = @mulAdd(f32, coeff[i * 3], state[i], coeff[i * 3 + 1] * x);
+        state[i] = h;
+        sum = @mulAdd(f32, coeff[i * 3 + 2], h, sum);
+    }
+    return @mulAdd(f32, d, x, sum);
 }
 
 fn loadBroadcast(x: []const f32, i: usize, shape: contract.Elementwise.Broadcast, count: u32) Vec {
@@ -655,6 +986,130 @@ fn dot(x: []const f32, y: []const f32) f32 {
     var sum = @reduce(.Add, acc);
     while (i < x.len) : (i += 1) sum = @mulAdd(f32, x[i], y[i], sum);
     return sum;
+}
+
+const SoftmaxState = struct {
+    m: f32 = -std.math.inf(f32),
+    l: f32 = 0,
+
+    fn shiftedExp(score: f32, top: f32) f32 {
+        return if (score == top) 1 else @exp(score - top);
+    }
+
+    /// Empty states are skipped by the caller.
+    fn merge(s: *SoftmaxState, local_m: f32, local_l: f32) struct { f32, f32 } {
+        const next = @max(s.m, local_m);
+        const old = if (s.l == 0) 0 else shiftedExp(s.m, next);
+        const w = shiftedExp(local_m, next);
+        s.l = @mulAdd(f32, s.l, old, local_l * w);
+        s.m = next;
+        return .{ old, w };
+    }
+
+    fn normalize(s: SoftmaxState, acc: []f32) void {
+        if (s.l == 0) return;
+        var j: usize = 0;
+        while (acc.len - j >= lanes) : (j += lanes) store(acc, j, load(acc, j) / broadcast(s.l));
+        while (j < acc.len) : (j += 1) acc[j] /= s.l;
+    }
+};
+
+fn attentionAccumulate(comptime codec: ?CodecId, acc: []f32, v: anytype, old: f32, w: f32) void {
+    var j: usize = 0;
+    while (acc.len - j >= lanes) : (j += lanes) {
+        const next = if (codec) |c| weightVec(c, v, j) else load(v, j);
+        store(acc, j, @mulAdd(Vec, broadcast(w), next, load(acc, j) * broadcast(old)));
+    }
+    while (j < acc.len) : (j += 1) {
+        const next = if (codec) |c| weight(c, v, j) else v[j];
+        acc[j] = @mulAdd(f32, w, next, acc[j] * old);
+    }
+}
+
+fn attention(p: contract.Attention, b: Buffers) Error!void {
+    const heads = try bufferProduct(p.queries, p.q_heads);
+    const dim: usize = p.head_dim;
+    if (p.pass == .combine) {
+        const partial_len = try bufferProduct(try bufferProduct(heads, p.splits), dim + 2);
+        if (b.input.len < partial_len) return error.InvalidBufferSize;
+        attentionCombine(p, b, heads);
+        return;
+    }
+    const row_bytes = try packedRowBytes(p.kv_codec, dim);
+    const cache_bytes = try bufferProduct(try bufferProduct(p.tokens, p.kv_heads), row_bytes);
+    if (b.input.len < try bufferProduct(heads, dim) or b.packed_k.len < cache_bytes or b.packed_v.len < cache_bytes)
+        return error.InvalidBufferSize;
+    switch (p.kv_codec) {
+        inline .f32, .bf16, .gguf_q4_0, .gguf_q8_0 => |c| attentionStream(c, p, b, row_bytes),
+        else => return error.UnsupportedCodec,
+    }
+}
+
+fn attentionStream(comptime codec: CodecId, p: contract.Attention, b: Buffers, row_bytes: usize) void {
+    const dim: usize = p.head_dim;
+    const scale = p.factor();
+    const heads_per_kv = p.q_heads / p.kv_heads;
+    const partial = p.pass == .partial;
+    const split_size = p.tokens / p.splits;
+    const extra = p.tokens % p.splits;
+    for (0..p.queries) |q| {
+        const visible: usize = if (p.causal) @intCast(@min(p.tokens, @as(u64, p.query_base) + q + 1)) else p.tokens;
+        for (0..p.q_heads) |h| {
+            const head = q * p.q_heads + h;
+            const query = b.input[head * dim ..][0..dim];
+            for (0..p.splits) |s| {
+                const start = s * split_size + @min(s, extra);
+                const end = @min(visible, start + split_size + @intFromBool(s < extra));
+                const dst = if (partial) b.out[(head * p.splits + s) * (dim + 2) ..][0 .. dim + 2] else b.out[head * dim ..][0..dim];
+                const acc = dst[0..dim];
+                @memset(acc, 0);
+                var state: SoftmaxState = .{};
+                const kv_head = h / heads_per_kv;
+                var t = start;
+                while (t < end) {
+                    var logits: [8]f32 = undefined;
+                    const span = @min(logits.len, end - t);
+                    var top = state.m;
+                    for (logits[0..span], 0..) |*score, j| {
+                        const base = ((t + j) * p.kv_heads + kv_head) * row_bytes;
+                        score.* = weightDot(codec, query, b.packed_k[base..][0..row_bytes], 0, dim) * scale;
+                        top = @max(top, score.*);
+                    }
+                    const old = if (state.l == 0) 0 else SoftmaxState.shiftedExp(state.m, top);
+                    state.m = top;
+                    state.l *= old;
+                    for (logits[0..span], 0..) |score, j| {
+                        const w = SoftmaxState.shiftedExp(score, top);
+                        const base = ((t + j) * p.kv_heads + kv_head) * row_bytes;
+                        state.l += w;
+                        attentionAccumulate(codec, acc, b.packed_v[base..][0..row_bytes], if (j == 0) old else 1, w);
+                    }
+                    t += span;
+                }
+                if (partial) {
+                    dst[dim] = state.m;
+                    dst[dim + 1] = state.l;
+                } else state.normalize(acc);
+            }
+        }
+    }
+}
+
+fn attentionCombine(p: contract.Attention, b: Buffers, heads: usize) void {
+    const dim: usize = p.head_dim;
+    const stride = dim + 2;
+    for (0..heads) |head| {
+        const acc = b.out[head * dim ..][0..dim];
+        @memset(acc, 0);
+        var state: SoftmaxState = .{};
+        for (0..p.splits) |s| {
+            const part = b.input[(head * p.splits + s) * stride ..][0..stride];
+            if (part[dim + 1] == 0) continue;
+            const old, const w = state.merge(part[dim], part[dim + 1]);
+            attentionAccumulate(null, acc, part, old, w);
+        }
+        state.normalize(acc);
+    }
 }
 
 fn sdpa(p: contract.Sdpa, b: Buffers, keys: u32) void {

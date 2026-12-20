@@ -1,5 +1,4 @@
-//! Standalone suite (from the worktree root):
-//! zig test --dep zord_core -Mroot=src/core/codegen/codegen_test.zig -Mzord_core=src/v2_root.zig
+//! Codegen fixture inventory and numerical oracles for the test-v2 suite.
 const std = @import("std");
 const builtin = @import("builtin");
 const metal = @import("msl.zig");
@@ -7,6 +6,7 @@ const cpu = @import("cpu_simd.zig");
 const spirv = @import("spirv.zig");
 const ir = metal.ir;
 const Spec = metal.KernelSpec;
+const CodegenSpec = metal.CodegenSpec;
 const gpa = std.testing.allocator;
 
 const codecs = [_]metal.CodecId{ .f32, .f16, .bf16, .gguf_q4_0, .gguf_q8_0, .gguf_q4_k, .gguf_q6_k };
@@ -24,26 +24,23 @@ fn pipelineEpilogue() !ir.EpilogueChain {
     return ep;
 }
 
-fn runValidator(argv: []const []const u8, bytes: []const u8) !void {
-    const io = std.testing.io;
-    var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .pipe, .stdout = .ignore, .stderr = .inherit });
-    defer child.kill(io);
-    const input = child.stdin.?;
-    const written = input.writeStreamingAll(io, bytes);
-    input.close(io);
-    child.stdin = null;
-    const term = try child.wait(io);
-    if (!term.success()) {
-        std.debug.print("{s} failed: {f}\n", .{ argv[0], term });
-        return error.ValidatorFailed;
-    }
-    try written;
-}
-
 const conv_shape: metal.Conv2d = .{ .in_c = 4, .out_c = 6, .in_h = 4, .in_w = 11, .kh = 3, .kw = 8, .stride = .{ 2, 1 }, .pad = .{ 1, 2 }, .groups = 2, .batch = 2 };
 const pool_shape: metal.Pool2d = .{ .in_h = 4, .in_w = 11, .kh = 2, .kw = 9, .stride = .{ 1, 2 }, .pad = .{ 1, 2 } };
 
-fn validationSuite(validate: fn (Spec) anyerror!void) !void {
+const trellis_codecs = [_]metal.CodecId{
+    .exl3_mul1_r2, .exl3_mul1_r3, .exl3_mul1_r4,  .exl3_mul1_r5,  .exl3_mul1_r6,
+    .exl3_mul1_r7, .exl3_mul1_r8, .exl3_mul1_r10, .exl3_mul1_r12,
+};
+const narrow_codecs = [_]metal.CodecId{
+    .ternary_i2_s, .ternary_tq1_0, .ternary_tq2_0,
+    .fp8_e4m3,     .fp8_e5m2,      .nvfp4_e2m1,
+    .mxfp4_e2m1,
+};
+const cache_codecs = [_]metal.CodecId{ .f32, .bf16, .gguf_q8_0, .gguf_q4_0 };
+
+/// The same fixture inventory is used by freestanding tests and host-side
+/// compiler/validator drivers. The core suite itself launches no tools.
+pub fn validationSuite(validate: fn (CodegenSpec) anyerror!void) !void {
     const ep = try pipelineEpilogue();
     for (codecs) |codec| {
         const block = (try metal.geometry(codec)).block_elems;
@@ -54,6 +51,62 @@ fn validationSuite(validate: fn (Spec) anyerror!void) !void {
         try validate(.{ .tensor = .{ .decode = .{ .codec_id = codec, .width = width, .rows = 3 } } });
         try validate(.{ .tensor = .{ .gather_rows = .{ .codec_id = codec, .width = width, .rows = 3, .count = 7 } } });
     }
+    for (narrow_codecs ++ trellis_codecs) |codec| {
+        const trellis = isTrellis(codec);
+        const n: u32 = if (trellis) 32 else 7;
+        const k: u32 = if (trellis) 32 else @max(32, (try metal.geometry(codec)).block_elems);
+        try validate(.{ .matvec_quant = .{ .codec_id = codec, .k = k, .n = n, .rows_per_wg = 2, .split_k = 3 } });
+        try validate(.{ .matmul_tiled = .{ .codec_id = codec, .m = 5, .k = k, .n = n, .tile_m = 2, .tile_n = 3, .tile_k = 17 } });
+        try validate(.{ .tensor = .{ .decode = .{ .codec_id = codec, .width = k, .rows = n } } });
+        try validate(.{ .tensor = .{ .gather_rows = .{ .codec_id = codec, .width = k, .rows = n, .count = 7 } } });
+    }
+    for ([_]metal.CodecId{ .f16, .bf16, .gguf_q4_k, .nvfp4_e2m1, .exl3_mul1_r2, .ternary_i2_s, .ternary_tq1_0, .ternary_tq2_0 }) |codec| {
+        const k: u32 = if (isTrellis(codec)) 32 else @max(16, (try metal.geometry(codec)).block_elems);
+        for ([_]bool{ false, true }) |weighted| try validate(.{ .grouped_matmul = .{
+            .codec_id = codec,
+            .k = k,
+            .n = 16,
+            .tokens = 3,
+            .experts = 5,
+            .top_k = 4,
+            .weighted_reduce = weighted,
+        } });
+    }
+    for ([_]metal.CodecId{ .f32, .f16, .bf16, .gguf_q4_k, .exl3_mul1_r6 }) |codec| {
+        try validate(.{ .matmul_tiled = .{
+            .codec_id = codec,
+            .k = if (isTrellis(codec)) 32 else if (codec == .gguf_q4_k) 256 else 19,
+            .m = 13,
+            .n = if (isTrellis(codec)) 16 else 27,
+            .tile_m = 8,
+            .tile_n = 8,
+            .tile_k = 8,
+            .epilogue = ep,
+        } });
+    }
+    for ([_]metal.CodecId{ .f16, .bf16, .gguf_q4_k }) |codec| {
+        try validate(.{ .matmul_tiled = .{ .codec_id = codec, .k = if (codec == .gguf_q4_k) 256 else 19, .m = 13, .n = 27 } });
+    }
+    try validate(.{ .matvec_quant = .{ .codec_id = .gguf_q4_k, .k = 256, .n = 3, .split_k = 17 } });
+    for ([_]ir.OrthTransformKind{ .fwht64, .had128 }) |kind| try validate(.{ .orth_transform = .{ .kind = kind, .rows = 3 } });
+    for ([_]bool{ false, true }) |delta| for ([_]bool{ false, true }) |reverse| try validate(.{ .scan_linear = .{
+        .steps = 7,
+        .channels = 9,
+        .state_width = 37,
+        .delta_rule = delta,
+        .reverse = reverse,
+    } });
+    for (cache_codecs) |codec| {
+        var attention: metal.Attention = .{ .head_dim = 64, .q_heads = 4, .kv_heads = 2, .queries = 9, .tokens = 64, .kv_codec = codec };
+        try validate(.{ .sdpa = attention });
+        attention.query_base = 10;
+        attention.splits = 7;
+        attention.pass = .partial;
+        try validate(.{ .sdpa = attention });
+        attention.pass = .combine;
+        try validate(.{ .sdpa = attention });
+    }
+    try validate(.{ .sdpa = .{ .head_dim = 37, .q_heads = 4, .kv_heads = 2, .queries = 3, .tokens = 64, .causal = false } });
     try validate(.{ .matvec_quant = .{ .codec_id = .f16, .k = 9, .n = 7 } });
     try validate(.{ .matvec_quant = .{ .codec_id = .f32, .k = 9, .n = 7 } });
     var conv = conv_shape;
@@ -91,35 +144,28 @@ fn validationSuite(validate: fn (Spec) anyerror!void) !void {
     try validate(.{ .probe_fma = .{ .count = 67 } });
 }
 
-test "all Metal template variants compile as MSL 3.1 with -Werror" {
-    if (builtin.os.tag != .macos) return error.SkipZigTest;
+test "all Metal fixtures emit an in-memory kernel" {
     try validationSuite(struct {
-        fn validate(spec: Spec) !void {
-            const source = try metal.emit(gpa, spec);
+        fn validate(spec: CodegenSpec) !void {
+            const source = try metal.emitCodegen(gpa, spec);
             defer gpa.free(source);
-            runValidator(&.{ "xcrun", "-sdk", "macosx", "metal", "-std=metal3.1", "-Werror", "-x", "metal", "-", "-o", "/dev/null" }, source) catch |err| {
-                std.debug.print("Metal template {s}:\n{s}\n", .{ @tagName(spec), source });
-                return err;
-            };
+            try std.testing.expect(std.mem.find(u8, source, "kernel void " ++ metal.entry_point) != null);
         }
     }.validate);
 }
 
-test "all SPIR-V template variants validate as Vulkan 1.1" {
+test "all SPIR-V fixtures emit a binary 1.3 module" {
     try validationSuite(struct {
-        fn validate(spec: Spec) !void {
-            const words = try spirv.emit(gpa, spec);
+        fn validate(spec: CodegenSpec) !void {
+            const words = try spirv.emitCodegen(gpa, spec);
             defer gpa.free(words);
-            try std.testing.expectEqual(@as(u32, 0x00010300), words[1]);
-            if (builtin.cpu.arch.endian() == .big) for (words) |*w| {
-                w.* = @byteSwap(w.*);
-            };
-            runValidator(&.{ "spirv-val", "--target-env", "vulkan1.1", "-" }, std.mem.sliceAsBytes(words)) catch |err| {
-                std.debug.print("SPIR-V template {s}\n", .{@tagName(spec)});
-                return err;
-            };
+            try std.testing.expectEqualSlices(u32, &.{ 0x07230203, 0x00010300 }, words[0..2]);
         }
     }.validate);
+}
+
+fn isTrellis(codec: metal.CodecId) bool {
+    return std.mem.findScalar(metal.CodecId, &trellis_codecs, codec) != null;
 }
 
 test "CPU smoke" {
@@ -277,6 +323,453 @@ test "all seven codecs: block decoding, SIMD matvec and tiled matmul vs scalar d
         try expectNear(expected[0..n], &matvec);
         try cpu.run(.{ .matmul_tiled = .{ .m = m, .n = n, .k = k, .codec_id = codec, .tile_m = 2, .tile_n = 3, .tile_k = 19 } }, .{ .out = &matmul, .input = input[0 .. m * k], .weights = w });
         try expectNear(&expected, &matmul);
+    }
+}
+
+fn expectF32(want: []const f32, got: []const f32) !void {
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got, 0..) |a, b, i| {
+        if (!(@abs(a - b) <= 1e-4)) {
+            std.debug.print("output {d}: want {d}, got {d}; |error| = {d}\n", .{ i, a, b, @abs(a - b) });
+            return error.NumericalMismatch;
+        }
+    }
+}
+
+fn sample(i: usize, seed: usize) f32 {
+    return @as(f32, @floatFromInt((i * 73 + i / 7 * 43 + seed * 31) % 509)) / 256 - 1;
+}
+
+fn dotReference(a: []const f32, b: []const f32) f32 {
+    var v: f32 = 0;
+    for (a, b) |x, y| v = @mulAdd(f32, x, y, v);
+    return v;
+}
+
+fn fp8Oracle(byte: u8, comptime frac_bits: u3) f32 {
+    const high = @as(u8, 1) << frac_bits;
+    const exp = (byte & 127) / high;
+    const frac = byte % high;
+    const max_exp = 127 / high;
+    const bias = max_exp / 2;
+    const value = if (exp == max_exp and (if (frac_bits == 3) frac == high - 1 else frac != 0))
+        std.math.nan(f32)
+    else if (frac_bits == 2 and exp == max_exp)
+        std.math.inf(f32)
+    else
+        std.math.ldexp(@as(f32, @floatFromInt(frac + if (exp == 0) @as(u8, 0) else high)), @as(i32, @max(exp, 1)) - bias - frac_bits);
+    return if (byte < 128) value else -value;
+}
+
+fn trit(i: usize, seed: usize) u8 {
+    return @intCast((i * 11 + i / 5 + seed) % 3);
+}
+
+/// Construct packed bytes from the logical weight order, including full scale
+/// planes and both zero signs. Simulation never uses the production decoder.
+fn packNarrow(codec: metal.CodecId, bytes: []u8, expected: []f32, seed: usize) !void {
+    const geo = try metal.geometry(codec);
+    const fp4 = [_]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
+    for (0..expected.len / geo.block_elems) |blk| {
+        const b = bytes[blk * geo.block_bytes ..][0..geo.block_bytes];
+        const w = expected[blk * geo.block_elems ..][0..geo.block_elems];
+        const qseed = seed * 7 + blk;
+        @memset(b, 0);
+        switch (codec) {
+            .fp8_e4m3, .fp8_e5m2 => {
+                // Limit the contraction's dynamic range; all encodings are
+                // checked independently by the exhaustive unpack fixture.
+                b[0] = @intCast((qseed % 2) * 128 + (qseed * 11 % (if (codec == .fp8_e4m3) @as(usize, 62) else 60)));
+                w[0] = if (codec == .fp8_e4m3) fp8Oracle(b[0], 3) else fp8Oracle(b[0], 2);
+            },
+            .nvfp4_e2m1, .mxfp4_e2m1 => {
+                const nv = codec == .nvfp4_e2m1;
+                b[0] = if (nv) @intCast(8 + qseed % 40) else @intCast(122 + qseed % 4);
+                const scale = if (nv) fp8Oracle(b[0], 3) else std.math.ldexp(@as(f32, 1), @as(i32, b[0]) - 127);
+                for (b[1..], 0..) |*p, j| {
+                    const u = (qseed + j) % 16;
+                    const v = (qseed + j + 8) % 16;
+                    p.* = @intCast(u + 16 * v);
+                    w[if (nv) j * 2 else j] = fp4[u] * scale;
+                    w[if (nv) j * 2 + 1 else j + 16] = fp4[v] * scale;
+                }
+            },
+            .ternary_i2_s => {
+                for (w, 0..) |*x, j| {
+                    const q = trit(j, qseed);
+                    b[j % 32] |= q << @as(u3, @intCast(6 - 2 * (j / 32)));
+                    x.* = @as(f32, @floatFromInt(q)) - 1;
+                }
+            },
+            .ternary_tq1_0 => {
+                const scale: f32 = @as(f32, @floatFromInt(qseed % 4 + 1)) / 16;
+                for ([_]usize{ 32, 16, 4 }, [_]usize{ 5, 5, 4 }, [_]usize{ 0, 32, 48 }, [_]usize{ 0, 160, 240 }) |lanes, planes, offset, base| {
+                    for (0..lanes) |j| {
+                        var code: u16 = 0;
+                        for (0..planes) |plane| {
+                            const i = base + plane * lanes + j;
+                            const q = trit(i, qseed);
+                            code = code * 3 + q;
+                            w[i] = (@as(f32, @floatFromInt(q)) - 1) * scale;
+                        }
+                        if (planes == 4) code *= 3;
+                        b[offset + j] = @intCast((code * 256 + 242) / 243);
+                    }
+                }
+                writeHalf(b[52..], scale);
+            },
+            .ternary_tq2_0 => {
+                const scale: f32 = @as(f32, @floatFromInt(qseed % 4 + 1)) / 16;
+                for (w, 0..) |*x, j| {
+                    const q = trit(j, qseed);
+                    const p = (j / 128) * 32 + j % 32;
+                    b[p] |= q << @as(u3, @intCast(2 * ((j / 32) % 4)));
+                    x.* = (@as(f32, @floatFromInt(q)) - 1) * scale;
+                }
+                writeHalf(b[64..], scale);
+            },
+            else => unreachable,
+        }
+    }
+}
+
+fn trellisBit(tile: []const u8, i: usize) u16 {
+    const word = i / 32;
+    const shift: u5 = @intCast(31 - i % 32);
+    return @truncate((std.mem.readInt(u32, tile[4 * word ..][0..4], .little) >> shift) & 1);
+}
+
+fn trellisOracle(codec: metal.CodecId, bytes: []u8, weights: []f32, n: usize, k: usize, seed: usize) void {
+    // Stream from the last 16 bits, shifting in 1..6 bits per symbol.
+    // This does not derive/extract random-access windows like the emitters.
+    const rates = [_]u32{ 2, 3, 4, 5, 6, 7, 8, 10, 12 };
+    const rate = rates[std.mem.findScalar(metal.CodecId, &trellis_codecs, codec).?];
+    const tile_bytes = 16 * rate;
+    for (bytes, 0..) |*b, i| b.* = @truncate(i * 73 + i / 7 * 91 + (i / tile_bytes) * 103 + seed * 83);
+    for (0..k / 16) |tk| for (0..n / 16) |tn| {
+        const tile = bytes[(tk * (n / 16) + tn) * tile_bytes ..][0..tile_bytes];
+        var state: u16 = 0;
+        for (tile.len * 8 - 16..tile.len * 8) |i| state = (state << 1) | trellisBit(tile, i);
+        var bit: usize = 0;
+        for (0..256) |i| {
+            const width = (rate / 2) + (rate & 1 & @as(u32, @intCast(i)));
+            for (0..width) |_| {
+                state = (state << 1) | trellisBit(tile, bit);
+                bit += 1;
+            }
+            const word = @as(u32, state) *% 0x83dcd12d;
+            var sum: u16 = 1024;
+            for (std.mem.toBytes(word)) |byte| sum += byte;
+            const slope: f16 = @bitCast(@as(u16, 0x1eee));
+            const bias: f16 = @bitCast(@as(u16, 0xc931));
+            const val: f16 = @floatCast(@as(f64, @floatFromInt(sum)) * @as(f64, slope) + @as(f64, bias));
+            const lane = i / 8;
+            const elem = i % 8;
+            const row = tn * 16 + lane / 4 + (elem / 4) * 8;
+            const col = tk * 16 + (lane % 4) * 2 + (elem & 2) * 4 + elem % 2;
+            weights[row * k + col] = val;
+        }
+    };
+}
+
+fn expectBits(expected: []const f32, decoded: []const f32) !void {
+    for (expected, decoded) |w, d| {
+        if (std.math.isNan(w)) {
+            try std.testing.expect(std.math.isNan(d));
+        } else {
+            try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(d)));
+        }
+    }
+}
+
+test "v2.1 microscaling and ternary decode exactly, and fuse into SIMD contractions" {
+    var encodings: [256]u8 = undefined;
+    var decoded: [512]f32 = undefined;
+    var expected: [512]f32 = undefined;
+    for (&encodings, 0..) |*b, i| b.* = @intCast(i);
+    for ([_]metal.CodecId{ .fp8_e4m3, .fp8_e5m2 }) |codec| {
+        for (encodings, 0..) |b, i| expected[i] = if (codec == .fp8_e4m3) fp8Oracle(b, 3) else fp8Oracle(b, 2);
+        try cpu.decodeRow(codec, &encodings, decoded[0..256]);
+        try expectBits(expected[0..256], decoded[0..256]);
+    }
+    var bytes: [3 * 512 + 1]u8 = undefined;
+    var weights: [3][512]f32 = undefined;
+    var x: [2 * 512]f32 = undefined;
+    for (narrow_codecs) |codec| {
+        const geom = try metal.geometry(codec);
+        const k = @max(2 * geom.block_elems, 33);
+        const width = if (k % geom.block_elems == 0) k else geom.block_elems * 3;
+        const rb: usize = @intCast(try geom.rowBytes(width));
+        for (&weights, 0..) |*row, i| {
+            const packed_row = bytes[1 + i * rb ..][0..rb];
+            try packNarrow(codec, packed_row, row[0..width], i + 5);
+            try cpu.decodeRow(codec, packed_row, decoded[0..width]);
+            try expectBits(row[0..width], decoded[0..width]);
+        }
+        const f = x[0 .. 2 * width];
+        for (f, 0..) |*v, i| v.* = sample(i, 1) / 16;
+        var want: [6]f32 = undefined;
+        for (0..2) |m| for (&weights, 0..) |row, n| {
+            want[m * 3 + n] = dotReference(f[m * width ..][0..width], row[0..width]);
+        };
+        var got: [6]f32 = undefined;
+        try cpu.run(.{ .matvec_quant = .{ .k = width, .n = 3, .codec_id = codec } }, .{ .input = f[0..width], .out = got[0..3], .weights = bytes[1..][0 .. 3 * rb] });
+        try expectF32(want[0..3], got[0..3]);
+        try cpu.run(.{ .matmul_tiled = .{ .m = 2, .k = width, .n = 3, .codec_id = codec } }, .{ .input = f[0 .. 2 * width], .out = &got, .weights = bytes[1..][0 .. 3 * rb] });
+        try expectF32(&want, &got);
+    }
+}
+
+test "mul1 trellis geometry, SIMD matmul, matvec and gather across 1 to 6 bpw" {
+    const k = 48;
+    const n = 32;
+    var bytes: [n * k + 1]u8 = undefined;
+    var weights: [n * k]f32 = undefined;
+    var raw: [n * k]f32 = undefined;
+    var x: [3 * k]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = sample(i, 7) / 16;
+    for (trellis_codecs) |codec| {
+        const packed_matrix = bytes[1..][0..try metal.matrixBytes(codec, k, n)];
+        trellisOracle(codec, packed_matrix, &weights, n, k, 1);
+        try cpu.run(.{ .tensor = .{ .decode = .{ .codec_id = codec, .width = k, .rows = n } } }, .{ .out = &raw, .weights = packed_matrix });
+        try expectBits(&weights, &raw);
+        try cpu.run(.{ .tensor = .{ .gather_rows = .{ .codec_id = codec, .width = k, .rows = n, .count = 3 } } }, .{
+            .out = raw[0 .. 3 * k],
+            .weights = packed_matrix,
+            .indices = &.{ 19, 3, n },
+        });
+        try expectBits(weights[19 * k ..][0..k], raw[0..k]);
+        try expectBits(weights[3 * k ..][0..k], raw[k..][0..k]);
+        try expectBits(&@as([k]f32, @splat(0)), raw[2 * k ..][0..k]);
+        var want: [3 * n]f32 = undefined;
+        for (0..3) |m| for (0..n) |r| {
+            want[m * n + r] = dotReference(x[m * k ..][0..k], weights[r * k ..][0..k]);
+        };
+        try cpu.run(.{ .matvec_quant = .{ .codec_id = codec, .k = k, .n = n, .split_k = 3 } }, .{ .input = x[0..k], .weights = packed_matrix, .out = raw[0..n] });
+        try expectF32(want[0..n], raw[0..n]);
+        try cpu.run(.{ .matmul_tiled = .{ .codec_id = codec, .k = k, .n = n, .m = 3 } }, .{ .input = &x, .weights = packed_matrix, .out = raw[0 .. 3 * n] });
+        try expectF32(&want, raw[0 .. 3 * n]);
+    }
+}
+
+test "routed contraction handles duplicate and invalid routes, raw and weighted output" {
+    const n = 16;
+    const experts = 3;
+    const tokens = 2;
+    const top_k = 4;
+    const indices = [_]u32{ 2, 1, 2, experts, 0, experts + 7, 1, 0 };
+    const route = [_]f32{ 0.125, -0.5, 0.25, 100, -0.5, 50, 0, 0.75 };
+    var x: [tokens * 256]f32 = undefined;
+    var bank: [experts * n * 256 * 4 + 1]u8 = undefined;
+    var logical: [experts * n * 256]f32 = undefined;
+    var tmp: [256]f64 = undefined;
+    var expected: [tokens * top_k * n]f32 = undefined;
+    var reduced: [tokens * n]f32 = undefined;
+    var got: [tokens * top_k * n]f32 = undefined;
+    for ([_]metal.CodecId{ .f16, .bf16, .gguf_q4_k } ++ narrow_codecs ++ trellis_codecs) |codec| {
+        const k: u32 = if (isTrellis(codec)) 48 else @max(32, (try metal.geometry(codec)).block_elems);
+        const expert_bytes = try metal.matrixBytes(codec, k, n);
+        for (0..experts) |expert| {
+            const packed_matrix = bank[1 + expert * expert_bytes ..][0..expert_bytes];
+            const matrix = logical[expert * n * k ..][0 .. n * k];
+            if (isTrellis(codec)) {
+                trellisOracle(codec, packed_matrix, matrix, n, k, expert);
+            } else {
+                const rb = expert_bytes / n;
+                for (0..n) |r| {
+                    const row = matrix[r * k ..][0..k];
+                    const encoded = packed_matrix[r * rb ..][0..rb];
+                    const seed = expert * 23 + r;
+                    if (std.mem.findScalar(metal.CodecId, &narrow_codecs, codec) != null) {
+                        try packNarrow(codec, encoded, row, seed);
+                    } else {
+                        try packOracle(codec, encoded, tmp[0..k], seed);
+                        for (row, tmp[0..k]) |*v, want| v.* = @floatCast(want);
+                    }
+                }
+            }
+        }
+        for (x[0 .. tokens * k], 0..) |*v, i| v.* = sample(i, 2) / 16;
+        @memset(&reduced, 0);
+        for (indices, route, 0..) |expert, weight, slot| for (0..n) |r| {
+            const token = slot / top_k;
+            const dot = if (expert < experts) dotReference(x[token * k ..][0..k], logical[(expert * n + r) * k ..][0..k]) else 0;
+            expected[slot * n + r] = dot;
+            reduced[token * n + r] = @mulAdd(f32, dot, weight, reduced[token * n + r]);
+        };
+        var spec: CodegenSpec = .{ .grouped_matmul = .{ .codec_id = codec, .k = k, .n = n, .tokens = tokens, .experts = experts, .top_k = top_k, .weighted_reduce = false } };
+        var buffers: cpu.Buffers = .{ .input = x[0 .. tokens * k], .weights = bank[1..][0 .. experts * expert_bytes], .indices = &indices, .out = &got };
+        try cpu.runCodegen(spec, buffers);
+        try expectF32(&expected, &got);
+        spec.grouped_matmul.weighted_reduce = true;
+        buffers.out = got[0 .. tokens * n];
+        buffers.rhs = &route;
+        try cpu.runCodegen(spec, buffers);
+        try expectF32(&reduced, buffers.out);
+    }
+}
+
+test "normalized Walsh-Hadamard against the explicit matrix and inverse" {
+    var x: [3 * 128]f32 = undefined;
+    var y: [3 * 128]f32 = undefined;
+    var expected: [3 * 128]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = sample(i, 13);
+    for ([_]ir.OrthTransformKind{ .fwht64, .had128 }) |kind| {
+        var spec: CodegenSpec = .{ .orth_transform = .{ .kind = kind, .rows = 3 } };
+        const width = spec.orth_transform.width();
+        const len = 3 * width;
+        const scale = 1 / @sqrt(@as(f32, @floatFromInt(width)));
+        for (expected[0..len], 0..) |*want, i| {
+            const input = x[(i / width) * width ..][0..width];
+            var sum: f32 = 0;
+            for (input, 0..) |value, j| sum += if (@popCount(i % width & j) % 2 == 0) value else -value;
+            want.* = sum * scale;
+        }
+        try cpu.runCodegen(spec, .{ .input = x[0..len], .out = y[0..len] });
+        try expectF32(expected[0..len], y[0..len]);
+        spec.orth_transform.inverse = true;
+        try cpu.runCodegen(spec, .{ .input = y[0..len], .out = expected[0..len] });
+        try expectF32(x[0..len], expected[0..len]);
+    }
+}
+
+test "linear scans with diagonal state blocks and delta updates in either time direction" {
+    const steps = 41;
+    const channels = 11;
+    const width = 19;
+    var keys: [steps * width]f32 = undefined;
+    var values: [steps * channels]f32 = undefined;
+    var decay: [steps]f32 = undefined;
+    var abc: [steps * channels * width * 3]f32 = undefined;
+    var skip: [channels]f32 = undefined;
+    var expected: [steps * channels]f32 = undefined;
+    var actual: [steps * channels]f32 = undefined;
+    for (&keys, 0..) |*e, i| e.* = sample(i, 14) / 8;
+    for (&values, 0..) |*e, i| e.* = sample(i, 7);
+    for (&decay, 0..) |*e, i| e.* = 0.75 + sample(i, 3) / 8;
+    for (&abc, 0..) |*e, i| e.* = if (i % 3 == 0) 0.75 + sample(i, 2) / 8 else sample(i, 10) / 4;
+    for (&skip, 0..) |*e, i| e.* = sample(i, 17) / 4;
+    for ([_]bool{ false, true }) |reverse| for ([_]bool{ false, true }) |delta| {
+        var h: [width][channels]f32 = @splat(@splat(0));
+        for (0..steps) |i| {
+            const t = if (reverse) steps - 1 - i else i;
+            if (delta) {
+                var residual = values[t * channels ..][0..channels].*;
+                for (&h, keys[t * width ..][0..width]) |state, key| for (&residual, state) |*r, z| {
+                    r.* -= key * z;
+                };
+                @memset(expected[t * channels ..][0..channels], 0);
+                for (&h, keys[t * width ..][0..width]) |*state, key| for (state, residual, expected[t * channels ..][0..channels]) |*z, r, *y| {
+                    z.* = decay[t] * z.* + key * r;
+                    y.* += key * z.*;
+                };
+            } else {
+                for (0..channels) |c| {
+                    const tc = t * channels + c;
+                    var y = skip[c] * values[tc];
+                    for (&h, 0..) |*state, j| {
+                        const coeff = abc[(tc * width + j) * 3 ..][0..3];
+                        state[c] = coeff[0] * state[c] + coeff[1] * values[tc];
+                        y += coeff[2] * state[c];
+                    }
+                    expected[tc] = y;
+                }
+            }
+        }
+        try cpu.runCodegen(.{ .scan_linear = .{ .steps = steps, .channels = channels, .state_width = width, .reverse = reverse, .delta_rule = delta } }, .{
+            .input = if (delta) &keys else &values,
+            .rhs = if (delta) &values else &abc,
+            .values = if (delta) &decay else &skip,
+            .out = &actual,
+        });
+        try expectF32(&expected, &actual);
+    };
+}
+
+fn cacheFixture(codec: metal.CodecId, dst: []u8, logical: []f32, d: u32, seed: usize) !void {
+    const row_bytes = try metal.matrixBytes(codec, d, 1);
+    var scratch: [64]f64 = undefined;
+    for (0..logical.len / d) |r| {
+        try packOracle(codec, dst[r * row_bytes ..][0..row_bytes], scratch[0..d], seed + r * 13 + r / 7);
+        for (logical[r * d ..][0..d], scratch[0..d]) |*x, want| x.* = @floatCast(want);
+    }
+}
+
+fn attentionOracle(p: metal.Attention, q: []const f32, k: []const f32, v: []const f32, out: []f32, logits: []f32) void {
+    const d = p.head_dim;
+    for (0..p.queries * p.q_heads) |qh| {
+        const query = qh / p.q_heads;
+        const kv_head = (qh % p.q_heads) / (p.q_heads / p.kv_heads);
+        const query_vec = q[qh * d ..][0..d];
+        const keys = if (p.causal) @min(p.tokens, p.query_base + query + 1) else p.tokens;
+        var max_logit = -std.math.inf(f32);
+        for (logits[0..keys], 0..) |*l, t| {
+            const kr = t * p.kv_heads + kv_head;
+            l.* = dotReference(query_vec, k[kr * d ..][0..d]) * p.factor();
+            max_logit = @max(max_logit, l.*);
+        }
+        const o = out[qh * d ..][0..d];
+        @memset(o, 0);
+        var sum: f32 = 0;
+        for (logits[0..keys], 0..) |l, t| {
+            const w = @exp(l - max_logit);
+            sum += w;
+            const vr = t * p.kv_heads + kv_head;
+            for (o, v[vr * d ..][0..d]) |*y, x| y.* = @mulAdd(f32, w, x, y.*);
+        }
+        for (o) |*y| y.* /= sum;
+    }
+}
+
+test "causal prefill and Split-K with BF16, Q8 and Q4 KV up to 16384 keys" {
+    const d = 32;
+    const nq = 4;
+    const nkv = 2;
+    const queries = 2;
+    const splits = 9;
+    var q: [queries * nq * d]f32 = undefined;
+    for (&q, 0..) |*x, j| x.* = 3 * sample(j, 22);
+    var out: [q.len]f32 = undefined;
+    var ref: [q.len]f32 = undefined;
+    var partials: [queries * nq * splits * (d + 2)]f32 = undefined;
+    for ([_]u32{ 64, 512, 2048, 16384 }) |tokens| {
+        const k = try gpa.alloc(f32, tokens * nkv * d);
+        defer gpa.free(k);
+        const v = try gpa.alloc(f32, k.len);
+        defer gpa.free(v);
+        const scores = try gpa.alloc(f32, tokens);
+        defer gpa.free(scores);
+        for (cache_codecs) |codec| {
+            const packed_len = try metal.matrixBytes(codec, d, tokens * nkv);
+            const pk = try gpa.alloc(u8, packed_len);
+            defer gpa.free(pk);
+            const pv = try gpa.alloc(u8, packed_len);
+            defer gpa.free(pv);
+            try cacheFixture(codec, pk, k, d, 5);
+            try cacheFixture(codec, pv, v, d, 47);
+            // Early queries force empty splits; the final pair exercises the
+            // full cache and a causal mask in the last, uneven split.
+            for ([_]u32{ 0, tokens - queries }) |base| {
+                var p: metal.Attention = .{ .head_dim = d, .q_heads = nq, .kv_heads = nkv, .queries = queries, .tokens = tokens, .query_base = base, .kv_codec = codec };
+                attentionOracle(p, &q, k, v, &ref, scores);
+                var b: cpu.Buffers = .{ .input = &q, .packed_k = pk, .packed_v = pv, .out = &out };
+                try cpu.runCodegen(.{ .sdpa = p }, b);
+                try expectF32(&ref, &out);
+                p.splits = splits;
+                p.pass = .partial;
+                b.out = &partials;
+                try cpu.runCodegen(.{ .sdpa = p }, b);
+                if (base == 0) {
+                    const empty = partials[d + 2 ..][0 .. d + 2];
+                    try expectBits(&@as([d]f32, @splat(0)), empty[0..d]);
+                    try std.testing.expectEqual(-std.math.inf(f32), empty[d]);
+                    try std.testing.expectEqual(@as(f32, 0), empty[d + 1]);
+                }
+                p.pass = .combine;
+                try cpu.runCodegen(.{ .sdpa = p }, .{ .input = &partials, .out = &out });
+                try expectF32(&ref, &out);
+            }
+        }
     }
 }
 
@@ -761,6 +1254,35 @@ test "invalid shapes, codecs, epilogues and short buffers fail before emission o
     try std.testing.expectEqual(@as([3]f32, @splat(123)), out);
 }
 
+test "v2.1 shape and buffer failures do not mutate outputs or emit partial kernels" {
+    const bad = [_]CodegenSpec{
+        .{ .matvec_quant = .{ .k = 48, .n = 31, .codec_id = .exl3_mul1_r2 } },
+        .{ .grouped_matmul = .{ .k = 32, .n = 32, .top_k = 1, .experts = std.math.maxInt(u32), .codec_id = .exl3_mul1_r8 } },
+        .{ .grouped_matmul = .{ .k = 16, .n = 16, .top_k = 0, .experts = 1, .codec_id = .nvfp4_e2m1 } },
+        .{ .orth_transform = .{ .kind = .folded_block, .rows = 2 } },
+        .{ .scan_linear = .{ .steps = 256, .channels = 256, .state_width = 257 } },
+        .{ .scan_linear = .{ .steps = 65536, .channels = 65536, .state_width = 256 } },
+        .{ .sdpa = .{ .head_dim = 32, .q_heads = 3, .kv_heads = 2, .tokens = 8 } },
+        .{ .sdpa = .{ .head_dim = 32, .q_heads = 2, .kv_heads = 2, .tokens = 8, .query_base = 8 } },
+        .{ .sdpa = .{ .head_dim = 32, .q_heads = 2, .kv_heads = 2, .tokens = 8, .splits = 2 } },
+        .{ .sdpa = .{ .head_dim = 33, .q_heads = 2, .kv_heads = 2, .tokens = 8, .kv_codec = .gguf_q8_0 } },
+    };
+    var sentinel: [64]f32 = @splat(-7);
+    for (bad) |spec| {
+        try std.testing.expectError(error.InvalidShape, metal.emitCodegen(gpa, spec));
+        try std.testing.expectError(error.InvalidShape, spirv.emitCodegen(gpa, spec));
+        try std.testing.expectError(error.InvalidShape, cpu.runCodegen(spec, .{ .out = &sentinel }));
+    }
+    const needs_inputs = [_]CodegenSpec{
+        .{ .grouped_matmul = .{ .n = 1, .k = 1, .codec_id = .f16, .experts = 1, .top_k = 1 } },
+        .{ .scan_linear = .{ .steps = 4, .channels = 16, .state_width = 2 } },
+        .{ .orth_transform = .{ .kind = .fwht64, .rows = 1 } },
+        .{ .sdpa = .{ .head_dim = 32, .q_heads = 1, .kv_heads = 1, .tokens = 8, .splits = 2, .pass = .combine } },
+    };
+    for (needs_inputs) |spec| try std.testing.expectError(error.InvalidBufferSize, cpu.runCodegen(spec, .{ .out = &sentinel }));
+    try std.testing.expectEqual(@as([64]f32, @splat(-7)), sentinel);
+}
+
 fn allocCheck(a: std.mem.Allocator) !void {
     const spec: Spec = .{ .matvec_quant = .{ .k = 512, .n = 11, .codec_id = .gguf_q4_k, .epilogue = try pipelineEpilogue() } };
     const source = try metal.emit(a, spec);
@@ -776,19 +1298,18 @@ test "both emitters free all partial allocations on allocation failure" {
 }
 
 // A non-test freestanding object root that forces code generation of the real
-// APIs with a runtime spec; the platform test runner is not linked in:
-// zig build-obj -target aarch64-freestanding -O ReleaseFast -fcompiler-rt \
-//   --dep zord_core -Mroot=src/core/codegen/codegen_test.zig -Mzord_core=src/v2_root.zig
+// APIs with a runtime spec. Supply a zord_core module exposing ir and
+// quant_codec without importing this test suite. No test runner is linked.
 comptime {
     if (!builtin.is_test and builtin.os.tag == .freestanding)
         @export(&freestandingCheck, .{ .name = "zord_codegen_freestanding_check" });
 }
 
-fn freestandingCheck(spec: *const Spec, b: *const cpu.Buffers, storage: [*]u8, len: usize) callconv(.c) usize {
+fn freestandingCheck(spec: *const CodegenSpec, b: *const cpu.Buffers, storage: [*]u8, len: usize) callconv(.c) usize {
     var scratch: std.heap.FixedBufferAllocator = .init(storage[0..len]);
     const allocator = scratch.allocator();
-    const source = metal.emit(allocator, spec.*) catch return 0;
-    const words = spirv.emit(allocator, spec.*) catch return 0;
-    cpu.run(spec.*, b.*) catch return 0;
+    const source = metal.emitCodegen(allocator, spec.*) catch return 0;
+    const words = spirv.emitCodegen(allocator, spec.*) catch return 0;
+    cpu.runCodegen(spec.*, b.*) catch return 0;
     return source.len + words.len;
 }

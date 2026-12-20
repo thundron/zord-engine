@@ -10,6 +10,7 @@ const pal = @import("pal/pal.zig");
 const compiler = @import("v2_compiler.zig");
 const model = @import("v2_source.zig");
 const tune = @import("v2_tune.zig");
+const msl = @import("core/codegen/msl.zig");
 
 pub const Backend = enum { auto, metal, vulkan, cpu };
 
@@ -30,13 +31,75 @@ pub fn openDevice(a: std.mem.Allocator, backend: Backend) !hal.Device {
 pub const Options = struct {
     cache: ?*verdict.VerdictCache = null,
     budget_s: u32 = 120,
+    /// Append a device-side greedy reduction to a decode graph. The original
+    /// logits remain downloadable; callers needing only the ID can read 4 bytes.
+    greedy: bool = false,
+    /// Optional layer-major prefix tile. Zero leaves single-token sessions
+    /// unchanged. The final prompt token always produces the normal outputs.
+    prefill_chunk: u8 = 0,
 };
 
-const Address = struct { id: hal.BufferId = 0, offset: u64 = 0 };
+const Address = struct {
+    id: hal.BufferId = 0,
+    offset: u64 = 0,
+    stride: u64 = 0,
+
+    fn at(self: Address, row: u32) u64 {
+        return self.offset + self.stride * row;
+    }
+};
 const Args = struct {
     ids: [compiler.max_bindings]hal.BufferId = undefined,
     offsets: [compiler.max_bindings]u64 = undefined,
 };
+
+const Prefill = struct {
+    args: []Args,
+    dispatches: []hal.DispatchDesc,
+    used: usize = 0,
+    prepared: ?hal.GraphId = null,
+    kernels: std.ArrayList(hal.KernelId) = .empty,
+
+    fn deinit(self: *Prefill, a: std.mem.Allocator, dev: hal.Device) void {
+        if (self.prepared) |id| dev.destroyPrepared(id);
+        for (self.kernels.items) |id| dev.destroyKernel(id);
+        self.kernels.deinit(a);
+        a.free(self.dispatches);
+        a.free(self.args);
+    }
+};
+
+// Keep rounds at the algebra boundaries of the unfused graph. Only the
+// reduction tree differs; fp32 data/weights and dynamic constants are retained.
+const weighted_rms_msl =
+    \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
+    \\    device const float* gain [[buffer(2)]], device const float* inv_width [[buffer(3)]],
+    \\    device const float* eps [[buffer(4)]], uint t [[thread_index_in_threadgroup]],
+    \\    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    \\    #pragma clang fp contract(off)
+    \\    threadgroup float parts[4];
+    \\    float sum = 0.0f;
+    \\    for (uint i = t; i < COUNT; i += 128u) sum += x[i] * x[i];
+    \\    sum = simd_sum(sum);
+    \\    if (lane == 0) parts[sg] = sum;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    float total = (parts[0] + parts[1]) + (parts[2] + parts[3]);
+    \\    float scale = rsqrt(total * inv_width[0] + eps[0]);
+    \\    for (uint i = t; i < COUNT; i += 128u) out[i] = (x[i] * scale) * gain[i];
+    \\}
+;
+
+const gathered_rotation_msl =
+    \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
+    \\    device const float* cosines [[buffer(2)]], device const float* sines [[buffer(3)]],
+    \\    device const uint* indices [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    \\    #pragma clang fp contract(off)
+    \\    if (i >= COUNT) return;
+    \\    uint col = i % WIDTH, j = indices[col];
+    \\    float other = j < WIDTH ? x[i - col + j] : 0.0f;
+    \\    out[i] = x[i] * cosines[col] + other * sines[col];
+    \\}
+;
 
 const KeyContext = struct {
     pub fn hash(_: @This(), key: schedule.ShapeKey) u64 {
@@ -60,6 +123,11 @@ pub const Session = struct {
     present: []bool,
     position_inputs: []bool,
     dispatch_count: usize = 0,
+    prepared: ?hal.GraphId = null,
+    greedy_output: ?hal.BufferId = null,
+    prefill_plan: ?Prefill = null,
+    prefill_chunk: u8 = 0,
+    position: ?ir.ValueId = null,
     next_position: u64 = 0,
     successful_step: bool = false,
     token: ?ir.ValueId = null,
@@ -69,15 +137,17 @@ pub const Session = struct {
     /// The caller retains the device and program until session deinit. Source
     /// payloads are copied exactly once; the source itself need not outlive init.
     pub fn init(a: A, dev: hal.Device, program: *const compiler.Program, source: *const model.Source, options: Options) !Session {
+        if (options.prefill_chunk == 1 or options.prefill_chunk > 16) return error.InvalidPrefillChunk;
         if (!std.meta.eql((try dev.queryCaps()).fingerprint, program.fingerprint)) return error.DeviceMismatch;
         if (source.graph.values.items.len != program.rewritten.value_map.len or source.bindings.len != program.rewritten.value_map.len) return error.BindingTableMismatch;
         const g = &program.rewritten.graph;
         const addresses = try a.alloc(Address, g.values.items.len);
         errdefer a.free(addresses);
         @memset(addresses, .{});
-        const args = try a.alloc(Args, g.nodes.items.len);
+        const command_capacity = g.nodes.items.len + @intFromBool(options.greedy);
+        const args = try a.alloc(Args, command_capacity);
         errdefer a.free(args);
-        const dispatches = try a.alloc(hal.DispatchDesc, g.nodes.items.len);
+        const dispatches = try a.alloc(hal.DispatchDesc, command_capacity);
         errdefer a.free(dispatches);
         const present = try a.alloc(bool, g.values.items.len);
         errdefer a.free(present);
@@ -96,11 +166,20 @@ pub const Session = struct {
                 std.mem.findScalar(ir.ValueId, g.graph_inputs.items, tok) == null or std.mem.findScalar(ir.ValueId, g.graph_inputs.items, pos) == null or
                 std.mem.findScalar(ir.ValueId, g.graph_outputs.items, logits) == null) return error.InvalidDecodeBindings;
             self.token = tok;
+            self.position = pos;
             self.vocab = d.vocab;
         }
+        self.prefill_chunk = options.prefill_chunk;
+        if (self.prefill_chunk != 0 and (self.token == null or g.graph_inputs.items.len != 2)) return error.UnsupportedPrefillGraph;
         try self.bindValues(source);
         var tuner = tune.Tuner.init(a, dev, program.device_caps, options.cache, options.budget_s);
-        try self.makeBatch(&tuner);
+        try self.makeBatch(&tuner, command_capacity);
+        if (options.greedy) {
+            const decode = source.decode orelse return error.NotDecodeGraph;
+            try self.appendGreedy(try self.translate(decode.logits), decode.vocab);
+        }
+        if (self.dispatch_count != 0) self.prepared = try dev.prepareBatch(self.dispatches[0..self.dispatch_count]);
+        if (self.prefill_chunk != 0) self.prefill_plan = try self.makePrefill();
         self.tuning = tuner.stats;
         return self;
     }
@@ -116,6 +195,8 @@ pub const Session = struct {
     }
 
     fn destroyDeviceObjects(self: *Session) void {
+        if (self.prefill_plan) |*plan| plan.deinit(self.allocator, self.dev);
+        if (self.prepared) |id| self.dev.destroyPrepared(id);
         for (self.kernels.items) |k| self.dev.destroyKernel(k.id);
         for (self.owned_buffers.items) |id| self.dev.freeBuffer(id);
         self.kernels.deinit(self.allocator);
@@ -135,20 +216,35 @@ pub const Session = struct {
         const device = self.dev;
         const p = self.program;
         const g = &p.rewritten.graph;
-        const scratch = try self.allocBuffer(p.scratch.arena.bytes, .host_shared);
+        const rows = @max(1, self.prefill_chunk);
+        const scratch_stride = try compiler.bindingStride(p.scratch.arena.bytes);
+        const scratch = try self.allocBuffer(try std.math.mul(u64, scratch_stride, rows), .host_shared);
         var states: std.AutoHashMapUnmanaged(u32, Address) = .empty;
         defer states.deinit(a);
-        for (g.values.items, p.bytes, p.state_slots) |v, bytes, slot| {
+        for (g.values.items, p.bytes, p.state_slots, p.aliases) |v, bytes, slot, alias| {
+            if (alias != null) continue;
             if (slot) |s| {
                 const entry = try states.getOrPut(a, s);
                 if (!entry.found_existing) entry.value_ptr.* = .{ .id = try self.allocBuffer(bytes, .device_local) };
                 self.addresses[v.id] = entry.value_ptr.*;
             } else if (p.scratch.range(v.id)) |range| {
-                self.addresses[v.id] = .{ .id = scratch, .offset = range.offset };
+                self.addresses[v.id] = .{
+                    .id = scratch,
+                    .offset = range.offset * rows,
+                    .stride = try compiler.bindingStride(range.bytes),
+                };
             } else if (bytes != 0) {
-                self.addresses[v.id] = .{ .id = try self.allocBuffer(bytes, if (v.kind == .input) .host_shared else .device_local) };
+                const input = v.kind == .input;
+                const stride = if (input and rows > 1) try compiler.bindingStride(bytes) else 0;
+                self.addresses[v.id] = .{
+                    .id = try self.allocBuffer(if (stride != 0) stride * rows else bytes, if (input) .host_shared else .device_local),
+                    .stride = stride,
+                };
             }
         }
+        for (p.aliases, self.addresses) |alias, *address| if (alias) |root| {
+            address.* = self.addresses[root];
+        };
         const platform = host.platform();
         const files = try a.alloc(?pal.FileHandle, source.paths.len);
         defer a.free(files);
@@ -202,14 +298,14 @@ pub const Session = struct {
         try self.dev.upload(address.id, address.offset + bytes, zeros[0..tail]);
     }
 
-    fn makeBatch(self: *Session, tuner: *tune.Tuner) !void {
+    fn makeBatch(self: *Session, tuner: *tune.Tuner, command_capacity: usize) !void {
         const a = self.allocator;
         const p = self.program;
         const g = &p.rewritten.graph;
         var compiled: std.HashMapUnmanaged(schedule.ShapeKey, usize, KeyContext, 80) = .empty;
         defer compiled.deinit(a);
         // Reserve stable storage for CPU push descriptors that borrow specs.
-        try self.kernels.ensureTotalCapacity(a, p.kernels.len);
+        try self.kernels.ensureTotalCapacity(a, command_capacity);
         const seen = try a.alloc(usize, p.kernels.len);
         defer a.free(seen);
         @memset(seen, 0);
@@ -232,7 +328,7 @@ pub const Session = struct {
             }
             const entry = try compiled.getOrPut(a, kernel.key);
             if (!entry.found_existing) {
-                const item = tuner.compile(kernel.spec, kernel.key) catch |err| {
+                const item = (if (kernel.expression) |kind| self.compileExpression(kernel.spec, kind) else tuner.compile(kernel.spec, kernel.key)) catch |err| {
                     std.log.err("cannot compile kernel for IR node {d} ({s}): {s}", .{ n.id, @tagName(n.op), @errorName(err) });
                     return err;
                 };
@@ -242,12 +338,14 @@ pub const Session = struct {
             const object = &self.kernels.items[entry.value_ptr.*];
             const i = self.dispatch_count;
             const arg = &self.args[i];
-            const required = try tune.cpuBindingBytes(object.spec);
-            for (required, 0..) |bytes, slot| {
-                if (bytes == 0) continue;
-                if (slot >= kernel.count) return error.MissingBufferBinding;
-                const value = kernel.slots[slot];
-                if (value == ir.invalid_id or p.bytes[value] < bytes) return error.BindingSizeMismatch;
+            if (kernel.expression == null) {
+                const required = try tune.cpuBindingBytes(object.spec);
+                for (required, 0..) |bytes, slot| {
+                    if (bytes == 0) continue;
+                    if (slot >= kernel.count) return error.MissingBufferBinding;
+                    const value = kernel.slots[slot];
+                    if (value == ir.invalid_id or p.bytes[value] < bytes) return error.BindingSizeMismatch;
+                }
             }
             for (kernel.slots[0..kernel.count], 0..) |value, slot| {
                 const address = if (value == ir.invalid_id) Address{ .id = dummy } else self.addresses[value];
@@ -272,6 +370,180 @@ pub const Session = struct {
         }
     }
 
+    fn compileExpression(self: *Session, spec: msl.KernelSpec, kind: compiler.Kernel.Expression) !tune.Compiled {
+        const a = self.allocator;
+        const count = try spec.outputLen();
+        const width = switch (kind) {
+            .weighted_rms => count,
+            .gathered_rotation => |width| width,
+        };
+        const groups = if (kind == .weighted_rms) 1 else count / 128 + @intFromBool(count % 128 != 0);
+        const launch: hal.LaunchConfig = .{ .grid = .{ groups, 1, 1 }, .block = .{ 128, 1, 1 } };
+        if (self.dev.kind() == .vulkan) {
+            const code: []const u32 = switch (kind) {
+                .weighted_rms => &rms_spirv,
+                .gathered_rotation => &rotation_spirv,
+            };
+            return .{ .id = try self.compileVulkanTemplate(code, width, count), .spec = spec, .launch = launch };
+        }
+        const prefix = try std.fmt.allocPrint(a, "#include <metal_stdlib>\nusing namespace metal;\nconstant uint COUNT = {d}u;\nconstant uint WIDTH = {d}u;\n", .{ count, width });
+        defer a.free(prefix);
+        const source = try std.mem.concat(a, u8, &.{ prefix, switch (kind) {
+            .weighted_rms => weighted_rms_msl,
+            .gathered_rotation => gathered_rotation_msl,
+        } });
+        defer a.free(source);
+        return .{
+            .id = try self.dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = "zord_kernel" } }),
+            .spec = spec,
+            .launch = launch,
+        };
+    }
+
+    fn compileVulkanTemplate(self: *const Session, code: []const u32, width: u32, count: u32) !hal.KernelId {
+        const a = self.allocator;
+        const words = try a.dupe(u32, code);
+        defer a.free(words);
+        var j: usize = 5;
+        while (j < words.len) {
+            const instruction_words = words[j] >> 16;
+            if (instruction_words == 0 or instruction_words > words.len - j) return error.InvalidSpirvTemplate;
+            if (instruction_words == 4 and words[j] & 0xffff == 50) { // OpSpecConstant
+                switch (words[j + 3]) {
+                    0x7acf1681 => words[j + 3] = width,
+                    0x7acf1682 => words[j + 3] = count,
+                    else => {},
+                }
+            }
+            j += instruction_words;
+        }
+        return self.dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = "main" } });
+    }
+
+    fn makePrefill(self: *Session) !Prefill {
+        const a = self.allocator;
+        const p = self.program;
+        const rows = self.prefill_chunk;
+        const live = try compiler.prefillLive(a, p);
+        defer a.free(live);
+        // A shared KV slot is written at distinct positions, and each reader
+        // only sees [0, its_position]. State ops outside this contract cannot
+        // be executed layer-major.
+        for (p.rewritten.graph.nodes.items) |node| {
+            if (node.op == .state_write and node.inputs[2] != self.position.?) return error.UnsupportedPrefillGraph;
+            const kernel = p.kernels[node.id] orelse continue;
+            if (kernel.spec != .sdpa_decode and node.op != .state_write) {
+                for (kernel.slots[0..kernel.count]) |id| {
+                    if (id != ir.invalid_id and p.state_slots[id] != null) return error.UnsupportedPrefillGraph;
+                }
+            }
+            if (live[node.id] and node.op != .state_write and self.addresses[node.output].stride == 0) return error.UnsupportedPrefillGraph;
+        }
+        const capacity = try std.math.mul(usize, self.dispatch_count, rows);
+        const args = try a.alloc(Args, capacity);
+        const dispatches = a.alloc(hal.DispatchDesc, capacity) catch |err| {
+            a.free(args);
+            return err;
+        };
+        var plan: Prefill = .{ .args = args, .dispatches = dispatches };
+        errdefer plan.deinit(a, self.dev);
+        var compiled: std.HashMapUnmanaged(schedule.ShapeKey, tune.Compiled, KeyContext, 80) = .empty;
+        defer compiled.deinit(a);
+        const seen = try a.alloc(usize, p.kernels.len);
+        defer a.free(seen);
+        @memset(seen, 0);
+        var epoch: usize = 1;
+        var fenced = false;
+        var base_index: usize = 0;
+        for (p.scratch.steps) |step_desc| {
+            const node = step_desc.node;
+            const kernel = p.kernels[node] orelse {
+                if (p.rewritten.graph.nodes.items[node].op == .barrier_sync) fenced = true;
+                for (step_desc.wait_for) |prior| seen[node] = @max(seen[node], seen[prior]);
+                continue;
+            };
+            const base = self.dispatches[base_index];
+            base_index += 1;
+            if (!live[node]) {
+                for (step_desc.wait_for) |prior| seen[node] = @max(seen[node], seen[prior]);
+                continue;
+            }
+            var barrier = fenced or plan.used == 0;
+            for (step_desc.wait_for) |prior| barrier = barrier or seen[prior] >= epoch;
+            if (barrier) epoch = plan.used + 1;
+            fenced = false;
+            seen[node] = plan.used + 1;
+            if (try compiler.prefillMatmul(p, kernel, rows)) |spec| gemm: {
+                if (self.dev.kind() == .vulkan and tune.vulkanPrefillMatmulDispatch(spec, p.device_caps) == null) break :gemm;
+                const entry = try compiled.getOrPut(a, kernel.key);
+                if (!entry.found_existing) {
+                    try plan.kernels.ensureUnusedCapacity(a, 1);
+                    entry.value_ptr.* = try tune.compileKernel(a, self.dev, p.device_caps, spec);
+                    plan.kernels.appendAssumeCapacity(entry.value_ptr.id);
+                }
+                const object = entry.value_ptr.*;
+                plan.dispatches[plan.used] = .{
+                    .kernel = object.id,
+                    .buffers = base.buffers,
+                    .offsets = base.offsets,
+                    .launch = object.launch,
+                    .barrier_before = barrier,
+                };
+                plan.used += 1;
+                continue;
+            }
+            for (0..rows) |row| {
+                const arg = &plan.args[plan.used];
+                for (kernel.slots[0..kernel.count], 0..) |value, slot| {
+                    arg.offsets[slot] = if (value == ir.invalid_id) base.offsets[slot] else self.addresses[value].at(@intCast(row));
+                }
+                plan.dispatches[plan.used] = base;
+                plan.dispatches[plan.used].offsets = arg.offsets[0..kernel.count];
+                // Replicas of a node may run concurrently; dependency
+                // barriers order all replicas of predecessor batches.
+                plan.dispatches[plan.used].barrier_before = barrier and row == 0;
+                plan.used += 1;
+            }
+        }
+        if (plan.used != 0) plan.prepared = try self.dev.prepareBatch(plan.dispatches[0..plan.used]);
+        return plan;
+    }
+
+    fn appendGreedy(self: *Session, logits: ir.ValueId, vocab: u32) !void {
+        const output = try self.allocBuffer(4, .host_shared);
+        const spec: msl.KernelSpec = .{ .reduce_norm = .{ .kind = .argmax, .width = vocab, .rows = 1 } };
+        const object_kernel: tune.Compiled = if (self.dev.kind() == .vulkan and vocab >= 4096 and self.program.device_caps.max_workgroup_threads.value >= 128) .{
+            .id = try self.compileVulkanTemplate(&argmax_spirv, vocab, 1),
+            .spec = spec,
+            .launch = .{ .block = .{ 128, 1, 1 } },
+        } else try tune.compileKernel(self.allocator, self.dev, self.program.device_caps, spec);
+        self.kernels.appendAssumeCapacity(object_kernel);
+        const object = &self.kernels.items[self.kernels.items.len - 1];
+        const i = self.dispatch_count;
+        const input = self.addresses[logits];
+        self.args[i].ids[0..2].* = .{ output, input.id };
+        self.args[i].offsets[0..2].* = .{ 0, input.offset };
+        self.dispatches[i] = .{
+            .kernel = object.id,
+            .buffers = self.args[i].ids[0..2],
+            .offsets = self.args[i].offsets[0..2],
+            .launch = object.launch,
+            .push_constants = if (self.dev.kind() == .cpu) std.mem.asBytes(&object.spec) else &.{},
+        };
+        self.dispatch_count += 1;
+        self.greedy_output = output;
+    }
+
+    /// Read the greedy token computed in the same submission as the logits.
+    /// Ties take the first index. Use download for full logits or NaN diagnostics.
+    pub fn greedyToken(self: *const Session) !u32 {
+        const output = self.greedy_output orelse return error.GreedyNotEnabled;
+        if (!self.successful_step) return error.NoResult;
+        var raw: [4]u8 = undefined;
+        try self.dev.download(output, 0, &raw);
+        return std.mem.readInt(u32, &raw, .little);
+    }
+
     fn translate(self: *const Session, original: ir.ValueId) !ir.ValueId {
         const map = self.program.rewritten.value_map;
         if (original >= map.len or map[original] == ir.invalid_id) return error.InvalidValue;
@@ -283,7 +555,10 @@ pub const Session = struct {
         if (std.mem.findScalar(ir.ValueId, self.program.rewritten.graph.graph_inputs.items, id) == null) return error.NotGraphInput;
         if (bytes.len != self.program.bytes[id]) return error.InputSizeMismatch;
         if (self.token == id and std.mem.readInt(u32, bytes[0..4], .little) >= self.vocab) return error.TokenOutOfRange;
-        if (self.position_inputs[id] and std.mem.readInt(u32, bytes[0..4], .little) != self.next_position) return error.NonSequentialPosition;
+        if (self.position_inputs[id]) {
+            if (self.token != null and self.next_position >= self.program.context) return error.ContextExceeded;
+            if (std.mem.readInt(u32, bytes[0..4], .little) != self.next_position) return error.NonSequentialPosition;
+        }
         const address = self.addresses[id];
         try self.dev.upload(address.id, address.offset, bytes);
         self.present[id] = true;
@@ -301,13 +576,58 @@ pub const Session = struct {
     pub fn step(self: *Session) !hal.SubmitTiming {
         for (self.program.rewritten.graph.graph_inputs.items) |id| if (!self.present[id]) return error.MissingInput;
         self.successful_step = false;
-        const timing = try self.dev.submitBatch(self.dispatches[0..self.dispatch_count]);
+        const timing = if (self.prepared) |id| try self.dev.submitPrepared(id) else try self.dev.submitBatch(self.dispatches[0..self.dispatch_count]);
         self.successful_step = true;
         self.next_position += 1;
         for (self.position_inputs, self.present) |is_position, *present| {
             if (is_position) present.* = false;
         }
         return timing;
+    }
+
+    /// Consume a known prompt, leaving logits (and optionally greedy ID) for
+    /// the last token. Replays state-only tiles for the prefix; a short tail
+    /// uses the ordinary step. All tokens and the capacity are checked before
+    /// touching state. As with step(), reset after a device execution error.
+    pub fn prefill(self: *Session, tokens: []const u32) !hal.SubmitTiming {
+        const tok = self.token orelse return error.NotDecodeGraph;
+        const pos = self.position orelse return error.NotDecodeGraph;
+        if (self.program.rewritten.graph.graph_inputs.items.len != 2) return error.UnsupportedPrefillGraph;
+        if (tokens.len == 0) return error.EmptyPrompt;
+        if (tokens.len > self.program.context -| self.next_position) return error.ContextExceeded;
+        for (tokens) |token| if (token >= self.vocab) return error.TokenOutOfRange;
+        var total: hal.SubmitTiming = .{};
+        var start: usize = 0;
+        if (self.prefill_plan) |plan| {
+            while (tokens.len - start > self.prefill_chunk) : (start += self.prefill_chunk) {
+                self.successful_step = false;
+                for (tokens[start..][0..self.prefill_chunk], 0..) |token, row| {
+                    try self.uploadWord(tok, @intCast(row), token);
+                    try self.uploadWord(pos, @intCast(row), @intCast(self.next_position + row));
+                }
+                const timing = if (plan.prepared) |id| try self.dev.submitPrepared(id) else try self.dev.submitBatch(plan.dispatches[0..plan.used]);
+                total.gpu_ns +|= timing.gpu_ns;
+                total.host_ns +|= timing.host_ns;
+                self.next_position += self.prefill_chunk;
+            }
+        }
+        for (tokens[start..]) |token| {
+            try self.uploadWord(tok, 0, token);
+            try self.uploadWord(pos, 0, @intCast(self.next_position));
+            self.present[tok] = true;
+            self.present[pos] = true;
+            const timing = try self.step();
+            total.gpu_ns +|= timing.gpu_ns;
+            total.host_ns +|= timing.host_ns;
+        }
+        return total;
+    }
+
+    fn uploadWord(self: *Session, id: ir.ValueId, row: u32, word: u32) !void {
+        const address = self.addresses[id];
+        var bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &bytes, word, .little);
+        try self.dev.upload(address.id, address.at(row), &bytes);
     }
 
     /// Logical reset: subsequent writes reinitialize the visible prefix before
@@ -317,4 +637,310 @@ pub const Session = struct {
         self.successful_step = false;
         @memset(self.present, false);
     }
+};
+
+// Vulkan 1.1 templates generated with glslangValidator -V --target-env vulkan1.1 -Os -g0
+// then spirv-opt --strip-debug --compact-ids. The specialized constants
+// are patched by compileExpression; the GLSL is included for maintenance.
+
+// #version 450
+// layout(local_size_x = 128) in;
+// layout(constant_id = 0) const uint WIDTH = 0x7acf1681u;
+// layout(std430,set=0,binding=0) writeonly buffer Out { float outv[]; };
+// layout(std430,set=0,binding=1) readonly buffer X { float x[]; };
+// layout(std430,set=0,binding=2) readonly buffer Gain { float gain[]; };
+// layout(std430,set=0,binding=3) readonly buffer Inverse { float inv_width[]; };
+// layout(std430,set=0,binding=4) readonly buffer Eps { float eps[]; };
+// shared float parts[128];
+// void main() {
+//     uint t = gl_LocalInvocationID.x;
+//     precise float sum = 0.0;
+//     for (uint i = t; i < WIDTH; i += 128u) sum += x[i] * x[i];
+//     parts[t] = sum;
+//     barrier();
+//     for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+//         if (t < stride) parts[t] += parts[t + stride];
+//         barrier();
+//     }
+//     precise float var = parts[0] * inv_width[0] + eps[0];
+//     float scale = inversesqrt(var);
+//     for (uint i = t; i < WIDTH; i += 128u) outv[i] = (x[i] * scale) * gain[i];
+// }
+const rms_spirv = [_]u32{
+    0x07230203, 0x00010300, 0x0008000b, 0x00000064, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0006000f, 0x00000005, 0x00000002, 0x6e69616d, 0x00000000, 0x00000003, 0x00060010, 0x00000002,
+    0x00000011, 0x00000080, 0x00000001, 0x00000001, 0x00040047, 0x00000003, 0x0000000b, 0x0000001b,
+    0x00040047, 0x00000004, 0x00000001, 0x00000000, 0x00040047, 0x00000005, 0x00000006, 0x00000004,
+    0x00030047, 0x00000006, 0x00000002, 0x00040048, 0x00000006, 0x00000000, 0x00000018, 0x00050048,
+    0x00000006, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000007, 0x00000018, 0x00040047,
+    0x00000007, 0x00000021, 0x00000001, 0x00040047, 0x00000007, 0x00000022, 0x00000000, 0x00030047,
+    0x00000008, 0x0000002a, 0x00030047, 0x00000009, 0x0000002a, 0x00030047, 0x0000000a, 0x0000002a,
+    0x00040047, 0x0000000b, 0x00000006, 0x00000004, 0x00030047, 0x0000000c, 0x00000002, 0x00040048,
+    0x0000000c, 0x00000000, 0x00000018, 0x00050048, 0x0000000c, 0x00000000, 0x00000023, 0x00000000,
+    0x00030047, 0x0000000d, 0x00000018, 0x00040047, 0x0000000d, 0x00000021, 0x00000003, 0x00040047,
+    0x0000000d, 0x00000022, 0x00000000, 0x00030047, 0x0000000e, 0x0000002a, 0x00040047, 0x0000000f,
+    0x00000006, 0x00000004, 0x00030047, 0x00000010, 0x00000002, 0x00040048, 0x00000010, 0x00000000,
+    0x00000018, 0x00050048, 0x00000010, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000011,
+    0x00000018, 0x00040047, 0x00000011, 0x00000021, 0x00000004, 0x00040047, 0x00000011, 0x00000022,
+    0x00000000, 0x00030047, 0x00000012, 0x0000002a, 0x00040047, 0x00000013, 0x00000006, 0x00000004,
+    0x00030047, 0x00000014, 0x00000002, 0x00040048, 0x00000014, 0x00000000, 0x00000019, 0x00050048,
+    0x00000014, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000015, 0x00000019, 0x00040047,
+    0x00000015, 0x00000021, 0x00000000, 0x00040047, 0x00000015, 0x00000022, 0x00000000, 0x00040047,
+    0x00000016, 0x00000006, 0x00000004, 0x00030047, 0x00000017, 0x00000002, 0x00040048, 0x00000017,
+    0x00000000, 0x00000018, 0x00050048, 0x00000017, 0x00000000, 0x00000023, 0x00000000, 0x00030047,
+    0x00000018, 0x00000018, 0x00040047, 0x00000018, 0x00000021, 0x00000002, 0x00040047, 0x00000018,
+    0x00000022, 0x00000000, 0x00040047, 0x00000019, 0x0000000b, 0x00000019, 0x00020013, 0x0000001a,
+    0x00030021, 0x0000001b, 0x0000001a, 0x00040015, 0x0000001c, 0x00000020, 0x00000000, 0x00040017,
+    0x0000001d, 0x0000001c, 0x00000003, 0x00040020, 0x0000001e, 0x00000001, 0x0000001d, 0x0004003b,
+    0x0000001e, 0x00000003, 0x00000001, 0x0004002b, 0x0000001c, 0x0000001f, 0x00000000, 0x00040020,
+    0x00000020, 0x00000001, 0x0000001c, 0x00030016, 0x00000021, 0x00000020, 0x0004002b, 0x00000021,
+    0x00000022, 0x00000000, 0x00040032, 0x0000001c, 0x00000004, 0x7acf1681, 0x00020014, 0x00000023,
+    0x0003001d, 0x00000005, 0x00000021, 0x0003001e, 0x00000006, 0x00000005, 0x00040020, 0x00000024,
+    0x0000000c, 0x00000006, 0x0004003b, 0x00000024, 0x00000007, 0x0000000c, 0x00040015, 0x00000025,
+    0x00000020, 0x00000001, 0x0004002b, 0x00000025, 0x00000026, 0x00000000, 0x00040020, 0x00000027,
+    0x0000000c, 0x00000021, 0x0004002b, 0x0000001c, 0x00000028, 0x00000080, 0x0004001c, 0x00000029,
+    0x00000021, 0x00000028, 0x00040020, 0x0000002a, 0x00000004, 0x00000029, 0x0004003b, 0x0000002a,
+    0x0000002b, 0x00000004, 0x00040020, 0x0000002c, 0x00000004, 0x00000021, 0x0004002b, 0x0000001c,
+    0x0000002d, 0x00000002, 0x0004002b, 0x0000001c, 0x0000002e, 0x00000108, 0x0004002b, 0x0000001c,
+    0x0000002f, 0x00000040, 0x0004002b, 0x0000001c, 0x00000030, 0x00000001, 0x0003001d, 0x0000000b,
+    0x00000021, 0x0003001e, 0x0000000c, 0x0000000b, 0x00040020, 0x00000031, 0x0000000c, 0x0000000c,
+    0x0004003b, 0x00000031, 0x0000000d, 0x0000000c, 0x0003001d, 0x0000000f, 0x00000021, 0x0003001e,
+    0x00000010, 0x0000000f, 0x00040020, 0x00000032, 0x0000000c, 0x00000010, 0x0004003b, 0x00000032,
+    0x00000011, 0x0000000c, 0x0003001d, 0x00000013, 0x00000021, 0x0003001e, 0x00000014, 0x00000013,
+    0x00040020, 0x00000033, 0x0000000c, 0x00000014, 0x0004003b, 0x00000033, 0x00000015, 0x0000000c,
+    0x0003001d, 0x00000016, 0x00000021, 0x0003001e, 0x00000017, 0x00000016, 0x00040020, 0x00000034,
+    0x0000000c, 0x00000017, 0x0004003b, 0x00000034, 0x00000018, 0x0000000c, 0x0006002c, 0x0000001d,
+    0x00000019, 0x00000028, 0x00000030, 0x00000030, 0x00050036, 0x0000001a, 0x00000002, 0x00000000,
+    0x0000001b, 0x000200f8, 0x00000035, 0x00050041, 0x00000020, 0x00000036, 0x00000003, 0x0000001f,
+    0x0004003d, 0x0000001c, 0x00000037, 0x00000036, 0x000200f9, 0x00000038, 0x000200f8, 0x00000038,
+    0x000700f5, 0x00000021, 0x00000039, 0x00000022, 0x00000035, 0x00000009, 0x0000003a, 0x000700f5,
+    0x0000001c, 0x0000003b, 0x00000037, 0x00000035, 0x0000003c, 0x0000003a, 0x000500b0, 0x00000023,
+    0x0000003d, 0x0000003b, 0x00000004, 0x000400f6, 0x0000003e, 0x0000003a, 0x00000000, 0x000400fa,
+    0x0000003d, 0x0000003a, 0x0000003e, 0x000200f8, 0x0000003a, 0x00060041, 0x00000027, 0x0000003f,
+    0x00000007, 0x00000026, 0x0000003b, 0x0004003d, 0x00000021, 0x00000040, 0x0000003f, 0x00050085,
+    0x00000021, 0x00000008, 0x00000040, 0x00000040, 0x00050081, 0x00000021, 0x00000009, 0x00000039,
+    0x00000008, 0x00050080, 0x0000001c, 0x0000003c, 0x0000003b, 0x00000028, 0x000200f9, 0x00000038,
+    0x000200f8, 0x0000003e, 0x00050041, 0x0000002c, 0x00000041, 0x0000002b, 0x00000037, 0x0003003e,
+    0x00000041, 0x00000039, 0x000400e0, 0x0000002d, 0x0000002d, 0x0000002e, 0x000200f9, 0x00000042,
+    0x000200f8, 0x00000042, 0x000700f5, 0x0000001c, 0x00000043, 0x0000002f, 0x0000003e, 0x00000044,
+    0x00000045, 0x000500ac, 0x00000023, 0x00000046, 0x00000043, 0x0000001f, 0x000400f6, 0x00000047,
+    0x00000045, 0x00000000, 0x000400fa, 0x00000046, 0x00000048, 0x00000047, 0x000200f8, 0x00000048,
+    0x000500b0, 0x00000023, 0x00000049, 0x00000037, 0x00000043, 0x000300f7, 0x0000004a, 0x00000000,
+    0x000400fa, 0x00000049, 0x0000004b, 0x0000004a, 0x000200f8, 0x0000004b, 0x00050080, 0x0000001c,
+    0x0000004c, 0x00000037, 0x00000043, 0x00050041, 0x0000002c, 0x0000004d, 0x0000002b, 0x0000004c,
+    0x0004003d, 0x00000021, 0x0000004e, 0x0000004d, 0x0004003d, 0x00000021, 0x0000004f, 0x00000041,
+    0x00050081, 0x00000021, 0x0000000a, 0x0000004f, 0x0000004e, 0x0003003e, 0x00000041, 0x0000000a,
+    0x000200f9, 0x0000004a, 0x000200f8, 0x0000004a, 0x000400e0, 0x0000002d, 0x0000002d, 0x0000002e,
+    0x000200f9, 0x00000045, 0x000200f8, 0x00000045, 0x000500c2, 0x0000001c, 0x00000044, 0x00000043,
+    0x00000030, 0x000200f9, 0x00000042, 0x000200f8, 0x00000047, 0x00050041, 0x0000002c, 0x00000050,
+    0x0000002b, 0x00000026, 0x0004003d, 0x00000021, 0x00000051, 0x00000050, 0x00060041, 0x00000027,
+    0x00000052, 0x0000000d, 0x00000026, 0x00000026, 0x0004003d, 0x00000021, 0x00000053, 0x00000052,
+    0x00050085, 0x00000021, 0x0000000e, 0x00000051, 0x00000053, 0x00060041, 0x00000027, 0x00000054,
+    0x00000011, 0x00000026, 0x00000026, 0x0004003d, 0x00000021, 0x00000055, 0x00000054, 0x00050081,
+    0x00000021, 0x00000012, 0x0000000e, 0x00000055, 0x0006000c, 0x00000021, 0x00000056, 0x00000001,
+    0x00000020, 0x00000012, 0x000200f9, 0x00000057, 0x000200f8, 0x00000057, 0x000700f5, 0x0000001c,
+    0x00000058, 0x00000037, 0x00000047, 0x00000059, 0x0000005a, 0x000500b0, 0x00000023, 0x0000005b,
+    0x00000058, 0x00000004, 0x000400f6, 0x0000005c, 0x0000005a, 0x00000000, 0x000400fa, 0x0000005b,
+    0x0000005a, 0x0000005c, 0x000200f8, 0x0000005a, 0x00060041, 0x00000027, 0x0000005d, 0x00000007,
+    0x00000026, 0x00000058, 0x0004003d, 0x00000021, 0x0000005e, 0x0000005d, 0x00050085, 0x00000021,
+    0x0000005f, 0x0000005e, 0x00000056, 0x00060041, 0x00000027, 0x00000060, 0x00000018, 0x00000026,
+    0x00000058, 0x0004003d, 0x00000021, 0x00000061, 0x00000060, 0x00050085, 0x00000021, 0x00000062,
+    0x0000005f, 0x00000061, 0x00060041, 0x00000027, 0x00000063, 0x00000015, 0x00000026, 0x00000058,
+    0x0003003e, 0x00000063, 0x00000062, 0x00050080, 0x0000001c, 0x00000059, 0x00000058, 0x00000028,
+    0x000200f9, 0x00000057, 0x000200f8, 0x0000005c, 0x000100fd, 0x00010038,
+};
+
+// #version 450
+// layout(local_size_x = 128) in;
+// layout(constant_id = 0) const uint WIDTH = 0x7acf1681u;
+// layout(constant_id = 1) const uint COUNT = 0x7acf1682u;
+// layout(std430,set=0,binding=0) writeonly buffer Out { float outv[]; };
+// layout(std430,set=0,binding=1) readonly buffer X { float x[]; };
+// layout(std430,set=0,binding=2) readonly buffer Cos { float cosines[]; };
+// layout(std430,set=0,binding=3) readonly buffer Sin { float sines[]; };
+// layout(std430,set=0,binding=4) readonly buffer Index { uint indices[]; };
+// void main() {
+//     uint i = gl_GlobalInvocationID.x;
+//     if (i >= COUNT) return;
+//     uint col = i % WIDTH, j = indices[col];
+//     float other = j < WIDTH ? x[i - col + j] : 0.0;
+//     precise float result = x[i] * cosines[col] + other * sines[col];
+//     outv[i] = result;
+// }
+const rotation_spirv = [_]u32{
+    0x07230203, 0x00010300, 0x0008000b, 0x00000049, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0006000f, 0x00000005, 0x00000002, 0x6e69616d, 0x00000000, 0x00000003, 0x00060010, 0x00000002,
+    0x00000011, 0x00000080, 0x00000001, 0x00000001, 0x00040047, 0x00000003, 0x0000000b, 0x0000001c,
+    0x00040047, 0x00000004, 0x00000001, 0x00000001, 0x00040047, 0x00000005, 0x00000001, 0x00000000,
+    0x00040047, 0x00000006, 0x00000006, 0x00000004, 0x00030047, 0x00000007, 0x00000002, 0x00040048,
+    0x00000007, 0x00000000, 0x00000018, 0x00050048, 0x00000007, 0x00000000, 0x00000023, 0x00000000,
+    0x00030047, 0x00000008, 0x00000018, 0x00040047, 0x00000008, 0x00000021, 0x00000004, 0x00040047,
+    0x00000008, 0x00000022, 0x00000000, 0x00040047, 0x00000009, 0x00000006, 0x00000004, 0x00030047,
+    0x0000000a, 0x00000002, 0x00040048, 0x0000000a, 0x00000000, 0x00000018, 0x00050048, 0x0000000a,
+    0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000000b, 0x00000018, 0x00040047, 0x0000000b,
+    0x00000021, 0x00000001, 0x00040047, 0x0000000b, 0x00000022, 0x00000000, 0x00040047, 0x0000000c,
+    0x00000006, 0x00000004, 0x00030047, 0x0000000d, 0x00000002, 0x00040048, 0x0000000d, 0x00000000,
+    0x00000018, 0x00050048, 0x0000000d, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000000e,
+    0x00000018, 0x00040047, 0x0000000e, 0x00000021, 0x00000002, 0x00040047, 0x0000000e, 0x00000022,
+    0x00000000, 0x00030047, 0x0000000f, 0x0000002a, 0x00040047, 0x00000010, 0x00000006, 0x00000004,
+    0x00030047, 0x00000011, 0x00000002, 0x00040048, 0x00000011, 0x00000000, 0x00000018, 0x00050048,
+    0x00000011, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000012, 0x00000018, 0x00040047,
+    0x00000012, 0x00000021, 0x00000003, 0x00040047, 0x00000012, 0x00000022, 0x00000000, 0x00030047,
+    0x00000013, 0x0000002a, 0x00030047, 0x00000014, 0x0000002a, 0x00040047, 0x00000015, 0x00000006,
+    0x00000004, 0x00030047, 0x00000016, 0x00000002, 0x00040048, 0x00000016, 0x00000000, 0x00000019,
+    0x00050048, 0x00000016, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000017, 0x00000019,
+    0x00040047, 0x00000017, 0x00000021, 0x00000000, 0x00040047, 0x00000017, 0x00000022, 0x00000000,
+    0x00040047, 0x00000018, 0x0000000b, 0x00000019, 0x00020013, 0x00000019, 0x00030021, 0x0000001a,
+    0x00000019, 0x00040015, 0x0000001b, 0x00000020, 0x00000000, 0x00040017, 0x0000001c, 0x0000001b,
+    0x00000003, 0x00040020, 0x0000001d, 0x00000001, 0x0000001c, 0x0004003b, 0x0000001d, 0x00000003,
+    0x00000001, 0x0004002b, 0x0000001b, 0x0000001e, 0x00000000, 0x00040020, 0x0000001f, 0x00000001,
+    0x0000001b, 0x00040032, 0x0000001b, 0x00000004, 0x7acf1682, 0x00020014, 0x00000020, 0x00040032,
+    0x0000001b, 0x00000005, 0x7acf1681, 0x0003001d, 0x00000006, 0x0000001b, 0x0003001e, 0x00000007,
+    0x00000006, 0x00040020, 0x00000021, 0x0000000c, 0x00000007, 0x0004003b, 0x00000021, 0x00000008,
+    0x0000000c, 0x00040015, 0x00000022, 0x00000020, 0x00000001, 0x0004002b, 0x00000022, 0x00000023,
+    0x00000000, 0x00040020, 0x00000024, 0x0000000c, 0x0000001b, 0x00030016, 0x00000025, 0x00000020,
+    0x0003001d, 0x00000009, 0x00000025, 0x0003001e, 0x0000000a, 0x00000009, 0x00040020, 0x00000026,
+    0x0000000c, 0x0000000a, 0x0004003b, 0x00000026, 0x0000000b, 0x0000000c, 0x00040020, 0x00000027,
+    0x0000000c, 0x00000025, 0x0004002b, 0x00000025, 0x00000028, 0x00000000, 0x0003001d, 0x0000000c,
+    0x00000025, 0x0003001e, 0x0000000d, 0x0000000c, 0x00040020, 0x00000029, 0x0000000c, 0x0000000d,
+    0x0004003b, 0x00000029, 0x0000000e, 0x0000000c, 0x0003001d, 0x00000010, 0x00000025, 0x0003001e,
+    0x00000011, 0x00000010, 0x00040020, 0x0000002a, 0x0000000c, 0x00000011, 0x0004003b, 0x0000002a,
+    0x00000012, 0x0000000c, 0x0003001d, 0x00000015, 0x00000025, 0x0003001e, 0x00000016, 0x00000015,
+    0x00040020, 0x0000002b, 0x0000000c, 0x00000016, 0x0004003b, 0x0000002b, 0x00000017, 0x0000000c,
+    0x0004002b, 0x0000001b, 0x0000002c, 0x00000080, 0x0004002b, 0x0000001b, 0x0000002d, 0x00000001,
+    0x0006002c, 0x0000001c, 0x00000018, 0x0000002c, 0x0000002d, 0x0000002d, 0x00050036, 0x00000019,
+    0x00000002, 0x00000000, 0x0000001a, 0x000200f8, 0x0000002e, 0x000300f7, 0x0000002f, 0x00000000,
+    0x000300fb, 0x0000001e, 0x00000030, 0x000200f8, 0x00000030, 0x00050041, 0x0000001f, 0x00000031,
+    0x00000003, 0x0000001e, 0x0004003d, 0x0000001b, 0x00000032, 0x00000031, 0x000500ae, 0x00000020,
+    0x00000033, 0x00000032, 0x00000004, 0x000300f7, 0x00000034, 0x00000000, 0x000400fa, 0x00000033,
+    0x00000035, 0x00000034, 0x000200f8, 0x00000035, 0x000200f9, 0x0000002f, 0x000200f8, 0x00000034,
+    0x00050089, 0x0000001b, 0x00000036, 0x00000032, 0x00000005, 0x00060041, 0x00000024, 0x00000037,
+    0x00000008, 0x00000023, 0x00000036, 0x0004003d, 0x0000001b, 0x00000038, 0x00000037, 0x000500b0,
+    0x00000020, 0x00000039, 0x00000038, 0x00000005, 0x000300f7, 0x0000003a, 0x00000000, 0x000400fa,
+    0x00000039, 0x0000003b, 0x0000003c, 0x000200f8, 0x0000003b, 0x00050082, 0x0000001b, 0x0000003d,
+    0x00000032, 0x00000036, 0x00050080, 0x0000001b, 0x0000003e, 0x0000003d, 0x00000038, 0x00060041,
+    0x00000027, 0x0000003f, 0x0000000b, 0x00000023, 0x0000003e, 0x0004003d, 0x00000025, 0x00000040,
+    0x0000003f, 0x000200f9, 0x0000003a, 0x000200f8, 0x0000003c, 0x000200f9, 0x0000003a, 0x000200f8,
+    0x0000003a, 0x000700f5, 0x00000025, 0x00000041, 0x00000040, 0x0000003b, 0x00000028, 0x0000003c,
+    0x00060041, 0x00000027, 0x00000042, 0x0000000b, 0x00000023, 0x00000032, 0x0004003d, 0x00000025,
+    0x00000043, 0x00000042, 0x00060041, 0x00000027, 0x00000044, 0x0000000e, 0x00000023, 0x00000036,
+    0x0004003d, 0x00000025, 0x00000045, 0x00000044, 0x00050085, 0x00000025, 0x0000000f, 0x00000043,
+    0x00000045, 0x00060041, 0x00000027, 0x00000046, 0x00000012, 0x00000023, 0x00000036, 0x0004003d,
+    0x00000025, 0x00000047, 0x00000046, 0x00050085, 0x00000025, 0x00000013, 0x00000041, 0x00000047,
+    0x00050081, 0x00000025, 0x00000014, 0x0000000f, 0x00000013, 0x00060041, 0x00000027, 0x00000048,
+    0x00000017, 0x00000023, 0x00000032, 0x0003003e, 0x00000048, 0x00000014, 0x000200f9, 0x0000002f,
+    0x000200f8, 0x0000002f, 0x000100fd, 0x00010038,
+};
+
+// #version 450
+// layout(local_size_x = 128) in;
+// layout(constant_id = 0) const uint WIDTH = 0x7acf1681u;
+// layout(std430,set=0,binding=0) writeonly buffer Out { uint outv[]; };
+// layout(std430,set=0,binding=1) readonly buffer X { float x[]; };
+// shared float tops[128];
+// shared uint bests[128];
+// bool better(float a,uint ai,float b,uint bi) { return a > b || (a == b && ai < bi); }
+// void main() {
+//     uint t = gl_LocalInvocationID.x;
+//     float top = uintBitsToFloat(0xff800000u);
+//     uint best = 0xffffffffu;
+//     for (uint i = t; i < WIDTH; i += 128u) {
+//         float value = x[i];
+//         if (better(value,i,top,best)) { top = value; best = i; }
+//     }
+//     tops[t] = top; bests[t] = best;
+//     barrier();
+//     for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+//         if (t < stride && better(tops[t+stride],bests[t+stride],tops[t],bests[t])) {
+//             tops[t] = tops[t+stride]; bests[t] = bests[t+stride];
+//         }
+//         barrier();
+//     }
+//     if (t == 0u) outv[0] = bests[0] == 0xffffffffu ? 0u : bests[0];
+// }
+const argmax_spirv = [_]u32{
+    0x07230203, 0x00010300, 0x0008000b, 0x00000071, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0006000f, 0x00000005, 0x00000002, 0x6e69616d, 0x00000000, 0x00000003, 0x00060010, 0x00000002,
+    0x00000011, 0x00000080, 0x00000001, 0x00000001, 0x00040047, 0x00000003, 0x0000000b, 0x0000001b,
+    0x00040047, 0x00000004, 0x00000001, 0x00000000, 0x00040047, 0x00000005, 0x00000006, 0x00000004,
+    0x00030047, 0x00000006, 0x00000002, 0x00040048, 0x00000006, 0x00000000, 0x00000018, 0x00050048,
+    0x00000006, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000007, 0x00000018, 0x00040047,
+    0x00000007, 0x00000021, 0x00000001, 0x00040047, 0x00000007, 0x00000022, 0x00000000, 0x00040047,
+    0x00000008, 0x00000006, 0x00000004, 0x00030047, 0x00000009, 0x00000002, 0x00040048, 0x00000009,
+    0x00000000, 0x00000019, 0x00050048, 0x00000009, 0x00000000, 0x00000023, 0x00000000, 0x00030047,
+    0x0000000a, 0x00000019, 0x00040047, 0x0000000a, 0x00000021, 0x00000000, 0x00040047, 0x0000000a,
+    0x00000022, 0x00000000, 0x00040047, 0x0000000b, 0x0000000b, 0x00000019, 0x00020013, 0x0000000c,
+    0x00030021, 0x0000000d, 0x0000000c, 0x00030016, 0x0000000e, 0x00000020, 0x00040015, 0x0000000f,
+    0x00000020, 0x00000000, 0x00020014, 0x00000010, 0x00040017, 0x00000011, 0x0000000f, 0x00000003,
+    0x00040020, 0x00000012, 0x00000001, 0x00000011, 0x0004003b, 0x00000012, 0x00000003, 0x00000001,
+    0x0004002b, 0x0000000f, 0x00000013, 0x00000000, 0x00040020, 0x00000014, 0x00000001, 0x0000000f,
+    0x0004002b, 0x0000000e, 0x00000015, 0xff800000, 0x0004002b, 0x0000000f, 0x00000016, 0xffffffff,
+    0x00040032, 0x0000000f, 0x00000004, 0x7acf1681, 0x0003001d, 0x00000005, 0x0000000e, 0x0003001e,
+    0x00000006, 0x00000005, 0x00040020, 0x00000017, 0x0000000c, 0x00000006, 0x0004003b, 0x00000017,
+    0x00000007, 0x0000000c, 0x00040015, 0x00000018, 0x00000020, 0x00000001, 0x0004002b, 0x00000018,
+    0x00000019, 0x00000000, 0x00040020, 0x0000001a, 0x0000000c, 0x0000000e, 0x0004002b, 0x0000000f,
+    0x0000001b, 0x00000080, 0x0004001c, 0x0000001c, 0x0000000e, 0x0000001b, 0x00040020, 0x0000001d,
+    0x00000004, 0x0000001c, 0x0004003b, 0x0000001d, 0x0000001e, 0x00000004, 0x00040020, 0x0000001f,
+    0x00000004, 0x0000000e, 0x0004001c, 0x00000020, 0x0000000f, 0x0000001b, 0x00040020, 0x00000021,
+    0x00000004, 0x00000020, 0x0004003b, 0x00000021, 0x00000022, 0x00000004, 0x00040020, 0x00000023,
+    0x00000004, 0x0000000f, 0x0004002b, 0x0000000f, 0x00000024, 0x00000002, 0x0004002b, 0x0000000f,
+    0x00000025, 0x00000108, 0x0004002b, 0x0000000f, 0x00000026, 0x00000040, 0x0004002b, 0x0000000f,
+    0x00000027, 0x00000001, 0x0003001d, 0x00000008, 0x0000000f, 0x0003001e, 0x00000009, 0x00000008,
+    0x00040020, 0x00000028, 0x0000000c, 0x00000009, 0x0004003b, 0x00000028, 0x0000000a, 0x0000000c,
+    0x00040020, 0x00000029, 0x0000000c, 0x0000000f, 0x0006002c, 0x00000011, 0x0000000b, 0x0000001b,
+    0x00000027, 0x00000027, 0x00050036, 0x0000000c, 0x00000002, 0x00000000, 0x0000000d, 0x000200f8,
+    0x0000002a, 0x00050041, 0x00000014, 0x0000002b, 0x00000003, 0x00000013, 0x0004003d, 0x0000000f,
+    0x0000002c, 0x0000002b, 0x000200f9, 0x0000002d, 0x000200f8, 0x0000002d, 0x000700f5, 0x0000000f,
+    0x0000002e, 0x00000016, 0x0000002a, 0x0000002f, 0x00000030, 0x000700f5, 0x0000000e, 0x00000031,
+    0x00000015, 0x0000002a, 0x00000032, 0x00000030, 0x000700f5, 0x0000000f, 0x00000033, 0x0000002c,
+    0x0000002a, 0x00000034, 0x00000030, 0x000500b0, 0x00000010, 0x00000035, 0x00000033, 0x00000004,
+    0x000400f6, 0x00000036, 0x00000030, 0x00000000, 0x000400fa, 0x00000035, 0x00000037, 0x00000036,
+    0x000200f8, 0x00000037, 0x00060041, 0x0000001a, 0x00000038, 0x00000007, 0x00000019, 0x00000033,
+    0x0004003d, 0x0000000e, 0x00000039, 0x00000038, 0x000500ba, 0x00000010, 0x0000003a, 0x00000039,
+    0x00000031, 0x000400a8, 0x00000010, 0x0000003b, 0x0000003a, 0x000300f7, 0x0000003c, 0x00000000,
+    0x000400fa, 0x0000003b, 0x0000003d, 0x0000003c, 0x000200f8, 0x0000003d, 0x000500b4, 0x00000010,
+    0x0000003e, 0x00000039, 0x00000031, 0x000500b0, 0x00000010, 0x0000003f, 0x00000033, 0x0000002e,
+    0x000500a7, 0x00000010, 0x00000040, 0x0000003e, 0x0000003f, 0x000200f9, 0x0000003c, 0x000200f8,
+    0x0000003c, 0x000700f5, 0x00000010, 0x00000041, 0x0000003a, 0x00000037, 0x00000040, 0x0000003d,
+    0x000600a9, 0x0000000f, 0x0000002f, 0x00000041, 0x00000033, 0x0000002e, 0x000600a9, 0x0000000e,
+    0x00000032, 0x00000041, 0x00000039, 0x00000031, 0x000200f9, 0x00000030, 0x000200f8, 0x00000030,
+    0x00050080, 0x0000000f, 0x00000034, 0x00000033, 0x0000001b, 0x000200f9, 0x0000002d, 0x000200f8,
+    0x00000036, 0x00050041, 0x0000001f, 0x00000042, 0x0000001e, 0x0000002c, 0x0003003e, 0x00000042,
+    0x00000031, 0x00050041, 0x00000023, 0x00000043, 0x00000022, 0x0000002c, 0x0003003e, 0x00000043,
+    0x0000002e, 0x000400e0, 0x00000024, 0x00000024, 0x00000025, 0x000200f9, 0x00000044, 0x000200f8,
+    0x00000044, 0x000700f5, 0x0000000f, 0x00000045, 0x00000026, 0x00000036, 0x00000046, 0x00000047,
+    0x000500ac, 0x00000010, 0x00000048, 0x00000045, 0x00000013, 0x000400f6, 0x00000049, 0x00000047,
+    0x00000000, 0x000400fa, 0x00000048, 0x0000004a, 0x00000049, 0x000200f8, 0x0000004a, 0x000500b0,
+    0x00000010, 0x0000004b, 0x0000002c, 0x00000045, 0x000300f7, 0x0000004c, 0x00000000, 0x000400fa,
+    0x0000004b, 0x0000004d, 0x0000004c, 0x000200f8, 0x0000004d, 0x00050080, 0x0000000f, 0x0000004e,
+    0x0000002c, 0x00000045, 0x00050041, 0x0000001f, 0x0000004f, 0x0000001e, 0x0000004e, 0x0004003d,
+    0x0000000e, 0x00000050, 0x0000004f, 0x00050041, 0x00000023, 0x00000051, 0x00000022, 0x0000004e,
+    0x0004003d, 0x0000000f, 0x00000052, 0x00000051, 0x0004003d, 0x0000000e, 0x00000053, 0x00000042,
+    0x0004003d, 0x0000000f, 0x00000054, 0x00000043, 0x000500ba, 0x00000010, 0x00000055, 0x00000050,
+    0x00000053, 0x000400a8, 0x00000010, 0x00000056, 0x00000055, 0x000300f7, 0x00000057, 0x00000000,
+    0x000400fa, 0x00000056, 0x00000058, 0x00000057, 0x000200f8, 0x00000058, 0x000500b4, 0x00000010,
+    0x00000059, 0x00000050, 0x00000053, 0x000500b0, 0x00000010, 0x0000005a, 0x00000052, 0x00000054,
+    0x000500a7, 0x00000010, 0x0000005b, 0x00000059, 0x0000005a, 0x000200f9, 0x00000057, 0x000200f8,
+    0x00000057, 0x000700f5, 0x00000010, 0x0000005c, 0x00000055, 0x0000004d, 0x0000005b, 0x00000058,
+    0x000200f9, 0x0000004c, 0x000200f8, 0x0000004c, 0x000700f5, 0x00000010, 0x0000005d, 0x0000004b,
+    0x0000004a, 0x0000005c, 0x00000057, 0x000300f7, 0x0000005e, 0x00000000, 0x000400fa, 0x0000005d,
+    0x0000005f, 0x0000005e, 0x000200f8, 0x0000005f, 0x00050080, 0x0000000f, 0x00000060, 0x0000002c,
+    0x00000045, 0x00050041, 0x0000001f, 0x00000061, 0x0000001e, 0x00000060, 0x0004003d, 0x0000000e,
+    0x00000062, 0x00000061, 0x0003003e, 0x00000042, 0x00000062, 0x00050041, 0x00000023, 0x00000063,
+    0x00000022, 0x00000060, 0x0004003d, 0x0000000f, 0x00000064, 0x00000063, 0x0003003e, 0x00000043,
+    0x00000064, 0x000200f9, 0x0000005e, 0x000200f8, 0x0000005e, 0x000400e0, 0x00000024, 0x00000024,
+    0x00000025, 0x000200f9, 0x00000047, 0x000200f8, 0x00000047, 0x000500c2, 0x0000000f, 0x00000046,
+    0x00000045, 0x00000027, 0x000200f9, 0x00000044, 0x000200f8, 0x00000049, 0x000500aa, 0x00000010,
+    0x00000065, 0x0000002c, 0x00000013, 0x000300f7, 0x00000066, 0x00000000, 0x000400fa, 0x00000065,
+    0x00000067, 0x00000066, 0x000200f8, 0x00000067, 0x00050041, 0x00000023, 0x00000068, 0x00000022,
+    0x00000019, 0x0004003d, 0x0000000f, 0x00000069, 0x00000068, 0x000500aa, 0x00000010, 0x0000006a,
+    0x00000069, 0x00000016, 0x000300f7, 0x0000006b, 0x00000000, 0x000400fa, 0x0000006a, 0x0000006c,
+    0x0000006d, 0x000200f8, 0x0000006c, 0x000200f9, 0x0000006b, 0x000200f8, 0x0000006d, 0x0004003d,
+    0x0000000f, 0x0000006e, 0x00000068, 0x000200f9, 0x0000006b, 0x000200f8, 0x0000006b, 0x000700f5,
+    0x0000000f, 0x0000006f, 0x00000013, 0x0000006c, 0x0000006e, 0x0000006d, 0x00060041, 0x00000029,
+    0x00000070, 0x0000000a, 0x00000019, 0x00000019, 0x0003003e, 0x00000070, 0x0000006f, 0x000200f9,
+    0x00000066, 0x000200f8, 0x00000066, 0x000100fd, 0x00010038,
 };
