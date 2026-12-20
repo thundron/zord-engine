@@ -14,6 +14,18 @@ A zero-dependency, cross-platform LLM inference and quantization engine written 
 - **Native EXL3 Quantizer (`zord-engine quantize`):** Rate-specialized `mul1` Viterbi trellis + LDLQ quantizer (`1.0–6.0 bpw`) across CPU, Metal, and Vulkan.
 - **Serving & CLI:** Multi-threaded HTTP/1.1 server exposing OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/models`), Anthropic (`/v1/messages`), `/health`, and Prometheus `/metrics` with streaming tool calls, prefill keepalives, `reasoning_content`, peer-disconnect cancellation, persistent `~/.config/zord-engine/config.json` / `ZORD_*` configuration, and interactive multimodal `zord-chat`.
 
+## Prebuilt Releases
+
+Prebuilt binaries for macOS (ARM64/x86_64), Linux (x86_64/ARM64, glibc ≥ 2.28), and Windows (x86_64/ARM64) are attached to [GitHub Releases](https://github.com/thundron/zord-engine/releases).
+
+On **macOS**, if you download the archive through a web browser, strip the Gatekeeper quarantine attribute after extracting:
+
+```sh
+xattr -dr com.apple.quarantine zord-engine-*-macos/
+```
+
+*(Downloads via `curl -L` are not quarantined and run directly.)*
+
 ## Build
 
 Requires **Zig 0.17.1**. Metal builds use the Xcode Metal toolchain; Vulkan builds use Vulkan headers and `glslangValidator` (pass `-Dvulkan=false` to build without Vulkan).
