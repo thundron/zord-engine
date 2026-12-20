@@ -8,6 +8,7 @@ const ValueId = v2.ir.ValueId;
 // libzord uses this src/-rooted entry adapter so the exported functions and
 // all relative imports share the same v2 and IR module identity.
 const engine = @import("v2_root.zig");
+const v2_serve = @import("v2_serve.zig");
 pub const ir = engine.ir;
 pub const quant_codec = engine.quant_codec;
 pub const caps = engine.caps;
@@ -28,6 +29,7 @@ test {
         _ = @import("core/codegen/ptx_test.zig");
     } else {
         _ = engine;
+        _ = v2_serve;
     }
 }
 
@@ -40,9 +42,14 @@ const usage =
     \\  run-onnx MODEL            Execute a static ONNX graph and print first output's top 5.
     \\  run-gguf MODEL.gguf       Greedy GGUF prefill and decode; prints generated IDs.
     \\  run | bench MODEL         Select incremental decode or static graph execution.
+    \\  chat MODEL                Tokenized single-turn (--prompt) or interactive REPL chat.
+    \\  serve MODEL               OpenAI-compatible HTTP server (/v1/chat/completions, /v1/models, /health).
     \\
     \\Options:
     \\  --backend auto|metal|vulkan|cpu  Default auto (not used by inspect).
+    \\  --tokenizer DIR|FILE             Hugging Face tokenizer.json (auto-detected if beside model).
+    \\  --prompt TEXT                    Text prompt (requires tokenizer; prints decoded text).
+    \\  --host ADDR --port N             Server bind address and port for serve (default 127.0.0.1:8000).
     \\  --context N                     Compile-time context capacity (except probe/inspect).
     \\  --attention auto|single          Allow two-pass Split-K, or use one workgroup per head.
     \\  --profile-dispatches             Bench only: print lowered kernel counts and base barriers.
@@ -89,10 +96,12 @@ const Command = enum {
     @"run-gguf",
     run,
     bench,
+    chat,
+    serve,
 
     fn runs(self: Command) bool {
         return switch (self) {
-            .@"run-onnx", .@"run-gguf", .run, .bench => true,
+            .@"run-onnx", .@"run-gguf", .run, .bench, .chat, .serve => true,
             else => false,
         };
     }
@@ -115,6 +124,10 @@ const Options = struct {
         @"logits-out",
         seed,
         @"prompt-ids",
+        prompt,
+        tokenizer,
+        host,
+        port,
         @"max-tokens",
         @"gguf-embedding-norm",
         @"gguf-post-norm-epsilon",
@@ -137,6 +150,10 @@ const Options = struct {
     logits_out: ?[]const u8 = null,
     seed: ?u64 = null,
     prompt_ids: ?[]const u8 = null,
+    prompt: ?[]const u8 = null,
+    tokenizer: ?[]const u8 = null,
+    host: []const u8 = "127.0.0.1",
+    port: u16 = 8000,
     max_tokens: ?u32 = null,
     gguf_decode: v2.source.GgufDecodeOptions = .{},
 
@@ -167,6 +184,9 @@ const Options = struct {
                 .runs, .warmup, .@"logits-out" => cmd.runs(),
                 .seed => cmd.runs() and cmd != .@"run-gguf",
                 .@"prompt-ids", .@"max-tokens", .@"prefill-chunk", .attention, .@"kv-dtype" => cmd.runs() and cmd != .@"run-onnx",
+                .prompt => cmd == .run or cmd == .@"run-gguf" or cmd == .bench or cmd == .chat,
+                .tokenizer => cmd == .run or cmd == .@"run-gguf" or cmd == .bench or cmd == .chat or cmd == .serve,
+                .host, .port => cmd == .serve,
                 .@"decode-mode" => cmd == .run or cmd == .bench,
                 .@"profile-dispatches" => cmd == .bench,
                 .@"gguf-embedding-norm", .@"gguf-post-norm-epsilon", .@"gguf-rope", .@"gguf-rope-layout" => cmd != .probe and cmd != .@"run-onnx",
@@ -204,6 +224,10 @@ const Options = struct {
                 .@"logits-out" => opt.logits_out = val,
                 .seed => opt.seed = try decimal(u64, val),
                 .@"prompt-ids" => opt.prompt_ids = val,
+                .prompt => opt.prompt = val,
+                .tokenizer => opt.tokenizer = val,
+                .host => opt.host = val,
+                .port => opt.port = try nonzero(u16, val),
                 .@"max-tokens" => opt.max_tokens = try nonzero(u32, val),
                 .@"gguf-embedding-norm" => opt.gguf_decode.embedding_rms_norm = if (eql(val, "rms")) true else return error.InvalidArguments,
                 .@"gguf-post-norm-epsilon" => {
@@ -301,21 +325,40 @@ fn execute(init: std.process.Init, out: *Writer) !void {
         if ((opt.attention != null or opt.prefill_chunk != null or opt.kv_dtype != null) and src.decode == null and !incremental) return error.InvalidArguments;
     }
 
-    const prompt = if (vocab) |n| try parsePrompt(a, opt.prompt_ids orelse "0", n) else &.{};
+    if (opt.prompt != null and opt.prompt_ids != null) return error.InvalidArguments;
+    var loaded_tok: ?v2_serve.LoadedTokenizer = if (cmd == .chat or cmd == .serve or opt.prompt != null or opt.tokenizer != null)
+        try v2_serve.LoadedTokenizer.load(a, init.io, opt.model.?, opt.tokenizer)
+    else
+        null;
+    defer if (loaded_tok) |*lt| lt.deinit();
+
+    const prompt: []u32 = if (cmd == .chat or cmd == .serve)
+        &.{}
+    else if (vocab) |n| blk: {
+        if (opt.prompt) |text| {
+            const ids = try loaded_tok.?.tok.encode(a, text);
+            for (ids) |id| if (id >= n) {
+                a.free(ids);
+                return error.TokenOutsideVocabulary;
+            };
+            break :blk ids;
+        }
+        break :blk try parsePrompt(a, opt.prompt_ids orelse "0", n);
+    } else &.{};
     defer if (prompt.len != 0) a.free(prompt);
-    const tokens = opt.max_tokens orelse 1;
-    var capacity = opt.context orelse 256;
+    const tokens = opt.max_tokens orelse if (cmd == .chat) @as(u32, 512) else 1;
+    var capacity = opt.context orelse if (cmd == .chat or cmd == .serve) @as(u32, 4096) else 256;
     if (src.decode) |decode| {
-        const required = if (cmd.runs())
+        const required = if (cmd.runs() and cmd != .chat and cmd != .serve)
             try std.math.add(u32, std.math.cast(u32, prompt.len) orelse return error.ContextExceeded, tokens - 1)
         else
             0;
         const limit = decode.context orelse std.math.maxInt(u32);
-        capacity = opt.context orelse if (cmd.runs()) required else @min(limit, 128);
+        capacity = opt.context orelse if (cmd == .chat or cmd == .serve) @min(limit, 4096) else if (cmd.runs()) required else @min(limit, 128);
         if (capacity == 0 or capacity > limit or capacity < required) return error.ContextExceeded;
     }
 
-    const prefix_length = if (prefix != null) try prefixLength(prompt.len, tokens, opt.context) else null;
+    const prefix_length = if (prefix != null and cmd != .chat and cmd != .serve) try prefixLength(prompt.len, tokens, opt.context) else null;
     if (prefix_length) |n| capacity = opt.context orelse n;
     const sequence = if (incremental) 1 else prefix_length;
     const compile_options: v2.compiler.Options = .{ .context = capacity, .sequence = sequence, .incremental = incremental, .kv_dtype = opt.kv_dtype orelse .f32 };
@@ -375,7 +418,38 @@ fn execute(init: std.process.Init, out: *Writer) !void {
             const d = src.decode.?;
             break :blk .{ .token = d.token, .position = d.position, .logits = d.logits, .vocab = d.vocab };
         };
-        try runDecode(a, init.io, out, dev, &program, &src, &cache, opt, inputs, prompt, tokens);
+        if (cmd == .chat or cmd == .serve) {
+            const selected_chunk = opt.prefill_chunk orelse 0;
+            const prefill_chunk: u8 = if (selected_chunk != 0) selected_chunk else blk: {
+                var chunk = defaultPrefillChunk(&src, dev, 64);
+                const stride = try v2.compiler.bindingStride(program.scratch.arena.bytes);
+                while (chunk > 1 and stride > dev.storageLimit() / chunk) chunk /= 2;
+                break :blk chunk;
+            };
+            var session = try v2.runtime.Session.init(a, dev, &program, &src, .{
+                .sequence_inputs = if (src.decode == null) inputs else null,
+                .cache = &cache,
+                .budget_s = opt.budget_s,
+                .prefill_chunk = prefill_chunk,
+                .prefill_rows_hint = 64,
+                .greedy = true,
+                .split_decode = opt.attention != .single,
+            });
+            defer session.deinit();
+            if (cmd == .chat) {
+                try v2_serve.runChat(a, init.io, out, &session, inputs.token, inputs.position, &loaded_tok.?, opt.prompt, tokens, capacity);
+            } else {
+                const model_id = std.fs.path.basename(opt.model.?);
+                try v2_serve.runServer(a, init.io, out, &session, inputs.token, inputs.position, &loaded_tok.?, .{
+                    .host = opt.host,
+                    .port = opt.port,
+                    .model_id = model_id,
+                    .max_context = capacity,
+                });
+            }
+        } else {
+            try runDecode(a, init.io, out, dev, &program, &src, &cache, opt, inputs, prompt, tokens, if (loaded_tok) |*lt| lt else null);
+        }
     } else {
         const setup_start = nowNs();
         var session = try v2.runtime.Session.init(a, dev, &program, &src, .{ .cache = &cache, .budget_s = opt.budget_s });
@@ -795,6 +869,7 @@ fn runDecode(
     decode: v2.runtime.SequenceInputs,
     prompt: []const u32,
     tokens: u32,
+    loaded_tok: ?*const v2_serve.LoadedTokenizer,
 ) !void {
     const generated = try a.alloc(u32, tokens);
     defer a.free(generated);
@@ -855,6 +930,11 @@ fn runDecode(
     });
     for (generated) |id| try out.print(" {d}", .{id});
     try out.writeByte('\n');
+    if (loaded_tok) |lt| {
+        const text = try lt.tok.decode(a, generated);
+        defer a.free(text);
+        try out.print("text: {s}\n", .{text});
+    }
     try pp.print(out, "pp", true);
     try tg.print(out, "tg", true);
 }
