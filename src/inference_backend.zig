@@ -240,6 +240,26 @@ pub const Backend = struct {
         }
     }
 
+    /// Resume using coordinates from the full request, but send only the
+    /// feature rows in this suffix and rebase their indices to the suffix.
+    pub fn prefillVisionSlice(self: *Backend, a: Allocator, lane: usize, p: *const vision.Prepared, start: usize, end: usize, output: Output) !void {
+        if (comptime !has_metal) return error.UnsupportedVisionOption;
+        if (self.data != .metal) return error.UnsupportedVisionOption;
+        const r = self.data.metal;
+        const target = r.lane(lane);
+        const rows = p.rows;
+        const first = std.sort.partitionPoint(usize, rows, start, rowBefore);
+        const last = first + std.sort.partitionPoint(usize, rows[first..], end, rowBefore);
+        const relative = try a.alloc(usize, last - first);
+        defer a.free(relative);
+        for (relative, rows[first..last]) |*dest, row| dest.* = row - start;
+        _ = try target.engine.prefillVisionLane(&r.hple, target.index, p.tokens[start..end], .{
+            .positions = p.positions.values[start..end],
+            .rows = relative,
+            .features = p.features.values[first * p.features.width .. last * p.features.width],
+        }, output);
+    }
+
     pub fn step(self: *Backend, lane: usize, token: u32, output: Output) !void {
         switch (self.data) {
             .synthetic => |*s| s.step(lane, token),
@@ -252,14 +272,18 @@ pub const Backend = struct {
         }
     }
 
-    /// Prefix cache entries are private to the immutable model and HPLE file
-    /// owned by this backend; never insert requests with media coordinates.
-    pub fn restorePrefix(self: *Backend, lane: usize, ids: []const u32, output: Output) !usize {
+    pub fn prefixCacheEnabled(self: *const Backend) bool {
+        return self.options.prefix_cache_size != 0;
+    }
+
+    /// Entries are private to this backend's immutable model and HPLE file.
+    /// A media span keys the replaced rows and their M-RoPE coordinates.
+    pub fn restorePrefix(self: *Backend, lane: usize, ids: []const u32, media: []const vision.MediaSpan, output: Output) !usize {
         if (comptime !has_metal) return 0;
         if (self.data != .metal) return 0;
         const r = self.data.metal;
         const target = r.lane(lane);
-        return r.prefix.restore(target.engine, target.index, ids, output);
+        return r.prefix.restoreWithMedia(target.engine, target.index, ids, media, output);
     }
 
     pub const PrefixBudgetSkip = struct { required_bytes: usize, budget_bytes: usize };
@@ -271,12 +295,12 @@ pub const Backend = struct {
     };
 
     /// Optional cache write: a budget skip does not mutate the cache or the lane.
-    pub fn rememberPrefix(self: *Backend, lane: usize, ids: []const u32, output: Output) !PrefixRememberOutcome {
+    pub fn rememberPrefix(self: *Backend, lane: usize, ids: []const u32, media: []const vision.MediaSpan, output: Output) !PrefixRememberOutcome {
         if (comptime !has_metal) return .disabled;
         if (self.data != .metal) return .disabled;
         const r = self.data.metal;
         const target = r.lane(lane);
-        return r.prefix.remember(self.a, target.engine, target.index, ids, output);
+        return r.prefix.rememberWithMedia(self.a, target.engine, target.index, ids, media, output);
     }
 
     pub const Advance = inference.Advance;
@@ -379,6 +403,10 @@ pub const Backend = struct {
     }
 };
 
+fn rowBefore(limit: usize, row: usize) bool {
+    return row < limit;
+}
+
 fn flashBackend(instance: *flash.Engine, a: Allocator, device: Device) ![]const u8 {
     switch (device) {
         .auto => return "cpu",
@@ -460,6 +488,7 @@ fn PrefixCacheFor(comptime Snapshot: type) type {
         const Self = @This();
         const Entry = struct {
             ids: []u32,
+            media: []vision.MediaSpan,
             snapshot: Snapshot,
             output: Backend.Output,
             bytes: usize,
@@ -467,6 +496,7 @@ fn PrefixCacheFor(comptime Snapshot: type) type {
 
             fn deinit(self: *Entry, a: Allocator) void {
                 a.free(self.ids);
+                a.free(self.media);
                 self.snapshot.deinit();
             }
         };
@@ -489,12 +519,15 @@ fn PrefixCacheFor(comptime Snapshot: type) type {
             return self.clock;
         }
         fn restore(self: *Self, engine: anytype, lane: usize, ids: []const u32, output: Backend.Output) !usize {
+            return self.restoreWithMedia(engine, lane, ids, &.{}, output);
+        }
+        fn restoreWithMedia(self: *Self, engine: anytype, lane: usize, ids: []const u32, media: []const vision.MediaSpan, output: Backend.Output) !usize {
             var best: ?*Entry = null;
             var len: usize = 0;
             for (self.entries) |*slot| if (slot.*) |*entry| {
                 const n = entry.ids.len;
                 if (n <= len or n > ids.len or (n == ids.len and entry.output != output)) continue;
-                if (std.mem.eql(u32, entry.ids, ids[0..n])) {
+                if (std.mem.eql(u32, entry.ids, ids[0..n]) and sameMedia(entry.media, media, n)) {
                     best = entry;
                     len = n;
                 }
@@ -505,23 +538,44 @@ fn PrefixCacheFor(comptime Snapshot: type) type {
             }
             return len;
         }
+        fn sameMedia(saved: []const vision.MediaSpan, request: []const vision.MediaSpan, n: usize) bool {
+            // Vision prefill uses different kernels and slab boundaries than
+            // plain text; keep the two paths separate even before the first image.
+            if ((saved.len == 0) != (request.len == 0) or saved.len > request.len) return false;
+            // Do not match into a new vision span, even if the expanded token
+            // IDs happen to be identical. Spans after the prefix are irrelevant.
+            if (saved.len < request.len and request[saved.len].start < n) return false;
+            for (saved, request[0..saved.len]) |x, y| {
+                if (x.start != y.start or x.end != y.end or !std.mem.eql(u8, &x.digest, &y.digest)) return false;
+            }
+            return true;
+        }
         fn remember(self: *Self, a: Allocator, engine: anytype, lane: usize, ids: []const u32, output: Backend.Output) !Backend.PrefixRememberOutcome {
+            return self.rememberWithMedia(a, engine, lane, ids, &.{}, output);
+        }
+        fn rememberWithMedia(self: *Self, a: Allocator, engine: anytype, lane: usize, ids: []const u32, media: []const vision.MediaSpan, output: Backend.Output) !Backend.PrefixRememberOutcome {
             if (self.entries.len == 0) return .disabled;
+            // Callers capture at complete span boundaries, never mid-image.
+            std.debug.assert(media.len == 0 or media[media.len - 1].end <= ids.len);
             for (self.entries) |*slot| if (slot.*) |*entry| {
-                if (entry.output == output and std.mem.eql(u32, entry.ids, ids)) {
+                if (entry.output == output and std.mem.eql(u32, entry.ids, ids) and sameMedia(entry.media, media, ids.len)) {
                     entry.touched = self.nextTouch();
                     return .reused;
                 }
             };
-            const key_bytes = try std.math.mul(usize, ids.len, @sizeOf(u32));
+            const token_bytes = try std.math.mul(usize, ids.len, @sizeOf(u32));
+            const media_bytes = try std.math.mul(usize, media.len, @sizeOf(vision.MediaSpan));
+            const key_bytes = try std.math.add(usize, token_bytes, media_bytes);
             const bytes = try std.math.add(usize, try engine.snapshotBytes(lane), key_bytes);
             if (bytes > self.budget) return .{ .skipped_budget = .{ .required_bytes = bytes, .budget_bytes = self.budget } };
             const i = self.makeRoom(a, bytes);
             const saved = try a.dupe(u32, ids);
             errdefer a.free(saved);
+            const saved_media = try a.dupe(vision.MediaSpan, media);
+            errdefer a.free(saved_media);
             const snap = try engine.snapshotLane(lane, self.budget - self.used - key_bytes);
             std.debug.assert(snap.byteSize() == bytes - key_bytes);
-            self.entries[i] = .{ .ids = saved, .snapshot = snap, .output = output, .bytes = bytes, .touched = self.nextTouch() };
+            self.entries[i] = .{ .ids = saved, .media = saved_media, .snapshot = snap, .output = output, .bytes = bytes, .touched = self.nextTouch() };
             self.used += bytes;
             return .stored;
         }
@@ -664,7 +718,48 @@ test "prefix cache budget validates MiB before conversion" {
     try t.expectError(error.InvalidPrefixCacheMb, Backend.init(t.io, t.allocator, .{ .synthetic = true, .prefix_cache_mb = std.math.maxInt(usize) }));
     var backend = try Backend.init(t.io, t.allocator, .{ .synthetic = true });
     defer backend.deinit();
-    try t.expectEqual(.disabled, try backend.rememberPrefix(0, &.{1}, .greedy));
+    try t.expectEqual(.disabled, try backend.rememberPrefix(0, &.{1}, &.{}, .greedy));
+}
+
+test "multimodal prefix cache compares covered spans, not just expanded IDs" {
+    const Snapshot = struct {
+        fn byteSize(_: *const @This()) usize {
+            return 1;
+        }
+        fn deinit(_: *@This()) void {}
+    };
+    const Engine = struct {
+        fn snapshotBytes(_: @This(), _: usize) !usize {
+            return 1;
+        }
+        fn snapshotLane(_: @This(), _: usize, _: usize) !Snapshot {
+            return .{};
+        }
+        fn restoreLane(_: @This(), _: usize, _: *const Snapshot) !void {}
+    };
+    const a = std.testing.allocator;
+    var cache = try PrefixCacheFor(Snapshot).init(a, 4, 1024);
+    defer cache.deinit(a);
+    const engine: Engine = .{};
+    const original = [_]vision.MediaSpan{
+        .{ .start = 1, .end = 3, .digest = @splat(1) },
+        .{ .start = 4, .end = 5, .digest = @splat(2) },
+    };
+    const ids = &.{ 100, 8, 8, 200, 8 };
+    try std.testing.expectEqual(.stored, try cache.rememberWithMedia(a, engine, 0, ids, &original, .greedy));
+    try std.testing.expectEqual(5, try cache.restoreWithMedia(engine, 0, ids, &original, .greedy));
+    try std.testing.expectEqual(5, try cache.restoreWithMedia(engine, 0, &.{ 100, 8, 8, 200, 8, 201 }, &original, .logits));
+    const added = original ++ [_]vision.MediaSpan{.{ .start = 6, .end = 8, .digest = @splat(3) }};
+    try std.testing.expectEqual(5, try cache.restoreWithMedia(engine, 0, &.{ 100, 8, 8, 200, 8, 201, 9, 9 }, &added, .greedy));
+    var changed = original;
+    changed[1].digest = @splat(4);
+    try std.testing.expectEqual(0, try cache.restoreWithMedia(engine, 0, ids, &changed, .greedy));
+    try std.testing.expectEqual(0, try cache.restore(engine, 0, ids, .greedy));
+    try std.testing.expectEqual(.stored, try cache.rememberWithMedia(a, engine, 0, ids, &changed, .greedy));
+    try std.testing.expectEqual(.reused, try cache.rememberWithMedia(a, engine, 0, ids, &original, .greedy));
+    // The text-only prefill path is not a vision checkpoint.
+    try std.testing.expectEqual(.stored, try cache.remember(a, engine, 0, &.{100}, .greedy));
+    try std.testing.expectEqual(0, try cache.restoreWithMedia(engine, 0, &.{ 100, 8, 8 }, original[0..1], .greedy));
 }
 
 test "prefix cache byte budget evicts LRU and accepts snapshots above 256 MiB" {

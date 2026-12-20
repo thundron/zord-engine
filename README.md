@@ -65,6 +65,8 @@ HPLE="$MODEL/layer_1_ple_3.0bpw.hple"
 
 Supports OpenAI Chat Completions (JSON & SSE with streaming `tools`, `reasoning_effort`/`reasoning_content`, `json_object`, prefill keepalives, peer-disconnect cancellation, auto-clamped `max_tokens`, and inline image/video data URLs), OpenAI Responses, OpenAI Embeddings, Anthropic Messages (JSON & SSE), `/health`, and `/metrics`. Defaults can be stored in `$XDG_CONFIG_HOME/zord-engine/config.json` (`~/.config/zord-engine/config.json`) or `ZORD_*` environment variables. Overload returns `503` with `Retry-After`.
 
+With `--vision` on Qwen4 Metal, a request can contain up to 32 ordered images or videos across user turns and tool results. The server caches visual embeddings by media content (up to 64 entries or 128 MiB); `--prefix-cache-size` also enables KV reuse across multimodal turns. Request logs show `visual_cache_hits`, `visual_cache_misses`, and `prefix_matched_tokens`. DeepSeek Flash supports one still image per request.
+
 For multi-turn tool use, replay the assistant's `reasoning_content` alongside its text and tool calls (or replay Anthropic `thinking` blocks). Qwen4 native efforts are `xhigh`, `high`, `low`, and `off`; `medium` maps to `high`, `minimal` to `low`, and `none` is an alias for `off`. Chat Completions reports the model-tokenized reasoning count in `usage.completion_tokens_details.reasoning_tokens`. Set `stream_options.include_usage` to receive it in the final SSE usage chunk.
 
 ```sh
