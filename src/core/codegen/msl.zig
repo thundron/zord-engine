@@ -54,11 +54,35 @@ pub const ElementOp = union(enum) {
 pub const Elementwise = struct {
     op: ElementOp,
     count: u32,
-    /// Binary RHS cycles every rhs_period elements; 0 means no broadcasting.
+    /// Operand indexing is (i / repeat) % period, with period=0 meaning count.
+    lhs_period: u32 = 0,
     rhs_period: u32 = 0,
+    lhs_repeat: u32 = 1,
+    rhs_repeat: u32 = 1,
     /// Number of periodic channels for epilogue bias/scale; 0 means count.
     channels: u32 = 0,
     epilogue: EpilogueChain = .{},
+
+    pub const Broadcast = struct {
+        period: u32,
+        repeat: u32,
+
+        pub fn index(self: Broadcast, i: usize) usize {
+            return (i / self.repeat) % self.period;
+        }
+
+        pub fn inputLen(self: Broadcast, count: u32) u32 {
+            return @min(self.period, ceilDiv(count, self.repeat));
+        }
+    };
+
+    pub fn lhsBroadcast(self: Elementwise) Broadcast {
+        return .{ .period = if (self.lhs_period == 0) self.count else self.lhs_period, .repeat = self.lhs_repeat };
+    }
+
+    pub fn rhsBroadcast(self: Elementwise) Broadcast {
+        return .{ .period = if (self.rhs_period == 0) self.count else self.rhs_period, .repeat = self.rhs_repeat };
+    }
 };
 pub const ReduceKind = enum { rmsnorm, layernorm, softmax, global_avg_pool, max_pool2d, argmax };
 pub const Pool2d = struct {
@@ -95,20 +119,76 @@ pub const Sdpa = struct {
     /// u32 from slot 4; SPIR-V uses a u32 push constant at offset 0. Zero keys
     /// produce a zero vector. Other kernels do not need runtime parameters.
     runtime_visible: bool = false,
+    /// Read a u32 token position from storage buffer slot 4; use
+    /// min(position + 1, tokens) keys without unsigned wraparound. Mutually
+    /// exclusive with runtime_visible; the static visible cap is not used.
+    position_slot: bool = false,
 
     pub fn keyCount(self: Sdpa) u32 {
-        return if (self.causal) self.visible orelse self.tokens else self.tokens;
+        return if (self.causal and !self.position_slot) self.visible orelse self.tokens else self.tokens;
     }
     pub fn factor(self: Sdpa) f32 {
         return if (self.scale == 0) 1 / @sqrt(@as(f32, @floatFromInt(self.head_dim))) else self.scale;
     }
 };
 pub const Gather = struct { rows: u32, width: u32, count: u32 };
+pub const TensorReduce = struct { outer: u32, width: u32, inner: u32 };
+
+/// Shared dense tensor primitives. Out-of-range gathers produce zero. Packed
+/// slot-1 inputs use the same row layout and SPIR-V tail padding as weights.
+/// Cache append preserves all cache entries except the selected token row.
+pub const Tensor = union(enum) {
+    copy: u32,
+    u32_to_f32: u32,
+    decode: struct { codec_id: CodecId, width: u32, rows: u32 },
+    gather_rows: struct { codec_id: CodecId, rows: u32, width: u32, count: u32 },
+    gather_last: struct { rows: u32, width: u32, count: u32, inner: u32 = 1, signed: bool = false },
+    concat_last: struct { rows: u32, left: u32, right: u32 },
+    reduce_sum: TensorReduce,
+    reduce_max: TensorReduce,
+    cache_append: struct { capacity: u32, width: u32 },
+
+    pub fn outputLen(self: Tensor) Error!u32 {
+        return switch (self) {
+            .copy, .u32_to_f32 => |n| try product(&.{n}),
+            .decode => |p| blk: {
+                try weightsFit(p.codec_id, p.width, p.rows);
+                break :blk p.width * p.rows;
+            },
+            .gather_rows => |p| blk: {
+                if (p.codec_id == .f32) {
+                    _ = try product(&.{ p.rows, p.width });
+                } else try weightsFit(p.codec_id, p.width, p.rows);
+                break :blk try product(&.{ p.count, p.width });
+            },
+            .gather_last => |p| blk: {
+                _ = try product(&.{ p.rows, p.width, p.inner });
+                break :blk try product(&.{ p.rows, p.count, p.inner });
+            },
+            .concat_last => |p| blk: {
+                if (p.left == 0 or p.right == 0) return error.InvalidShape;
+                const width = std.math.add(u32, p.left, p.right) catch return error.InvalidShape;
+                break :blk try product(&.{ p.rows, width });
+            },
+            .reduce_sum, .reduce_max => |p| blk: {
+                _ = try product(&.{ p.outer, p.width, p.inner });
+                break :blk p.outer * p.inner;
+            },
+            .cache_append => |p| try product(&.{ p.capacity, p.width }),
+        };
+    }
+
+    /// Dispatch length given an already validated output size.
+    pub fn workItems(self: Tensor, output_len: u32) u32 {
+        return if (self == .cache_append) self.cache_append.width else output_len;
+    }
+};
 pub const ProbeFma = struct { count: u32, iterations: u32 = 128 };
 
 /// Tensor buffers are row-major, dense, and zero-based. GPU slot 0 is output
-/// (u32 for argmax, otherwise f32), 1 is f32 input, 2 is RHS / K / weights, and
-/// 3 is V or u32 gather indices. Linear weight rows are [N,K] and little-endian;
+/// (usually f32), 1 is input, 2 is RHS / K / weights, and 3 is V or u32
+/// indices. Argmax outputs u32; copy treats input/output as raw 32-bit words.
+/// Linear weight rows are [N,K] and little-endian;
 /// for SPIR-V, pad only the *end of the weight buffer* to a multiple of four
 /// bytes. Align Metal weight bindings to at least 8 bytes for half4 loads.
 /// Slots 4+ are f32 epilogue tensors, in first-use order by IR ValueId (except
@@ -125,6 +205,7 @@ pub const KernelSpec = union(enum) {
     reduce_norm: Reduce,
     sdpa_decode: Sdpa,
     gather: Gather,
+    tensor: Tensor,
     probe_bandwidth: u32,
     probe_fma: ProbeFma,
 
@@ -163,11 +244,15 @@ pub const KernelSpec = union(enum) {
             },
             .elementwise => |p| blk: {
                 _ = try product(&.{p.count});
-                if (p.channels > p.count or p.rhs_period > p.count) return error.InvalidShape;
+                if (p.channels > p.count or p.rhs_period > p.count or p.lhs_period > p.count or
+                    p.lhs_repeat == 0 or p.rhs_repeat == 0) return error.InvalidShape;
+                const lhs_broadcast = p.lhs_period != 0 or p.lhs_repeat != 1;
+                const rhs_broadcast = p.rhs_period != 0 or p.rhs_repeat != 1;
                 switch (p.op) {
-                    .rope => |width| if (width == 0 or width % 2 != 0 or p.count % width != 0 or p.rhs_period != 0) return error.InvalidShape,
+                    .rope => |width| if (width == 0 or width % 2 != 0 or p.count % width != 0 or lhs_broadcast or rhs_broadcast) return error.InvalidShape,
+                    .swiglu => if (lhs_broadcast or rhs_broadcast) return error.InvalidShape,
+                    .unary => if (rhs_broadcast) return error.InvalidShape,
                     .binary => {},
-                    else => if (p.rhs_period != 0) return error.InvalidShape,
                 }
                 break :blk p.count;
             },
@@ -190,13 +275,14 @@ pub const KernelSpec = union(enum) {
             .sdpa_decode => |p| blk: {
                 _ = try product(&.{ p.tokens, p.kv_heads, p.head_dim });
                 if (p.q_heads % p.kv_heads != 0 or p.keyCount() == 0 or p.keyCount() > p.tokens or
-                    (!p.causal and p.runtime_visible) or !std.math.isFinite(p.scale)) return error.InvalidShape;
+                    (p.runtime_visible and (!p.causal or p.position_slot)) or !std.math.isFinite(p.scale)) return error.InvalidShape;
                 break :blk try product(&.{ p.q_heads, p.head_dim });
             },
             .gather => |p| blk: {
                 _ = try product(&.{ p.rows, p.width });
                 break :blk try product(&.{ p.count, p.width });
             },
+            .tensor => |p| try p.outputLen(),
             .probe_bandwidth => |n| try product(&.{n}),
             .probe_fma => |p| blk: {
                 _ = try product(&.{p.iterations});
@@ -320,6 +406,7 @@ pub fn dispatch(spec: KernelSpec, simd_width: u32) Error!Dispatch {
             return .{ .groups = .{ p.q_heads, 1, 1 }, .local = .{ simd_width, 1, 1 } };
         },
         .probe_bandwidth => return .{ .groups = .{ ceilDiv(ceilDiv(n, 4), simd_width), 1, 1 }, .local = .{ simd_width, 1, 1 } },
+        .tensor => |p| return .{ .groups = .{ ceilDiv(p.workItems(n), simd_width), 1, 1 }, .local = .{ simd_width, 1, 1 } },
         else => {},
     }
     return .{ .groups = .{ ceilDiv(n, simd_width), 1, 1 }, .local = .{ simd_width, 1, 1 } };
@@ -367,6 +454,7 @@ pub fn emit(allocator: std.mem.Allocator, spec: KernelSpec) (Error || std.mem.Al
         .elementwise => |p| try emitElementwise(&s, p),
         .reduce_norm => |p| try emitReduce(&s, p),
         .sdpa_decode => |p| try emitSdpa(&s, p),
+        .tensor => |p| try emitTensor(&s, p),
         .gather => |p| {
             try s.constant("WIDTH", p.width);
             try s.constant("ROWS", p.rows);
@@ -687,7 +775,8 @@ fn emitElementwise(s: *Source, p: Elementwise) !void {
     try s.write("kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]]");
     if (p.op != .unary) try s.write(", device const float* rhs [[buffer(2)]]");
     try epiArguments(s, b);
-    try s.write(", uint i [[thread_position_in_grid]]) {\n    if (i >= COUNT) return;\n    float a = x[i];\n");
+    try s.write(", uint i [[thread_position_in_grid]]) {\n    if (i >= COUNT) return;\n");
+    try emitOperand(s, "a", "x", p.lhsBroadcast(), p.count);
     switch (p.op) {
         .unary => |kind| {
             try s.write("    float v = ");
@@ -695,7 +784,7 @@ fn emitElementwise(s: *Source, p: Elementwise) !void {
             try s.write(";\n");
         },
         .binary => |op| {
-            if (p.rhs_period == 0) try s.write("    float b = rhs[i];\n") else try s.print("    float b = rhs[i % {d}u];\n", .{p.rhs_period});
+            try emitOperand(s, "b", "rhs", p.rhsBroadcast(), p.count);
             try s.print("    float v = {s};\n", .{switch (op) {
                 .add => "a + b",
                 .sub => "a - b",
@@ -714,6 +803,95 @@ fn emitElementwise(s: *Source, p: Elementwise) !void {
         .swiglu => try s.write("    float v = (a / (1.0f + exp(-a))) * rhs[i];\n"),
     }
     try finish(s, p.epilogue, b, "i", "i % CHANNELS");
+}
+
+fn emitTensor(s: *Source, t: Tensor) !void {
+    try s.constant("COUNT", t.workItems(try t.outputLen()));
+    switch (t) {
+        .copy, .u32_to_f32 => {
+            try s.print(
+                \\kernel void zord_kernel(device {s}* out [[buffer(0)]], device const uint* x [[buffer(1)]],
+                \\                        uint i [[thread_position_in_grid]]) {{
+                \\    if (i < COUNT) out[i] = {s};
+                \\}}
+                \\
+            , .{ if (t == .copy) "uint" else "float", if (t == .copy) "x[i]" else "float(x[i])" });
+        },
+        .decode, .gather_rows => {
+            const codec = if (t == .decode) t.decode.codec_id else t.gather_rows.codec_id;
+            const width = if (t == .decode) t.decode.width else t.gather_rows.width;
+            try emitWeight(s, codec, width);
+            if (t == .gather_rows) try s.constant("ROWS", t.gather_rows.rows);
+            try s.print("kernel void zord_kernel(device float* out [[buffer(0)]], device const {s}* x [[buffer(1)]],\n", .{weightType(codec)});
+            if (t == .gather_rows) try s.write("                        device const uint* indices [[buffer(3)]],\n");
+            try s.write("                        uint i [[thread_position_in_grid]]) {\n    if (i >= COUNT) return;\n");
+            try s.write(if (t == .decode)
+                "    out[i] = weight(x, i / K, i % K);\n}\n"
+            else
+                "    uint row = indices[i / K];\n    out[i] = row < ROWS ? weight(x, row, i % K) : 0.0f;\n}\n");
+        },
+        .gather_last => |p| {
+            try s.constant("WIDTH", p.width);
+            try s.constant("COLS", p.count);
+            try s.constant("INNER", p.inner);
+            try s.write(
+                \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
+                \\                        device const uint* indices [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+                \\    if (i >= COUNT) return;
+                \\    uint index = i / INNER;
+                \\    uint col = indices[index % COLS];
+                \\
+            );
+            if (p.signed) try s.write("    if ((col & 0x80000000u) != 0u) col += WIDTH;\n");
+            try s.write("    out[i] = col < WIDTH ? x[((index / COLS) * WIDTH + col) * INNER + i % INNER] : 0.0f;\n}\n");
+        },
+        .concat_last => |p| {
+            try s.constant("LEFT", p.left);
+            try s.constant("RIGHT", p.right);
+            try s.write(
+                \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
+                \\                        device const float* rhs [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+                \\    if (i >= COUNT) return;
+                \\    uint row = i / (LEFT + RIGHT), col = i % (LEFT + RIGHT);
+                \\    out[i] = col < LEFT ? x[row * LEFT + col] : rhs[row * RIGHT + (col - LEFT)];
+                \\}
+                \\
+            );
+        },
+        .reduce_sum, .reduce_max => |p| {
+            try s.constant("WIDTH", p.width);
+            try s.constant("INNER", p.inner);
+            try s.write(
+                \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
+                \\                        uint i [[thread_position_in_grid]]) {
+                \\    if (i >= COUNT) return;
+                \\    uint base = (i / INNER) * WIDTH * INNER + i % INNER;
+                \\
+            );
+            try s.write(if (t == .reduce_sum)
+                "    float v = 0.0f;\n    for (uint j = 0u; j < WIDTH; ++j) v += x[base + j * INNER];\n"
+            else
+                "    float v = -INFINITY;\n    for (uint j = 0u; j < WIDTH; ++j) v = max(v, x[base + j * INNER]);\n");
+            try s.write("    out[i] = v;\n}\n");
+        },
+        .cache_append => |p| {
+            try s.constant("CAPACITY", p.capacity);
+            try s.write(
+                \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
+                \\                        device const uint* indices [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+                \\    if (i < COUNT) out[(indices[0] % CAPACITY) * COUNT + i] = x[i];
+                \\}
+                \\
+            );
+        },
+    }
+}
+
+fn emitOperand(s: *Source, v: []const u8, buffer: []const u8, broadcast: Elementwise.Broadcast, count: u32) !void {
+    try s.print("    float {s} = {s}[i", .{ v, buffer });
+    if (broadcast.repeat != 1) try s.print(" / {d}u", .{broadcast.repeat});
+    if (broadcast.period < ceilDiv(count, broadcast.repeat)) try s.print(" % {d}u", .{broadcast.period});
+    try s.write("];\n");
 }
 
 fn emitReduce(s: *Source, p: Reduce) !void {
@@ -814,11 +992,17 @@ fn emitSdpa(s: *Source, p: Sdpa) !void {
         \\
     );
     if (p.runtime_visible) try s.write("    constant uint& runtime_keys [[buffer(4)]],\n");
+    if (p.position_slot) try s.write("    device const uint* position [[buffer(4)]],\n");
     try s.write(
         \\    uint head [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]]) {
         \\
     );
-    try s.write(if (p.runtime_visible) "    uint keys = min(runtime_keys, KEYS);\n" else "    uint keys = KEYS;\n");
+    try s.write(if (p.position_slot)
+        "    uint keys = min(position[0], KEYS - 1u) + 1u;\n"
+    else if (p.runtime_visible)
+        "    uint keys = min(runtime_keys, KEYS);\n"
+    else
+        "    uint keys = KEYS;\n");
     try s.write(
         \\    uint h = head / GQA, qb = head*D;
         \\    float acc[CHUNKS] = {};

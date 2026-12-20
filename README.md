@@ -32,6 +32,30 @@ zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast --prefix /tmp/zord-li
 zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --prefix /tmp/zord-windows
 ```
 
+## ZordIR v2
+
+The v2 executable is separate from the default `zord-engine` build. It emits Metal source and Vulkan SPIR-V at runtime; building `v2` does not require the v1 shader compiler or Vulkan SDK. Running Vulkan requires a compatible runtime/ICD. The v2 test suite also uses `spirv-val` and, on macOS, the Xcode Metal compiler.
+
+```sh
+zig build v2 -Doptimize=ReleaseFast --cache-dir /tmp/zord-cache-v2-e2e -p /tmp/zord-out-v2-e2e
+zig build check-invariants --cache-dir /tmp/zord-cache-v2-e2e
+zig build test-v2 --cache-dir /tmp/zord-cache-v2-e2e --summary all
+
+ZORD=/tmp/zord-out-v2-e2e/bin/zord-v2
+"$ZORD" probe --backend auto
+"$ZORD" inspect "$ONNX_MODEL"
+"$ZORD" plan "$ONNX_MODEL" --backend metal
+"$ZORD" run-onnx "$ONNX_MODEL" --backend metal --input-seed 42 --logits-out /tmp/onnx-metal.f32
+"$ZORD" run-gguf "$GGUF_MODEL" --backend vulkan --prompt-ids 1,15043 \
+  --context 130 --max-tokens 65 --cache /tmp/vulkan-verdicts.zvc --budget-s 60
+"$ZORD" run-gguf "$GGUF_MODEL" --backend vulkan --prompt-ids 1,15043 \
+  --context 130 --max-tokens 129 --cache /tmp/vulkan-verdicts.zvc --budget-s 0
+```
+
+Set `ZORD_ONNX_FP32`, `ZORD_ONNX_FP16`, `ZORD_ONNX_INT8`, `ZORD_GGUF_SMALL`, and/or `ZORD_GGUF_LARGE` for the optional test fixtures. No model is downloaded. `--logits-out` writes the final flat little-endian `f32` logits, for comparing backends. GGUF prefill uses single-token steps; it produces the first generated ID, so 65 generated IDs measure 64 decode steps. `setup_ns` includes device allocation, weights and JIT; `cache_load_ns` times only snapshot loading. A zero tuning budget can still use cache hits. Tuning reports classes verified and timed, not just compiled.
+
+The executor handles a single-device, static-shape kernel subset with `f32` activations, packed linear weights, and explicit token-position KV state. Unsupported operations and representations are rejected during lowering rather than silently offloaded. A `.zgraph` directory can bind raw `shard-0.bin`, `shard-1.bin`, and so on to `model.zgraph`; a directory of just safetensors provides weight descriptors, not an executable topology. GGUF generation takes token IDs and does not apply tokenization, chat templates, or EOS stopping.
+
 ## Quick Start
 
 ```sh

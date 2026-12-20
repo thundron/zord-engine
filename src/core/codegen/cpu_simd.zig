@@ -13,10 +13,14 @@ pub const Error = contract.Error || error{InvalidBufferSize};
 pub const Buffers = struct {
     out: []f32 = &.{},
     out_indices: []u32 = &.{},
-    input: []const f32,
+    input: []const f32 = &.{},
+    /// Slot-1 words for tensor u32_to_f32 or a u32 tensor copy (to out_indices).
+    input_u32: []const u32 = &.{},
     rhs: []const f32 = &.{},
     values: []const f32 = &.{},
+    /// Packed weights, including slot-1 tensor decode and non-f32 gather_rows.
     weights: []const u8 = &.{},
+    /// Gather indices, or scalar position for cache_append and Sdpa.position_slot.
     indices: []const u32 = &.{},
     /// Runtime key count for a kernel compiled with Sdpa.runtime_visible.
     visible: ?u32 = null,
@@ -233,6 +237,7 @@ const Epilogue = struct {
 /// unsupported lowering operations are rejected before any output is written.
 pub fn run(spec: KernelSpec, b: Buffers) Error!void {
     const n: usize = try spec.outputLen();
+    if (spec == .tensor) return tensor(spec.tensor, b, n);
     if (spec == .reduce_norm and spec.reduce_norm.kind == .argmax) {
         if (b.out_indices.len < n) return error.InvalidBufferSize;
     } else if (b.out.len < n) return error.InvalidBufferSize;
@@ -269,11 +274,11 @@ pub fn run(spec: KernelSpec, b: Buffers) Error!void {
         .elementwise => |p| {
             const rhs_len = switch (p.op) {
                 .unary => 0,
-                .binary => if (p.rhs_period != 0) p.rhs_period else p.count,
+                .binary => p.rhsBroadcast().inputLen(p.count),
                 .rope => |width| width,
                 .swiglu => p.count,
             };
-            if (b.input.len < n or b.rhs.len < rhs_len) return error.InvalidBufferSize;
+            if (b.input.len < p.lhsBroadcast().inputLen(p.count) or b.rhs.len < rhs_len) return error.InvalidBufferSize;
             elementwise(p, b, ep, ch);
         },
         .reduce_norm => |p| {
@@ -281,7 +286,10 @@ pub fn run(spec: KernelSpec, b: Buffers) Error!void {
             reduce(p, b);
         },
         .sdpa_decode => |p| {
-            const keys = if (p.runtime_visible) @min(p.keyCount(), b.visible orelse return error.InvalidShape) else p.keyCount();
+            const keys = if (p.position_slot) blk: {
+                if (b.indices.len == 0) return error.InvalidBufferSize;
+                break :blk @min(b.indices[0], p.tokens - 1) + 1;
+            } else if (p.runtime_visible) @min(p.keyCount(), b.visible orelse return error.InvalidShape) else p.keyCount();
             const kv_len = @as(usize, keys) * p.kv_heads * p.head_dim;
             if (b.input.len < n or b.rhs.len < kv_len or b.values.len < kv_len) return error.InvalidBufferSize;
             sdpa(p, b, keys);
@@ -293,6 +301,7 @@ pub fn run(spec: KernelSpec, b: Buffers) Error!void {
                 if (index >= p.rows) @memset(dst, 0) else @memcpy(dst, b.input[@as(usize, index) * p.width ..][0..p.width]);
             }
         },
+        .tensor => unreachable,
         .probe_bandwidth => {
             if (b.input.len < n) return error.InvalidBufferSize;
             @memcpy(b.out[0..n], b.input[0..n]);
@@ -311,6 +320,116 @@ pub fn run(spec: KernelSpec, b: Buffers) Error!void {
                 b.out[j] = v;
             }
         },
+    }
+}
+
+fn tensor(t: contract.Tensor, b: Buffers, n: usize) Error!void {
+    if (t == .copy and b.input_u32.len != 0) {
+        if (b.input_u32.len < n or b.out_indices.len < n) return error.InvalidBufferSize;
+        @memcpy(b.out_indices[0..n], b.input_u32[0..n]);
+        return;
+    }
+    if (b.out.len < n) return error.InvalidBufferSize;
+    switch (t) {
+        .copy => {
+            if (b.input.len < n) return error.InvalidBufferSize;
+            @memcpy(b.out[0..n], b.input[0..n]);
+        },
+        .u32_to_f32 => {
+            if (b.input_u32.len < n) return error.InvalidBufferSize;
+            var i: usize = 0;
+            while (n - i >= lanes) : (i += lanes) {
+                const words: @Vector(lanes, u32) = b.input_u32[i..][0..lanes].*;
+                store(b.out, i, @floatFromInt(words));
+            }
+            for (i..n) |j| b.out[j] = @floatFromInt(b.input_u32[j]);
+        },
+        .decode => |p| {
+            const row_bytes = try tensorRowBytes(p.codec_id, p.width);
+            if (b.weights.len < row_bytes * p.rows) return error.InvalidBufferSize;
+            for (0..p.rows) |i| try decodeRow(p.codec_id, b.weights[i * row_bytes ..][0..row_bytes], b.out[i * p.width ..][0..p.width]);
+        },
+        .gather_rows => |p| {
+            if (b.indices.len < p.count) return error.InvalidBufferSize;
+            const row_bytes = if (p.codec_id == .f32) 0 else try tensorRowBytes(p.codec_id, p.width);
+            if (p.codec_id == .f32) {
+                if (b.input.len < @as(usize, p.rows) * p.width) return error.InvalidBufferSize;
+            } else if (b.weights.len < row_bytes * p.rows) return error.InvalidBufferSize;
+            for (b.indices[0..p.count], 0..) |row, i| {
+                const dst = b.out[i * p.width ..][0..p.width];
+                if (row >= p.rows) {
+                    @memset(dst, 0);
+                } else if (p.codec_id == .f32) {
+                    @memcpy(dst, b.input[@as(usize, row) * p.width ..][0..p.width]);
+                } else try decodeRow(p.codec_id, b.weights[@as(usize, row) * row_bytes ..][0..row_bytes], dst);
+            }
+        },
+        .gather_last => |p| {
+            const input_stride = @as(usize, p.width) * p.inner;
+            const output_stride = @as(usize, p.count) * p.inner;
+            if (b.input.len < p.rows * input_stride or b.indices.len < p.count) return error.InvalidBufferSize;
+            for (0..p.rows) |row| {
+                const src = b.input[row * input_stride ..][0..input_stride];
+                const dst = b.out[row * output_stride ..][0..output_stride];
+                for (b.indices[0..p.count], 0..) |raw, i| {
+                    const col = if (p.signed and raw & 0x80000000 != 0) raw +% p.width else raw;
+                    const lane = dst[i * p.inner ..][0..p.inner];
+                    if (col < p.width) @memcpy(lane, src[@as(usize, col) * p.inner ..][0..p.inner]) else @memset(lane, 0);
+                }
+            }
+        },
+        .concat_last => |p| {
+            if (b.input.len < @as(usize, p.rows) * p.left or b.rhs.len < @as(usize, p.rows) * p.right) return error.InvalidBufferSize;
+            const width = p.left + p.right;
+            for (0..p.rows) |row| {
+                const dst = b.out[row * width ..][0..width];
+                @memcpy(dst[0..p.left], b.input[row * p.left ..][0..p.left]);
+                @memcpy(dst[p.left..], b.rhs[row * p.right ..][0..p.right]);
+            }
+        },
+        inline .reduce_sum, .reduce_max => |p, op| {
+            if (b.input.len < @as(usize, p.outer) * p.width * p.inner) return error.InvalidBufferSize;
+            tensorReduce(p, b, op == .reduce_max);
+        },
+        .cache_append => |p| {
+            if (b.input.len < p.width or b.indices.len == 0) return error.InvalidBufferSize;
+            const base = @as(usize, b.indices[0] % p.capacity) * p.width;
+            @memcpy(b.out[base..][0..p.width], b.input[0..p.width]);
+        },
+    }
+}
+
+fn tensorRowBytes(codec: CodecId, width: u32) Error!usize {
+    return @intCast((try contract.geometry(codec)).rowBytes(width) catch unreachable);
+}
+
+fn tensorReduce(p: contract.TensorReduce, b: Buffers, comptime maximum: bool) void {
+    const init = if (maximum) -std.math.inf(f32) else 0;
+    const stride: usize = p.inner;
+    for (0..p.outer) |row| {
+        const x = b.input[row * p.width * stride ..][0 .. p.width * stride];
+        const dst = b.out[row * stride ..][0..stride];
+        if (stride == 1) {
+            dst[0] = if (maximum) peak(x) else total(x, false, 0);
+            continue;
+        }
+        var j: usize = 0;
+        while (stride - j >= lanes) : (j += lanes) {
+            var acc = broadcast(init);
+            for (0..p.width) |col| {
+                const value = load(x, col * stride + j);
+                acc = if (maximum) @max(acc, value) else acc + value;
+            }
+            store(dst, j, acc);
+        }
+        for (j..stride) |i| {
+            var acc: f32 = init;
+            for (0..p.width) |col| {
+                const value = x[col * stride + i];
+                acc = if (maximum) @max(acc, value) else acc + value;
+            }
+            dst[i] = acc;
+        }
     }
 }
 
@@ -387,20 +506,23 @@ fn conv(p: contract.Conv2d, b: Buffers, ep: Epilogue) void {
     };
 }
 
+fn loadBroadcast(x: []const f32, i: usize, shape: contract.Elementwise.Broadcast, count: u32) Vec {
+    if (shape.period == 1) return broadcast(x[0]);
+    if (shape.repeat == 1 and shape.period == count) return load(x, i);
+    var v: Vec = undefined;
+    inline for (0..lanes) |l| v[l] = x[shape.index(i + l)];
+    return v;
+}
+
 fn elementwise(p: contract.Elementwise, b: Buffers, ep: Epilogue, channels: usize) void {
-    const period = if (p.rhs_period == 0) p.count else p.rhs_period;
+    const lhs = p.lhsBroadcast();
+    const rhs = p.rhsBroadcast();
     var i: usize = 0;
     while (p.count - i >= lanes) : (i += lanes) {
-        const x = load(b.input, i);
+        const x = loadBroadcast(b.input, i, lhs, p.count);
         const value = switch (p.op) {
             .unary => |op| unaryVec(op, x),
-            .binary => |op| blk: {
-                var rhs: Vec = undefined;
-                if (p.rhs_period == 0) rhs = load(b.rhs, i) else {
-                    inline for (0..lanes) |l| rhs[l] = b.rhs[(i + l) % period];
-                }
-                break :blk binaryVec(op, x, rhs);
-            },
+            .binary => |op| binaryVec(op, x, loadBroadcast(b.rhs, i, rhs, p.count)),
             .swiglu => unaryVec(.silu, x) * load(b.rhs, i),
             .rope => |width| blk: {
                 var cos: Vec = undefined;
@@ -420,10 +542,10 @@ fn elementwise(p: contract.Elementwise, b: Buffers, ep: Epilogue, channels: usiz
         }
     }
     while (i < p.count) : (i += 1) {
-        const x = b.input[i];
+        const x = b.input[lhs.index(i)];
         const value = switch (p.op) {
             .unary => |op| unary(op, x),
-            .binary => |op| binary(op, x, b.rhs[i % period]),
+            .binary => |op| binary(op, x, b.rhs[rhs.index(i)]),
             .swiglu => unary(.silu, x) * b.rhs[i],
             .rope => |width| blk: {
                 const r = i % width & ~@as(usize, 1);

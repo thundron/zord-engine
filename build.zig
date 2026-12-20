@@ -30,6 +30,8 @@ pub fn build(b: *std.Build) void {
     const library: ?std.Build.LazyPath = if (enable_metal) metalLibrary(b) else null;
     const modules: Modules = .{ .target = target, .optimize = optimize, .io = io, .options = options, .vulkan = runtime, .metal = library };
 
+    addV2(b, target, optimize);
+
     const root = modules.create(b, "src/main.zig");
     const exe = b.addExecutable(.{ .name = "zord-engine", .root_module = root, .version = std.SemanticVersion.parse(@import("src/version.zig").number) catch unreachable });
     b.installArtifact(exe);
@@ -60,6 +62,34 @@ pub fn build(b: *std.Build) void {
             b.step("test-gpu-parity", "Compare Qwen4 synthetic attention on Metal and Vulkan").dependOn(runTests(b, parity));
         }
     }
+}
+
+fn addV2(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const v2 = b.createModule(.{ .root_source_file = b.path("src/v2_root.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    v2.addImport("v2", v2);
+    v2.addImport("zord_core", v2);
+    if (target.result.os.tag == .macos) {
+        v2.linkFramework("Metal", .{});
+        v2.linkFramework("Foundation", .{});
+        v2.linkFramework("IOKit", .{});
+        v2.linkSystemLibrary("objc", .{});
+    }
+    const main = b.createModule(.{ .root_source_file = b.path("src/v2_main.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "v2", .module = v2 }} });
+    const exe = b.addExecutable(.{ .name = "zord-v2", .root_module = main });
+    b.step("v2", "Build and install the ZordIR v2 engine").dependOn(&b.addInstallArtifact(exe, .{}).step);
+
+    const test_v2 = b.step("test-v2", "Run the ZordIR core, codegen, frontend, HAL and integration tests");
+    test_v2.dependOn(runTests(b, b.addTest(.{ .root_module = v2 })));
+    test_v2.dependOn(runTests(b, b.addTest(.{ .root_module = main })));
+
+    const gate = b.addExecutable(.{ .name = "zord-invariants", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/invariants.zig"),
+        .target = b.graph.host,
+    }) });
+    const run = b.addRunArtifact(gate);
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    b.step("check-invariants", "Check the freestanding core boundary").dependOn(&run.step);
 }
 
 fn runTests(b: *std.Build, suite: *std.Build.Step.Compile) *std.Build.Step {

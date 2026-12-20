@@ -1162,8 +1162,17 @@ const Builder = struct {
         }
         const name = n.outputs[0];
         if (alpha == 1 and (c == null or beta == 1)) {
-            _ = try self.emit(name, ty, op, &.{ a, b });
-            if (c) |id| try self.graph.nodes.items[self.graph.nodes.items.len - 1].epilogue.append(.{ .add_bias = id });
+            if (c) |id| {
+                // The contraction's bias epilogue is column-wise. A scalar,
+                // row-wise, or full Gemm C has ordinary broadcast semantics.
+                const bias_shape = self.desc(id).shape;
+                const column_bias = (bias_shape.rank == 1 or (bias_shape.rank == 2 and isOne(bias_shape.dims[0]))) and
+                    bias_shape.dims[bias_shape.rank - 1].eql(ty.shape.dims[1]);
+                const product = try self.emit(if (column_bias) name else "", ty, op, &.{ a, b });
+                if (column_bias) {
+                    try self.graph.nodes.items[self.graph.nodes.items.len - 1].epilogue.append(.{ .add_bias = id });
+                } else _ = try self.binary(name, product, id, .add);
+            } else _ = try self.emit(name, ty, op, &.{ a, b });
             return;
         }
         var product = try self.emit("", ty, op, &.{ a, b });

@@ -50,6 +50,9 @@ fn validationSuite(validate: fn (Spec) anyerror!void) !void {
         const k = @max(block * 2, 20);
         try validate(.{ .matvec_quant = .{ .codec_id = codec, .k = k, .n = 7, .rows_per_wg = 2, .split_k = 3, .epilogue = ep } });
         try validate(.{ .matmul_tiled = .{ .codec_id = codec, .m = 5, .k = k, .n = 7, .tile_m = 2, .tile_n = 3, .tile_k = 17, .epilogue = ep } });
+        const width = @max(block, 3);
+        try validate(.{ .tensor = .{ .decode = .{ .codec_id = codec, .width = width, .rows = 3 } } });
+        try validate(.{ .tensor = .{ .gather_rows = .{ .codec_id = codec, .width = width, .rows = 3, .count = 7 } } });
     }
     try validate(.{ .matvec_quant = .{ .codec_id = .f16, .k = 9, .n = 7 } });
     try validate(.{ .matvec_quant = .{ .codec_id = .f32, .k = 9, .n = 7 } });
@@ -64,6 +67,7 @@ fn validationSuite(validate: fn (Spec) anyerror!void) !void {
     for (std.enums.values(ir.BinaryKind)) |op| {
         try validate(.{ .elementwise = .{ .op = .{ .binary = op }, .count = 51, .rhs_period = 3, .channels = 3, .epilogue = ep } });
     }
+    try validate(.{ .elementwise = .{ .op = .{ .binary = .sub }, .count = 51, .lhs_period = 2, .lhs_repeat = 5, .rhs_period = 3, .rhs_repeat = 4, .channels = 3, .epilogue = ep } });
     try validate(.{ .elementwise = .{ .op = .{ .rope = 10 }, .count = 30 } });
     try validate(.{ .elementwise = .{ .op = .swiglu, .count = 21 } });
     for (std.enums.values(metal.ReduceKind)) |kind| {
@@ -71,7 +75,16 @@ fn validationSuite(validate: fn (Spec) anyerror!void) !void {
     }
     try validate(.{ .sdpa_decode = .{ .head_dim = 33, .q_heads = 4, .kv_heads = 2, .tokens = 7, .visible = 5, .runtime_visible = true } });
     try validate(.{ .sdpa_decode = .{ .head_dim = 16, .q_heads = 4, .kv_heads = 1, .tokens = 2, .causal = false, .scale = 0.5 } });
+    try validate(.{ .sdpa_decode = .{ .head_dim = 33, .q_heads = 4, .kv_heads = 2, .tokens = 7, .position_slot = true } });
     try validate(.{ .gather = .{ .rows = 7, .width = 13, .count = 5 } });
+    try validate(.{ .tensor = .{ .copy = 17 } });
+    try validate(.{ .tensor = .{ .u32_to_f32 = 17 } });
+    try validate(.{ .tensor = .{ .gather_last = .{ .rows = 7, .width = 13, .count = 5 } } });
+    try validate(.{ .tensor = .{ .concat_last = .{ .rows = 7, .left = 13, .right = 5 } } });
+    try validate(.{ .tensor = .{ .reduce_sum = .{ .outer = 7, .width = 13, .inner = 5 } } });
+    try validate(.{ .tensor = .{ .reduce_max = .{ .outer = 7, .width = 13, .inner = 5 } } });
+    try validate(.{ .tensor = .{ .cache_append = .{ .capacity = 7, .width = 13 } } });
+    try validate(.{ .matvec_quant = .{ .codec_id = .f32, .k = 1, .n = 65535 * 64 + 1 } });
     try validate(.{ .probe_bandwidth = 1 });
     try validate(.{ .probe_bandwidth = 256 });
     try validate(.{ .probe_bandwidth = 259 });
@@ -466,6 +479,50 @@ test "runtime SDPA key count clamps to the compiled limit and handles empty mask
     try expectNear(&.{ 0, 0 }, &out);
 }
 
+test "SDPA position slot is a storage buffer and saturates to the token capacity" {
+    var spec: Spec = .{ .sdpa_decode = .{ .head_dim = 1, .q_heads = 1, .kv_heads = 1, .tokens = 3, .visible = 0, .position_slot = true } };
+    var out: [1]f32 = .{42};
+    var b: cpu.Buffers = .{ .out = &out, .input = &.{0}, .rhs = &.{ 0, 0, 0 }, .values = &.{ 3, 6, 12 } };
+    try std.testing.expectError(error.InvalidBufferSize, cpu.run(spec, b));
+    try std.testing.expectEqual(@as(f32, 42), out[0]);
+    b.indices = &.{0};
+    try cpu.run(spec, b);
+    try expectNear(&.{3}, &out);
+    b.indices = &.{1};
+    try cpu.run(spec, b);
+    try expectNear(&.{4.5}, &out);
+    b.indices = &.{std.math.maxInt(u32)};
+    try cpu.run(spec, b);
+    try expectNear(&.{7}, &out);
+
+    const source = try metal.emit(gpa, spec);
+    defer gpa.free(source);
+    try std.testing.expect(std.mem.indexOf(u8, source, "device const uint* position [[buffer(4)]]") != null);
+    const words = try spirv.emit(gpa, spec);
+    defer gpa.free(words);
+    var binding_4: ?u32 = null;
+    var matched_binding = false;
+    var cursor: usize = 5;
+    while (cursor < words.len) {
+        const len = words[cursor] >> 16;
+        const op = words[cursor] & 0xffff;
+        const args = words[cursor + 1 ..][0 .. len - 1];
+        if (op == 71 and len == 4 and args[1] == 33 and args[2] == 4) binding_4 = args[0]; // OpDecorate Binding
+        if (op == 59) { // OpVariable
+            try std.testing.expect(args[2] != 9); // no PushConstant
+            if (binding_4 == args[1]) {
+                try std.testing.expectEqual(@as(u32, 12), args[2]); // StorageBuffer
+                matched_binding = true;
+            }
+        }
+        cursor += len;
+    }
+    try std.testing.expect(matched_binding);
+    spec.sdpa_decode.visible = null;
+    spec.sdpa_decode.runtime_visible = true;
+    try std.testing.expectError(error.InvalidShape, spec.outputLen());
+}
+
 test "SIMD elementwise broadcast, rotary pairs, SwiGLU, gather and probe tails" {
     const count = 18;
     var x: [count]f32 = undefined;
@@ -510,6 +567,129 @@ test "SIMD elementwise broadcast, rotary pairs, SwiGLU, gather and probe tails" 
     try expectNear(&ref, &out);
 }
 
+test "elementwise operands broadcast independently across SIMD and scalar tails" {
+    var spec: Spec = .{ .elementwise = .{ .op = .{ .binary = .sub }, .count = 19, .lhs_period = 2, .lhs_repeat = 3, .rhs_period = 3, .rhs_repeat = 2 } };
+    const left = [_]f32{ 10, 20 };
+    const right = [_]f32{ 1, 2, 3 };
+    var out: [19]f32 = @splat(-1);
+    try std.testing.expectError(error.InvalidBufferSize, cpu.run(spec, .{ .out = &out, .input = left[0..1], .rhs = &right }));
+    try std.testing.expectEqual(@as([19]f32, @splat(-1)), out);
+    try cpu.run(spec, .{ .out = &out, .input = &left, .rhs = &right });
+    for (out, 0..) |v, i| try std.testing.expectEqual(left[(i / 3) % 2] - right[(i / 2) % 3], v);
+    spec.elementwise.lhs_period = 1;
+    spec.elementwise.rhs_period = 0;
+    spec.elementwise.rhs_repeat = 8;
+    try cpu.run(spec, .{ .out = &out, .input = left[0..1], .rhs = &right });
+    for (out, 0..) |v, i| try std.testing.expectEqual(left[0] - right[i / 8], v);
+    spec.elementwise.lhs_repeat = 0;
+    try std.testing.expectError(error.InvalidShape, spec.outputLen());
+}
+
+test "tensor raw copies preserve bits and u32 conversion handles unsigned values" {
+    const words = [_]u32{ 0x7f801234, 0x80000000, 0xffffffff, 0, 10, 16777215, 16777216, 16777217, 16777218 };
+    const copy: Spec = .{ .tensor = .{ .copy = words.len } };
+    var out_words: [words.len]u32 = undefined;
+    try cpu.run(copy, .{ .out_indices = &out_words, .input_u32 = &words });
+    try std.testing.expectEqual(words, out_words);
+    const floats: [words.len]f32 = @bitCast(words);
+    var out: [words.len]f32 = undefined;
+    try cpu.run(copy, .{ .out = &out, .input = &floats });
+    try std.testing.expectEqual(words, @as([words.len]u32, @bitCast(out)));
+    try cpu.run(.{ .tensor = .{ .u32_to_f32 = words.len } }, .{ .out = &out, .input_u32 = &words });
+    for (words, out) |word, value| try std.testing.expectEqual(@as(f32, @floatFromInt(word)), value);
+}
+
+test "tensor decode and gather rows handle all codecs and unpadded packed rows" {
+    const rows = 3;
+    const max_width = 256;
+    const pick = [_]u32{ 2, 0, 9, 2 };
+    var bytes: [rows * max_width * 4 + 1]u8 = undefined;
+    var logical: [rows][max_width]f64 = undefined;
+    var out: [pick.len * max_width]f32 = undefined;
+    var floats: [rows * max_width]f32 = undefined;
+    for (codecs) |codec| {
+        const g = try metal.geometry(codec);
+        const width = @max(3, g.block_elems);
+        const row_bytes: usize = @intCast(try g.rowBytes(width));
+        const w = bytes[1..][0 .. rows * row_bytes];
+        for (0..rows) |row| {
+            try packOracle(codec, w[row * row_bytes ..][0..row_bytes], logical[row][0..width], row);
+            for (logical[row][0..width], floats[row * width ..][0..width]) |x, *y| y.* = @floatCast(x);
+        }
+        const decode: Spec = .{ .tensor = .{ .decode = .{ .codec_id = codec, .width = width, .rows = rows } } };
+        try cpu.run(decode, .{ .out = &out, .weights = w });
+        for (0..rows) |row| try expectNear(logical[row][0..width], out[row * width ..][0..width]);
+        const gather: Spec = .{ .tensor = .{ .gather_rows = .{ .codec_id = codec, .width = width, .rows = rows, .count = pick.len } } };
+        try cpu.run(gather, .{ .out = &out, .weights = w, .input = &floats, .indices = &pick });
+        for (pick, 0..) |row, i| {
+            const zero: [max_width]f64 = @splat(0);
+            const want = if (row < rows) logical[row][0..width] else zero[0..width];
+            try expectNear(want, out[i * width ..][0..width]);
+        }
+    }
+}
+
+test "tensor gather-last, concat-last and cache append respect their row layout" {
+    const x = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    var out: [8]f32 = undefined;
+    const gather: Spec = .{ .tensor = .{ .gather_last = .{ .rows = 2, .width = 3, .count = 4 } } };
+    try cpu.run(gather, .{ .out = &out, .input = &x, .indices = &.{ 2, 0, 4, 2 } });
+    try expectNear(&.{ 3, 1, 0, 3, 6, 4, 0, 6 }, &out);
+    const concat: Spec = .{ .tensor = .{ .concat_last = .{ .rows = 2, .left = 3, .right = 1 } } };
+    try cpu.run(concat, .{ .out = &out, .input = &x, .rhs = &.{ 7, 8 } });
+    try expectNear(&.{ 1, 2, 3, 7, 4, 5, 6, 8 }, &out);
+    const append_cache: Spec = .{ .tensor = .{ .cache_append = .{ .capacity = 3, .width = 2 } } };
+    out = @splat(-1);
+    try std.testing.expectEqual(@as(u32, 6), try append_cache.outputLen());
+    try std.testing.expectError(error.InvalidBufferSize, cpu.run(append_cache, .{ .out = out[0..5], .input = &.{ 8, 9 }, .indices = &.{4} }));
+    try std.testing.expectEqual(@as([8]f32, @splat(-1)), out);
+    try cpu.run(append_cache, .{ .out = &out, .input = &.{ 8, 9 }, .indices = &.{4} });
+    try expectNear(&.{ -1, -1, 8, 9, -1, -1, -1, -1 }, &out);
+    try cpu.run(append_cache, .{ .out = &out, .input = &.{ 3, 2 }, .indices = &.{5} });
+    try expectNear(&.{ -1, -1, 8, 9, 3, 2, -1, -1 }, &out);
+}
+
+test "tensor sum and max reduce the middle axis, including contiguous and SIMD-inner cases" {
+    const outer = 2;
+    const width = 3;
+    const max_inner = 9;
+    var x: [outer * width * max_inner]f32 = undefined;
+    var out: [outer * max_inner]f32 = undefined;
+    for ([_]u32{ 1, 2, max_inner }) |inner| {
+        for (x[0 .. outer * width * inner], 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 11)) - 13;
+        const p: metal.TensorReduce = .{ .outer = outer, .width = width, .inner = inner };
+        const sum: Spec = .{ .tensor = .{ .reduce_sum = p } };
+        const max: Spec = .{ .tensor = .{ .reduce_max = p } };
+        try cpu.run(sum, .{ .out = &out, .input = &x });
+        for (out[0 .. outer * inner], 0..) |actual, i| {
+            const base = (i / inner) * width * inner + i % inner;
+            try std.testing.expectEqual(x[base] + x[base + inner] + x[base + 2 * inner], actual);
+        }
+        try cpu.run(max, .{ .out = &out, .input = &x });
+        for (out[0 .. outer * inner], 0..) |actual, i| {
+            const base = (i / inner) * width * inner + i % inner;
+            try std.testing.expectEqual(@max(x[base], x[base + inner], x[base + 2 * inner]), actual);
+        }
+    }
+}
+
+test "SPIR-V dispatch respects Vulkan group limits and flat u32 indexing" {
+    const boundary = 65535 * 64;
+    const matvec: Spec = .{ .matvec_quant = .{ .codec_id = .f32, .k = 1, .n = boundary + 1 } };
+    const geo = try spirv.dispatch(matvec);
+    try std.testing.expectEqual([3]u32{ 32768, 2, 1 }, geo.groups);
+    for ([_]u32{ 1, boundary, boundary + 1, boundary + 65, std.math.maxInt(u32) - 1 }) |n| {
+        const shape = try spirv.dispatch(.{ .tensor = .{ .copy = n } });
+        for (shape.groups) |g| try std.testing.expect(g > 0 and g <= 65535);
+        const invocations = @as(u64, shape.groups[0]) * shape.groups[1] * shape.groups[2] * shape.local[0];
+        try std.testing.expect(invocations >= n and invocations <= 1 << 32);
+        if (n <= boundary) try std.testing.expectEqual(@as(u32, 1), shape.groups[1]);
+    }
+    const append_cache: Spec = .{ .tensor = .{ .cache_append = .{ .capacity = 16777216, .width = 13 } } };
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, (try spirv.dispatch(append_cache)).groups);
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, (try metal.dispatch(append_cache, 32)).groups);
+}
+
 test "epilogue binding reuse, ordered clamp/softcap and BF16 round-to-nearest-even" {
     var ep: ir.EpilogueChain = .{};
     try ep.append(.{ .add_bias = 677 });
@@ -546,6 +726,19 @@ test "invalid shapes, codecs, epilogues and short buffers fail before emission o
     const bad_block: Spec = .{ .matvec_quant = .{ .k = 257, .n = 1, .codec_id = .gguf_q4_k } };
     try std.testing.expectError(error.InvalidShape, metal.emit(gpa, bad_block));
     try std.testing.expectError(error.InvalidShape, spirv.emit(gpa, bad_block));
+    const invalid_tensors = [_]Spec{
+        .{ .tensor = .{ .copy = 0 } },
+        .{ .tensor = .{ .decode = .{ .codec_id = .gguf_q4_k, .width = 257, .rows = 2 } } },
+        .{ .tensor = .{ .gather_last = .{ .rows = 3, .width = 4, .count = std.math.maxInt(u32) } } },
+        .{ .tensor = .{ .concat_last = .{ .rows = 2, .left = std.math.maxInt(u32), .right = 1 } } },
+        .{ .tensor = .{ .reduce_max = .{ .outer = 65536, .width = 65536, .inner = 1 } } },
+        .{ .tensor = .{ .cache_append = .{ .capacity = 0, .width = 16 } } },
+    };
+    for (invalid_tensors) |invalid| {
+        try std.testing.expectError(error.InvalidShape, cpu.run(invalid, .{}));
+        try std.testing.expectError(error.InvalidShape, metal.emit(gpa, invalid));
+        try std.testing.expectError(error.InvalidShape, spirv.emit(gpa, invalid));
+    }
     const huge_pool: Spec = .{ .reduce_norm = .{ .kind = .max_pool2d, .width = 1, .pool = .{ .kh = 65536, .kw = 65536, .in_h = 1, .in_w = 1, .pad = .{ 32768, 32768 } } } };
     try std.testing.expectError(error.InvalidShape, huge_pool.outputLen());
     const zero_kv: Spec = .{ .sdpa_decode = .{ .q_heads = 4, .kv_heads = 0, .head_dim = 32, .tokens = 10 } };
