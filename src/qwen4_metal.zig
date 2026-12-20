@@ -56,6 +56,14 @@ pub const hidden_size = hidden;
 /// threshold each lane doubles independently; an idle lane never grows.
 const initial_kv_capacity = 192;
 const long_decode_start = 512;
+pub const qsa_decode_max_splits = 64;
+
+pub fn qsaDecodeSplits(position: u32) u32 {
+    // At least 64 groups across the 16 Q heads, with about 256 keys per
+    // split until the partial workspace reaches its fixed cap.
+    return std.math.clamp(position / 256 + 1, 4, qsa_decode_max_splits);
+}
+
 const KvPair = struct { key: B, value: B };
 
 fn kvTokenBytes(bits: u8) usize {
@@ -110,8 +118,8 @@ const Kernel = enum {
     qwen4_qsa_prepare_mrope64,
     qwen4_qsa_prepare_active,
     qwen4_qsa_online_active,
-    qwen4_qsa_scores,
-    qwen4_qsa_attend,
+    qwen4_qsa_split,
+    qwen4_qsa_split_combine,
     qwen4_qsa_online,
     qwen4_qsa_prefill,
     qwen4_ple_gate,
@@ -206,6 +214,7 @@ const Scratch = struct {
     conv: B,
     gdn_y: B,
     q_norm: B,
+    qsa_partial: B,
     ple_emb: B,
     ple_k: B,
     ple_q: B,
@@ -243,6 +252,9 @@ const Scratch = struct {
         self.conv = try engine.alloc(u16, gdn_qkv);
         self.gdn_y = try engine.alloc(u16, gdn_out);
         self.q_norm = try engine.alloc(u16, q_width);
+        // Rows and layers reuse the same partials, in command order.
+        const splits = qsaDecodeSplits(@intCast(engine.capacity - 1));
+        self.qsa_partial = try engine.alloc(f32, q_heads * splits * (head_dim + 2));
         self.ple_emb = try engine.alloc(u16, ple_width);
         self.ple_k = try engine.alloc(u16, hc_width);
         self.ple_q = try engine.alloc(u16, hc_width);
@@ -562,7 +574,6 @@ pub const Engine = struct {
     matrix_prefill: bool = true,
     fused_router: bool = false,
     kv_bits: u8, // Fixed at construction; defines the backing-buffer ABI.
-    scores: ?metal.Buffer = null,
     pending: ?Pending = null,
     batch_pending: ?BatchPending = null,
     spec_workspace: ?SpecWorkspace = null,
@@ -643,7 +654,6 @@ pub const Engine = struct {
         self.discardPending();
         for (self.pipeline[0..self.pipelines_ready]) |p| p.deinit();
         if (self.spec_workspace) |workspace| workspace.copy.deinit();
-        if (self.scores) |scores| scores.deinit();
         for (0..self.lane_count) |lane| self.releaseGrownKv(lane);
         for (self.owned.items) |b| b.deinit();
         self.owned.deinit(self.allocator);
@@ -782,21 +792,6 @@ pub const Engine = struct {
             layer.attention.qsa.v_cache[lane] = pair.value;
         };
         state.kv_capacity = capacity;
-    }
-
-    fn scoresFit(self: *const Engine, position: usize) bool {
-        return position < long_decode_start or (self.scores != null and self.scores.?.length / (q_heads * @sizeOf(f32)) > position);
-    }
-
-    fn ensureScores(self: *Engine, position: usize) !void {
-        if (self.scoresFit(position)) return;
-        const pool = metal.Pool.init();
-        defer pool.deinit();
-        const capacity = nextCapacity(long_decode_start, position + 1, self.capacity);
-        const new = try self.device.newBuffer(capacity * q_heads * @sizeOf(f32));
-        self.discardPending();
-        if (self.scores) |old| old.deinit();
-        self.scores = new;
     }
 
     pub fn prefill(self: *Engine, hple: *Hple, ids: []const u32, output: Output) !f64 {
@@ -1078,7 +1073,6 @@ pub const Engine = struct {
         const state = &self.state[0];
         try self.checkTokens(0, (&token)[0..1]);
         try self.ensureKv(0, state.position + 1);
-        try self.ensureScores(state.position);
         try prepareRow(state, hple, token, state.position, self.scratch.embed_token, self.scratch.ple_in, .{ .io = io, .report = report });
         self.discardPending();
         var graph: ProfileGraph = .{ .queue = self.queue, .report = report };
@@ -1139,7 +1133,6 @@ pub const Engine = struct {
         const open = state.position;
         const end = open + ids.len;
         try self.ensureKv(lane, end);
-        if (!prefill_step) try self.ensureScores(open);
         const plan: RowPlan = .{ .count = ids.len, .stream = lane, .start = open, .prefill = prefill_step };
         for (ids, 0..) |id, slot| {
             const token = if (ids.len == 1) self.scratch.embed_token else sub(self.rows.tokens, u32, slot);
@@ -1157,7 +1150,7 @@ pub const Engine = struct {
         else
             try self.encodeBuffer(plan, output);
         cmd.commit();
-        if (self.lookahead and self.lane_count == 1 and output != .none and end < state.kv_capacity and self.scoresFit(end)) {
+        if (self.lookahead and self.lane_count == 1 and output != .none and end < state.kv_capacity) {
             // Resources are only *bound* while the current token is in flight.
             // The future HPLE/input-ID writes happen after wait, before commit.
             if (self.encodeBuffer(.{ .count = 1, .stream = lane, .start = end }, output)) |next| {
@@ -1238,7 +1231,6 @@ pub const Engine = struct {
         }
 
         try self.ensureKv(0, start + depth);
-        try self.ensureScores(start + depth - 1);
         self.discardPending();
         const pool = metal.Pool.init();
         defer pool.deinit();
@@ -1414,10 +1406,7 @@ pub const Engine = struct {
             try self.checkTokens(in.lane, (&in.token)[0..1]);
             row.* = .{ .at = .{ .lane = in.lane, .position = self.state[in.lane].position }, .output = in.output };
         }
-        for (inputs, rows) |in, row| {
-            try self.ensureKv(in.lane, row.at.position + 1);
-            try self.ensureScores(row.at.position);
-        }
+        for (rows) |row| try self.ensureKv(row.at.lane, row.at.position + 1);
         for (inputs, rows, 0..) |in, row, slot| {
             try self.prepareOutput(in.lane, in.output);
             try prepareRow(&self.state[in.lane], hple, in.token, row.at.position, sub(self.rows.tokens, u32, slot), sub(self.rows.ple_in, f32, slot * ple_width), null);
@@ -1436,7 +1425,7 @@ pub const Engine = struct {
             var next_rows = table;
             for (next_rows[0..rows.len]) |*row| {
                 row.at.position += 1;
-                if (row.at.position >= self.state[row.at.lane].kv_capacity or !self.scoresFit(row.at.position)) break;
+                if (row.at.position >= self.state[row.at.lane].kv_capacity) break;
             } else if (self.encodeActiveBuffer(next_rows[0..rows.len])) |next| {
                 next.retain();
                 self.batch_pending = .{ .cmd = next, .rows = next_rows, .count = rows.len };
@@ -1922,16 +1911,20 @@ pub const Engine = struct {
     fn encodeQsaActive(self: *const Engine, enc: metal.Encoder, q: Qsa, active: QsaActive, rows: []const ActiveRow) void {
         comptime std.debug.assert(q_heads == 16 and kv_heads == 2 and head_dim == 256 and rotary == 64);
         const r = &self.rows;
-        for (active.rows[0..rows.len]) |row| {
-            if (row.lane != QsaActive.detached) {
-                self.launch(enc, .qwen4_qsa_prepare_active, &.{ r.raw, q.q_norm, q.k_norm, self.rope_freq, r.normed, q.base.key, q.base.value }, active, 32, .{ .width = q_heads + kv_heads, .height = rows.len });
-                self.launch(enc, .qwen4_qsa_online_active, &.{ r.raw, r.normed, q.base.key, q.base.value, r.ctx }, active, 128, .{ .width = q_heads, .height = rows.len });
-                break;
-            }
+        var short = active;
+        var has_shared_short = false;
+        for (short.rows[0..rows.len]) |*row| {
+            if (row.position >= long_decode_start) row.lane = QsaActive.detached;
+            has_shared_short = has_shared_short or row.lane != QsaActive.detached;
         }
-        // Detached lanes need their own bindings, not a lane_count * context slab.
+        if (has_shared_short) {
+            self.launch(enc, .qwen4_qsa_prepare_active, &.{ r.raw, q.q_norm, q.k_norm, self.rope_freq, r.normed, q.base.key, q.base.value }, short, 32, .{ .width = q_heads + kv_heads, .height = rows.len });
+            self.launch(enc, .qwen4_qsa_online_active, &.{ r.raw, r.normed, q.base.key, q.base.value, r.ctx }, short, 128, .{ .width = q_heads, .height = rows.len });
+        }
+        // Grown caches use per-lane bindings. Long rows always route through
+        // Split-K, regardless of which cache owns the backing storage.
         const graph: SerialGraph = .{ .enc = enc };
-        for (active.rows[0..rows.len], rows, 0..) |row, src, i| {
+        for (short.rows[0..rows.len], rows, 0..) |row, src, i| {
             if (row.lane == QsaActive.detached)
                 self.encodeQsa(graph, q, src.at.lane, row.position, sub(r.raw, u16, i * 2 * (q_width + kv_width)), sub(r.ctx, u16, i * q_width), false) catch unreachable;
         }
@@ -1970,11 +1963,12 @@ pub const Engine = struct {
     }
 
     fn encodeQsaLong(self: *const Engine, enc: metal.Encoder, q: B, normalized: B, k_cache: B, v_cache: B, out: B, params: QsaParams) void {
-        const scores = self.scores.?.binding();
-        // Expose more parallelism than one tiled group per head on long prefixes.
-        self.launch(enc, .qwen4_qsa_scores, &.{ normalized, k_cache, scores }, params, 128, .{ .width = div(params[4] + 1, 4), .height = q_heads });
+        const splits = qsaDecodeSplits(params[4]);
+        const split_params = params ++ [1]u32{splits};
+        const partial = self.scratch.qsa_partial;
+        self.launch(enc, .qwen4_qsa_split, &.{ normalized, k_cache, v_cache, partial }, split_params, 128, .{ .width = q_heads, .height = splits });
         enc.synchronize();
-        self.launch(enc, .qwen4_qsa_attend, &.{ q, scores, v_cache, out }, params, 128, .{ .width = q_heads });
+        self.launch(enc, .qwen4_qsa_split_combine, &.{ q, partial, out }, split_params, 128, .{ .width = q_heads });
     }
 
     fn encodePle(self: *const Engine, enc: metal.Encoder, tail: B, position: u32, raw: B, h: B) void {

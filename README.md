@@ -8,7 +8,7 @@ A zero-dependency, cross-platform LLM inference and quantization engine written 
   - **Qwen4-35B-A3B (`qwen4_moe`):** Hybrid GDN + QSA attention, four-stream hyper-connections, file-backed `.hple` Layer-1 PLE, 256-expert EXL3 `mul1` MoE, still images and multi-frame video (3D M-RoPE ViT).
   - **DeepSeek-V4.1-Flash (`deepseek_v41` / `deepseek_v41_text`):** Shared compressed/indexed KV attention, four-stream mHC, 384-expert top-6 MoE, `.hple` Engram tables, SAM → DSpark speculative cascade, and still-image vision tower.
 - **GPU Backends (`--backend auto|metal|vulkan`):**
-  - **Metal (Apple Silicon):** Single-command-buffer concurrent decode, zero-copy `mmap` unified-memory loading, BF16/Q8/Q6 vocabulary heads, grow-on-demand paged KV cache up to 1M context (`--kv-bits 16|8|4`), batched `simdgroup_matrix` + causal Flash QSA long-context prefill, continuous batching (`B=1..16`), and prefix KV snapshots.
+  - **Metal (Apple Silicon):** Single-command-buffer concurrent decode, zero-copy `mmap` unified-memory loading, BF16/Q8/Q6 vocabulary heads, grow-on-demand paged KV cache up to 1M context (`--kv-bits 16|8|4`), Split-K FlashDecoding for long-context decode, batched `simdgroup_matrix` + causal Flash QSA long-context prefill, continuous batching (`B=1..16`), and configurable prefix KV snapshots (`--prefix-cache-mb`, 4 GiB default).
   - **Vulkan (macOS / Linux / Windows):** Runtime-loaded Vulkan 1.1 ICD with embedded SPIR-V. The Nano-EXL3 text graph supports reusable decode commands, fused attention and hyper-connections, GPU-routed EXL3, BF16/Q8/Q6 heads, eight-row prompt slabs, multi-lane serving, and SAM/tree verification. DeepSeek currently uses Vulkan for attention, not full-model offload.
 - **Speculative Decoding:** Native Suffix Automaton (`--speculative sam`), tree verification (`--speculative tree`), and SAM → DSpark cascade (`--speculative cascade`).
 - **Native EXL3 Quantizer (`zord-engine quantize`):** Rate-specialized `mul1` Viterbi trellis + LDLQ quantizer (`1.0–6.0 bpw`) across CPU, Metal, and Vulkan.
@@ -60,7 +60,7 @@ HPLE="$MODEL/layer_1_ple_3.0bpw.hple"
 ```sh
 "$BIN" serve --model "$MODEL" --tokenizer "$TOKENIZER" \
   --host 127.0.0.1 --port 8000 \
-  --max-batch-size 4 --kv-bits 16 --max-queue-depth 32
+  --max-batch-size 4 --kv-bits 16 --prefix-cache-size 8 --prefix-cache-mb 4096 --max-queue-depth 32
 ```
 
 Supports OpenAI Chat Completions (JSON & SSE with streaming `tools`, `reasoning_effort`/`reasoning_content`, `json_object`, prefill keepalives, peer-disconnect cancellation, auto-clamped `max_tokens`, and inline image/video data URLs), OpenAI Responses, OpenAI Embeddings, Anthropic Messages (JSON & SSE), `/health`, and `/metrics`. Defaults can be stored in `$XDG_CONFIG_HOME/zord-engine/config.json` (`~/.config/zord-engine/config.json`) or `ZORD_*` environment variables. Overload returns `503` with `Retry-After`.
@@ -92,6 +92,7 @@ Apple M4 Max (128 GiB), `Qwen4-35B-A3B-Megazord-Nano-EXL3` and its `3.0 bpw` HPL
 | Prefill, 64 tokens, BF16 | 493.49 | 384.56 |
 | Prefill, 256 tokens, BF16 | 499.01 | 384.23 |
 | Prefill, 4,096 / 8,192 / 13,000 tokens, BF16 (Metal Flash QSA) | 458 / 429 / 399 | — |
+| Long-context decode, 4,096 / 8,192 / 14,611 prompt tokens, BF16 (Split-K FlashDecoding) | 77.01 / 70.88 / 66.65 | — |
 | BF16 ready time / peak process RSS (64 + 64) | 0.123 s / 0.836 GB | 1.81 s / 19.15 GB |
 | 1M-context startup RSS / initial BF16 KV (4 slots, grow-on-demand) | 1.06 GB / 15 MiB | — |
 

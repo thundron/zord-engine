@@ -75,12 +75,12 @@ using namespace metal;
 // QSA (raw projection buffers, text RoPE, full causal GQA like qwen4_runtime.py)
 //   qsa_prepare(qg[HQ,2*D], k[HK,D], v[HK,D], q_norm[D], k_norm[D],
 //               inv_freq[rotary/2]:f32, q[HQ,D], Kcache[C,HK,D], Vcache[C,HK,D], QSA)
-//   qsa_scores(q[HQ,D], Kcache[C,HK,D], scores[HQ,L]:f32, QSA)
-//   qsa_attend(qg[HQ,2*D], scores[HQ,L]:f32, Vcache[C,HK,D], out[HQ,D], QSA)
-//     QSA = {heads, kv_heads, width, rotary, position, rope_position:f32, epsilon:f32};
-//     L=position+1<=C, HQ%HK=0, rotary even and <=D, D<=1024. Cache time-major.
-//     Prepare TG=32, grid=(HQ+HK); scores TG=128, grid=(ceil(L/4), HQ);
-//     attend TG=128, grid=(HQ). Output is already gated, for EXL3 o_proj.
+//   qsa_split(q[HQ,D], Kcache[C,HK,D], Vcache[C,HK,D], partial[HQ,S,D+2]:f32, QSASplit)
+//   qsa_split_combine(qg[HQ,2*D], partial[HQ,S,D+2]:f32, out[HQ,D], QSASplit)
+//     QSA = {heads, kv_heads, width, rotary, position, rope_position:f32, epsilon:f32, kv_bits};
+//     QSASplit = {QSA, splits}. L=position+1<=C, HQ%HK=0, D=256. Cache time-major.
+//     Prepare TG=32, grid=(HQ+HK); split TG=128, grid=(HQ,S);
+//     combine TG=128, grid=(HQ). Output is already gated, for EXL3 o_proj.
 //     inv_freq[i] = 1 / pow(theta, 2*i/rotary); bind a dummy if rotary=0.
 //     For text rope_position=position. Slots beyond position are never read.
 //
@@ -948,17 +948,6 @@ inline uint qsa_head_bytes(uint d, uint bits) {
     return bits == 16u ? 2u * d : d / 16u + d * bits / 8u;
 }
 
-inline int qsa_code(device const uchar* codes, uint j, uint bits) {
-    if (bits == 8u) return int(as_type<char>(codes[j]));
-    return int((codes[j / 2u] >> ((j & 1u) * 4u)) & 15u) - 8;
-}
-
-inline float qsa_cache_value(device const uchar* row, uint d, uint j, uint bits) {
-    device const ushort* words = reinterpret_cast<device const ushort*>(row);
-    if (bits == 16u) return bf16_load(words[j]);
-    return bf16_round(bf16_load(words[j / 32u]) * float(qsa_code(row + d / 16u, j, bits)));
-}
-
 inline void qsa_pack_group(float v, device uchar* row, uint d, uint j, uint bits, uint lane) {
     const int limit = bits == 8u ? 127 : 7;
     const float amax = simd_max(abs(v));
@@ -1073,61 +1062,160 @@ kernel void qwen4_replace_vision_rows(
     output[size_t(gid.y) * width + gid.x] = bf16_store(features[size_t(gid.y) * p.hidden + gid.x % p.hidden]);
 }
 
-kernel void qwen4_qsa_scores(
-    device const ushort* q [[buffer(0)]], device const uchar* kcache [[buffer(1)]],
-    device float* scores [[buffer(2)]], constant QSA& p [[buffer(3)]],
-    uint2 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    const uint t = group.x * 4u + simd, h = group.y, length = p.position + 1u;
-    if (t >= length) return;
-    const uint kh = h / (p.heads / p.kv_heads), d = p.width;
-    const size_t kv = (size_t(t) * p.kv_heads + kh) * qsa_head_bytes(d, p.kv_bits);
-    q += size_t(h) * d;
-    float dot = 0.0f;
-    if (p.kv_bits == 16u) {
-        dot = bf16_dot(q, reinterpret_cast<device const ushort*>(kcache + kv), d, lane);
+struct QSASplit { QSA qsa; uint splits; };
+static_assert(sizeof(QSASplit) == 36, "QSA split parameter ABI");
+
+enum : uint { qsa_split_width = 256u, qsa_partial_stride = qsa_split_width + 2u };
+
+inline float4 qsa_float4(ushort4 bits) { return as_type<float4>(uint4(bits) << 16u); }
+
+// Four contiguous channels always share one scale. Preserve the BF16
+// dequantization boundary used by the short decode and prefill paths.
+template <uint Bits>
+inline float4 qsa_load4(device const uchar* row, uint j) {
+    if (Bits == 16u) return qsa_float4(reinterpret_cast<device const ushort4*>(row)[j]);
+    device const uchar* codes = row + 16u;
+    int4 code;
+    if (Bits == 8u) {
+        code = int4(reinterpret_cast<device const char4*>(codes)[j]);
     } else {
-        for (uint j = 0u; j < d; j += 32u) {
-            const uint i = j + lane;
-            dot = fma(bf16_load(q[i]), qsa_cache_value(kcache + kv, d, i, p.kv_bits), dot);
-        }
-        for (ushort j = 16; j; j >>= 1u) dot += simd_shuffle_down(dot, j);
+        const uint word = reinterpret_cast<device const ushort*>(codes)[j];
+        code = int4((uint4(word) >> uint4(0u, 4u, 8u, 12u)) & 15u) - 8;
     }
-    if (lane == 0) scores[size_t(h) * length + t] = dot * precise::rsqrt(float(d));
+    const float scale = bf16_load(reinterpret_cast<device const ushort*>(row)[j / 8u]);
+    const uint4 x = as_type<uint4>(float4(code) * scale);
+    const uint4 rounded = (x + 0x7fffu + ((x >> 16u) & 1u)) & 0xffff0000u;
+    return as_type<float4>(select(rounded, (x & 0xffff0000u) | 0x00400000u,
+                                  (x & 0x7fffffffu) > 0x7f800000u));
 }
 
-kernel void qwen4_qsa_attend(
-    device const ushort* qg [[buffer(0)]], device const float* scores [[buffer(1)]],
-    device const uchar* vcache [[buffer(2)]], device ushort* out [[buffer(3)]],
-    constant QSA& p [[buffer(4)]], uint h [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+template <uint Bits>
+inline void qsa_split(
+    device const ushort4* q, device const uchar* kcache, device const uchar* vcache,
+    uint begin, uint end, uint step, uint simd, uint lane,
+    threadgroup float4* numerators, threadgroup float2* stats) {
+    constexpr uint Groups = 4u, Tile = 8u;
+    const float4 q0 = qsa_float4(q[lane]), q1 = qsa_float4(q[lane + 32u]);
+    float m = -INFINITY, l = 0.0f;
+    float4 a(0.0f), b(0.0f);
+    // Each SIMD group owns independent online-softmax state. Only the lanes
+    // holding logits evaluate the exponentials; the FMA lanes shuffle weights.
+    for (uint start = begin + simd * Tile; start < end; start += Groups * Tile) {
+        const uint count = min(Tile, end - start);
+        float score = -INFINITY;
+        #pragma unroll
+        for (uint t = 0u; t < Tile; ++t) {
+            if (t >= count) break;
+            device const uchar* key = kcache + size_t(start + t) * step;
+            const float4 k0 = qsa_load4<Bits>(key, lane), k1 = qsa_load4<Bits>(key, lane + 32u);
+            float dot = 0.0f;
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) dot = fma(q0[j], k0[j], dot);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) dot = fma(q1[j], k1[j], dot);
+            const float logit = simd_broadcast_first(reduce_dot(dot)) * 0.0625f;
+            if (lane == t) score = logit;
+        }
+        // Use the next lane to rescale the previous tile with the same exp.
+        if (lane == Tile) score = m;
+        const float high = simd_max(score);
+        const float w = (lane < count || lane == Tile) ? fast::exp(score - high) : 0.0f;
+        const float decay = simd_shuffle(w, ushort(Tile));
+        m = high;
+        l = fma(l, decay, simd_sum(lane < count ? w : 0.0f));
+        a *= decay;
+        b *= decay;
+        #pragma unroll
+        for (uint t = 0u; t < Tile; ++t) {
+            if (t >= count) break;
+            device const uchar* value = vcache + size_t(start + t) * step;
+            const float4 weight(simd_shuffle(w, ushort(t)));
+            a = fma(weight, qsa_load4<Bits>(value, lane), a);
+            b = fma(weight, qsa_load4<Bits>(value, lane + 32u), b);
+        }
+    }
+    numerators[simd * 64u + lane] = a;
+    numerators[simd * 64u + lane + 32u] = b;
+    if (lane == 0u) stats[simd] = float2(m, l);
+}
+
+kernel void qwen4_qsa_split(
+    device const ushort4* q [[buffer(0)]], device const uchar* kcache [[buffer(1)]],
+    device const uchar* vcache [[buffer(2)]], device float* partial [[buffer(3)]],
+    constant QSASplit& p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float maxima[4], sums[4];
-    const uint d = p.width, length = p.position + 1u;
-    const uint kh = h / (p.heads / p.kv_heads);
-    device const float* logits = scores + size_t(h) * length;
-    float high = -INFINITY;
-    for (uint t = tid; t < length; t += 128u) high = max(high, logits[t]);
-    high = simd_max(high);
-    if (lane == 0) maxima[simd] = high;
+    threadgroup float4 numerators[4u * 64u];
+    threadgroup float2 stats[4];
+    threadgroup float weights[4];
+    const uint length = p.qsa.position + 1u;
+    const uint begin = length * g.y / p.splits, end = length * (g.y + 1u) / p.splits;
+    // Neighboring groups with the same KV head read the same part of the cache.
+    const uint kh = g.x / (p.qsa.heads / p.qsa.kv_heads);
+    const uint bytes = qsa_head_bytes(qsa_split_width, p.qsa.kv_bits);
+    const uint step = p.qsa.kv_heads * bytes;
+    q += g.x * 64u;
+    kcache += kh * bytes;
+    vcache += kh * bytes;
+    if (p.qsa.kv_bits == 16u) {
+        qsa_split<16>(q, kcache, vcache, begin, end, step, simd, lane, numerators, stats);
+    } else if (p.qsa.kv_bits == 8u) {
+        qsa_split<8>(q, kcache, vcache, begin, end, step, simd, lane, numerators, stats);
+    } else {
+        qsa_split<4>(q, kcache, vcache, begin, end, step, simd, lane, numerators, stats);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    high = max(max(maxima[0], maxima[1]), max(maxima[2], maxima[3]));
-    float sum = 0.0f;
-    for (uint t = tid; t < length; t += 128u) sum += precise::exp(logits[t] - high);
-    sum = simd_sum(sum);
-    if (lane == 0) sums[simd] = sum;
+    device float* dst = partial + (g.x * p.splits + g.y) * qsa_partial_stride;
+    if (simd == 0u) {
+        const float2 part = lane < 4u ? stats[lane] : float2(-INFINITY, 0.0f);
+        const float high = simd_max(part.x);
+        const float w = part.y > 0.0f ? fast::exp(part.x - high) : 0.0f;
+        const float sum = simd_sum(w * part.y);
+        if (lane < 4u) weights[lane] = w;
+        if (lane == 0u) {
+            dst[qsa_split_width] = high;
+            dst[qsa_split_width + 1u] = sum;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64u) {
+        float4 result(0.0f);
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) result = fma(float4(weights[i]), numerators[i * 64u + tid], result);
+        // The extra two floats in each record make it only 8-byte aligned.
+        device float2* dst2 = reinterpret_cast<device float2*>(dst);
+        dst2[2u * tid] = result.xy;
+        dst2[2u * tid + 1u] = result.zw;
+    }
+}
+
+kernel void qwen4_qsa_split_combine(
+    device const ushort2* qg [[buffer(0)]], device const float* partial [[buffer(1)]],
+    device ushort2* out [[buffer(2)]], constant QSASplit& p [[buffer(3)]],
+    uint h [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float weights[64], maxima[4], sums[4];
+    partial += h * p.splits * qsa_partial_stride;
+    float2 part(-INFINITY, 0.0f);
+    if (tid < p.splits) part = reinterpret_cast<device const float2*>(partial + tid * qsa_partial_stride)[128];
+    const float high = simd_max(part.x);
+    if (lane == 0u) maxima[simd] = high;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float global_max = max(max(maxima[0], maxima[1]), max(maxima[2], maxima[3]));
+    const float w = part.y > 0.0f ? fast::exp(part.x - global_max) : 0.0f;
+    if (tid < p.splits) weights[tid] = w;
+    const float sum = simd_sum(w * part.y);
+    if (lane == 0u) sums[simd] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = 1.0f / ((sums[0] + sums[1]) + (sums[2] + sums[3]));
-
-    device const ushort* gate = qg + (size_t(h) * 2u + 1u) * d;
-    for (uint i = tid; i < d; i += 128u) {
-        float val = 0.0f;
-        for (uint t = 0; t < length; ++t) {
-            const size_t kv = (size_t(t) * p.kv_heads + kh) * qsa_head_bytes(d, p.kv_bits);
-            val = fma(precise::exp(logits[t] - high), qsa_cache_value(vcache + kv, d, i, p.kv_bits), val);
-        }
-        out[size_t(h) * d + i] = bf16_store(bf16_round(val * inv) * sigmoid_stable(bf16_load(gate[i])));
+    float2 accum(0.0f);
+    for (uint i = 0u; i < p.splits; ++i) {
+        const float2 val = reinterpret_cast<device const float2*>(partial + i * qsa_partial_stride)[tid];
+        accum = fma(float2(weights[i]), val, accum);
     }
+    const ushort2 gate = qg[(2u * h + 1u) * 128u + tid];
+    out[h * 128u + tid] = ushort2(bf16_store(bf16_round(accum.x * inv) * sigmoid_stable(bf16_load(gate.x))),
+                                 bf16_store(bf16_round(accum.y * inv) * sigmoid_stable(bf16_load(gate.y))));
 }
 
 kernel void qwen4_ple_gate(

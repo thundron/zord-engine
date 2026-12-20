@@ -39,7 +39,18 @@ pub const Options = struct {
     slots: ?usize = null,
     context: usize = auto_context,
     prefix_cache_size: usize = 0,
+    /// Total Metal prefix snapshot and key budget in MiB (64..131072).
+    prefix_cache_mb: usize = 4096,
 };
+
+const mib = 1024 * 1024;
+pub const min_prefix_cache_mb = 64;
+pub const max_prefix_cache_mb = 131_072;
+
+fn prefixCacheBudgetBytes(mb: usize) !u64 {
+    if (mb < min_prefix_cache_mb or mb > max_prefix_cache_mb) return error.InvalidPrefixCacheMb;
+    return @as(u64, @intCast(mb)) * mib;
+}
 
 fn resolveContext(request: usize, limit: usize, default: usize) !usize {
     const n = if (request == auto_context) @min(default, limit) else request;
@@ -68,6 +79,7 @@ pub const Backend = struct {
 
     pub fn init(io: std.Io, a: Allocator, requested: Options) !Backend {
         var opt = requested;
+        const prefix_budget_bytes = try prefixCacheBudgetBytes(opt.prefix_cache_mb);
         if (opt.context != auto_context) _ = try resolveContext(opt.context, config.max_context, config.max_context);
         if (opt.kv_bits != 16 and opt.kv_bits != 8 and opt.kv_bits != 4) return error.InvalidKvBits;
         if (opt.slots) |n| if (n == 0 or n > 16) return error.InvalidBatchSize;
@@ -125,7 +137,7 @@ pub const Backend = struct {
             if (opt.speculation == .cascade) return error.MissingNeuralDraftHead;
             if (n != 1 and opt.speculation != .off) return error.UnsupportedBatchOptions;
             self.name = "metal";
-            const resources = try Metal.open(io, a, opt, n);
+            const resources = try Metal.open(io, a, opt, n, @intCast(prefix_budget_bytes));
             self.data = .{ .metal = resources };
             errdefer resources.close(a);
             self.options.context = resources.engines[0].capacity;
@@ -250,12 +262,21 @@ pub const Backend = struct {
         return r.prefix.restore(target.engine, target.index, ids, output);
     }
 
-    pub fn rememberPrefix(self: *Backend, lane: usize, ids: []const u32, output: Output) void {
-        if (comptime !has_metal) return;
-        if (self.data != .metal) return;
+    pub const PrefixBudgetSkip = struct { required_bytes: usize, budget_bytes: usize };
+    pub const PrefixRememberOutcome = union(enum) {
+        disabled,
+        reused,
+        stored,
+        skipped_budget: PrefixBudgetSkip,
+    };
+
+    /// Optional cache write: a budget skip does not mutate the cache or the lane.
+    pub fn rememberPrefix(self: *Backend, lane: usize, ids: []const u32, output: Output) !PrefixRememberOutcome {
+        if (comptime !has_metal) return .disabled;
+        if (self.data != .metal) return .disabled;
         const r = self.data.metal;
         const target = r.lane(lane);
-        r.prefix.remember(self.a, target.engine, target.index, ids, output) catch {}; // caching is optional
+        return r.prefix.remember(self.a, target.engine, target.index, ids, output);
     }
 
     pub const Advance = inference.Advance;
@@ -431,89 +452,98 @@ fn openHple(io: std.Io, a: Allocator, opt: Options) !Hple {
     return Hple.openWithIo(a, io, path orelse return error.MissingHple);
 }
 
-const PrefixCache = if (has_metal) struct {
-    const budget = 256 * 1024 * 1024;
-    const Entry = struct {
-        ids: []u32,
-        snapshot: metal_engine.PrefixSnapshot,
-        output: metal_engine.Output,
-        used: u64,
-        fn size(self: Entry) usize {
-            return self.snapshot.byteSize() + self.ids.len * @sizeOf(u32);
+const PrefixCache = if (has_metal) PrefixCacheFor(metal_engine.PrefixSnapshot) else void;
+
+// Parameterized so retention can be tested with accounted bytes, not large allocations.
+fn PrefixCacheFor(comptime Snapshot: type) type {
+    return struct {
+        const Self = @This();
+        const Entry = struct {
+            ids: []u32,
+            snapshot: Snapshot,
+            output: Backend.Output,
+            bytes: usize,
+            touched: u64,
+
+            fn deinit(self: *Entry, a: Allocator) void {
+                a.free(self.ids);
+                self.snapshot.deinit();
+            }
+        };
+        entries: []?Entry,
+        budget: usize,
+        used: usize = 0,
+        clock: u64 = 0,
+
+        fn init(a: Allocator, n: usize, budget: usize) !Self {
+            const entries = try a.alloc(?Entry, n);
+            @memset(entries, null);
+            return .{ .entries = entries, .budget = budget };
         }
-        fn deinit(self: *Entry, a: Allocator) void {
-            a.free(self.ids);
-            self.snapshot.deinit();
+        fn deinit(self: *Self, a: Allocator) void {
+            for (self.entries) |*e| if (e.*) |*entry| entry.deinit(a);
+            a.free(self.entries);
+        }
+        fn nextTouch(self: *Self) u64 {
+            self.clock +%= 1;
+            return self.clock;
+        }
+        fn restore(self: *Self, engine: anytype, lane: usize, ids: []const u32, output: Backend.Output) !usize {
+            var best: ?*Entry = null;
+            var len: usize = 0;
+            for (self.entries) |*slot| if (slot.*) |*entry| {
+                const n = entry.ids.len;
+                if (n <= len or n > ids.len or (n == ids.len and entry.output != output)) continue;
+                if (std.mem.eql(u32, entry.ids, ids[0..n])) {
+                    best = entry;
+                    len = n;
+                }
+            };
+            if (best) |entry| {
+                try engine.restoreLane(lane, &entry.snapshot);
+                entry.touched = self.nextTouch();
+            }
+            return len;
+        }
+        fn remember(self: *Self, a: Allocator, engine: anytype, lane: usize, ids: []const u32, output: Backend.Output) !Backend.PrefixRememberOutcome {
+            if (self.entries.len == 0) return .disabled;
+            for (self.entries) |*slot| if (slot.*) |*entry| {
+                if (entry.output == output and std.mem.eql(u32, entry.ids, ids)) {
+                    entry.touched = self.nextTouch();
+                    return .reused;
+                }
+            };
+            const key_bytes = try std.math.mul(usize, ids.len, @sizeOf(u32));
+            const bytes = try std.math.add(usize, try engine.snapshotBytes(lane), key_bytes);
+            if (bytes > self.budget) return .{ .skipped_budget = .{ .required_bytes = bytes, .budget_bytes = self.budget } };
+            const i = self.makeRoom(a, bytes);
+            const saved = try a.dupe(u32, ids);
+            errdefer a.free(saved);
+            const snap = try engine.snapshotLane(lane, self.budget - self.used - key_bytes);
+            std.debug.assert(snap.byteSize() == bytes - key_bytes);
+            self.entries[i] = .{ .ids = saved, .snapshot = snap, .output = output, .bytes = bytes, .touched = self.nextTouch() };
+            self.used += bytes;
+            return .stored;
+        }
+        fn makeRoom(self: *Self, a: Allocator, bytes: usize) usize {
+            const max_used = self.budget - bytes;
+            while (true) {
+                var empty: ?usize = null;
+                var oldest: ?usize = null;
+                for (self.entries, 0..) |maybe, j| if (maybe) |entry| {
+                    if (oldest == null or entry.touched < self.entries[oldest.?].?.touched) oldest = j;
+                } else {
+                    empty = j;
+                };
+                if (empty != null and self.used <= max_used) return empty.?;
+                const j = oldest.?;
+                self.used -= self.entries[j].?.bytes;
+                self.entries[j].?.deinit(a);
+                self.entries[j] = null;
+            }
         }
     };
-    entries: []?Entry,
-    used: usize = 0,
-    clock: u64 = 0,
-
-    fn init(a: Allocator, n: usize) !PrefixCache {
-        const entries = try a.alloc(?Entry, n);
-        @memset(entries, null);
-        return .{ .entries = entries };
-    }
-    fn deinit(self: *PrefixCache, a: Allocator) void {
-        for (self.entries) |*e| if (e.*) |*entry| entry.deinit(a);
-        a.free(self.entries);
-    }
-    fn restore(self: *PrefixCache, engine: *metal_engine.Engine, lane: usize, ids: []const u32, output: metal_engine.Output) !usize {
-        var best: ?*Entry = null;
-        var len: usize = 0;
-        for (self.entries) |*slot| if (slot.*) |*entry| {
-            const n = entry.ids.len;
-            if (n <= len or n > ids.len or (n == ids.len and entry.output != output)) continue;
-            if (std.mem.eql(u32, entry.ids, ids[0..n])) {
-                best = entry;
-                len = n;
-            }
-        };
-        if (best) |entry| {
-            try engine.restoreLane(lane, &entry.snapshot);
-            self.clock +%= 1;
-            entry.used = self.clock;
-        }
-        return len;
-    }
-    fn remember(self: *PrefixCache, a: Allocator, engine: *metal_engine.Engine, lane: usize, ids: []const u32, output: metal_engine.Output) !void {
-        if (self.entries.len == 0) return;
-        for (self.entries) |*slot| if (slot.*) |*entry| {
-            if (entry.output == output and std.mem.eql(u32, entry.ids, ids)) {
-                self.clock +%= 1;
-                entry.used = self.clock;
-                return;
-            }
-        };
-        const bytes = try engine.snapshotBytes(lane) + ids.len * @sizeOf(u32);
-        if (bytes > budget) return;
-        var i: usize = 0;
-        while (true) {
-            var empty: ?usize = null;
-            var oldest: ?usize = null;
-            for (self.entries, 0..) |maybe, j| if (maybe) |entry| {
-                if (oldest == null or entry.used < self.entries[oldest.?].?.used) oldest = j;
-            } else {
-                empty = j;
-            };
-            if (empty != null and self.used <= budget - bytes) {
-                i = empty.?;
-                break;
-            }
-            const j = oldest.?;
-            self.used -= self.entries[j].?.size();
-            self.entries[j].?.deinit(a);
-            self.entries[j] = null;
-        }
-        const saved = try a.dupe(u32, ids);
-        errdefer a.free(saved);
-        const snap = try engine.snapshotLane(lane, budget - self.used - ids.len * @sizeOf(u32));
-        self.clock +%= 1;
-        self.entries[i] = .{ .ids = saved, .snapshot = snap, .output = output, .used = self.clock };
-        self.used += bytes;
-    }
-} else void;
+}
 
 const Metal = if (has_metal) struct {
     cfg: config.Config,
@@ -524,7 +554,7 @@ const Metal = if (has_metal) struct {
     width: usize,
     prefix: PrefixCache,
 
-    fn open(io: std.Io, a: Allocator, opt: Options, n: usize) !*Metal {
+    fn open(io: std.Io, a: Allocator, opt: Options, n: usize, prefix_budget_bytes: usize) !*Metal {
         const pool = metal.Pool.init();
         defer pool.deinit();
         const self = try a.create(Metal);
@@ -559,7 +589,7 @@ const Metal = if (has_metal) struct {
             engine.prefill_chunk = metal_engine.max_prefill_chunk;
             if (opt.speculation != .off and !engine.supportsSpeculative()) return error.UnsupportedSpeculativeBackend;
         }
-        self.prefix = try PrefixCache.init(a, opt.prefix_cache_size);
+        self.prefix = try PrefixCache.init(a, opt.prefix_cache_size, prefix_budget_bytes);
         return self;
     }
     fn close(self: *Metal, a: Allocator) void {
@@ -622,6 +652,89 @@ test "Qwen4 backend context resolves model defaults without lifting explicit lim
     var backend = try Backend.init(t.io, t.allocator, .{ .synthetic = true });
     defer backend.deinit();
     try t.expectEqual(legacy_context_default, backend.options.context);
+}
+
+test "prefix cache budget validates MiB before conversion" {
+    const t = std.testing;
+    try t.expectEqual(@as(u64, 4096) * mib, try prefixCacheBudgetBytes((Options{}).prefix_cache_mb));
+    try t.expectEqual(@as(u64, 64) * mib, try prefixCacheBudgetBytes(64));
+    try t.expectEqual(@as(u64, 131072) * mib, try prefixCacheBudgetBytes(131072));
+    try t.expectError(error.InvalidPrefixCacheMb, prefixCacheBudgetBytes(63));
+    try t.expectError(error.InvalidPrefixCacheMb, prefixCacheBudgetBytes(131073));
+    try t.expectError(error.InvalidPrefixCacheMb, Backend.init(t.io, t.allocator, .{ .synthetic = true, .prefix_cache_mb = std.math.maxInt(usize) }));
+    var backend = try Backend.init(t.io, t.allocator, .{ .synthetic = true });
+    defer backend.deinit();
+    try t.expectEqual(.disabled, try backend.rememberPrefix(0, &.{1}, .greedy));
+}
+
+test "prefix cache byte budget evicts LRU and accepts snapshots above 256 MiB" {
+    const MockSnapshot = struct {
+        bytes: usize,
+        releases: *usize,
+
+        fn byteSize(self: *const @This()) usize {
+            return self.bytes;
+        }
+        fn deinit(self: *@This()) void {
+            self.releases.* += 1;
+        }
+    };
+    const MockEngine = struct {
+        bytes: usize = 0,
+        captures: usize = 0,
+        releases: usize = 0,
+        restored_bytes: usize = 0,
+
+        fn snapshotBytes(self: *const @This(), _: usize) !usize {
+            return self.bytes;
+        }
+        fn snapshotLane(self: *@This(), _: usize, limit: usize) !MockSnapshot {
+            if (self.bytes > limit) return error.SnapshotBudgetExceeded;
+            self.captures += 1;
+            return .{ .bytes = self.bytes, .releases = &self.releases };
+        }
+        fn restoreLane(self: *@This(), _: usize, snap: *const MockSnapshot) !void {
+            self.restored_bytes = snap.byteSize();
+        }
+    };
+    const t = std.testing;
+    const a = t.allocator;
+    const budget = 704 * mib;
+    const key_bytes = @sizeOf(u32);
+    var engine: MockEngine = .{ .bytes = 300 * mib };
+    var cache = try PrefixCacheFor(MockSnapshot).init(a, 4, budget);
+    defer cache.deinit(a);
+    try t.expectEqual(.stored, try cache.remember(a, &engine, 0, &.{1}, .greedy));
+    try t.expectEqual(.stored, try cache.remember(a, &engine, 0, &.{2}, .greedy));
+    try t.expectEqual(2 * (engine.bytes + key_bytes), cache.used);
+
+    // A longer prompt can use a cached prefix even with a different final output mode.
+    try t.expectEqual(1, try cache.restore(&engine, 0, &.{ 1, 5 }, .logits));
+    try t.expectEqual(engine.bytes, engine.restored_bytes);
+    try t.expectEqual(0, try cache.restore(&engine, 0, &.{1}, .logits));
+
+    // The key tips a snapshot over budget. Skip without capturing or evicting.
+    engine.bytes = budget;
+    const skip = try cache.remember(a, &engine, 0, &.{3}, .greedy);
+    try t.expectEqual(.skipped_budget, std.meta.activeTag(skip));
+    try t.expectEqual(budget + key_bytes, skip.skipped_budget.required_bytes);
+    try t.expectEqual(budget, skip.skipped_budget.budget_bytes);
+    try t.expectEqual(2, engine.captures);
+    try t.expectEqual(0, engine.releases);
+
+    // There are free slots, but bytes force eviction of the untouched entry.
+    engine.bytes = 404 * mib - 2 * key_bytes;
+    try t.expectEqual(.stored, try cache.remember(a, &engine, 0, &.{3}, .greedy));
+    try t.expectEqual(1, engine.releases);
+    try t.expectEqual(budget, cache.used);
+    try t.expectEqual(0, try cache.restore(&engine, 0, &.{2}, .greedy));
+    try t.expectEqual(.reused, try cache.remember(a, &engine, 0, &.{1}, .greedy));
+    try t.expectEqual(3, engine.captures);
+
+    engine.bytes = budget - key_bytes;
+    try t.expectEqual(.stored, try cache.remember(a, &engine, 0, &.{4}, .greedy));
+    try t.expectEqual(3, engine.releases);
+    try t.expectEqual(budget, cache.used);
 }
 
 /// A tiny deterministic recurrent decoder for protocol and queue tests. No

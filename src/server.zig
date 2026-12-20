@@ -96,6 +96,8 @@ pub fn run(io: std.Io, a: Allocator, service: anytype, options: Options) !void {
             .model_path = if (comptime @hasField(Service, "model")) service.model.options.root else null,
             .max_context = if (comptime @hasField(Service, "model")) service.model.options.context else 0,
             .max_batch_size = if (comptime @hasField(Service, "model")) service.model.slots else 0,
+            .prefix_cache_size = if (comptime @hasField(Service, "model")) service.model.options.prefix_cache_size else 0,
+            .prefix_cache_mb = if (comptime @hasField(Service, "model")) service.model.options.prefix_cache_mb else 0,
             .prefill_chunk = if (comptime @hasField(Service, "prefill_chunk")) service.prefill_chunk else serving.default_prefill_chunk,
             .listening = url,
             .workers = options.workers,
@@ -135,6 +137,14 @@ const Lifecycle = struct {
     completed: std.atomic.Value(usize) = .init(0),
     cancelled: std.atomic.Value(usize) = .init(0),
     errors: std.atomic.Value(usize) = .init(0),
+    writer: ?*std.Io.Writer = null,
+
+    fn log(self: *const Lifecycle, event: []const u8, data: anytype) void {
+        if (self.writer) |w| {
+            w.print("zord-engine {s} {f}\n", .{ event, std.json.fmt(data, .{}) }) catch return;
+            w.flush() catch {};
+        } else logEvent(event, data);
+    }
 
     fn record(self: *Lifecycle, method: []const u8, path: []const u8, obs: api.Observation, disconnect: bool, err: ?anyerror) void {
         const status = @backingInt(obs.status);
@@ -148,17 +158,42 @@ const Lifecycle = struct {
             _ = self.completed.fetchAdd(1, .monotonic);
             break :blk "complete";
         };
-        logEvent(event, .{
+        self.log(event, .{
             .method = method,
             .path = path,
             .status = status,
             .prompt_tokens = obs.prompt_tokens,
-            .prefix_cache_hit = obs.prefix_hit,
+            .prefix_cache_hit = obs.prefix_matched_tokens != 0,
+            .prefix_matched_tokens = obs.prefix_matched_tokens,
+            .prefix_cache_skipped = obs.prefix_cache_skipped,
+            .prefill_ms = obs.prefill_elapsed * 1000,
+            .prefill_tok_per_s = obs.prefill_tok_per_s,
+            .requested_max_tokens = obs.requested_max_tokens,
+            .finish_reason = obs.finish_reason,
             .ttft_ms = obs.ttft * 1000,
             .generated_tokens = obs.generated,
             .decode_tok_per_s = obs.decode_tps,
             .tool_calls = obs.tool_calls,
             .failure = obs.failure orelse if (err) |e| @errorName(e) else null,
+        });
+    }
+};
+
+const RequestLog = struct {
+    lifecycle: *Lifecycle,
+    method: []const u8,
+    path: []const u8,
+
+    fn start(ctx: *const anyopaque, obs: api.Observation.Start) void {
+        const self: *const RequestLog = @ptrCast(@alignCast(ctx));
+        self.lifecycle.log("request", .{
+            .method = self.method,
+            .path = self.path,
+            .prompt_tokens = obs.inference.prompt_tokens,
+            .prefix_matched_tokens = obs.inference.prefix_matched_tokens,
+            .max_tokens = obs.inference.max_tokens,
+            .stream = obs.stream,
+            .tools = obs.tools,
         });
     }
 };
@@ -336,6 +371,12 @@ pub fn serveHttp(io: std.Io, allocator: Allocator, service: anytype, http: *std.
     return serveHttpImpl(io, allocator, service, http, null, null);
 }
 
+/// The supplied log writer is used by one thread at a time during this exchange.
+pub fn serveHttpLogged(io: std.Io, allocator: Allocator, service: anytype, http: *std.http.Server, writer: *std.Io.Writer) !void {
+    var lifecycle: Lifecycle = .{ .writer = writer };
+    return serveHttpImpl(io, allocator, service, http, null, &lifecycle);
+}
+
 fn serveHttpImpl(io: std.Io, allocator: Allocator, service: anytype, http: *std.http.Server, peer: ?*Peer, lifecycle: ?*Lifecycle) !void {
     var req = http.receiveHead() catch |err| {
         if (err == error.HttpConnectionClosing) return;
@@ -351,7 +392,9 @@ fn serveHttpImpl(io: std.Io, allocator: Allocator, service: anytype, http: *std.
         @memcpy(log_buf[0..path.len], path);
         break :blk log_buf[0..path.len];
     } else "-";
+    const request_log: ?RequestLog = if (lifecycle) |log| .{ .lifecycle = log, .method = method, .path = log_path } else null;
     var observation: api.Observation = .{};
+    if (request_log) |*log| observation.on_start = .{ .context = log, .notify = RequestLog.start };
     var failure: ?anyerror = null;
     defer if (lifecycle) |log| log.record(method, log_path, observation, if (peer) |p| p.disconnected.load(.acquire) else false, failure);
     return serveRequest(io, allocator, service, &req, path, if (peer) |p| &p.control else null, &observation) catch |err| {

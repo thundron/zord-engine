@@ -27,6 +27,7 @@ pub const Settings = struct {
     workers: ?usize = null,
     max_queue_depth: ?usize = null,
     prefix_cache_size: ?usize = null,
+    prefix_cache_mb: ?usize = null,
 
     pub fn overlay(lower: Settings, higher: Settings) Settings {
         var merged = lower;
@@ -84,6 +85,7 @@ pub const Settings = struct {
             .workers => value >= 1 and value <= 128,
             .max_queue_depth => value <= 4096,
             .prefix_cache_size => value <= 64,
+            .prefix_cache_mb => value >= backend.min_prefix_cache_mb and value <= backend.max_prefix_cache_mb,
             .port, .backend, .speculative, .vision, .quiet => true,
         };
         if (!valid) return error.InvalidSetting;
@@ -162,6 +164,7 @@ fn envName(comptime field: Field) ?[]const u8 {
         .vision => "ZORD_VISION",
         .prefill_chunk => "ZORD_PREFILL_CHUNK",
         .quiet => "ZORD_QUIET",
+        .prefix_cache_mb => "ZORD_PREFIX_CACHE_MB",
         .workers, .max_queue_depth, .prefix_cache_size => null,
     };
 }
@@ -174,7 +177,7 @@ pub fn loadEnv(env: *const Env, cli: Settings, serving: bool, synthetic: bool, d
         if (comptime envName(field)) |key| {
             const applies = switch (field) {
                 .model, .tokenizer, .hple => !synthetic,
-                .host, .port, .max_batch_size, .quiet => serving,
+                .host, .port, .max_batch_size, .quiet, .prefix_cache_mb => serving,
                 else => true,
             };
             if (applies and @field(cli, name) == null) {
@@ -248,6 +251,9 @@ test "server config rejects bad JSON types, bounds, and keys with the exact path
         "{\"model\":null}",
         "{\"prefill_chunk\":257}",
         "{\"prefill_chunk\":0}",
+        "{\"prefix_cache_mb\":63}",
+        "{\"prefix_cache_mb\":131073}",
+        "{\"prefix_cache_mb\":\"64\"}",
         "{\"unknown\":1}",
     }) |bytes| {
         var diag: Writer.Allocating = .init(t.allocator);
@@ -287,4 +293,30 @@ test "server environment ignores overridden or mode-inapplicable settings" {
     const chat = try loadEnv(&env, .{ .vision = true }, false, false, &diag);
     try t.expect(!chat.used);
     try t.expectError(error.InvalidEnvironmentSetting, loadEnv(&env, .{}, true, false, &diag));
+}
+
+test "prefix cache budget environment validates serve values and ignores chat and CLI overrides" {
+    const t = std.testing;
+    var env: Env = .init(t.allocator);
+    defer env.deinit();
+    const key = "ZORD_PREFIX_CACHE_MB";
+    var diag: Writer.Allocating = .init(t.allocator);
+    defer diag.deinit();
+    for ([_][]const u8{ "63", "131073", "bad" }) |text| {
+        try env.put(key, text);
+        try t.expectError(error.InvalidEnvironmentSetting, loadEnv(&env, .{}, true, false, &diag.writer));
+        try t.expect(std.mem.find(u8, diag.written(), key) != null);
+        diag.clearRetainingCapacity();
+        const chat = try loadEnv(&env, .{}, false, false, &diag.writer);
+        try t.expect(!chat.used);
+        try t.expectEqual(null, chat.settings.prefix_cache_mb);
+        const overridden = try loadEnv(&env, .{ .prefix_cache_mb = 64 }, true, false, &diag.writer);
+        try t.expect(!overridden.used);
+        try t.expectEqual(null, overridden.settings.prefix_cache_mb);
+        try t.expectEqual(0, diag.written().len);
+    }
+    try env.put(key, "131072");
+    const serve = try loadEnv(&env, .{}, true, false, &diag.writer);
+    try t.expect(serve.used);
+    try t.expectEqual(@as(?usize, 131_072), serve.settings.prefix_cache_mb);
 }

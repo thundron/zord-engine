@@ -7,6 +7,11 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const Value = std.json.Value;
 
+test {
+    _ = @import("inference_backend.zig");
+    _ = @import("user_config.zig");
+}
+
 const StandIn = struct {
     model_id: []const u8 = "test-model",
     backend: []const u8 = "test-backend",
@@ -166,13 +171,19 @@ fn raw(request: []const u8) !Exchange {
 }
 
 fn rawWith(service: anytype, request: []const u8) !Exchange {
+    return rawWithLog(service, request, null);
+}
+
+fn rawWithLog(service: anytype, request: []const u8, log: ?*std.Io.Writer) !Exchange {
     var r = std.Io.Reader.fixed(request);
     // receiveHead uses the reader's buffer size as an upper bound.
     var w: std.Io.Writer.Allocating = .init(testing.allocator);
     defer w.deinit();
     var http: std.http.Server = .init(&r, &w.writer);
     http.reader.max_head_len = @min(http.reader.max_head_len, server.max_head_bytes);
-    try server.serveHttp(testing.io, testing.allocator, service, &http);
+    if (log) |writer| {
+        try server.serveHttpLogged(testing.io, testing.allocator, service, &http, writer);
+    } else try server.serveHttp(testing.io, testing.allocator, service, &http);
     return .{ .wire = try w.toOwnedSlice() };
 }
 
@@ -404,7 +415,7 @@ test "server typed HTTP framing, validation, and unsupported media errors" {
     try context.status("400");
     try contains(context.wire, "context_length_exceeded");
     try contains(context.wire, "prompt_tokens (16384)");
-    try contains(context.wire, "requested_max_tokens (256)");
+    try contains(context.wire, "requested_max_tokens (4096)");
     try contains(context.wire, "max_context (16384)");
     const missing = try post(responses_path, "{\"model\":\"missing\",\"input\":\"hello\"}");
     defer missing.deinit();
@@ -522,22 +533,68 @@ test "server tool SSE emits keepalive, split UTF-8 reasoning, content, and live 
     try contains(invalid.wire, "reasoning_effort");
 }
 
-test "server real service clamps max_tokens and reports exact prompt counts before SSE" {
+test "server Responses defaults to 4096 max_output_tokens" {
+    const response = try post(responses_path, "{\"input\":\"hello\"}");
+    defer response.deinit();
+    try response.status("200");
+    try contains(response.wire, "\"max_output_tokens\":4096");
+}
+
+test "server logs request start and completion with the default clamped to context" {
     const message = [_]prompt.Message{.{ .role = .user, .content = "Hi" }};
     const formatted = try prompt.format(testing.allocator, .qwen4, &message, false, null, false);
     defer testing.allocator.free(formatted);
     const context = formatted.len + 3;
     const s = try serving.Service.open(testing.io, std.heap.smp_allocator, .{ .synthetic = true, .context = context, .slots = 1 }, 0);
     defer s.close();
-    const clamped = try postWith(s, chat_path,
-        \\{"max_tokens":65536,"messages":[{"role":"user","content":"Hi"}]}
+    s.prefill_chunk = 1;
+    var log: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer log.deinit();
+    const request = try postRequest(testing.allocator, chat_path ++ "?ignored=1",
+        \\{"messages":[{"role":"user","content":"Hi"}]}
     );
+    defer testing.allocator.free(request);
+    const clamped = try rawWithLog(s, request, &log.writer);
     defer clamped.deinit();
     try clamped.status("200");
     try contains(clamped.wire, "\"completion_tokens\":3");
     try contains(clamped.wire, "\"finish_reason\":\"length\"");
 
-    const too_long = try postWith(s, chat_path, "{\"stream\":true,\"max_tokens\":4096,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]," ++ weather ++ "}");
+    var lines = std.mem.tokenizeScalar(u8, log.written(), '\n');
+    const start_prefix = "zord-engine request ";
+    const start = lines.next().?;
+    try testing.expect(std.mem.startsWith(u8, start, start_prefix));
+    const complete_prefix = "zord-engine complete ";
+    const complete = lines.next().?;
+    try testing.expect(std.mem.startsWith(u8, complete, complete_prefix));
+    try testing.expectEqual(null, lines.next());
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start_json = try std.json.parseFromSliceLeaky(Value, a, start[start_prefix.len..], .{});
+    const complete_json = try std.json.parseFromSliceLeaky(Value, a, complete[complete_prefix.len..], .{});
+    for ([_]Value{ start_json, complete_json }) |event| {
+        try testing.expectEqualStrings("POST", field(event, "method").string);
+        try testing.expectEqualStrings(chat_path, field(event, "path").string);
+        try testing.expectEqual(@as(i64, @intCast(formatted.len)), field(event, "prompt_tokens").integer);
+        try testing.expectEqual(@as(i64, 0), field(event, "prefix_matched_tokens").integer);
+    }
+    try testing.expectEqual(@as(i64, 3), field(start_json, "max_tokens").integer);
+    try testing.expect(!field(start_json, "stream").bool);
+    try testing.expect(!field(start_json, "tools").bool);
+    try testing.expect(!field(complete_json, "prefix_cache_hit").bool);
+    const rate = field(complete_json, "prefill_tok_per_s");
+    try testing.expect(switch (rate) {
+        .float => rate.float > 0,
+        .integer => rate.integer > 0,
+        else => false,
+    });
+    try testing.expectEqual(@as(i64, 4096), field(complete_json, "requested_max_tokens").integer);
+    try testing.expectEqualStrings("length", field(complete_json, "finish_reason").string);
+
+    log.writer.end = 0;
+    const oversized_request = try postRequest(a, chat_path, "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]," ++ weather ++ "}");
+    const too_long = try rawWithLog(s, oversized_request, &log.writer);
     defer too_long.deinit();
     try too_long.status("400");
     try no(too_long.wire, "text/event-stream");
@@ -546,6 +603,13 @@ test "server real service clamps max_tokens and reports exact prompt counts befo
     const expected = try std.fmt.allocPrint(testing.allocator, "max_context ({d})", .{context});
     defer testing.allocator.free(expected);
     try contains(too_long.wire, expected);
+    try no(log.written(), "zord-engine request ");
+    const error_prefix = "zord-engine error ";
+    try testing.expect(std.mem.startsWith(u8, log.written(), error_prefix));
+    const rejected = try std.json.parseFromSliceLeaky(Value, a, log.written()[error_prefix.len..], .{});
+    try testing.expectEqual(@as(i64, 4096), field(rejected, "requested_max_tokens").integer);
+    try testing.expectEqual(.null, field(rejected, "finish_reason"));
+    try testing.expectEqualStrings("context_length_exceeded", field(rejected, "failure").string);
 }
 
 test "server checkpoint templates receive reasoning effort alongside tools" {

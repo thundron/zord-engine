@@ -26,12 +26,28 @@ const max_tools = 64;
 pub const Observation = struct {
     status: std.http.Status = .ok,
     prompt_tokens: usize = 0,
-    prefix_hit: bool = false,
+    prefix_matched_tokens: usize = 0,
+    prefix_cache_skipped: ?inference.PrefixBudgetSkip = null,
+    prefill_elapsed: f64 = 0,
+    prefill_tok_per_s: f64 = 0,
+    requested_max_tokens: ?usize = null,
+    finish_reason: ?[]const u8 = null,
     ttft: f64 = 0,
     generated: usize = 0,
     decode_tps: f64 = 0,
     tool_calls: usize = 0,
     failure: ?[]const u8 = null,
+    on_start: ?StartObserver = null,
+
+    pub const Start = struct {
+        inference: inference.Start,
+        stream: bool,
+        tools: bool,
+    };
+    pub const StartObserver = struct {
+        context: *const anyopaque,
+        notify: *const fn (*const anyopaque, Start) void,
+    };
 
     fn reject(obs: *Observation, req: *HttpRequest, style: ErrorStyle, f: Failure) !void {
         obs.status = f.status;
@@ -560,7 +576,7 @@ const Validator = struct {
             else => unreachable,
         };
         if (route == .messages and field(data, key) == .null) return v.fail(key, "max_tokens is required.");
-        const n = try v.count(data, key, 256, 1, max_tokens);
+        const n = try v.count(data, key, 4096, 1, max_tokens);
         const thinking = try v.thinkingMode(data, route);
         const fmt = switch (route) {
             .chat => field(data, "response_format"),
@@ -1726,33 +1742,51 @@ fn ServiceType(comptime T: type) type {
     };
 }
 
-fn observeGeneration(obs: *Observation, prompt: usize, generated: usize, stats: anytype) void {
+fn observeGeneration(obs: *Observation, prompt: usize, generated: usize, stats: inference.Stats, finish: ?inference.Finish) void {
     obs.prompt_tokens = prompt;
-    obs.prefix_hit = stats.prefix_hit;
+    obs.prefix_matched_tokens = stats.prefix_matched_tokens;
+    obs.prefix_cache_skipped = stats.prefix_cache_skipped;
+    obs.prefill_elapsed = stats.prefill_elapsed;
+    obs.prefill_tok_per_s = if (stats.prefill_elapsed > 0) @as(f64, @floatFromInt(stats.prefilled_tokens)) / stats.prefill_elapsed else 0;
+    obs.finish_reason = if (finish) |f| @tagName(f) else null;
     obs.ttft = stats.ttft;
     obs.generated = generated;
     const decode = stats.elapsed - stats.ttft;
     obs.decode_tps = if (decode > 0) @as(f64, @floatFromInt(generated -| 1)) / decode else 0;
 }
 
+const GenerationStart = struct {
+    observer: Observation.StartObserver,
+    stream: bool,
+    tools: bool,
+
+    fn notify(ctx: *const anyopaque, start: inference.Start) void {
+        const self: *const GenerationStart = @ptrCast(@alignCast(ctx));
+        self.observer.notify(self.observer.context, .{ .inference = start, .stream = self.stream, .tools = self.tools });
+    }
+};
+
 fn serveGeneration(io: std.Io, a: Allocator, service: anytype, req: *HttpRequest, route: Route, opts: GenerationOptions, control: ?*inference.Control, obs: *Observation) !void {
-    const meta = try Meta.init(io, a, service.model_id, route, opts.request);
+    const r = opts.request;
+    obs.requested_max_tokens = r.max_tokens;
+    const meta = try Meta.init(io, a, service.model_id, route, r);
     var usage: inference.ContextUsage = .{};
     var sse: Sse = .{ .route = route, .req = req, .meta = meta, .include_usage = opts.include_usage, .usage = &usage, .control = control, .obs = obs };
     var parser = OutputParser.init(a, meta, opts, service.model_family, if (opts.stream) &sse else null, obs);
-    const r = opts.request;
     var progress: inference.Progress = .{};
     var request = r;
     request.control = control;
     request.context_usage = &usage;
     request.progress = &progress;
+    const start: ?GenerationStart = if (obs.on_start) |observer| .{ .observer = observer, .stream = opts.stream, .tools = r.tools != null } else null;
+    if (start) |*event| request.on_start = .{ .context = event, .notify = GenerationStart.notify };
     const result = service.generate(a, request, if (opts.stream and !r.json_object) .{
         .context = &parser,
         .write = OutputParser.write,
         .start = if (r.tools != null) OutputParser.start else null,
         .idle = OutputParser.idle,
     } else null) catch |err| {
-        observeGeneration(obs, usage.prompt_tokens, progress.completion_tokens, progress.stats);
+        observeGeneration(obs, usage.prompt_tokens, progress.completion_tokens, progress.stats, progress.finish_reason);
         return generationFailure(&sse, parser.callback_error orelse err);
     };
     const tokens: Tokens = .{ .input = result.prompt_tokens, .output = result.completion_tokens };
@@ -1760,9 +1794,10 @@ fn serveGeneration(io: std.Io, a: Allocator, service: anytype, req: *HttpRequest
         .stop => .stop,
         .length => .length,
     };
-    observeGeneration(obs, tokens.input, tokens.output, result.stats);
+    observeGeneration(obs, tokens.input, tokens.output, result.stats, result.finish_reason);
     if (parser.callback_error) |err| return generationFailure(&sse, err);
     const output = finishOutput(&parser, r.json_object, result.text) catch |err| return generationFailure(&sse, err);
+    obs.finish_reason = chatStop(reason, output.calls.len != 0);
     if (opts.stream) return sse.finish(a, output, reason, tokens) catch |err| generationFailure(&sse, err);
     try nonStreaming(a, req, route, meta, output, reason, tokens);
 }
@@ -2015,14 +2050,16 @@ test "server HTTP observation distinguishes context rejection before and after S
             .obs = &obs,
         };
         if (committed) try sse.keepalive();
-        observeGeneration(&obs, usage.prompt_tokens, 3, inference.Stats{ .prefix_hit = true, .ttft = 0.125, .elapsed = 0.375 });
+        observeGeneration(&obs, usage.prompt_tokens, 3, .{ .prefix_matched_tokens = 20, .prefilled_tokens = 21, .prefill_elapsed = 0.0625, .ttft = 0.125, .elapsed = 0.375 }, null);
         try generationFailure(&sse, error.ContextLengthExceeded);
         try t.expectEqual(if (committed) std.http.Status.ok else .bad_request, obs.status);
         try t.expectEqualStrings("context_length_exceeded", obs.failure.?);
         try t.expectEqual(usage.prompt_tokens, obs.prompt_tokens);
         try t.expectEqual(@as(usize, 3), obs.generated);
         try t.expectEqual(@as(f64, 8), obs.decode_tps);
-        try t.expect(obs.prefix_hit);
+        try t.expectEqual(@as(usize, 20), obs.prefix_matched_tokens);
+        try t.expectEqual(@as(f64, 336), obs.prefill_tok_per_s);
+        try t.expectEqual(null, obs.finish_reason);
         const wire = w.written();
         try t.expect(starts(wire, if (committed) "HTTP/1.1 200 " else "HTTP/1.1 400 "));
         try t.expectEqual(committed, std.mem.find(u8, wire, ": keepalive\n\n") != null);

@@ -63,6 +63,18 @@ pub const Request = struct {
     control: ?*Control = null,
     context_usage: ?*ContextUsage = null,
     progress: ?*Progress = null,
+    on_start: ?StartObserver = null,
+};
+pub const Start = struct {
+    prompt_tokens: usize,
+    prefix_matched_tokens: usize,
+    max_tokens: usize,
+};
+/// Runs once on the inference thread, after prefix restore and before uncached
+/// prefill. The context must live through generate() and be safe on that thread.
+pub const StartObserver = struct {
+    context: *const anyopaque,
+    notify: *const fn (*const anyopaque, Start) void,
 };
 pub const Sink = struct {
     context: *anyopaque,
@@ -70,9 +82,20 @@ pub const Sink = struct {
     start: ?*const fn (*anyopaque) anyerror!void = null,
     idle: ?*const fn (*anyopaque) anyerror!void = null,
 };
-pub const Stats = struct { ttft: f64 = 0, elapsed: f64 = 0, accepted: usize = 0, proposed: usize = 0, prefix_hit: bool = false };
-pub const Progress = struct { completion_tokens: usize = 0, stats: Stats = .{} };
+pub const PrefixBudgetSkip = Backend.PrefixBudgetSkip;
+pub const Stats = struct {
+    ttft: f64 = 0,
+    elapsed: f64 = 0,
+    accepted: usize = 0,
+    proposed: usize = 0,
+    prefix_matched_tokens: usize = 0,
+    prefix_cache_skipped: ?PrefixBudgetSkip = null,
+    prefilled_tokens: usize = 0,
+    // Seconds spent processing uncached prefill slices, excluding cache I/O.
+    prefill_elapsed: f64 = 0,
+};
 pub const Finish = enum { stop, length };
+pub const Progress = struct { completion_tokens: usize = 0, stats: Stats = .{}, finish_reason: ?Finish = null };
 pub const Result = struct {
     text: []const u8,
     prompt_tokens: usize,
@@ -338,7 +361,7 @@ pub const Service = struct {
             .arena = std.heap.ArenaAllocator.init(self.a),
             .started = started,
             .ids = ids,
-            .kind = .{ .generation = .{ .sampling = opts, .limit = limit, .stops = request.stop, .media = if (prepared) |*p| p else null, .streaming = sink != null } },
+            .kind = .{ .generation = .{ .sampling = opts, .limit = limit, .stops = request.stop, .media = if (prepared) |*p| p else null, .streaming = sink != null, .on_start = request.on_start } },
         };
         defer job.arena.deinit();
         if (sink) |s| if (s.start) |start| start(s.context) catch |err| {
@@ -347,9 +370,9 @@ pub const Service = struct {
         };
         const submitted = self.submit(&job, sink);
         const gen = &job.kind.generation;
-        if (request.progress) |progress| progress.* = .{ .completion_tokens = gen.count, .stats = gen.stats };
+        if (request.progress) |progress| progress.* = .{ .completion_tokens = gen.count, .stats = gen.stats, .finish_reason = gen.finish };
         try submitted;
-        return .{ .text = try a.dupe(u8, gen.text.bytes.items), .prompt_tokens = ids.len, .completion_tokens = gen.count, .finish_reason = gen.finish, .stats = gen.stats };
+        return .{ .text = try a.dupe(u8, gen.text.bytes.items), .prompt_tokens = ids.len, .completion_tokens = gen.count, .finish_reason = gen.finish.?, .stats = gen.stats };
     }
 
     pub fn embed(self: *Service, a: Allocator, input: []const u8) !Embedding {
@@ -568,32 +591,28 @@ pub const Service = struct {
                 .generation => |gen| gen.output(),
             };
             const media = if (job.kind == .generation) job.kind.generation.media else null;
-            if (job.cursor == 0 and media == null) {
-                job.cursor = try self.model.restorePrefix(lane, job.ids, out);
-                if (job.cursor != 0) {
-                    self.queue.recordPrefixHit();
-                    if (job.kind == .generation) job.kind.generation.stats.prefix_hit = true;
+            if (job.cursor == 0) {
+                if (media == null) job.cursor = try self.model.restorePrefix(lane, job.ids, out);
+                if (job.cursor != 0) self.queue.recordPrefixHit();
+                if (job.kind == .generation) {
+                    const gen = &job.kind.generation;
+                    gen.stats.prefix_matched_tokens = job.cursor;
+                    if (gen.on_start) |observer| observer.notify(observer.context, .{
+                        .prompt_tokens = job.ids.len,
+                        .prefix_matched_tokens = job.cursor,
+                        .max_tokens = gen.limit,
+                    });
                 }
             }
-            const end = @min(job.cursor + std.math.clamp(self.prefill_chunk, 1, default_prefill_chunk), job.ids.len);
-            if (media) |visual| {
-                job.cursor = try self.prefillVisual(job, lane, visual, end, out);
-            } else while (job.cursor < end) {
-                if (self.cancelled(job)) return error.Canceled;
-                // Native GPU dispatches may be smaller than a serving slice.
-                // Put a cancellation point at that boundary too. Qwen Vulkan's
-                // row matrix takes at most 64 rows per submission.
-                const native_end = switch (self.model.data) {
-                    .metal => @min(end, job.cursor + @import("qwen4_native.zig").max_prefill_chunk),
-                    .vulkan => @min(end, job.cursor + 64),
-                    else => end,
-                };
-                try self.model.prefill(lane, job.ids[job.cursor..native_end], if (native_end == job.ids.len) out else .none);
-                job.cursor = native_end;
-            }
+            if (job.cursor < job.ids.len) try self.prefillSlice(job, lane, media, out);
             if (self.cancelled(job)) return error.Canceled;
             if (job.cursor < job.ids.len) return false;
-            if (media == null) self.model.rememberPrefix(lane, job.ids, out);
+            if (media == null) {
+                // Best-effort cache write, but report a budget rejection on the request.
+                const outcome = self.model.rememberPrefix(lane, job.ids, out) catch .disabled;
+                if (outcome == .skipped_budget and job.kind == .generation)
+                    job.kind.generation.stats.prefix_cache_skipped = outcome.skipped_budget;
+            }
             switch (job.kind) {
                 .embedding => {
                     const h = try self.model.hidden(a, lane);
@@ -637,6 +656,32 @@ pub const Service = struct {
         if (gen.draft) |*draft| try draft.commit(&.{token});
         job.advance = .{ .lane = lane, .token = token, .output = gen.output() };
         return false;
+    }
+
+    fn prefillSlice(self: *Service, job: *Job, lane: usize, media: ?*const Visual, out: Backend.Output) !void {
+        const initial = job.cursor;
+        const stats = if (job.kind == .generation) &job.kind.generation.stats else null;
+        const start = if (stats != null) Clock.now(self.queue.io, .awake) else undefined;
+        defer if (stats) |s| {
+            s.prefilled_tokens += job.cursor - initial;
+            s.prefill_elapsed += seconds(start, Clock.now(self.queue.io, .awake));
+        };
+        const end = @min(job.cursor + std.math.clamp(self.prefill_chunk, 1, default_prefill_chunk), job.ids.len);
+        if (media) |visual| {
+            job.cursor = try self.prefillVisual(job, lane, visual, end, out);
+        } else while (job.cursor < end) {
+            if (self.cancelled(job)) return error.Canceled;
+            // Native GPU dispatches may be smaller than a serving slice.
+            // Put a cancellation point at that boundary too. Qwen Vulkan's
+            // row matrix takes at most 64 rows per submission.
+            const native_end = switch (self.model.data) {
+                .metal => @min(end, job.cursor + @import("qwen4_native.zig").max_prefill_chunk),
+                .vulkan => @min(end, job.cursor + 64),
+                else => end,
+            };
+            try self.model.prefill(lane, job.ids[job.cursor..native_end], if (native_end == job.ids.len) out else .none);
+            job.cursor = native_end;
+        }
     }
 
     // Expand media before sizing the context: one text placeholder can become
@@ -755,13 +800,14 @@ const Generation = struct {
     stops: []const []const u8,
     media: ?*const Visual,
     streaming: bool,
+    on_start: ?StartObserver,
     text: stream.Text = .{},
     next: u32 = undefined,
     count: usize = 0,
     random: std.Random.DefaultPrng = std.Random.DefaultPrng.init(42),
     stats: Stats = .{},
     last: ?Clock = null,
-    finish: Finish = .length,
+    finish: ?Finish = null,
     draft: ?speculative.Drafter = null,
 
     fn output(self: Generation) Backend.Output {
