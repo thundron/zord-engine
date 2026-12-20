@@ -63,7 +63,8 @@ uint align_window(uint a, uint b, uint shift) {
 
 uint state_code(uint a, uint b, uint c, uint end) {
     if (end <= 16u) return a >> (16u - end);
-    if (end <= 48u) return (a << (end - 16u)) | (b >> (48u - end));
+    if (end < 48u) return (a << (end - 16u)) | (b >> (48u - end));
+    if (end == 48u) return b;
     // The aligned stream ends at or before bit 64 for all indexed rates.
     return (b << (end - 48u)) | (c >> (80u - end));
 }
@@ -161,15 +162,18 @@ mat4 tile_group_dots(uint slot, Projection p, uint n, uint tile, uvec4 rows, uin
     return acc;
 }
 
-// The rates used by the Nano routed bank are uniform across the workgroup.
-// glslang inlines the selected loop and removes dynamic bit-selection for
-// these constant windows; keep the generic variant for other EXL3 banks.
+// The rate comes from this expert's projection, uniform across the group
+// but not necessarily across the bank or between gate/up and down. Specialize
+// Qwen's routed rates; retain the generic path for other indexed EXL3 callers.
 #define INDEXED_RATE_DISPATCH(DOT) \
     switch (p.p) { \
+        case 2u: return DOT(2u); \
         case 3u: return DOT(3u); \
         case 4u: return DOT(4u); \
         case 5u: return DOT(5u); \
         case 6u: return DOT(6u); \
+        case 7u: return DOT(7u); \
+        case 8u: return DOT(8u); \
         default: return DOT(p.p); \
     }
 

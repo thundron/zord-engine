@@ -1,16 +1,28 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "qwen_nano.glsl"
+#ifdef QSA_KV_BITS
+#include "qwen_nano_qsa_kv.glsl"
+#endif
 
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) readonly buffer QueryGate { float qg[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Key { float k[]; };
 layout(std430, set = 0, binding = 2) readonly buffer Value { float v[]; };
 layout(std430, set = 0, binding = 3) readonly buffer Norms { float norm[]; }; // Q followed by K
+// Per row: one angle per rotary pair, then the bitwise uint KV index.
+// The host supplies scalar RoPE angles or selects interleaved T/H/W axes
+// before upload, so Q/K rotation and physical cache addressing stay branchless
+// with respect to the positional mode.
 layout(std430, set = 0, binding = 4) readonly buffer Phase { float phase[]; };
 layout(std430, set = 0, binding = 5) writeonly buffer QueryRot { float q_rot[]; };
+#ifdef QSA_KV_BITS
+layout(std430, set = 0, binding = 6) writeonly buffer KeyCache { uint k_cache[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer ValueCache { uint v_cache[]; };
+#else
 layout(std430, set = 0, binding = 6) writeonly buffer KeyCache { float k_cache[]; };
 layout(std430, set = 0, binding = 7) writeonly buffer ValueCache { float v_cache[]; };
+#endif
 
 layout(push_constant) uniform Params { uint phase_words; } pc;
 
@@ -25,9 +37,78 @@ float normalize_at(bool query, uint base, uint d, float inv_rms) {
     return bf16_round(input_at(query, base, d) * inv_rms * (1.0 + norm[weight]));
 }
 
+#ifdef QSA_KV_BITS
+shared vec2 peaks[64];
+
+float normalized_key(uint base, uint d, float inv_rms) {
+    precise float x = (k[base + d] * inv_rms) * (1.0 + norm[QSA_WIDTH + d]);
+    return bf16_round(x);
+}
+
+float rotated_key(uint base, uint d, uint phase_at, float inv_rms) {
+    float x = normalized_key(base, d, inv_rms);
+    const uint half_rot = QSA_ROTARY / 2u;
+    if (d >= QSA_ROTARY) return x;
+    bool upper = d >= half_rot;
+    uint f = d % half_rot;
+    float other = normalized_key(base, upper ? f : f + half_rot, inv_rms);
+    float c = cos(phase[phase_at + f]), s = sin(phase[phase_at + f]);
+    precise float rotated = x * c + (upper ? other : -other) * s;
+    return bf16_round(rotated);
+}
+
+vec2 kv_scale(vec2 amax) {
+    return vec2(bf16_round(amax.x / float(QSA_KV_LIMIT)), bf16_round(amax.y / float(QSA_KV_LIMIT)));
+}
+
+// Only KV workgroups call this; all lanes participate in the barriers. A lane
+// owns one whole code word in each buffer, and the first lane of each pair
+// of groups also owns their shared scale word. No subword writes or atomics.
+void pack_kv(uint base, uint cache_base, uint phase_at, float inv_rms, uint lane) {
+    const uint group_words = QSA_KV_GROUP_VALUES / QSA_KV_CODES_PER_WORD;
+    bool active_word = lane < QSA_WIDTH / QSA_KV_CODES_PER_WORD;
+    uint d = lane * QSA_KV_CODES_PER_WORD;
+    vec2 samples[QSA_KV_CODES_PER_WORD];
+    vec2 peak = vec2(0.0);
+    if (active_word) {
+        for (uint i = 0u; i < QSA_KV_CODES_PER_WORD; ++i) {
+            samples[i] = vec2(rotated_key(base, d + i, phase_at, inv_rms), bf16_round(v[base + d + i]));
+            peak = max(peak, abs(samples[i]));
+        }
+    }
+    peaks[lane] = peak;
+    barrier();
+    for (uint stride = group_words / 2u; stride > 0u; stride >>= 1u) {
+        if (lane % group_words < stride) peaks[lane] = max(peaks[lane], peaks[lane + stride]);
+        barrier();
+    }
+    if (active_word) {
+        vec2 scale = kv_scale(peaks[lane - lane % group_words]);
+        if (lane % (2u * group_words) == 0u) {
+            uint scale_idx = cache_base + qsa_kv_scale_offset(d);
+            vec2 next_scale = kv_scale(peaks[lane + group_words]);
+            uvec2 packed_scales = (floatBitsToUint(scale) >> 16u) | (floatBitsToUint(next_scale) & 0xffff0000u);
+            k_cache[scale_idx] = packed_scales.x;
+            v_cache[scale_idx] = packed_scales.y;
+        }
+        uvec2 packed = uvec2(0u);
+        for (uint i = 0u; i < QSA_KV_CODES_PER_WORD; ++i) {
+            packed |= uvec2(qsa_kv_encode(samples[i].x, scale.x), qsa_kv_encode(samples[i].y, scale.y)) << (i * QSA_KV_BITS);
+        }
+        uint code_idx = cache_base + qsa_kv_code_offset(d);
+        k_cache[code_idx] = packed.x;
+        v_cache[code_idx] = packed.y;
+    }
+}
+#endif
+
 void store(bool query, uint base, uint d, float x) {
+#ifdef QSA_KV_BITS
+    q_rot[base + d] = x;
+#else
     if (query) q_rot[base + d] = x;
     else k_cache[base + d] = x;
+#endif
 }
 
 void main() {
@@ -38,15 +119,25 @@ void main() {
     uint row = gl_WorkGroupID.y;
     uint base = (query ? (row * QSA_HEADS + head) * 2u : row * QSA_KV_HEADS + head) * QSA_WIDTH;
     uint phase_at = row * pc.phase_words;
+#ifdef QSA_KV_BITS
+    uint capacity = min(uint(k_cache.length()), uint(v_cache.length())) / QSA_KV_TOKEN_WORDS;
+#else
     uint capacity = min(uint(k_cache.length()), uint(v_cache.length())) / (QSA_KV_HEADS * QSA_WIDTH);
+#endif
     uint pos = min(floatBitsToUint(phase[phase_at + QSA_ROTARY / 2u]), capacity - 1u);
+#ifdef QSA_KV_BITS
+    uint out_base = (row * QSA_HEADS + head) * QSA_WIDTH;
+#else
     uint out_base = (query ? row * QSA_HEADS + head : pos * QSA_KV_HEADS + head) * QSA_WIDTH;
+#endif
 
     float squares = 0.0;
     for (uint d = lane; d < QSA_WIDTH; d += 64u) {
         float x = input_at(query, base, d);
         squares = fma(x, x, squares);
+#ifndef QSA_KV_BITS
         if (!query) v_cache[out_base + d] = v[base + d];
+#endif
     }
     sums[lane] = squares;
     barrier();
@@ -55,6 +146,12 @@ void main() {
         barrier();
     }
     float inv_rms = inversesqrt(sums[0] / float(QSA_WIDTH) + 1e-6);
+#ifdef QSA_KV_BITS
+    if (!query) {
+        pack_kv(base, qsa_kv_head_base(pos, head), phase_at, inv_rms, lane);
+        return;
+    }
+#endif
     const uint half_rot = QSA_ROTARY / 2u;
     if (lane < half_rot) {
         float lo = normalize_at(query, base, lane, inv_rms);

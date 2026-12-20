@@ -131,6 +131,10 @@ const Kernel = enum {
     exl3_shared_decode_down,
     exl3_shared_rows_dot,
     exl3_shared_rows_down,
+    exl3_shared_mma_had,
+    exl3_shared_mma_gate_up,
+    exl3_shared_mma_act,
+    exl3_shared_mma_down,
     qwen4_head_bf16,
     qwen4_head_q6_vec,
     qwen4_head_q8_vec,
@@ -145,16 +149,24 @@ const Kernel = enum {
     exl3_project,
     exl3_out_dot,
     exl3_out_pair_dot,
+    exl3_out_had,
+    exl3_out_mma,
     exl3_out_finish,
     exl3_project_group,
     exl3_dense_input_had,
     exl3_dense_input_dot,
+    exl3_dense_input_mma,
     exl3_moe_gate,
     exl3_moe_down,
     exl3_moe_rows_prepare,
     exl3_moe_rows_gate,
     exl3_moe_rows_activate,
     exl3_moe_rows_down,
+    exl3_moe_mma_bucket,
+    exl3_moe_mma_prepare,
+    exl3_moe_mma_gate,
+    exl3_moe_mma_activate,
+    exl3_moe_mma_down,
     exl3_moe_merge,
 };
 
@@ -1343,7 +1355,7 @@ pub const Engine = struct {
                 .qsa => |q| .{ q.input, q.out, @as(usize, q_width) },
             };
             const r = &self.rows;
-            self.projectGroup(enc, group, work.x, r.raw, rows);
+            self.projectGroup(enc, group, work.x, r.raw, rows, false);
             if (layer.attention == .gdn) self.rowsGemv(enc, work.x, layer.attention.gdn.ba, work.ba, hidden, 2 * value_heads, rows);
             var previous: []const speculative.NodeIndex = &.{};
             for (tree.nodes(), chains, 0..) |node, *chain, i| {
@@ -1384,9 +1396,9 @@ pub const Engine = struct {
                 }
                 previous = ancestors;
             }
-            self.encodeRowsProjection(enc, project_out, work.delta, rows);
+            self.encodeRowsProjection(enc, project_out, work.delta, rows, false);
             self.encodeSpeculativeHc(enc, work, rows, layer.mlp_hc, h, work.x, work.inject, h_next);
-            self.encodeRowsMoe(enc, layer, work.x, work.delta, rows);
+            self.encodeRowsMoe(enc, layer, work.x, work.delta, rows, false);
             self.launch(enc, .qwen4_rows_residual, &.{ h_next, work.delta, work.inject }, words(.{ hidden, streams }), 128, .{ .width = div(hc_width, 128), .height = rows });
         }
         self.encodeSpeculativeHc(enc, work, rows, self.final_hc, work.h[layers % 2], work.head_x, work.inject, null);
@@ -1626,7 +1638,7 @@ pub const Engine = struct {
         if (isProfiling(@TypeOf(graph))) for (group.params.projections[0..group.params.count]) |p| {
             bytes += matrixBytes(p.matrix, p.k, p.n);
         };
-        self.projectGroup(try graph.stage(input_stage, bytes), group, x, s.attn_raw, 1);
+        self.projectGroup(try graph.stage(input_stage, bytes), group, x, s.attn_raw, 1, false);
         switch (layer.attention) {
             .gdn => |g| try self.encodeGdn(graph, g, at.lane, x, s.attn_raw),
             .qsa => |q| {
@@ -1670,12 +1682,13 @@ pub const Engine = struct {
                     self.encodePleTail(enc, self.ple.tail[at.lane], @intCast(at.position), sub(h, u16, i * hc_width), sub(r.normed, u16, i * hc_width), sub(r.ctx, u16, i * hidden));
                 }
             }
-            self.encodeRowsHc(enc, m, layer.attn_hc, h, r.gate, null, plan.active == null);
+            const causal = plan.active == null;
+            self.encodeRowsHc(enc, m, layer.attn_hc, h, r.gate, null, causal);
             const group, const project_out = switch (layer.attention) {
                 .gdn => |g| .{ g.input, g.out },
                 .qsa => |q| .{ q.input, q.out },
             };
-            self.projectGroup(enc, group, r.x, r.raw, m);
+            self.projectGroup(enc, group, r.x, r.raw, m, causal);
             if (layer.attention == .gdn)
                 self.rowsGemv(enc, r.x, layer.attention.gdn.ba, r.ba, hidden, 2 * value_heads, m);
             if (layer.attention == .gdn) {
@@ -1707,9 +1720,9 @@ pub const Engine = struct {
                     self.launch(enc, .qwen4_qsa_online, &bindings, params, 128, .{ .width = q_heads, .height = m });
                 }
             }
-            self.encodeRowsProjection(enc, project_out, r.delta, m);
-            self.encodeRowsHc(enc, m, layer.mlp_hc, h, r.inject, h_next, plan.active == null);
-            self.encodeRowsMoe(enc, layer, r.x, r.delta, m);
+            self.encodeRowsProjection(enc, project_out, r.delta, m, causal);
+            self.encodeRowsHc(enc, m, layer.mlp_hc, h, r.inject, h_next, causal);
+            self.encodeRowsMoe(enc, layer, r.x, r.delta, m, causal);
             self.launch(enc, .qwen4_rows_residual, &.{ h_next, r.delta, r.inject }, words(.{ hidden, streams }), 128, .{ .width = div(hc_width, 128), .height = m });
         }
         const h = r.h[layers % 2];
@@ -1749,51 +1762,102 @@ pub const Engine = struct {
         self.launch(enc, .qwen4_gdn_rows_post, &.{ r.gdn_y, r.raw, g.norm, r.ctx }, params, 32, grid);
     }
 
-    fn encodeRowsProjection(self: *const Engine, enc: metal.Encoder, proj: Proj, out: B, rows: u32) void {
+    fn encodeRowsProjection(self: *const Engine, enc: metal.Encoder, proj: Proj, out: B, rows: u32, causal: bool) void {
         const r = &self.rows;
         if (canSplitOutput(proj)) {
             // The routed dots slab is dead until the MoE gates below.
             const params: extern struct { proj: exl3.ProjectionParams, rows: u32 } = .{ .proj = proj.params, .rows = rows };
-            self.launch(enc, .exl3_out_pair_dot, &.{ r.ctx, proj.shard, r.expert_dots }, params, 256, .{ .width = hidden / 128, .height = 4, .depth = div(rows, 2) });
-            self.launch(enc, .exl3_out_finish, &.{ r.expert_dots, proj.shard, out }, proj.params, 32, .{ .width = hidden / 128, .height = rows });
+            if (causal and self.matrix_prefill and rows >= 4) {
+                self.launch(enc, .exl3_out_had, &.{ r.ctx, proj.shard, r.expert_dots }, params, 32, .{ .width = proj.params.k / 128, .height = rows });
+                self.launch(enc, .exl3_out_mma, &.{ r.expert_dots, proj.shard, out }, params, 256, .{ .width = hidden / 128, .height = div(rows, 32) });
+            } else {
+                self.launch(enc, .exl3_out_pair_dot, &.{ r.ctx, proj.shard, r.expert_dots }, params, 256, .{ .width = hidden / 128, .height = 4, .depth = div(rows, 2) });
+                self.launch(enc, .exl3_out_finish, &.{ r.expert_dots, proj.shard, out }, proj.params, 32, .{ .width = hidden / 128, .height = rows });
+            }
         } else {
-            self.projectGroup(enc, groupProjections(&.{proj}) catch unreachable, r.ctx, out, rows);
+            self.projectGroup(enc, groupProjections(&.{proj}) catch unreachable, r.ctx, out, rows, causal);
         }
     }
 
-    fn encodeRowsMoe(self: *const Engine, enc: metal.Encoder, l: *const Layer, x: B, out: B, m: u32) void {
+    fn encodeRowsMoe(self: *const Engine, enc: metal.Encoder, l: *const Layer, x: B, out: B, m: u32, causal: bool) void {
         const r = &self.rows;
         self.launch(enc, .qwen4_rows_gemv_f32, &.{ x, l.router, r.route_logits }, words(.{ hidden, experts, m }), 64, .{ .width = div(experts, 2), .height = div(m, 4) });
         self.launch(enc, .qwen4_router_topk, &.{ r.route_logits, r.route_ids, r.route_weights }, words(.{ experts, top_k, 1 }), 32 * div(experts, 128), .{ .width = m });
 
-        // Shared weights are identical across prompt rows and batch lanes.
-        const shared_height = div(m, 4);
-        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_rows_dot)]);
-        enc.setBuffer(0, x);
-        enc.setBuffer(1, l.shared_shard);
-        enc.setBytes(2, std.mem.asBytes(&l.shared_params));
-        enc.setBuffer(3, l.shared_scalar);
-        enc.setBuffer(4, r.expert_dots);
-        enc.setBytes(5, std.mem.asBytes(&m));
-        enc.dispatchGroups(.{ .width = exl3.SharedParams.dot_groups, .height = shared_height }, .{ .width = 128 });
-        enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_rows_down)]);
-        enc.setBuffer(0, r.expert_dots);
-        enc.setBuffer(1, l.shared_shard);
-        enc.setBytes(2, std.mem.asBytes(&l.shared_params));
-        enc.setBuffer(3, r.shared_out);
-        enc.setBytes(4, std.mem.asBytes(&m));
-        enc.dispatchGroups(.{ .width = exl3.SharedParams.down_groups, .height = shared_height }, .{ .width = 512 });
-
         comptime std.debug.assert(hidden == 2048 and intermediate == 512 and top_k == 8 and experts == 256 and ex_moe.parts() == 4);
         comptime std.debug.assert(top_k * 4 <= experts); // one uint4 per route in the logits slab
-        // The serial encoder orders the scratch reuse: logits are dead
-        // after top-k, and down can overwrite the rotated gate inputs.
-        const route_groups = r.route_logits;
-        const inputs = r.expert_rows;
-        self.launch(enc, .exl3_moe_rows_prepare, &.{ x, r.route_ids, l.expert_shard, l.expert_desc, inputs, route_groups }, m * top_k, 512, .{ .width = m * top_k });
-        self.launch(enc, .exl3_moe_rows_gate, &.{ inputs, r.route_ids, l.expert_shard, l.expert_desc, route_groups, r.expert_dots }, [0]u32{}, 256, .{ .width = intermediate / 64, .height = top_k, .depth = ex_moe.parts() * m });
-        self.launch(enc, .exl3_moe_rows_activate, &.{ r.expert_dots, r.route_ids, l.expert_shard, l.expert_desc }, [0]u32{}, 128, .{ .width = top_k, .height = m });
-        self.launch(enc, .exl3_moe_rows_down, &.{ r.expert_dots, r.route_ids, l.expert_shard, l.expert_desc, r.route_weights, r.expert_rows, route_groups }, [0]u32{}, 256, .{ .width = hidden / 128, .height = top_k, .depth = m });
+        const use_mma = causal and self.matrix_prefill and m >= 4;
+        if (use_mma) {
+            // Shared weights are identical across prompt rows: use 16x128 MMA.
+            enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_mma_had)]);
+            enc.setBuffer(0, x);
+            enc.setBuffer(1, l.shared_shard);
+            enc.setBytes(2, std.mem.asBytes(&l.shared_params));
+            enc.setBuffer(3, l.shared_scalar);
+            enc.setBuffer(4, r.expert_dots);
+            enc.setBytes(5, std.mem.asBytes(&m));
+            enc.dispatchGroups(.{ .width = hidden / 128, .height = m, .depth = 3 }, .{ .width = 32 });
+
+            enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_mma_gate_up)]);
+            enc.setBuffer(0, l.shared_shard);
+            enc.setBytes(1, std.mem.asBytes(&l.shared_params));
+            enc.setBuffer(2, r.expert_dots);
+            enc.setBytes(3, std.mem.asBytes(&m));
+            enc.dispatchGroups(.{ .width = 2 * intermediate / 128, .height = div(m, 32) }, .{ .width = 256 });
+
+            enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_mma_act)]);
+            enc.setBuffer(0, l.shared_shard);
+            enc.setBytes(1, std.mem.asBytes(&l.shared_params));
+            enc.setBuffer(2, r.expert_dots);
+            enc.setBytes(3, std.mem.asBytes(&m));
+            enc.dispatchGroups(.{ .width = m }, .{ .width = 128 });
+
+            enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_mma_down)]);
+            enc.setBuffer(0, r.expert_dots);
+            enc.setBuffer(1, l.shared_shard);
+            enc.setBytes(2, std.mem.asBytes(&l.shared_params));
+            enc.setBuffer(3, r.shared_out);
+            enc.setBytes(4, std.mem.asBytes(&m));
+            enc.dispatchGroups(.{ .width = hidden / 128, .height = div(m, 32) }, .{ .width = 256 });
+
+            // Routed MoE: bucket routes by expert into 16-row MMA tiles.
+            const slots = m * top_k;
+            const max_tiles = @min(slots, experts + slots / 16);
+            const bucket_buf = r.route_logits;
+            const inputs = r.expert_rows;
+            self.launch(enc, .exl3_moe_mma_bucket, &.{ r.route_ids, bucket_buf }, slots, 256, .{ .width = 1 });
+            self.launch(enc, .exl3_moe_mma_prepare, &.{ x, r.route_ids, l.expert_shard, l.expert_desc, bucket_buf, inputs }, [0]u32{}, 512, .{ .width = slots });
+            self.launch(enc, .exl3_moe_mma_gate, &.{ inputs, l.expert_shard, l.expert_desc, bucket_buf, r.expert_dots }, [0]u32{}, 256, .{ .width = 2 * intermediate / 128, .height = max_tiles });
+            self.launch(enc, .exl3_moe_mma_activate, &.{ r.expert_dots, r.route_ids, l.expert_shard, l.expert_desc, bucket_buf }, [0]u32{}, 128, .{ .width = slots });
+            self.launch(enc, .exl3_moe_mma_down, &.{ r.expert_dots, l.expert_shard, l.expert_desc, r.route_weights, r.expert_rows, bucket_buf }, [0]u32{}, 256, .{ .width = hidden / 128, .height = max_tiles });
+        } else {
+            // Shared weights are identical across prompt rows and batch lanes.
+            const shared_height = div(m, 4);
+            enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_rows_dot)]);
+            enc.setBuffer(0, x);
+            enc.setBuffer(1, l.shared_shard);
+            enc.setBytes(2, std.mem.asBytes(&l.shared_params));
+            enc.setBuffer(3, l.shared_scalar);
+            enc.setBuffer(4, r.expert_dots);
+            enc.setBytes(5, std.mem.asBytes(&m));
+            enc.dispatchGroups(.{ .width = exl3.SharedParams.dot_groups, .height = shared_height }, .{ .width = 128 });
+            enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_shared_rows_down)]);
+            enc.setBuffer(0, r.expert_dots);
+            enc.setBuffer(1, l.shared_shard);
+            enc.setBytes(2, std.mem.asBytes(&l.shared_params));
+            enc.setBuffer(3, r.shared_out);
+            enc.setBytes(4, std.mem.asBytes(&m));
+            enc.dispatchGroups(.{ .width = exl3.SharedParams.down_groups, .height = shared_height }, .{ .width = 512 });
+
+            // The serial encoder orders the scratch reuse: logits are dead
+            // after top-k, and down can overwrite the rotated gate inputs.
+            const route_groups = r.route_logits;
+            const inputs = r.expert_rows;
+            self.launch(enc, .exl3_moe_rows_prepare, &.{ x, r.route_ids, l.expert_shard, l.expert_desc, inputs, route_groups }, m * top_k, 512, .{ .width = m * top_k });
+            self.launch(enc, .exl3_moe_rows_gate, &.{ inputs, r.route_ids, l.expert_shard, l.expert_desc, route_groups, r.expert_dots }, [0]u32{}, 256, .{ .width = intermediate / 64, .height = top_k, .depth = ex_moe.parts() * m });
+            self.launch(enc, .exl3_moe_rows_activate, &.{ r.expert_dots, r.route_ids, l.expert_shard, l.expert_desc }, [0]u32{}, 128, .{ .width = top_k, .height = m });
+            self.launch(enc, .exl3_moe_rows_down, &.{ r.expert_dots, r.route_ids, l.expert_shard, l.expert_desc, r.route_weights, r.expert_rows, route_groups }, [0]u32{}, 256, .{ .width = hidden / 128, .height = top_k, .depth = m });
+        }
         enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_moe_merge)]);
         enc.setBuffer(0, r.expert_rows);
         enc.setBuffer(1, r.shared_out);
@@ -1871,7 +1935,7 @@ pub const Engine = struct {
         enc.dispatchGroups(.{ .width = p.params.n / 128 }, .{ .width = if (p.params.k >= 512) 512 else 256 });
     }
 
-    fn projectGroup(self: *const Engine, enc: metal.Encoder, group: ProjGroup, x: B, out: B, rows: u32) void {
+    fn projectGroup(self: *const Engine, enc: metal.Encoder, group: ProjGroup, x: B, out: B, rows: u32, causal: bool) void {
         var params = group.params;
         params.rows = rows;
         const dense = rows >= 4 and group.params.input_width == hidden and for (params.projections[0..params.count]) |p| {
@@ -1881,7 +1945,11 @@ pub const Engine = struct {
             const rotated = self.rows.expert_dots;
             self.launch(enc, .exl3_dense_input_had, &.{ x, group.shard, rotated }, params, 32, .{ .width = hidden / 128, .height = rows, .depth = params.count });
             enc.synchronize();
-            self.launch(enc, .exl3_dense_input_dot, &.{ rotated, group.shard, out }, params, 512, .{ .width = params.output_width / 128, .height = div(rows, 4) });
+            if (causal and self.matrix_prefill) {
+                self.launch(enc, .exl3_dense_input_mma, &.{ rotated, group.shard, out }, params, 256, .{ .width = params.output_width / 128, .height = div(rows, 64) });
+            } else {
+                self.launch(enc, .exl3_dense_input_dot, &.{ rotated, group.shard, out }, params, 512, .{ .width = params.output_width / 128, .height = div(rows, 4) });
+            }
             return;
         }
         enc.setPipeline(self.pipeline[@backingInt(Kernel.exl3_project_group)]);
@@ -2437,8 +2505,8 @@ test "live Nano Metal vision prefix resume across visual and text suffixes" {
     var engine = try Engine.initBatch(a, device, &model, ids.len + decode_count, 16, 2);
     defer engine.deinit();
     // The full reference and restored suffix use the same chunk boundaries
-    // to compare every state byte, not just the decoded tokens.
-    engine.prefill_chunk = default_prefill_chunk;
+    // (64 divides cutoff = 192) to compare every state byte, not just the decoded tokens.
+    engine.prefill_chunk = 64;
     _ = try engine.prefillVisionLane(&hple, 0, ids[0..visual_end], .{
         .rows = &rows,
         .features = features,

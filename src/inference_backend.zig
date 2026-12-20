@@ -10,6 +10,7 @@ const config = @import("qwen4_config.zig");
 const Hple = @import("hple.zig").Hple;
 const tokenizer = @import("tokenizer.zig");
 const vision = @import("vision_cli.zig");
+const VisionPrompt = @import("qwen4_native.zig").VisionPrompt;
 const speculative = @import("speculative.zig");
 const family = @import("model_family.zig");
 const sampling = @import("sampling.zig");
@@ -32,14 +33,14 @@ pub const Options = struct {
     synthetic: bool = false,
     synthetic_deepseek: bool = false,
     bits: u8 = 16,
-    /// Independent of LM-head precision. Quantized caches are Metal-only.
+    /// Independent of LM-head precision. Qwen4 supports 16-, 8- and 4-bit KV.
     kv_bits: u8 = 16,
     speculation: Speculation = .off,
     vision_enabled: bool = false,
     slots: ?usize = null,
     context: usize = auto_context,
     prefix_cache_size: usize = 0,
-    /// Total Metal prefix snapshot and key budget in MiB (64..131072).
+    /// Total prefix snapshot and key budget in MiB (64..131072).
     prefix_cache_mb: usize = 4096,
     sampling_overrides: sampling.Overrides = .{},
 };
@@ -166,11 +167,11 @@ pub const Backend = struct {
             try self.loadGeneration(io, root, resources.cfg.eos_token_ids);
         } else {
             if (!vulkan.enabled) return error.VulkanDisabledAtBuildTime;
-            if (opt.vision_enabled or opt.prefix_cache_size != 0 or opt.kv_bits != 16) return error.UnsupportedVulkanOption;
             if (opt.speculation == .cascade) return error.MissingNeuralDraftHead;
             if (n != 1 and opt.speculation != .off) return error.UnsupportedBatchOptions;
             self.name = "vulkan";
-            const resources = try Vulkan.open(io, a, opt, n);
+            // On 32-bit Vulkan targets the budget cannot exceed the host address space.
+            const resources = try Vulkan.open(io, a, opt, n, @intCast(@min(prefix_budget_bytes, std.math.maxInt(usize))));
             self.data = .{ .vulkan = resources };
             errdefer resources.close(a);
             self.options.context = resources.engine.capacity;
@@ -248,44 +249,49 @@ pub const Backend = struct {
         }
     }
 
+    /// Both Qwen4 device backends use the same CPU vision preparation.
+    pub fn qwenVisionConfig(self: *const Backend) ?*const config.Config {
+        return switch (self.data) {
+            .metal => |r| if (comptime has_metal) &r.cfg else unreachable,
+            .vulkan => |r| if (comptime vulkan.enabled) &r.cfg else unreachable,
+            else => null,
+        };
+    }
+
     pub fn prefillMedia(self: *Backend, a: Allocator, lane: usize, ids: []const u32, attachment: vision.Sources, max_prompt: usize, output: Output) !usize {
         if (!self.options.vision_enabled) return error.UnsupportedVisionOption;
-        switch (self.data) {
-            .flash_cpu => |engine| {
-                var prepared = try vision.prepareFlash(a, self.options.root.?, engine.graph.config, attachment, ids, max_prompt);
-                defer prepared.deinit(a);
-                try engine.prefillImage(lane, prepared.tokens, prepared.image_start, prepared.features.values, output);
-                return prepared.tokens.len;
-            },
-            .metal => |resources| if (comptime has_metal) {
-                var prepared = try vision.prepareSources(a, self.options.root.?, &resources.cfg, attachment, ids, max_prompt);
-                defer prepared.deinit(a);
-                const target = resources.lane(lane);
-                _ = try target.engine.prefillVisionLane(&resources.hple, target.index, prepared.tokens, prepared.prompt(), output);
-                return prepared.tokens.len;
-            } else unreachable,
-            else => return error.UnsupportedVisionOption,
+        if (self.data == .flash_cpu) {
+            const engine = self.data.flash_cpu;
+            var prepared = try vision.prepareFlash(a, self.options.root.?, engine.graph.config, attachment, ids, max_prompt);
+            defer prepared.deinit(a);
+            try engine.prefillImage(lane, prepared.tokens, prepared.image_start, prepared.features.values, output);
+            return prepared.tokens.len;
         }
+        const cfg = self.qwenVisionConfig() orelse return error.UnsupportedVisionOption;
+        var prepared = try vision.prepareSources(a, self.options.root.?, cfg, attachment, ids, max_prompt);
+        defer prepared.deinit(a);
+        try self.prefillVisionPrompt(lane, prepared.tokens, prepared.prompt(), output);
+        return prepared.tokens.len;
     }
 
     /// Resume using coordinates from the full request, but send only the
     /// feature rows in this suffix and rebase their indices to the suffix.
     pub fn prefillVisionSlice(self: *Backend, a: Allocator, lane: usize, p: *const vision.Prepared, start: usize, end: usize, output: Output) !void {
-        if (comptime !has_metal) return error.UnsupportedVisionOption;
-        if (self.data != .metal) return error.UnsupportedVisionOption;
-        const r = self.data.metal;
-        const target = r.lane(lane);
-        const rows = p.rows;
-        const first = std.sort.partitionPoint(usize, rows, start, rowBefore);
-        const last = first + std.sort.partitionPoint(usize, rows[first..], end, rowBefore);
-        const relative = try a.alloc(usize, last - first);
-        defer a.free(relative);
-        for (relative, rows[first..last]) |*dest, row| dest.* = row - start;
-        _ = try target.engine.prefillVisionLane(&r.hple, target.index, p.tokens[start..end], .{
-            .positions = p.positions.values[start..end],
-            .rows = relative,
-            .features = p.features.values[first * p.features.width .. last * p.features.width],
-        }, output);
+        if (self.qwenVisionConfig() == null) return error.UnsupportedVisionOption;
+        const prompt = try visionSlicePrompt(a, p, start, end);
+        defer a.free(prompt.rows);
+        try self.prefillVisionPrompt(lane, p.tokens[start..end], prompt, output);
+    }
+
+    fn prefillVisionPrompt(self: *Backend, lane: usize, ids: []const u32, prompt: VisionPrompt, output: Output) !void {
+        switch (self.data) {
+            .metal => |r| if (comptime has_metal) {
+                const target = r.lane(lane);
+                _ = try target.engine.prefillVisionLane(&r.hple, target.index, ids, prompt, output);
+            },
+            .vulkan => |r| if (comptime vulkan.enabled) try r.engine.prefillVisionLane(&r.hple, lane, ids, prompt, output),
+            else => return error.UnsupportedVisionOption,
+        }
     }
 
     pub fn step(self: *Backend, lane: usize, token: u32, output: Output) !void {
@@ -310,11 +316,17 @@ pub const Backend = struct {
     /// Entries are private to this backend's immutable model and HPLE file.
     /// A media span keys the replaced rows and their M-RoPE coordinates.
     pub fn restorePrefix(self: *Backend, lane: usize, ids: []const u32, media: []const vision.MediaSpan, output: Output) !usize {
-        if (comptime !has_metal) return 0;
-        if (self.data != .metal) return 0;
-        const r = self.data.metal;
-        const target = r.lane(lane);
-        return r.prefix.restoreWithMedia(target.engine, target.index, ids, media, output);
+        switch (self.data) {
+            .metal => |r| if (comptime has_metal) {
+                const target = r.lane(lane);
+                return r.prefix.restoreWithMedia(target.engine, target.index, ids, media, output);
+            },
+            .vulkan => |r| if (comptime vulkan.enabled) {
+                return r.prefix.restoreWithMedia(&r.engine, lane, ids, media, output);
+            },
+            else => {},
+        }
+        return 0;
     }
 
     pub const PrefixBudgetSkip = struct { required_bytes: usize, budget_bytes: usize };
@@ -327,11 +339,17 @@ pub const Backend = struct {
 
     /// Optional cache write: a budget skip does not mutate the cache or the lane.
     pub fn rememberPrefix(self: *Backend, lane: usize, ids: []const u32, media: []const vision.MediaSpan, output: Output) !PrefixRememberOutcome {
-        if (comptime !has_metal) return .disabled;
-        if (self.data != .metal) return .disabled;
-        const r = self.data.metal;
-        const target = r.lane(lane);
-        return r.prefix.rememberWithMedia(self.a, target.engine, target.index, ids, media, output);
+        switch (self.data) {
+            .metal => |r| if (comptime has_metal) {
+                const target = r.lane(lane);
+                return r.prefix.rememberWithMedia(self.a, target.engine, target.index, ids, media, output);
+            },
+            .vulkan => |r| if (comptime vulkan.enabled) {
+                return r.prefix.rememberWithMedia(self.a, &r.engine, lane, ids, media, output);
+            },
+            else => {},
+        }
+        return .disabled;
     }
 
     pub const Advance = inference.Advance;
@@ -444,6 +462,19 @@ pub const Backend = struct {
         return v;
     }
 };
+
+/// Borrow positions and features from the full prompt and own only the rebased rows.
+fn visionSlicePrompt(a: Allocator, p: *const vision.Prepared, start: usize, end: usize) !VisionPrompt {
+    const first = std.sort.partitionPoint(usize, p.rows, start, rowBefore);
+    const last = first + std.sort.partitionPoint(usize, p.rows[first..], end, rowBefore);
+    const relative = try a.alloc(usize, last - first);
+    for (relative, p.rows[first..last]) |*dest, row| dest.* = row - start;
+    return .{
+        .positions = p.positions.values[start..end],
+        .rows = relative,
+        .features = p.features.values[first * p.features.width .. last * p.features.width],
+    };
+}
 
 fn rowBefore(limit: usize, row: usize) bool {
     return row < limit;
@@ -590,7 +621,8 @@ fn openHple(io: std.Io, a: Allocator, opt: Options) !Hple {
     return Hple.openWithIo(a, io, path orelse return error.MissingHple);
 }
 
-const PrefixCache = if (has_metal) PrefixCacheFor(metal_engine.PrefixSnapshot) else void;
+const MetalPrefixCache = if (has_metal) PrefixCacheFor(metal_engine.PrefixSnapshot) else void;
+const VulkanPrefixCache = if (vulkan.enabled) PrefixCacheFor(vk_engine.PrefixSnapshot) else void;
 
 // Parameterized so retention can be tested with accounted bytes, not large allocations.
 fn PrefixCacheFor(comptime Snapshot: type) type {
@@ -721,7 +753,7 @@ const Metal = if (has_metal) struct {
     model: metal_model.Model,
     engines: []metal_engine.Engine,
     width: usize,
-    prefix: PrefixCache,
+    prefix: MetalPrefixCache,
 
     fn open(io: std.Io, a: Allocator, opt: Options, n: usize, prefix_budget_bytes: usize) !*Metal {
         const pool = metal.Pool.init();
@@ -758,7 +790,7 @@ const Metal = if (has_metal) struct {
             engine.prefill_chunk = metal_engine.max_prefill_chunk;
             if (opt.speculation != .off and !engine.supportsSpeculative()) return error.UnsupportedSpeculativeBackend;
         }
-        self.prefix = try PrefixCache.init(a, opt.prefix_cache_size, prefix_budget_bytes);
+        self.prefix = try MetalPrefixCache.init(a, opt.prefix_cache_size, prefix_budget_bytes);
         return self;
     }
     fn close(self: *Metal, a: Allocator) void {
@@ -781,8 +813,9 @@ const Vulkan = if (vulkan.enabled) struct {
     hple: Hple,
     device: vulkan.Device,
     engine: vk_engine.Engine,
+    prefix: VulkanPrefixCache,
 
-    fn open(io: std.Io, a: Allocator, opt: Options, lanes: usize) !*Vulkan {
+    fn open(io: std.Io, a: Allocator, opt: Options, lanes: usize, prefix_budget_bytes: usize) !*Vulkan {
         const self = try a.create(Vulkan);
         errdefer a.destroy(self);
         self.cfg = try config.Config.load(a, opt.root.?);
@@ -794,12 +827,14 @@ const Vulkan = if (vulkan.enabled) struct {
         errdefer self.hple.deinit();
         self.device = try vulkan.Device.init();
         errdefer self.device.deinit();
-        self.engine = try vk_engine.Engine.initBatch(a, &self.device, opt.root.?, &self.cfg, capacity, opt.bits, lanes);
+        self.engine = try vk_engine.Engine.initBatchWithKv(a, &self.device, opt.root.?, &self.cfg, capacity, opt.bits, lanes, opt.kv_bits);
         errdefer self.engine.deinit();
         if (opt.speculation != .off) try self.engine.prepareSpeculation();
+        self.prefix = try VulkanPrefixCache.init(a, opt.prefix_cache_size, prefix_budget_bytes);
         return self;
     }
     fn close(self: *Vulkan, a: Allocator) void {
+        self.prefix.deinit(a);
         self.engine.deinit();
         self.device.deinit();
         self.hple.deinit();
@@ -823,6 +858,69 @@ test "Qwen4 backend context resolves model defaults without lifting explicit lim
     try t.expectEqual(legacy_context_default, backend.options.context);
 }
 
+test "Qwen4 Vulkan backend accepts combined vision, KV precision, and prefix cache options" {
+    if (!vulkan.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    // Identification and tokenization succeed, but Vulkan.open stops at the
+    // config parser, before opening weights, HPLE, or a GPU device.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config.json", .data =
+        \\{"model_type":"qwen4_moe","rope_parameters":{"rope_type":"fixture"}}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "tokenizer.json", .data =
+        \\{"pre_tokenizer":{"type":"ByteLevel"},"decoder":{"type":"ByteLevel"},
+        \\ "model":{"type":"BPE","vocab":{"a":0},"merges":[]},
+        \\ "added_tokens":[{"id":1,"content":"</think>","normalized":false}]}
+    });
+    for ([_]bool{ false, true }) |enabled| {
+        for ([_]usize{ 0, 4 }) |prefix_size| {
+            for ([_]u8{ 16, 8, 4 }) |bits| {
+                try t.expectError(error.UnsupportedRopeType, Backend.init(t.io, t.allocator, .{
+                    .root = root,
+                    .backend = .vulkan,
+                    .vision_enabled = enabled,
+                    .prefix_cache_size = prefix_size,
+                    .prefix_cache_mb = 64,
+                    .kv_bits = bits,
+                }));
+            }
+        }
+    }
+}
+
+test "Qwen4 vision prefill slices retain absolute coordinates and rebase sparse feature rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    var positions = [_][3]i64{
+        .{ 0, 0, 0 }, .{ 1, 1, 1 }, .{ 2, 2, 2 }, .{ 2, 3, 2 },
+        .{ 4, 4, 4 }, .{ 5, 5, 5 }, .{ 5, 5, 6 }, .{ 7, 7, 7 },
+    };
+    var tokens = [_]u32{ 10, 11, 12, 12, 13, 14, 14, 15 };
+    var rows = [_]usize{ 2, 3, 5, 6 };
+    var features = [_]f32{ 20, 21, 30, 31, 50, 51, 60, 61 };
+    const p: vision.Prepared = .{
+        .tokens = &tokens,
+        .rows = &rows,
+        .features = .{ .values = &features, .rows = rows.len, .width = 2 },
+        .positions = .{ .values = &positions, .delta = 0 },
+        .media = &.{},
+    };
+    const slice = try visionSlicePrompt(a, &p, 3, 6);
+    defer a.free(slice.rows);
+    try t.expectEqualSlices([3]i64, &.{ .{ 2, 3, 2 }, .{ 4, 4, 4 }, .{ 5, 5, 5 } }, slice.positions);
+    try t.expectEqualSlices(usize, &.{ 0, 2 }, slice.rows);
+    try t.expectEqualSlices(f32, &.{ 30, 31, 50, 51 }, slice.features);
+
+    const tail = try visionSlicePrompt(a, &p, 7, 8);
+    defer a.free(tail.rows);
+    try t.expectEqualSlices([3]i64, &.{.{ 7, 7, 7 }}, tail.positions);
+    try t.expectEqual(0, tail.rows.len);
+    try t.expectEqual(0, tail.features.len);
+}
+
 test "prefix cache budget validates MiB before conversion" {
     const t = std.testing;
     try t.expectEqual(@as(u64, 4096) * mib, try prefixCacheBudgetBytes((Options{}).prefix_cache_mb));
@@ -834,6 +932,88 @@ test "prefix cache budget validates MiB before conversion" {
     var backend = try Backend.init(t.io, t.allocator, .{ .synthetic = true });
     defer backend.deinit();
     try t.expectEqual(.disabled, try backend.rememberPrefix(0, &.{1}, &.{}, .greedy));
+}
+
+test "Vulkan prefix cache initializes and dispatches without a device" {
+    if (comptime !vulkan.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    var opt: Options = .{ .backend = .vulkan, .vision_enabled = true, .kv_bits = 8, .prefix_cache_size = 4, .prefix_cache_mb = 64 };
+    const budget: usize = @intCast(try prefixCacheBudgetBytes(opt.prefix_cache_mb));
+    const media = [_]vision.MediaSpan{.{ .start = 0, .end = 1, .digest = @splat(1) }};
+    // An empty cache misses without a GPU. A media write reaches the lane's
+    // snapshot validation, and a zero-slot cache never consults the lane.
+    var resources: Vulkan = undefined;
+    var backend: Backend = .{
+        .a = t.allocator,
+        .options = opt,
+        .model_id = "test",
+        .model_family = .qwen4_moe,
+        .name = "vulkan",
+        .slots = 1,
+        .eos = &.{},
+        .vocab = 256,
+        .data = .{ .vulkan = &resources },
+    };
+    {
+        resources.prefix = try VulkanPrefixCache.init(t.allocator, opt.prefix_cache_size, budget);
+        defer resources.prefix.deinit(t.allocator);
+        try t.expect(backend.prefixCacheEnabled());
+        try t.expectEqual(opt.prefix_cache_size, resources.prefix.entries.len);
+        try t.expectEqual(64 * mib, resources.prefix.budget);
+        try t.expectEqual(0, resources.prefix.used);
+        try t.expectEqual(0, try backend.restorePrefix(0, &.{1}, &.{}, .greedy));
+        try t.expectEqual(0, try backend.restorePrefix(0, &.{1}, &media, .greedy));
+        try resources.engine.resetLane(0);
+        try t.expectError(error.EmptyPrefix, backend.rememberPrefix(0, &.{1}, &media, .greedy));
+    }
+    opt.prefix_cache_size = 0;
+    backend.options = opt;
+    resources.prefix = try VulkanPrefixCache.init(t.allocator, opt.prefix_cache_size, budget);
+    defer resources.prefix.deinit(t.allocator);
+    try t.expect(!backend.prefixCacheEnabled());
+    try t.expectEqual(.disabled, try backend.rememberPrefix(0, &.{1}, &media, .greedy));
+}
+
+test "prefix cache reprojects a greedy hit only at an exact prompt match" {
+    const Snapshot = struct {
+        mode: Backend.Output,
+
+        fn byteSize(_: *const @This()) usize {
+            return 1;
+        }
+        fn deinit(_: *@This()) void {}
+    };
+    const Engine = struct {
+        restored: ?Backend.Output = null,
+        projected: ?Backend.Output = null,
+
+        fn snapshotBytes(_: *const @This(), _: usize) !usize {
+            return 1;
+        }
+        fn snapshotLane(_: *const @This(), _: usize, _: usize) !Snapshot {
+            return .{ .mode = .greedy };
+        }
+        fn restoreLane(self: *@This(), _: usize, snap: *const Snapshot) !void {
+            self.restored = snap.mode;
+        }
+        fn projectRestoredHead(self: *@This(), _: usize, output: Backend.Output) !void {
+            self.projected = output;
+        }
+    };
+    const t = std.testing;
+    const a = t.allocator;
+    var cache = try PrefixCacheFor(Snapshot).init(a, 2, 1024);
+    defer cache.deinit(a);
+    var engine: Engine = .{};
+    try t.expectEqual(.stored, try cache.remember(a, &engine, 0, &.{1}, .greedy));
+    try t.expectEqual(0, try cache.restore(&engine, 0, &.{1}, .hidden));
+    try t.expectEqual(null, engine.restored);
+    try t.expectEqual(1, try cache.restore(&engine, 0, &.{ 1, 2 }, .logits));
+    try t.expectEqual(.greedy, engine.restored.?);
+    try t.expectEqual(null, engine.projected);
+    try t.expectEqual(.reused, try cache.remember(a, &engine, 0, &.{1}, .logits));
+    try t.expectEqual(1, try cache.restore(&engine, 0, &.{1}, .logits));
+    try t.expectEqual(.logits, engine.projected.?);
 }
 
 test "multimodal prefix cache compares covered spans, not just expanded IDs" {
@@ -864,7 +1044,18 @@ test "multimodal prefix cache compares covered spans, not just expanded IDs" {
         .{ .start = 4, .end = 5, .digest = @splat(2) },
     };
     const ids = &.{ 100, 8, 8, 200, 8 };
+    const entry_bytes = 1 + ids.len * @sizeOf(u32) + original.len * @sizeOf(vision.MediaSpan);
+    cache.budget = entry_bytes - 1;
+    const skip = try cache.rememberWithMedia(a, engine, 0, ids, &original, .greedy);
+    try std.testing.expectEqual(Backend.PrefixRememberOutcome{ .skipped_budget = .{
+        .required_bytes = entry_bytes,
+        .budget_bytes = entry_bytes - 1,
+    } }, skip);
+    try std.testing.expectEqual(0, cache.used);
+    cache.budget = entry_bytes;
     try std.testing.expectEqual(.stored, try cache.rememberWithMedia(a, engine, 0, ids, &original, .greedy));
+    try std.testing.expectEqual(entry_bytes, cache.used);
+    cache.budget = 1024;
     try std.testing.expectEqual(5, try cache.restoreWithMedia(engine, 0, ids, &original, .greedy));
     try std.testing.expectEqual(5, try cache.restoreWithMedia(engine, 0, &.{ 100, 8, 8, 200, 8, 201 }, &original, .logits));
     const added = original ++ [_]vision.MediaSpan{.{ .start = 6, .end = 8, .digest = @splat(3) }};

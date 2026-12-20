@@ -18,6 +18,8 @@ const Backend = backend_mod.Backend;
 pub const Options = backend_mod.Options;
 pub const Metrics = scheduler_mod.Metrics;
 pub const default_prefill_chunk = 256;
+// Qwen4 Vulkan's row matrix takes at most 64 rows per submission.
+const vulkan_prefill_chunk = 64;
 const keepalive_interval = std.Io.Duration.fromSeconds(3);
 const peer_poll_interval = std.Io.Duration.fromMilliseconds(100);
 
@@ -292,6 +294,7 @@ pub const Service = struct {
     visual_encoder: ?Qwen4Encoder = null,
     // Set during CLI setup, before publishing the service to request workers.
     prefill_chunk: usize = default_prefill_chunk,
+    think_loop_breaker: bool = true,
 
     pub fn open(io: std.Io, a: Allocator, opt: Options, max_queue: usize) !*Service {
         try checkModelPaths(io, a, opt);
@@ -684,9 +687,9 @@ pub const Service = struct {
         }
         const gen = &job.kind.generation;
         if (gen.draft) |*drafter| {
-            if (gen.in_think or gen.force_close_think) {
-                // A verified batch would advance past the point where the loop
-                // guard can replace the next token. Keep indexing single tokens.
+            if (gen.require_thought or (self.think_loop_breaker and gen.in_think) or gen.force_close_think) {
+                // Verification needs an unmasked target winner and would advance
+                // past the point where the loop breaker can replace the next token.
                 try drafter.prepareAnchor(gen.next);
             } else {
                 const budget = @min(5, gen.limit - gen.count);
@@ -737,11 +740,10 @@ pub const Service = struct {
         } else while (job.cursor < end) {
             if (self.cancelled(job)) return error.Canceled;
             // Native GPU dispatches may be smaller than a serving slice.
-            // Put a cancellation point at that boundary too. Qwen Vulkan's
-            // row matrix takes at most 64 rows per submission.
+            // Put a cancellation point at that boundary too.
             const native_end = switch (self.model.data) {
                 .metal => @min(end, job.cursor + @import("qwen4_native.zig").max_prefill_chunk),
-                .vulkan => @min(end, job.cursor + 64),
+                .vulkan => @min(end, job.cursor + vulkan_prefill_chunk),
                 else => end,
             };
             try self.model.prefill(lane, job.ids[job.cursor..native_end], if (native_end == job.ids.len) out else .none);
@@ -760,32 +762,28 @@ pub const Service = struct {
             .image => |path| .{ .image = path },
             .video => |frames| .{ .video = frames },
         };
-        return switch (self.model.data) {
-            .flash_cpu => |engine| blk: {
-                if (media.len != 1) return error.MultipleMediaAttachments;
-                break :blk .{ .flash = try vision.prepareFlash(self.a, root, engine.graph.config, sources[0], ids, std.math.maxInt(usize)) };
-            },
-            .metal => |resources| if (comptime has_metal) blk: {
-                // Concurrent HTTP workers share one LRU. Serialize lookup and
-                // miss encoding so the same attachment is never encoded twice
-                // concurrently. Prepared rows are owned by the request.
-                self.visual_lock.lockUncancelable(self.queue.io);
-                defer self.visual_lock.unlock(self.queue.io);
-                if (control.isCancelled()) return error.Canceled;
-                if (self.visual_encoder == null) self.visual_encoder = try Qwen4Encoder.load(self.a, root);
-                const hits = self.visual_cache.hits;
-                const misses = self.visual_cache.misses;
-                // The cache can take ownership of encoded feature buffers,
-                // so prepare with the service allocator, not a request arena.
-                const p = try vision.prepareManyWithEncoder(self.a, &self.visual_encoder.?, root, &resources.cfg, ids, sources[0..media.len], std.math.maxInt(usize), &self.visual_cache);
-                break :blk .{ .qwen = .{
-                    .prepared = p,
-                    .cache_hits = self.visual_cache.hits - hits,
-                    .cache_misses = self.visual_cache.misses - misses,
-                } };
-            } else unreachable,
-            else => error.UnsupportedVisionOption,
-        };
+        if (self.model.data == .flash_cpu) {
+            if (media.len != 1) return error.MultipleMediaAttachments;
+            const cfg = self.model.data.flash_cpu.graph.config;
+            return .{ .flash = try vision.prepareFlash(self.a, root, cfg, sources[0], ids, std.math.maxInt(usize)) };
+        }
+        const cfg = self.model.qwenVisionConfig() orelse return error.UnsupportedVisionOption;
+        // Concurrent HTTP workers share one LRU. Serialize lookup and miss
+        // encoding so the same attachment is never encoded twice concurrently.
+        self.visual_lock.lockUncancelable(self.queue.io);
+        defer self.visual_lock.unlock(self.queue.io);
+        if (control.isCancelled()) return error.Canceled;
+        if (self.visual_encoder == null) self.visual_encoder = try Qwen4Encoder.load(self.a, root);
+        const hits = self.visual_cache.hits;
+        const misses = self.visual_cache.misses;
+        // The cache can take ownership of encoded feature buffers, so prepare
+        // with the service allocator, not a request arena.
+        const p = try vision.prepareManyWithEncoder(self.a, &self.visual_encoder.?, root, cfg, ids, sources[0..media.len], std.math.maxInt(usize), &self.visual_cache);
+        return .{ .qwen = .{
+            .prepared = p,
+            .cache_hits = self.visual_cache.hits - hits,
+            .cache_misses = self.visual_cache.misses - misses,
+        } };
     }
 
     fn prefillVisual(self: *Service, job: *Job, lane: usize, visual: *const Visual, end: usize, out: Backend.Output) !usize {
@@ -805,13 +803,16 @@ pub const Service = struct {
             },
             .qwen => |*q| {
                 const p = &q.prepared;
-                // End a serving slice at each visual boundary, even when the
-                // cache is disabled. Resuming at such a boundary then runs the
-                // same Metal slabs/kernels as an uncached full prefill.
+                // End a serving slice at each visual boundary even when prefix
+                // caching is disabled, so cached and uncached prefills split
+                // at the same boundaries. Also yield between Vulkan slabs.
                 const boundary = for (p.media) |span| {
                     if (span.end > job.cursor) break span.end;
                 } else job.ids.len;
-                const stop = @min(end, boundary);
+                const stop = if (self.model.data == .vulkan)
+                    @min(end, boundary, job.cursor + vulkan_prefill_chunk)
+                else
+                    @min(end, boundary);
                 const output = if (stop == job.ids.len) out else .none;
                 try self.model.prefillVisionSlice(job.arena.allocator(), lane, p, job.cursor, stop, output);
                 // The assistant cue is not stable when a client appends a
@@ -846,7 +847,7 @@ pub const Service = struct {
                 gen.stats.think_loop_broken = true;
             }
             if (!gen.text.stopped and gen.count < gen.limit) {
-                gen.noteThoughtToken(token, piece, self.model.close_think_token);
+                gen.noteThoughtToken(token, piece, self.model.close_think_token, self.think_loop_breaker);
                 if (gen.sampling.hasPenalties()) {
                     const entry = try gen.token_counts.getOrPut(a, token);
                     if (!entry.found_existing) entry.value_ptr.* = 0;
@@ -958,7 +959,7 @@ const Generation = struct {
         return false;
     }
 
-    fn noteThoughtToken(self: *Generation, token: u32, piece: []const u8, close_think: ?u32) void {
+    fn noteThoughtToken(self: *Generation, token: u32, piece: []const u8, close_think: ?u32, loop_breaker: bool) void {
         if (!self.in_think) return;
         if (token == close_think.? or self.sawCloseThink(piece)) {
             self.in_think = false;
@@ -970,7 +971,7 @@ const Generation = struct {
                 self.require_thought = false;
             } else self.thought_ws_steps += 1;
         }
-        if (self.thought.append(token)) {
+        if (loop_breaker and self.thought.append(token)) {
             self.in_think = false;
             self.require_thought = false;
             self.force_close_think = true;
@@ -1025,6 +1026,7 @@ test "thinking masks close-think and every EOS until the first non-whitespace to
     var logits: [256]f32 = @splat(-std.math.inf(f32));
     const s = try Service.open(t.io, std.heap.smp_allocator, .{ .synthetic = true }, 0);
     defer s.close();
+    s.think_loop_breaker = false; // The startup mask is independent of loop breaking.
     s.model.close_think_token = '>'; // Synthetic pieces are individual bytes.
     s.model.eos = &.{ '!', '?' };
     s.model.data.synthetic.test_logits = &logits;
@@ -1083,14 +1085,24 @@ test "think loop breaker schedules a close before the next generated token, only
     const t = std.testing;
     const s = try Service.open(t.io, std.heap.smp_allocator, .{ .synthetic = true }, 0);
     defer s.close();
+    try t.expect(s.think_loop_breaker);
     const exact = "abcdabcdabcdabcdabcdabcdabcdabcd";
     // Same six-token phrase six times with changing continuations. None
     // of the four adjacent chunks preceding the final suffix are identical.
     const near = "ABCDEFaABCDEFbcABCDEFdefABCDEFghijABCDEFklmnoABCDEF";
     const ordinary = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    const cases = [_]struct { script: []const u8, want: []const u8, thinking: bool = true, close: ?u32 = '>', broken: bool = false }{
+    const cases = [_]struct {
+        script: []const u8,
+        want: []const u8,
+        thinking: bool = true,
+        close: ?u32 = '>',
+        enabled: bool = true,
+        broken: bool = false,
+    }{
         .{ .script = exact ++ "?answer", .want = exact ++ ">answer", .broken = true },
         .{ .script = near ++ "?answer", .want = near ++ ">answer", .broken = true },
+        .{ .script = exact ++ "?answer", .want = exact ++ "?answer", .enabled = false },
+        .{ .script = near ++ "?answer", .want = near ++ "?answer", .enabled = false },
         .{ .script = ordinary ++ ">answer", .want = ordinary ++ ">answer" },
         .{ .script = "Thought>" ++ exact, .want = "Thought>" ++ exact },
         .{ .script = "Thought</think>" ++ exact, .want = "Thought</think>" ++ exact, .close = '~' },
@@ -1099,6 +1111,7 @@ test "think loop breaker schedules a close before the next generated token, only
         .{ .script = exact, .want = exact }, // no output budget left for an injected delimiter
     };
     for (cases) |case| {
+        s.think_loop_breaker = case.enabled;
         s.model.close_think_token = case.close;
         s.model.data.synthetic.test_tokens = case.script;
         const result = try s.generate(t.allocator, .{

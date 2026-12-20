@@ -7,6 +7,7 @@ const config = @import("qwen4_config.zig");
 const model_family = @import("model_family.zig");
 const vulkan = @import("vulkan.zig");
 const quantize_cli = @import("quantize_cli.zig");
+const pack_hple = @import("pack_hple.zig");
 const vision_cli = @import("vision_cli.zig");
 const spec_cli = @import("spec_cli.zig");
 const service_cli = @import("service_cli.zig");
@@ -36,11 +37,11 @@ const usage = "zord-engine " ++ version ++ " (pure-zig)\n" ++
     \\                  [--image FILE | --video FRAME,FRAME,...] [--speculative sam|tree [--draft-tokens 4]]
     \\  zord-engine bench --model DIR --hple FILE [--lm-head-bits 16|8|6] [--backend auto|metal|vulkan]
     \\                    [--prompt-tokens 64 | --prompt-ids ID,ID,... | --prompt TEXT [--tokenizer DIR]]
-    \\                    [--decode-tokens 64] [--warmup 1] [--runs 3] [--seed 42] [--no-lookahead] [--serial] [--fused-router] [--prefill-chunk 1..64] [--vector-prefill]
+    \\                    [--decode-tokens 64] [--warmup 1] [--runs 3] [--seed 42] [--no-lookahead] [--serial] [--fused-router] [--prefill-chunk 1..256] [--vector-prefill]
     \\                    [--temperature 0] [--top-p 1] (sampling: single lane, no profile/speculation)
     \\                    [--profile [--verify-router]] [--batch-size 1|4] [--speculative sam|tree [--draft-tokens 4]]
     \\
-++ service_cli.usage ++ quantize_cli.usage;
+++ service_cli.usage ++ quantize_cli.usage ++ pack_hple.usage;
 
 pub fn main(init: std.process.Init) u8 {
     var out_buf: [4096]u8 = undefined;
@@ -77,6 +78,7 @@ fn mainInner(init: std.process.Init, out: *Writer) !void {
         return out.writeAll("zord-engine " ++ version ++ " (pure-zig)\n");
     }
     if (eq(cmd, "quantize")) return quantize_cli.execute(a, init.io, out, args[2..]);
+    if (eq(cmd, "pack-hple")) return pack_hple.execute(a, init.io, out, args[2..]);
     if (eq(cmd, "serve")) return service_cli.execute(init, out, .serve, args[2..]);
     if (eq(cmd, "chat")) return service_cli.execute(init, out, .chat, args[2..]);
     const mode: Mode = std.meta.stringToEnum(Mode, cmd) orelse return error.InvalidArguments;
@@ -302,7 +304,7 @@ fn runMetal(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !voi
 }
 
 fn runVulkan(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !void {
-    if (opt.metal_tuning or opt.attachment != null) return error.UnsupportedVulkanOption;
+    if (opt.metal_tuning) return error.UnsupportedVulkanOption;
     const a = init.gpa;
     const before = Clock.now(init.io, .awake);
     var cfg = try config.Config.load(a, opt.model.?);
@@ -314,8 +316,16 @@ fn runVulkan(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !vo
     var prompt = try Prompt.init(init, opt, &cfg, prng.random());
     defer prompt.deinit(a);
     const count = if (mode == .run) opt.max_tokens else opt.decode_tokens;
-    const capacity = try std.math.add(usize, prompt.ids.len, count);
-    if (capacity > cfg.max_position_embeddings or capacity > 262144) return error.InvalidContextLength;
+    const max_context = @min(cfg.max_position_embeddings, shape.context_limit);
+    var visual: ?vision_cli.Prepared = if (opt.attachment) |attachment| blk: {
+        if (count >= max_context) return error.InvalidContextLength;
+        try serving.checkVisionPath(init.io, a, opt.model.?);
+        break :blk try vision_cli.prepare(a, opt.model.?, &cfg, attachment, prompt.ids, max_context - count);
+    } else null;
+    defer if (visual) |*p| p.deinit(a);
+    const ids = if (visual) |p| p.tokens else prompt.ids;
+    const capacity = try std.math.add(usize, ids.len, count);
+    if (capacity > max_context) return error.InvalidContextLength;
 
     var device = try vulkan.Device.init();
     defer device.deinit();
@@ -327,7 +337,12 @@ fn runVulkan(init: std.process.Init, out: *Writer, mode: Mode, opt: Options) !vo
         if (opt.speculative_mode) |draft| {
             try runSpeculative(out, a, opt, prompt.ids, &cfg, prompt.tokenizerPtr(), &engine, &hple, draft);
         } else {
-            try engine.prefill(&hple, prompt.ids, if (opt.temperature == 0) .greedy else .logits);
+            const output: vk_engine.Output = if (opt.temperature == 0) .greedy else .logits;
+            if (visual) |p| {
+                try engine.prefillVisionLane(&hple, 0, ids, p.prompt(), output);
+            } else {
+                try engine.prefill(&hple, ids, output);
+            }
             try generate(out, a, opt, &cfg, prompt.tokenizerPtr(), &engine, &hple, prng.random());
         }
     } else {

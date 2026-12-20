@@ -48,8 +48,12 @@ pub fn build(b: *std.Build) void {
     const unit = b.addTest(.{ .root_module = modules.create(b, if (enable_metal) "src/tests.zig" else "src/platform_test.zig"), .filters = filters });
     const compile_tests = b.step("test-compile", "Compile native unit tests without running them");
     compile_tests.dependOn(&unit.step);
-    b.step("test", "Run native unit tests").dependOn(runTests(b, unit));
-    if (enable_vulkan) {
+    const unit_tests = b.step("test", "Run native unit tests");
+    unit_tests.dependOn(runTests(b, unit));
+    if (runtime) |vk_module| {
+        const vk_unit = b.addTest(.{ .root_module = vk_module, .filters = filters });
+        compile_tests.dependOn(&vk_unit.step);
+        unit_tests.dependOn(runTests(b, vk_unit));
         var gpu_modules = modules;
         gpu_modules.metal = null;
         const gpu = b.addTest(.{ .root_module = gpu_modules.create(b, "src/vulkan_test.zig"), .filters = filters });
@@ -160,12 +164,14 @@ fn metalLibrary(b: *std.Build) std.Build.LazyPath {
     const exl3 = compileMetal(b, "src/shaders/exl3.metal", "exl3.air");
     const qsa = compileMetal(b, "src/shaders/qsa_online.metal", "qsa.air");
     const quant = compileMetal(b, "src/shaders/quantize_head.metal", "quant.air");
+    const exl3_quant = compileMetal(b, "src/shaders/exl3_quantize.metal", "exl3-quantize.air");
     const flash = compileMetal(b, "src/shaders/deepseek_v41_attention.metal", "flash-v41.air");
     const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib" });
     link.addFileArg(stages);
     link.addFileArg(exl3);
     link.addFileArg(qsa);
     link.addFileArg(quant);
+    link.addFileArg(exl3_quant);
     link.addFileArg(flash);
     link.addArg("-o");
     return link.addOutputFileArg("zord_qwen4.metallib");

@@ -1,7 +1,7 @@
 //! Platform-neutral CLI/Metal shape contract for the Nano decoder.
 const std = @import("std");
 
-pub const max_prefill_chunk = 64;
+pub const max_prefill_chunk = 256;
 pub const default_prefill_chunk = max_prefill_chunk;
 pub const batch_width = 4;
 pub const context_limit = 262144;

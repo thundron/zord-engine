@@ -1,9 +1,9 @@
 const std = @import("std");
 const spirv_target = "vulkan1.1";
 
-// Fixed-rate small batches: 1.5, 2, 2.5, 3, 3.5, 4 and 5 bpw. Other rates
-// use the dynamic-rate shaders; both share the same push constants.
-const exl3_fixed_rates = [_]u32{ 3, 4, 5, 6, 7, 8, 10 };
+// Fixed-rate single projections for 1 through 4 bpw (half-bit steps),
+// 5 and 6 bpw. Other supported rates keep the dynamic-rate shaders.
+const exl3_fixed_rates = [_]u32{ 2, 3, 4, 5, 6, 7, 8, 10, 12 };
 
 pub const Options = struct {
     include: ?[]const u8,
@@ -100,6 +100,20 @@ fn compileBaseShaders(b: *std.Build, base: std.Build.LazyPath, glslang: []const 
         if (std.mem.eql(u8, name, "qwen_nano_gdn_prepare"))
             compile.addFileInput(base.path(b, "shaders/qwen_nano_gdn_prepare.glsl"));
         _ = shader_files.addCopyFile(spv, b.fmt("{s}.spv", .{name}));
+    }
+
+    // Compile separate packed variants: the default QSA kernels keep their
+    // original FP32 cache accesses, without branches or unpacking overhead.
+    for ([_][]const u8{ "qwen_nano_qsa_prepare", "qwen_nano_qsa_decode" }) |name| {
+        for ([_]u8{ 8, 4 }) |bits| {
+            const compile = b.addSystemCommand(&.{ glslang, "-V", "--target-env", spirv_target, "--quiet", b.fmt("-DQSA_KV_BITS={d}", .{bits}), "-o" });
+            const filename = b.fmt("{s}_q{d}.spv", .{ name, bits });
+            const spv = compile.addOutputFileArg2(filename, .{});
+            compile.addFileArg(base.path(b, b.fmt("shaders/{s}.comp", .{name})));
+            compile.addFileInput(base.path(b, "shaders/qwen_nano.glsl"));
+            compile.addFileInput(base.path(b, "shaders/qwen_nano_qsa_kv.glsl"));
+            _ = shader_files.addCopyFile(spv, filename);
+        }
     }
 
     for ([_][]const u8{ "qwen_nano_gdn_step.spv", "qwen_nano_gdn_sequence.spv" }, 0..) |name, i| {
@@ -258,6 +272,8 @@ fn compileBaseShaders(b: *std.Build, base: std.Build.LazyPath, glslang: []const 
     for ([_]bool{ false, true }) |bias| {
         addExl3Shader(b, base, shader_files, glslang, spirv_target, "dense_finish", "-DEXL3_DENSE_FINISH=1", bias, 0);
     }
+    // The multi-projection dot uses the one-word-per-lane shuffle at 4 bpw.
+    // Other rates use individual projection kernels.
     addExl3Shader(b, base, shader_files, glslang, spirv_target, "dense_multi_dot", "-DEXL3_DENSE_DOT=1", false, 8);
     addExl3Shader(b, base, shader_files, glslang, spirv_target, "dense_multi_dot_rows", "-DEXL3_DENSE_DOT=1", false, 8);
     addExl3Shader(b, base, shader_files, glslang, spirv_target, "dense_multi_side_dot", "-DEXL3_DENSE_DOT=1", false, 8);

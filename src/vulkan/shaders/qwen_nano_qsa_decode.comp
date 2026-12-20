@@ -1,11 +1,19 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "qwen_nano.glsl"
+#ifdef QSA_KV_BITS
+#include "qwen_nano_qsa_kv.glsl"
+#endif
 
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) readonly buffer Query { vec4 q[]; };
+#ifdef QSA_KV_BITS
+layout(std430, set = 0, binding = 1) readonly buffer KeyCache { uint k[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ValueCache { uint v[]; };
+#else
 layout(std430, set = 0, binding = 1) readonly buffer KeyCache { vec4 k[]; };
 layout(std430, set = 0, binding = 2) readonly buffer ValueCache { vec4 v[]; };
+#endif
 layout(std430, set = 0, binding = 3) readonly buffer QueryGate { vec4 qg[]; };
 layout(std430, set = 0, binding = 4) writeonly buffer Output { vec4 y[]; };
 layout(std430, set = 0, binding = 5) readonly buffer Phase { float phase[]; };
@@ -19,6 +27,31 @@ shared float maxima[TILE];
 shared float sums[TILE];
 shared float probabilities[TILE];
 
+#ifdef QSA_KV_BITS
+float score4(float sum, vec4 a, vec4 b) {
+    sum = fma(a.x, b.x, sum);
+    sum = fma(a.y, b.y, sum);
+    sum = fma(a.z, b.z, sum);
+    return fma(a.w, b.w, sum);
+}
+
+float attention_score(uint base) {
+    float dot_product = 0.0;
+    for (uint group = 0u; group < QSA_WIDTH; group += QSA_KV_GROUP_VALUES) {
+        float scale = qsa_kv_decode_scale(k[base + qsa_kv_scale_offset(group)], group);
+        uint code_at = base + qsa_kv_code_offset(group);
+        for (uint j = 0u; j < QSA_KV_GROUP_VALUES; j += QSA_KV_CODES_PER_WORD) {
+            uint packed = k[code_at + j / QSA_KV_CODES_PER_WORD];
+            uint i = (group + j) / 4u;
+            dot_product = score4(dot_product, query[i], qsa_kv_decode4(packed, 0u, scale));
+#if QSA_KV_BITS == 4
+            dot_product = score4(dot_product, query[i + 1u], qsa_kv_decode4(packed, 4u, scale));
+#endif
+        }
+    }
+    return dot_product * (1.0 / sqrt(float(QSA_WIDTH)));
+}
+#else
 uint kv_base(uint token, uint head) {
     return (token * QSA_KV_HEADS + head) * VECTORS;
 }
@@ -35,6 +68,7 @@ float attention_score(uint base) {
     }
     return dot_product * (1.0 / sqrt(float(QSA_WIDTH)));
 }
+#endif
 
 float gate_output(float x, float gate) {
     // Round the attention context before the FP32 sigmoid gate, then round
@@ -57,13 +91,24 @@ void main() {
     float running_max = neg_inf;
     float running_sum = 0.0;
     vec4 acc = vec4(0.0);
+#ifdef QSA_KV_BITS
+    uint capacity = min(uint(k.length()), uint(v.length())) / QSA_KV_TOKEN_WORDS;
+    uint value_d = 4u * lane;
+    uint value_code_offset = qsa_kv_code_offset(value_d);
+    uint value_scale_offset = qsa_kv_scale_offset(value_d);
+#else
     uint capacity = min(uint(k.length()), uint(v.length())) / (QSA_KV_HEADS * VECTORS);
+#endif
     uint seq = min(floatBitsToUint(phase[gl_WorkGroupID.y * pc.phase_words + QSA_ROTARY / 2u]), capacity - 1u) + 1u;
     for (uint start = 0u; start < seq; start += TILE) {
         uint count = min(seq - start, TILE);
         // Skip reduction levels whose upper half would be entirely padding.
         uint first_stride = count == 1u ? 0u : (1u << findMSB(count - 1u));
+#ifdef QSA_KV_BITS
+        float score = lane < count ? attention_score(qsa_kv_head_base(start + lane, kv_head)) : neg_inf;
+#else
         float score = lane < count ? attention_score(kv_base(start + lane, kv_head)) : neg_inf;
+#endif
         maxima[lane] = score;
         barrier();
         for (uint stride = first_stride; stride > 0u; stride >>= 1u) {
@@ -83,9 +128,18 @@ void main() {
         running_sum = fma(running_sum, fade, sums[0]);
         running_max = next_max;
         vec4 weighted = vec4(0.0);
+#ifdef QSA_KV_BITS
+        uint value_base = qsa_kv_head_base(start, kv_head);
+        for (uint i = 0u; i < count; ++i, value_base += QSA_KV_TOKEN_WORDS) {
+            float scale = qsa_kv_decode_scale(v[value_base + value_scale_offset], value_d);
+            vec4 value = qsa_kv_decode4(v[value_base + value_code_offset], value_d, scale);
+            weighted = fma(vec4(probabilities[i]), value, weighted);
+        }
+#else
         uint value_idx = kv_base(start, kv_head) + lane;
         for (uint i = 0u; i < count; ++i)
             weighted = fma(vec4(probabilities[i]), v[value_idx + i * (QSA_KV_HEADS * VECTORS)], weighted);
+#endif
         acc = fma(acc, vec4(fade), weighted);
         barrier();
     }

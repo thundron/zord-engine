@@ -23,6 +23,7 @@ pub const Settings = struct {
     kv_bits: ?u8 = null,
     speculative: ?backend.Speculation = null,
     vision: ?bool = null,
+    think_loop_breaker: ?bool = null,
     prefill_chunk: ?usize = null,
     quiet: ?bool = null,
     workers: ?usize = null,
@@ -116,7 +117,7 @@ pub const Settings = struct {
             .max_queue_depth => value <= 4096,
             .prefix_cache_size => value <= 64,
             .prefix_cache_mb => value >= backend.min_prefix_cache_mb and value <= backend.max_prefix_cache_mb,
-            .port, .backend, .speculative, .vision, .quiet, .top_k => true, // top_k is bounded by the loaded vocabulary.
+            .port, .backend, .speculative, .vision, .think_loop_breaker, .quiet, .top_k => true, // top_k is bounded by the loaded vocabulary.
             .temperature, .top_p, .min_p, .presence_penalty, .frequency_penalty, .repetition_penalty => unreachable,
         };
         if (!valid) return error.InvalidSetting;
@@ -193,6 +194,7 @@ fn envName(comptime field: Field) ?[]const u8 {
         .kv_bits => "ZORD_KV_BITS",
         .speculative => "ZORD_SPECULATIVE",
         .vision => "ZORD_VISION",
+        .think_loop_breaker => "ZORD_THINK_LOOP_BREAKER",
         .prefill_chunk => "ZORD_PREFILL_CHUNK",
         .quiet => "ZORD_QUIET",
         .prefix_cache_mb => "ZORD_PREFIX_CACHE_MB",
@@ -260,11 +262,12 @@ test "server config uses absolute XDG, otherwise HOME, and ignores a missing fil
     try env.put("XDG_CONFIG_HOME", home);
     try t.expectEqual(null, (try loadFile(t.io, a, &env, &diag)).path); // Do not fall back if an absolute XDG path is set.
     try tmp.dir.createDirPath(t.io, "zord-engine");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "zord-engine/config.json", .data = "{\"port\":0,\"vision\":false}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "zord-engine/config.json", .data = "{\"port\":0,\"vision\":false,\"think_loop_breaker\":false}" });
     const xdg = try loadFile(t.io, a, &env, &diag);
     try t.expectEqualStrings(try std.fs.path.join(a, &.{ home, "zord-engine", "config.json" }), xdg.path.?);
     try t.expectEqual(@as(?u16, 0), xdg.settings.port);
     try t.expectEqual(@as(?bool, false), xdg.settings.vision);
+    try t.expectEqual(@as(?bool, false), xdg.settings.think_loop_breaker);
 }
 
 test "server config rejects bad JSON types, bounds, and keys with the exact path" {
@@ -286,6 +289,7 @@ test "server config rejects bad JSON types, bounds, and keys with the exact path
         "{\"port\":\"8000\"}",
         "{\"port\":8000.0}",
         "{\"vision\":1}",
+        "{\"think_loop_breaker\":\"false\"}",
         "{\"model\":null}",
         "{\"prefill_chunk\":257}",
         "{\"prefill_chunk\":0}",
@@ -331,6 +335,27 @@ test "server environment ignores overridden or mode-inapplicable settings" {
     const chat = try loadEnv(&env, .{ .vision = true }, false, false, &diag);
     try t.expect(!chat.used);
     try t.expectError(error.InvalidEnvironmentSetting, loadEnv(&env, .{}, true, false, &diag));
+}
+
+test "think loop breaker environment parses booleans and skips CLI overrides" {
+    const t = std.testing;
+    var env: Env = .init(t.allocator);
+    defer env.deinit();
+    const key = "ZORD_THINK_LOOP_BREAKER";
+    var diag: Writer.Allocating = .init(t.allocator);
+    defer diag.deinit();
+    try t.expectEqual(null, (try loadEnv(&env, .{}, true, false, &diag.writer)).settings.think_loop_breaker);
+    try env.put(key, "0");
+    const disabled = try loadEnv(&env, .{}, true, false, &diag.writer);
+    try t.expect(disabled.used);
+    try t.expectEqual(@as(?bool, false), disabled.settings.think_loop_breaker);
+    try env.put(key, "bad");
+    const overridden = try loadEnv(&env, .{ .think_loop_breaker = false }, true, false, &diag.writer);
+    try t.expect(!overridden.used);
+    try t.expectEqual(null, overridden.settings.think_loop_breaker);
+    try t.expectEqual(0, diag.written().len);
+    try t.expectError(error.InvalidEnvironmentSetting, loadEnv(&env, .{}, true, false, &diag.writer));
+    try t.expect(std.mem.find(u8, diag.written(), key) != null);
 }
 
 test "prefix cache budget environment validates serve values and ignores chat and CLI overrides" {
