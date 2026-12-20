@@ -3,6 +3,7 @@
 const std = @import("std");
 const core = @import("zord_core");
 pub const ir = core.ir;
+pub const fused_dag = @import("fused_dag.zig");
 pub const CodecId = core.quant_codec.CodecId;
 const lbf11 = core.quant_codec.lbf11;
 
@@ -1409,6 +1410,189 @@ pub fn emitHpleLookup(allocator: std.mem.Allocator, p: HpleLookup) (Error || std
     return s.bytes.toOwnedSlice(allocator);
 }
 
+pub fn dispatchDag(p: *const fused_dag.Dag) Error!Dispatch {
+    return dispatchDagBatch(p, .{});
+}
+
+pub fn dispatchDagBatch(p: *const fused_dag.Dag, batch: fused_dag.Batch) Error!Dispatch {
+    const n = try batch.validate(p, try p.layout());
+    const groups = ceilDiv(n, 64);
+    if (groups > std.math.maxInt(u32) / 64) return error.InvalidShape;
+    return .{ .groups = .{ groups, 1, 1 }, .local = .{ 64, 1, 1 } };
+}
+
+pub fn emitDag(allocator: std.mem.Allocator, p: *const fused_dag.Dag) (Error || std.mem.Allocator.Error)![]u8 {
+    return emitDagBatch(allocator, p, .{});
+}
+
+pub fn emitDagBatch(allocator: std.mem.Allocator, p: *const fused_dag.Dag, batch: fused_dag.Batch) (Error || std.mem.Allocator.Error)![]u8 {
+    const layout = try p.layout();
+    const work = try batch.validate(p, layout);
+    var s: Source = .{ .allocator = allocator };
+    defer s.bytes.deinit(allocator);
+    try s.write(prelude ++ "inline float dag_bf16(float v) {\n" ++
+        "    uint b = as_type<uint>(v), m = b & 0x7fffffffu;\n" ++
+        "    b = m > 0x7f800000u ? (b | 0x00400000u) : b + 0x7fffu + ((b >> 16u) & 1u);\n" ++
+        "    return as_type<float>(b & 0xffff0000u);\n}\n" ++
+        "kernel void zord_kernel(");
+    for (layout.types[0..p.binding_count], 0..) |ty, i| {
+        const name = switch (ty) {
+            .f32 => "float",
+            .bf16 => "ushort",
+            .f16 => "half",
+            .u32 => "uint",
+        };
+        try s.print("device {s}{s}* a{d} [[buffer({d})]], ", .{ if (i < p.output_count) "" else "const ", name, i, i });
+    }
+    try s.write("uint gid [[thread_position_in_grid]]) {\n    #pragma clang fp contract(off)\n    #pragma clang fp reassociate(off)\n");
+    if (batch.rows > 1) {
+        try s.print("    if (gid >= {d}u) return;\n    const uint row = gid / {d}u, u0 = gid % {d}u;\n", .{ work, p.workItems(), p.workItems() });
+        for (batch.strides[0..p.binding_count], 0..) |stride, slot| if (stride != 0) {
+            try s.print("    a{d} += row * {d}u;\n", .{ slot, stride });
+        };
+    } else try s.write("    const uint u0 = gid;\n");
+    var e: DagSource = .{ .s = &s };
+    var walker: fused_dag.Evaluate(DagSource) = .{ .emitter = &e, .dag = p };
+    var begin: usize = 0;
+    while (begin < p.output_count) {
+        const n = p.instructions[p.outputs[begin]].len;
+        try s.print("    if (u0 < {d}u) {{\n", .{n});
+        walker.used = 0;
+        while (begin < p.output_count and p.instructions[p.outputs[begin]].len == n) : (begin += 1) {
+            const v = try walker.eval(p.outputs[begin], 0);
+            try s.print("    a{d}[u0] = v{d};\n", .{ begin, v });
+        }
+        try s.write("    }\n");
+    }
+    try s.write("}\n");
+    return s.bytes.toOwnedSlice(allocator);
+}
+
+const DagSource = struct {
+    pub const Index = u32;
+    pub const Float = u32;
+    pub const symbolic = true;
+    const Loop = struct { index: Index, acc: Float };
+    s: *Source,
+    next: u32 = 1,
+
+    fn temp(e: *DagSource) u32 {
+        defer e.next += 1;
+        return e.next;
+    }
+
+    pub fn index(e: *DagSource, n: u32) !Index {
+        const v = e.temp();
+        try e.s.print("    const uint u{d} = {d}u;\n", .{ v, n });
+        return v;
+    }
+
+    fn symbol(op: fused_dag.IndexOp) u8 {
+        return switch (op) {
+            .add => '+',
+            .sub => '-',
+            .mul => '*',
+            .div => '/',
+            .mod => '%',
+        };
+    }
+
+    pub fn imm(e: *DagSource, op: fused_dag.IndexOp, x: Index, k: u32) !Index {
+        const v = e.temp();
+        try e.s.print("    const uint u{d} = u{d} {c} {d}u;\n", .{ v, x, symbol(op), k });
+        return v;
+    }
+
+    pub fn ix(e: *DagSource, op: fused_dag.IndexOp, x: Index, y: Index) !Index {
+        const v = e.temp();
+        try e.s.print("    const uint u{d} = u{d} {c} u{d};\n", .{ v, x, symbol(op), y });
+        return v;
+    }
+
+    pub fn lt(e: *DagSource, x: Index, k: u32) !u32 {
+        const v = e.temp();
+        try e.s.print("    const bool p{d} = u{d} < {d}u;\n", .{ v, x, k });
+        return v;
+    }
+
+    pub fn chooseIndex(e: *DagSource, p: u32, yes: Index, no: Index) !Index {
+        const v = e.temp();
+        try e.s.print("    const uint u{d} = p{d} ? u{d} : u{d};\n", .{ v, p, yes, no });
+        return v;
+    }
+
+    pub fn chooseFloat(e: *DagSource, p: u32, yes: Float, no: Float) !Float {
+        const v = e.temp();
+        try e.s.print("    const float v{d} = p{d} ? v{d} : v{d};\n", .{ v, p, yes, no });
+        return v;
+    }
+
+    pub fn loadIndex(e: *DagSource, slot: u8, i: Index) !Index {
+        const v = e.temp();
+        try e.s.print("    const uint u{d} = a{d}[u{d}];\n", .{ v, slot, i });
+        return v;
+    }
+
+    pub fn load(e: *DagSource, slot: u8, ty: fused_dag.LoadType, i: Index) !Float {
+        const v = e.temp();
+        if (ty == .bf16) try e.s.print("    const float v{d} = as_type<float>(uint(a{d}[u{d}]) << 16u);\n", .{ v, slot, i }) else try e.s.print("    const float v{d} = float(a{d}[u{d}]);\n", .{ v, slot, i });
+        return v;
+    }
+
+    pub fn literal(e: *DagSource, x: f32) !Float {
+        const v = e.temp();
+        try e.s.print("    const float v{d} = as_type<float>(0x{x}u);\n", .{ v, @as(u32, @bitCast(x)) });
+        return v;
+    }
+
+    pub fn unaryOp(e: *DagSource, op: ir.UnaryKind, x: Float) !Float {
+        const v = e.temp();
+        var name: [16]u8 = undefined;
+        try e.s.print("    const float v{d} = ", .{v});
+        try unaryExpr(e.s, op, std.fmt.bufPrint(&name, "v{d}", .{x}) catch unreachable);
+        try e.s.write(";\n");
+        return v;
+    }
+
+    pub fn binaryOp(e: *DagSource, op: ir.BinaryKind, x: Float, y: Float) !Float {
+        const v = e.temp();
+        switch (op) {
+            .min, .max, .pow => try e.s.print("    const float v{d} = {s}(v{d}, v{d});\n", .{ v, @tagName(op), x, y }),
+            .add, .sub, .mul, .div => try e.s.print("    const float v{d} = v{d} {c} v{d};\n", .{ v, x, symbol(switch (op) {
+                .add => .add,
+                .sub => .sub,
+                .mul => .mul,
+                .div => .div,
+                else => unreachable,
+            }), y }),
+        }
+        return v;
+    }
+
+    pub fn castOp(e: *DagSource, ty: ir.DType, x: Float) !Float {
+        if (ty == .f32) return x;
+        const v = e.temp();
+        try e.s.print("    const float v{d} = {s}(v{d}){s};\n", .{ v, if (ty == .bf16) "dag_bf16" else "float(half", x, if (ty == .f16) ")" else "" });
+        return v;
+    }
+
+    pub fn where(e: *DagSource, cond: Float, yes: Float, no: Float) !Float {
+        const v = e.temp();
+        try e.s.print("    const float v{d} = v{d} != 0.0f ? v{d} : v{d};\n", .{ v, cond, yes, no });
+        return v;
+    }
+
+    pub fn loopBegin(e: *DagSource, width: u32, initial: Float) !Loop {
+        const at, const acc = .{ e.temp(), e.temp() };
+        try e.s.print("    float v{d} = v{d};\n    for (uint u{d} = 0u; u{d} < {d}u; ++u{d}) {{\n", .{ acc, initial, at, at, width, at });
+        return .{ .index = at, .acc = acc };
+    }
+
+    pub fn loopEnd(e: *DagSource, loop: Loop, value: Float) !void {
+        try e.s.print("    v{d} = v{d};\n    }}\n", .{ loop.acc, value });
+    }
+};
+
 pub fn emitPointwise(allocator: std.mem.Allocator, p: Pointwise) (Error || std.mem.Allocator.Error)![]u8 {
     _ = try p.bindingBytes();
     var s: Source = .{ .allocator = allocator };
@@ -2431,13 +2615,14 @@ fn emitReduce(s: *Source, p: Reduce) !void {
 // decode its consecutive windows from at most three wrapped words, then
 // accumulate the two output columns (four input samples each).
 pub const exl3_tile_msl =
-    \\template <uint Rate, uint K, uint N>
-    \\inline float2 project(device const uint* tiles, device const float* x, uint n, uint lane, uint start, uint end) {
+    \\template <uint Rate, uint K, uint N, uint M>
+    \\inline void project_rows(device const uint* tiles, device const float* x, uint n, uint lane, uint start, uint end, thread float2 (&acc)[M]) {
     \\    constexpr uint R=4u*Rate;
     \\    const uint k0=(lane&3u)*2u;
     \\    const uint first=lane*R+32u*R-16u, off=first&31u, a=(first>>5u)%R;
     \\    const uint b=(a+1u)%R, c=(a+2u)%R;
-    \\    float2 acc(0.0f);
+    \\    #pragma unroll
+    \\    for(uint m=0; m<M; ++m) acc[m]=float2(0.0f);
     \\    for(uint kt=start; kt<end; ++kt) {
     \\        const device uint* tile=tiles+(kt*(N/16u)+n)*R;
     \\        uint hi, lo, ex=0u;
@@ -2453,8 +2638,12 @@ pub const exl3_tile_msl =
     \\            lo=(wb<<off)|((wc>>1u)>>(31u-off));
     \\            ex=wc<<off;
     \\        }
-    \\        const device packed_float2* activation=(device const packed_float2*)(x+kt*16u+k0);
-    \\        const float4 v=float4(float2(activation[0]),float2(activation[4]));
+    \\        float4 v[M];
+    \\        #pragma unroll
+    \\        for(uint m=0; m<M; ++m) {
+    \\            const device packed_float2* activation=(device const packed_float2*)(x+m*K+kt*16u+k0);
+    \\            v[m]=float4(float2(activation[0]),float2(activation[4]));
+    \\        }
     \\        #pragma unroll
     \\        for(uint e=0; e<8u; ++e) {
     \\            const uint s=(e+1u)*Rate/2u;
@@ -2463,11 +2652,21 @@ pub const exl3_tile_msl =
     \\            const uint pairs=(xbits&0xff00ffu)+((xbits>>8u)&0xff00ffu);
     \\            const half sample=as_type<half>(ushort(0x6400u+(pairs&65535u)+(pairs>>16u)));
     \\            const float w=float(fma(sample,as_type<half>(ushort(0x1eeeu)),as_type<half>(ushort(0xc931u))));
-    \\            acc[e/4u]=fma(v[e%4u],w,acc[e/4u]);
+    \\            #pragma unroll
+    \\            for(uint m=0; m<M; ++m) acc[m][e/4u]=fma(v[m][e%4u],w,acc[m][e/4u]);
     \\        }
     \\    }
-    \\    acc+=simd_shuffle_xor(acc,1u);
-    \\    return acc+simd_shuffle_xor(acc,2u);
+    \\    #pragma unroll
+    \\    for(uint m=0; m<M; ++m) {
+    \\        acc[m]+=simd_shuffle_xor(acc[m],1u);
+    \\        acc[m]+=simd_shuffle_xor(acc[m],2u);
+    \\    }
+    \\}
+    \\template <uint Rate, uint K, uint N>
+    \\inline float2 project(device const uint* tiles, device const float* x, uint n, uint lane, uint start, uint end) {
+    \\    float2 acc[1];
+    \\    project_rows<Rate,K,N,1u>(tiles,x,n,lane,start,end,acc);
+    \\    return acc[0];
     \\}
     \\
 ;

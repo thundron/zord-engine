@@ -17,7 +17,7 @@ pub const MemoryUsage = enum(u8) {
 };
 
 pub const KernelSource = union(enum) {
-    msl_source: struct { source: []const u8, entry: []const u8 },
+    msl_source: struct { source: []const u8, entry: []const u8, precise_math: bool = false },
     spirv_words: struct { words: []const u32, entry: []const u8 },
     ptx_source: struct { source: []const u8, entry: []const u8 },
     amdgcn_elf: struct { bytes: []const u8, entry: []const u8 },

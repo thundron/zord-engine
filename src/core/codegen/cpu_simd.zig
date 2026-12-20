@@ -260,6 +260,105 @@ const Epilogue = struct {
     }
 };
 
+const dag = contract.fused_dag;
+
+/// Positional byte buffers (outputs first), with the same non-aliasing ABI
+/// as the GPU emitter. Validate every buffer before writing any output.
+pub fn runDag(p: *const dag.Dag, buffers: []const []u8) Error!void {
+    const layout = try p.layout();
+    if (buffers.len != p.binding_count) return error.InvalidBufferSize;
+    for (buffers, layout.sizes[0..p.binding_count]) |buf, size| if (buf.len < size) return error.InvalidBufferSize;
+    var e: DagSimd = .{ .buffers = buffers };
+    var walker: dag.Evaluate(DagSimd) = .{ .emitter = &e, .dag = p };
+    for (p.roots(), buffers[0..p.output_count]) |root, output| {
+        const n: usize = p.instructions[root].len;
+        var first: usize = 0;
+        while (first < n) : (first += lanes) {
+            var indices: DagSimd.Index = undefined;
+            inline for (0..lanes) |j| indices[j] = @intCast(@min(first + j, n - 1));
+            walker.used = 0;
+            const v: [lanes]f32 = walker.eval(root, indices) catch unreachable; // validated expansion and infallible vector operations
+            for (0..@min(n - first, lanes)) |j| std.mem.writeInt(u32, output[(first + j) * 4 ..][0..4], @bitCast(v[j]), .little);
+        }
+    }
+}
+
+const DagSimd = struct {
+    pub const Index = @Vector(lanes, u32);
+    pub const Float = Vec;
+    pub const symbolic = false;
+    const Pred = @Vector(lanes, bool);
+    buffers: []const []u8,
+
+    pub fn index(_: *DagSimd, n: u32) error{}!Index {
+        return @splat(n);
+    }
+    pub fn imm(e: *DagSimd, op: dag.IndexOp, x: Index, k: u32) error{}!Index {
+        return e.ix(op, x, @splat(k));
+    }
+    pub fn ix(_: *DagSimd, op: dag.IndexOp, x: Index, y: Index) error{}!Index {
+        return switch (op) {
+            .add => x +% y,
+            .sub => x -% y,
+            .mul => x *% y,
+            .div => x / y,
+            .mod => x % y,
+        };
+    }
+    pub fn lt(_: *DagSimd, x: Index, k: u32) error{}!Pred {
+        return x < @as(Index, @splat(k));
+    }
+    pub fn chooseIndex(_: *DagSimd, p: Pred, yes: Index, no: Index) error{}!Index {
+        return @select(u32, p, yes, no);
+    }
+    pub fn chooseFloat(_: *DagSimd, p: Pred, yes: Vec, no: Vec) error{}!Vec {
+        return @select(f32, p, yes, no);
+    }
+    pub fn loadIndex(e: *DagSimd, slot: u8, at: Index) error{}!Index {
+        var v: Index = undefined;
+        inline for (0..lanes) |j| v[j] = std.mem.readInt(u32, e.buffers[slot][@as(usize, at[j]) * 4 ..][0..4], .little);
+        return v;
+    }
+    pub fn load(e: *DagSimd, slot: u8, ty: dag.LoadType, at: Index) error{}!Vec {
+        return switch (ty) {
+            .f32 => @bitCast(try e.loadIndex(slot, at)),
+            .u32 => @floatFromInt(try e.loadIndex(slot, at)),
+            .f16, .bf16 => blk: {
+                var v: Vec = undefined;
+                inline for (0..lanes) |j| {
+                    const h = little16(e.buffers[slot], @as(usize, at[j]) * 2);
+                    v[j] = if (ty == .f16) half(h) else @bitCast(@as(u32, h) << 16);
+                }
+                break :blk v;
+            },
+        };
+    }
+    pub fn literal(_: *DagSimd, x: f32) error{}!Vec {
+        return @splat(x);
+    }
+    pub fn unaryOp(_: *DagSimd, op: ir.UnaryKind, x: Vec) error{}!Vec {
+        return unaryVec(op, x);
+    }
+    pub fn binaryOp(_: *DagSimd, op: ir.BinaryKind, x: Vec, y: Vec) error{}!Vec {
+        return binaryVec(op, x, y);
+    }
+    pub fn castOp(_: *DagSimd, ty: ir.DType, x: Vec) error{}!Vec {
+        return switch (ty) {
+            .f32 => x,
+            .f16 => @floatCast(@as(@Vector(lanes, f16), @floatCast(x))),
+            .bf16 => blk: {
+                var r: Vec = undefined;
+                inline for (0..lanes) |j| r[j] = roundBf16(x[j]);
+                break :blk r;
+            },
+            else => unreachable,
+        };
+    }
+    pub fn where(e: *DagSimd, cond: Vec, yes: Vec, no: Vec) error{}!Vec {
+        return e.chooseFloat(cond != @as(Vec, @splat(0)), yes, no);
+    }
+};
+
 /// Execute one validated kernel into caller-owned slices. Short buffers or
 /// unsupported lowering operations are rejected before any output is written.
 pub fn run(spec: KernelSpec, b: Buffers) Error!void {

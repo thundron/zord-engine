@@ -12,6 +12,42 @@ const Alloc = std.mem.Allocator;
 
 const ir = @import("core/ir.zig");
 
+/// Expression layout and launch are derived from the same validated plan.
+/// The program owns it through every prepared replay (including CPU callbacks).
+pub fn compileDag(a: Alloc, dev: hal.Device, plan: *const msl.fused_dag.Dag, batch: msl.fused_dag.Batch) !struct { id: hal.KernelId, launch: hal.LaunchConfig } {
+    switch (dev.kind()) {
+        .cpu => {
+            if (batch.rows != 1) return error.UnsupportedKernel;
+            _ = try plan.layout();
+            return .{ .id = try dev.compileKernel(.{ .cpu_fn = dagCpu }), .launch = .{} };
+        },
+        .metal => {
+            const d = try msl.dispatchDagBatch(plan, batch);
+            const source = try msl.emitDagBatch(a, plan, batch);
+            defer a.free(source);
+            return .{ .id = try dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point, .precise_math = true } }), .launch = .{ .grid = d.groups, .block = d.local } };
+        },
+        .vulkan => {
+            const d = try spirv.dispatchDagBatch(plan, batch);
+            const words = try spirv.emitDagBatch(a, plan, batch);
+            defer a.free(words);
+            return .{ .id = try dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } }), .launch = .{ .grid = d.groups, .block = d.local } };
+        },
+        else => return error.UnsupportedBackend,
+    }
+}
+
+fn dagCpu(ptrs: []const [*]u8, push: []const u8, _: [3]u32) void {
+    var plan: *const msl.fused_dag.Dag = undefined;
+    if (push.len != @sizeOf(@TypeOf(plan))) return;
+    @memcpy(std.mem.asBytes(&plan), push);
+    if (ptrs.len != plan.binding_count) return;
+    const layout = plan.layout() catch return;
+    var buffers: [msl.fused_dag.bindings][]u8 = undefined;
+    for (ptrs, layout.sizes[0..ptrs.len], buffers[0..ptrs.len]) |ptr, size, *buf| buf.* = ptr[0..size];
+    cpu.runDag(plan, buffers[0..ptrs.len]) catch unreachable;
+}
+
 pub const Stats = struct {
     /// Wall time spent trying cold measurements (not mandatory compilation).
     elapsed_ns: u64 = 0,
@@ -82,18 +118,20 @@ pub const ConvHistory = struct {
     taps: u32,
     dilation: u32,
     bias: bool,
+    steps: u32 = 1,
 
     fn history(p: ConvHistory) u32 {
         return (p.taps - 1) * p.dilation;
     }
 
     fn bindingBytes(p: ConvHistory) ![8]usize {
-        if (p.channels == 0 or p.taps < 2 or p.taps > 64 or p.dilation == 0) return error.InvalidShape;
+        if (p.channels == 0 or p.taps < 2 or p.taps > 64 or p.dilation == 0 or p.steps == 0) return error.InvalidShape;
         const history_len = try std.math.mul(u32, p.taps - 1, p.dilation);
         const cells = try std.math.mul(u32, p.channels, history_len);
         const weights = try std.math.mul(u32, p.channels, p.taps);
         const row = 4 * @as(usize, p.channels);
-        return .{ row, row, 4 * @as(usize, weights), 4 * @as(usize, cells), if (p.bias) row else 0, 0, 0, 0 };
+        const seq = 4 * @as(usize, try std.math.mul(u32, p.channels, p.steps));
+        return .{ seq, seq, 4 * @as(usize, weights), 4 * @as(usize, cells), if (p.bias) row else 0, 0, 0, 0 };
     }
 };
 
@@ -104,6 +142,11 @@ pub const DeltaScan = struct {
     keys: u32,
     values: u32,
     persistent: bool,
+    gate_stride: u32 = 0,
+
+    fn gateStride(p: DeltaScan) u32 {
+        return if (p.gate_stride == 0) p.value_heads else p.gate_stride;
+    }
 
     fn bindingBytes(p: DeltaScan) ![8]usize {
         if (p.steps == 0 or p.key_heads == 0 or p.value_heads == 0 or p.value_heads % p.key_heads != 0 or p.keys == 0 or p.values == 0) return error.InvalidShape;
@@ -112,23 +155,35 @@ pub const DeltaScan = struct {
         const qk = try std.math.mul(u32, kh, p.keys);
         const v = try std.math.mul(u32, vh, p.values);
         const state = try std.math.mul(u32, try std.math.mul(u32, p.value_heads, p.values), p.keys);
-        return .{ @as(usize, v) * 4, @as(usize, qk) * 4, @as(usize, qk) * 4, @as(usize, v) * 4, @as(usize, vh) * 4, @as(usize, vh) * 4, @as(usize, state) * 4, 0 };
+        const gates = try stridedSpan(p.steps, p.gateStride(), p.value_heads);
+        return .{ @as(usize, v) * 4, @as(usize, qk) * 4, @as(usize, qk) * 4, @as(usize, v) * 4, gates, gates, @as(usize, state) * 4, 0 };
     }
 };
+
+fn stridedSpan(rows: u32, stride: u32, width: u32) !usize {
+    if (rows == 0 or stride < width) return error.InvalidShape;
+    return @as(usize, try std.math.add(u32, try std.math.mul(u32, rows - 1, stride), width)) * 4;
+}
 
 const RowIndices = struct {
     rows: u32,
     width: u32,
     k: u32,
+    output_stride: u32 = 0,
+
+    fn outputStride(p: RowIndices) u32 {
+        return if (p.output_stride == 0) p.k else p.output_stride;
+    }
     fn bindingBytes(p: RowIndices) ![8]usize {
         if (p.rows == 0 or p.k == 0 or p.k > p.width) return error.InvalidShape;
-        return .{ @as(usize, try std.math.mul(u32, p.rows, p.k)) * 4, @as(usize, try std.math.mul(u32, p.rows, p.width)) * 4, 0, 0, 0, 0, 0, 0 };
+        return .{ try stridedSpan(p.rows, p.outputStride(), p.k), @as(usize, try std.math.mul(u32, p.rows, p.width)) * 4, 0, 0, 0, 0, 0, 0 };
     }
 };
 
 const RowGather = struct {
     indices: RowIndices,
     fn bindingBytes(p: RowGather) ![8]usize {
+        if (p.indices.output_stride != 0) return error.InvalidShape;
         var sizes = try p.indices.bindingBytes();
         sizes[2] = sizes[0];
         return sizes;
@@ -154,6 +209,11 @@ pub const RoutedExl3 = struct {
     output_width: u32,
     stage: enum { rotate_input, dot, rotate_output },
     broadcast_input: bool = false,
+    route_stride: u32 = 0,
+
+    fn routeStride(p: RoutedExl3) u32 {
+        return if (p.route_stride == 0) p.top_k else p.route_stride;
+    }
 
     fn bindingBytes(p: RoutedExl3) ![8]usize {
         if (p.top_k == 0 or p.tokens == 0 or p.top_k > p.experts or p.input_width == 0 or p.output_width == 0 or
@@ -163,7 +223,7 @@ pub const RoutedExl3 = struct {
         const output = try std.math.mul(u32, routes, p.output_width);
         _ = try std.math.mul(u32, p.input_width, p.output_width);
         _ = try std.math.mul(u32, p.experts, 5);
-        return .{ @as(usize, output) * 4, @as(usize, input) * 4, p.bank_bytes, @as(usize, routes) * 4, @as(usize, p.experts) * 20, 0, 0, 0 };
+        return .{ @as(usize, output) * 4, @as(usize, input) * 4, p.bank_bytes, try stridedSpan(p.tokens, p.routeStride(), p.top_k), @as(usize, p.experts) * 20, 0, 0, 0 };
     }
 };
 
@@ -232,15 +292,18 @@ pub fn compileExtra(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, spe
                     \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
                     \\    device const float* w [[buffer(2)]], device float* history [[buffer(3)]]{s}, uint ch [[thread_position_in_grid]]) {{
                     \\    #pragma clang fp contract(off)
-                    \\    constexpr uint C={d}u, K={d}u, D={d}u, H=(K-1)*D;
+                    \\    constexpr uint C={d}u, K={d}u, D={d}u, H=(K-1)*D, T={d}u;
                     \\    if (ch >= C) return;
-                    \\    float sum={s};
-                    \\    for(uint i=0; i<K-1; ++i) sum += history[ch*H+i*D] * w[ch*K+i];
-                    \\    out[ch]=sum + x[ch]*w[ch*K+K-1];
-                    \\    for(uint i=0; i<H-1; ++i) history[ch*H+i]=history[ch*H+i+1];
-                    \\    history[ch*H+H-1]=x[ch];
+                    \\    for(uint t=0; t<T; ++t) {{
+                    \\        const uint row=t*C+ch;
+                    \\        float sum={s};
+                    \\        for(uint i=0; i<K-1; ++i) sum += history[ch*H+i*D] * w[ch*K+i];
+                    \\        out[row]=sum + x[row]*w[ch*K+K-1];
+                    \\        for(uint i=0; i<H-1; ++i) history[ch*H+i]=history[ch*H+i+1];
+                    \\        history[ch*H+H-1]=x[row];
+                    \\    }}
                     \\}}
-                , .{ if (p.bias) ", device const float* bias [[buffer(4)]]" else "", p.channels, p.taps, p.dilation, if (p.bias) "bias[ch]" else "0.0f" }),
+                , .{ if (p.bias) ", device const float* bias [[buffer(4)]]" else "", p.channels, p.taps, p.dilation, p.steps, if (p.bias) "bias[ch]" else "0.0f" }),
                 .delta_scan => |p| try std.fmt.allocPrint(a,
                     \\#include <metal_stdlib>
                     \\using namespace metal;
@@ -248,13 +311,13 @@ pub fn compileExtra(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, spe
                     \\    device const float* k [[buffer(2)]], device const float* v [[buffer(3)]],
                     \\    device const float* decay [[buffer(4)]], device const float* beta [[buffer(5)]],
                     \\    device float* state [[buffer(6)]], uint ch [[thread_position_in_grid]]) {{
-                    \\    constexpr uint T={d}u, KH={d}u, VH={d}u, K={d}u, V={d}u;
+                    \\    constexpr uint T={d}u, KH={d}u, VH={d}u, K={d}u, V={d}u, G={d}u;
                     \\    if (ch>=VH*V) return;
                     \\    const uint hv=ch/V, hk=hv/(VH/KH), s0=hv*K*V+ch%V;
                     \\    float saved[K];
                     \\    for(uint j=0; j<K; ++j) saved[j]={s};
                     \\    for(uint t=0; t<T; ++t) {{
-                    \\        const uint qk=(t*KH+hk)*K, vi=t*VH*V+ch, b=t*VH+hv;
+                    \\        const uint qk=(t*KH+hk)*K, vi=t*VH*V+ch, b=t*G+hv;
                     \\        const float d=decay[b];
                     \\        float pred=0.0f;
                     \\        for(uint j=0; j<K; ++j) {{
@@ -271,12 +334,12 @@ pub fn compileExtra(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, spe
                     \\    }}
                     \\    for(uint j=0; j<K; ++j) state[s0+j*V]=saved[j];
                     \\}}
-                , .{ p.steps, p.key_heads, p.value_heads, p.keys, p.values, if (p.persistent) "state[s0+j*V]" else "0.0f" }),
+                , .{ p.steps, p.key_heads, p.value_heads, p.keys, p.values, p.gateStride(), if (p.persistent) "state[s0+j*V]" else "0.0f" }),
                 .topk => |p| try std.fmt.allocPrint(a,
                     \\#include <metal_stdlib>
                     \\using namespace metal;
                     \\kernel void zord_kernel(device uint* out [[buffer(0)]], device const float* x [[buffer(1)]], uint i [[thread_position_in_grid]]) {{
-                    \\    constexpr uint W={d}, K={d};
+                    \\    constexpr uint W={d}, K={d}, STRIDE={d};
                     \\    if(i>={d}u) return;
                     \\    const uint row=i/W, j=i%W;
                     \\    const float score=isnan(x[i]) ? -INFINITY : x[i];
@@ -286,9 +349,9 @@ pub fn compileExtra(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, spe
                     \\        const float other=isnan(v) ? -INFINITY : v;
                     \\        rank += uint(other>score || (other==score && p<j));
                     \\    }}
-                    \\    if(rank<K) out[row*K+rank]=j;
+                    \\    if(rank<K) out[row*STRIDE+rank]=j;
                     \\}}
-                , .{ p.width, p.k, count }),
+                , .{ p.width, p.k, p.outputStride(), count }),
                 .row_gather => |p| try std.fmt.allocPrint(a,
                     \\#include <metal_stdlib>
                     \\using namespace metal;
@@ -333,7 +396,8 @@ fn extraCpu(ptrs: []const [*]u8, push: []const u8, _: [3]u32) void {
             for (&f, ptrs[0..4], sizes[0..4]) |*buf, ptr, len| buf.* = typed(f32, ptr, len / 4);
             const bias = if (p.bias) typed(f32, ptrs[4], p.channels) else null;
             const history_len = p.history();
-            for (f[0], f[1], 0..) |*out, x, ch| {
+            for (f[0], f[1], 0..) |*out, x, element| {
+                const ch = element % p.channels;
                 const history = f[3][ch * history_len ..][0..history_len];
                 const w = f[2][ch * p.taps ..][0..p.taps];
                 var sum: f32 = if (bias) |b| b[ch] else 0;
@@ -353,7 +417,7 @@ fn extraCpu(ptrs: []const [*]u8, push: []const u8, _: [3]u32) void {
                 for (0..channels) |ch| {
                     const vh = ch / p.values;
                     const kh = vh / (p.value_heads / p.key_heads);
-                    const gate = t * p.value_heads + vh;
+                    const gate = t * p.gateStride() + vh;
                     const row = t * channels + ch;
                     const qk = (t * p.key_heads + kh) * p.keys;
                     const state = vh * p.keys * p.values + ch % p.values;
@@ -380,7 +444,7 @@ fn extraCpu(ptrs: []const [*]u8, push: []const u8, _: [3]u32) void {
             const x = typed(f32, ptrs[1], sizes[1] / 4);
             for (0..p.rows) |row| {
                 const values = x[row * p.width ..][0..p.width];
-                const ids = out[row * p.k ..][0..p.k];
+                const ids = out[row * p.outputStride() ..][0..p.k];
                 var len: usize = 0;
                 for (values, 0..) |v, j| {
                     const score = finiteScore(v);
@@ -413,43 +477,55 @@ fn extraCpu(ptrs: []const [*]u8, push: []const u8, _: [3]u32) void {
     }
 }
 
-fn metalExl3Gemv(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, spec: msl.KernelSpec) !?Compiled {
-    if (spec != .matvec_quant or device_caps.warp_size.value != 32 or !device_caps.supports_subgroups.value) return null;
-    const p = spec.matvec_quant;
-    const rate = @import("core/quant_codec.zig").exl3Rate(p.codec_id) orelse return null;
-    if (p.n == 0 or p.n % 32 != 0 or p.k == 0 or p.k % 128 != 0 or p.epilogue.len != 0 or p.split_k != 1) return null;
-    const reference_partition = p.k >= 1024 and p.k <= 4096 and p.n >= 1024 and p.n < 4096;
-    const parts: u32 = if (p.k >= 1024 and !reference_partition) 8 else if (p.k >= 512) 4 else 1;
+fn metalTrellis(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, spec: msl.KernelSpec) !?Compiled {
+    if (device_caps.warp_size.value != 32 or !device_caps.supports_subgroups.value) return null;
+    const k, const n, const codec, const rows, const ep = switch (spec) {
+        .matvec_quant => |p| if (p.split_k == 1) .{ p.k, p.n, p.codec_id, @as(u32, 1), p.epilogue } else return null,
+        .matmul_tiled => |p| if (p.m >= 4 and p.m % 4 == 0) .{ p.k, p.n, p.codec_id, p.m, p.epilogue } else return null,
+        else => return null,
+    };
+    const rate = @import("core/quant_codec.zig").exl3Rate(codec) orelse return null;
+    if (n == 0 or n % 32 != 0 or k == 0 or k % 128 != 0 or ep.len != 0) return null;
+    const reference_partition = k >= 1024 and k <= 4096 and n >= 1024 and n < 4096;
+    const parts: u32 = if (k >= 1024 and !reference_partition) 8 else if (k >= 512) 4 else 1;
     const local = parts * 2 * 32;
-    if (local > device_caps.max_workgroup_threads.value or parts * 32 * 4 > device_caps.shared_mem_bytes.value) return null;
+    const tile_m: u32 = if (rows == 1) 1 else 4;
+    if (local > device_caps.max_workgroup_threads.value or tile_m * parts * 32 * 4 > device_caps.shared_mem_bytes.value) return null;
     const source = try std.fmt.allocPrint(a,
         \\#include <metal_stdlib>
         \\using namespace metal;
         \\{s}
         \\kernel void zord_kernel(device float* out [[buffer(0)]],device const float* x [[buffer(1)]],
-        \\    device const uint* w [[buffer(2)]], uint g [[threadgroup_position_in_grid]],
+        \\    device const uint* w [[buffer(2)]], uint2 g [[threadgroup_position_in_grid]],
         \\    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {{
-        \\    constexpr uint P={d}, K={d}, N={d}, R={d};
+        \\    constexpr uint P={d}, K={d}, N={d}, R={d}, TM={d};
         \\    const uint part=simd/2u, tile=simd%2u, begin=part*(K/16u/P);
-        \\    const float2 y=project<R,K,N>(w,x,g*2u+tile,lane,begin,begin+K/16u/P);
-        \\    threadgroup float partial[P*32u];
+        \\    float2 y[TM];
+        \\    project_rows<R,K,N,TM>(w,x+g.y*TM*K,g.x*2u+tile,lane,begin,begin+K/16u/P,y);
+        \\    threadgroup float partial[TM*P*32u];
         \\    if((lane&3u)==0u) {{
-        \\        const uint i=part*32u+tile*16u+lane/4u;
-        \\        partial[i]=y.x; partial[i+8u]=y.y;
+        \\        #pragma unroll
+        \\        for(uint m=0; m<TM; ++m) {{
+        \\            const uint i=(m*P+part)*32u+tile*16u+lane/4u;
+        \\            partial[i]=y[m].x; partial[i+8u]=y[m].y;
+        \\        }}
         \\    }}
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    if(simd==0u) {{
-        \\        float sum=partial[lane];
         \\        #pragma unroll
-        \\        for(uint s=1u; s<P; ++s) sum+=partial[s*32u+lane];
-        \\        out[g*32u+lane]=sum;
+        \\        for(uint m=0; m<TM; ++m) {{
+        \\            float sum=partial[m*P*32u+lane];
+        \\            #pragma unroll
+        \\            for(uint s=1u; s<P; ++s) sum+=partial[(m*P+s)*32u+lane];
+        \\            out[(g.y*TM+m)*N+g.x*32u+lane]=sum;
+        \\        }}
         \\    }}
         \\}}
-    , .{ msl.exl3_tile_msl, parts, p.k, p.n, rate });
+    , .{ msl.exl3_tile_msl, parts, k, n, rate, tile_m });
     defer a.free(source);
     return .{
         .id = try dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } }),
-        .launch = .{ .grid = .{ p.n / 32, 1, 1 }, .block = .{ local, 1, 1 } },
+        .launch = .{ .grid = .{ n / 32, rows / tile_m, 1 }, .block = .{ local, 1, 1 } },
         .spec = spec,
     };
 }
@@ -468,8 +544,8 @@ fn routedExl3Metal(a: Alloc, p: RoutedExl3) ![]u8 {
         \\    device const uchar* bank [[buffer(2)]], device const uint* route [[buffer(3)]],
         \\    device const uint* meta [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
         \\    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {{
-        \\    constexpr uint K={d}u, N={d}u, E={d}u, B={d}u;
-        \\    const uint expert=route[g.y], tile=g.x*4u+simd;
+        \\    constexpr uint K={d}u, N={d}u, E={d}u, B={d}u, TK={d}u, RS={d}u;
+        \\    const uint expert=route[(g.y/TK)*RS+g.y%TK], tile=g.x*4u+simd;
         \\    float2 y(0.0f);
         \\    if(expert<E) {{
         \\        const uint base=meta[expert*5u], rate=meta[expert*5u+1u];
@@ -492,14 +568,14 @@ fn routedExl3Metal(a: Alloc, p: RoutedExl3) ![]u8 {
         \\    const uint row=g.y*N+tile*16u+lane/4u;
         \\    if((lane&3u)==0u) {{ out[row]=y.x; out[row+8u]=y.y; }}
         \\}}
-    , .{ init, msl.exl3_tile_msl, p.input_width, p.output_width, p.experts, p.bank_bytes });
+    , .{ init, msl.exl3_tile_msl, p.input_width, p.output_width, p.experts, p.bank_bytes, p.top_k, p.routeStride() });
     return std.fmt.allocPrint(a, "{s}" ++
         \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
         \\    device const uchar* bank [[buffer(2)]], device const uint* route [[buffer(3)]],
         \\    device const uint* meta [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {{
-        \\    constexpr uint W={d}u, E={d}u, B={d}u, TK={d}u;
+        \\    constexpr uint W={d}u, E={d}u, B={d}u, TK={d}u, RS={d}u;
         \\    constexpr bool POST={s};
-        \\    const uint expert=route[g.y], base=g.x*128u+lane;
+        \\    const uint expert=route[(g.y/TK)*RS+g.y%TK], base=g.x*128u+lane;
         \\    const uint idx={s}*W+base;
         \\    const uint4 strides(0u,32u,64u,96u);
         \\    float4 v(0.0f);
@@ -527,7 +603,7 @@ fn routedExl3Metal(a: Alloc, p: RoutedExl3) ![]u8 {
         \\    #pragma unroll
         \\    for(uint j=0; j<4u; ++j) out[g.y*W+base+strides[j]]=v[j];
         \\}}
-    , .{ init, p.output_width, p.experts, p.bank_bytes, p.top_k, if (p.stage == .rotate_output) "true" else "false", if (p.broadcast_input) "(g.y/TK)" else "g.y" });
+    , .{ init, p.output_width, p.experts, p.bank_bytes, p.top_k, p.routeStride(), if (p.stage == .rotate_output) "true" else "false", if (p.broadcast_input) "(g.y/TK)" else "g.y" });
 }
 
 fn routedExl3Cpu(p: RoutedExl3, ptrs: []const [*]u8, sizes: [8]usize) void {
@@ -537,7 +613,8 @@ fn routedExl3Cpu(p: RoutedExl3, ptrs: []const [*]u8, sizes: [8]usize) void {
     const bank = ptrs[2][0..sizes[2]];
     const routes = typed(u32, ptrs[3], sizes[3] / 4);
     const metadata = typed(u32, ptrs[4], sizes[4] / 4);
-    for (routes, 0..) |expert, route| {
+    for (0..@as(usize, p.tokens) * p.top_k) |route| {
+        const expert = routes[route / p.top_k * p.routeStride() + route % p.top_k];
         const dst = out[route * p.output_width ..][0..p.output_width];
         if (expert >= p.experts) {
             @memset(dst, 0);
@@ -827,7 +904,7 @@ pub fn compileKernel(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, re
                 };
                 return .{ .id = id, .launch = .{ .grid = d.groups, .block = d.local }, .spec = spec };
             }
-            if (try metalExl3Gemv(a, dev, device_caps, spec)) |compiled| return compiled;
+            if (try metalTrellis(a, dev, device_caps, spec)) |compiled| return compiled;
             const rows = metalKGemvRows(spec, device_caps);
             const d = try metalDispatchRows(spec, device_caps, rows);
             const source = if (rows != 0) try emitMetalKGemv(a, spec.matvec_quant, rows) else try msl.emit(a, spec);
@@ -2386,6 +2463,59 @@ fn checkCodegenPass(dev: hal.Device, device_caps: caps.DeviceCaps, spec: msl.Cod
     try testing.expectEqualSlices(u8, expected, result);
 }
 
+fn checkTrellisBatch(dev: hal.Device) !void {
+    const a = testing.allocator;
+    const c = try dev.queryCaps();
+    const m, const n, const k = .{ 16, 64, 512 };
+    var x: [m * k]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + i / k) % 31)) - 15)) / 16;
+    const input = try allocCodegenTestBuffer(dev, @sizeOf(@TypeOf(x)), std.mem.asBytes(&x));
+    defer dev.freeBuffer(input);
+    const size = m * n * 4;
+    const batched = try allocCodegenTestBuffer(dev, size, null);
+    defer dev.freeBuffer(batched);
+    const streamed = try allocCodegenTestBuffer(dev, size, null);
+    defer dev.freeBuffer(streamed);
+    for ([_]msl.CodecId{ .exl3_mul1_r3, .exl3_mul1_r8 }) |codec| {
+        const bytes = try msl.matrixAllocationBound(codec, k, n);
+        const wire = try a.alloc(u8, @intCast(bytes));
+        defer a.free(wire);
+        for (wire, 0..) |*v, i| v.* = @truncate((i * 73 + 19) ^ ((i >> 2) * 11));
+        const weight = try allocCodegenTestBuffer(dev, wire.len, wire);
+        defer dev.freeBuffer(weight);
+        const mm = try compileKernel(a, dev, c, .{ .matmul_tiled = .{ .m = m, .n = n, .k = k, .codec_id = codec } });
+        defer dev.destroyKernel(mm.id);
+        const mv = try compileKernel(a, dev, c, .{ .matvec_quant = .{ .n = n, .k = k, .codec_id = codec } });
+        defer dev.destroyKernel(mv.id);
+        _ = try dev.submitBatch(&.{.{ .kernel = mm.id, .buffers = &.{ batched, input, weight }, .launch = mm.launch }});
+        var ds: [m]hal.DispatchDesc = undefined;
+        var offsets: [m][3]u64 = undefined;
+        const buffers = [_]hal.BufferId{ streamed, input, weight };
+        for (&ds, &offsets, 0..) |*d, *off, i| {
+            off.* = .{ i * n * 4, i * k * 4, 0 };
+            d.* = .{ .kernel = mv.id, .buffers = &buffers, .offsets = off, .launch = mv.launch, .barrier_before = i == 0 };
+        }
+        _ = try dev.submitBatch(&ds);
+        var got: [m * n]f32 = undefined;
+        var want: [m * n]f32 = undefined;
+        try dev.download(batched, 0, std.mem.asBytes(&got));
+        try dev.download(streamed, 0, std.mem.asBytes(&want));
+        for (got, want) |g, w| try testing.expectApproxEqAbs(w, g, 1e-5);
+    }
+}
+
+test "Metal trellis prefill reuses weights across 16 distinct rows" {
+    const dev = @import("hal/metal.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
+    defer dev.deinit();
+    try checkTrellisBatch(dev);
+}
+
+test "Vulkan trellis prefill reuses weights across 16 distinct rows" {
+    const dev = @import("hal/vulkan.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
+    defer dev.deinit();
+    try checkTrellisBatch(dev);
+}
+
 fn checkExtraPass(dev: hal.Device, spec: Extra, inputs: []const []const u8, steps: usize, integers: bool) !void {
     const a = testing.allocator;
     const sizes = try spec.bindingBytes();
@@ -3678,12 +3808,16 @@ fn extraWords(a: Alloc, spec: Extra, local: u32, count: u32) ![]u32 {
     switch (spec) {
         .conv_history => |p| {
             const out = try b.buffer(b.f32_t, 0);
-            const x = try b.read(try b.buffer(b.f32_t, 1), i);
+            const input = try b.buffer(b.f32_t, 1);
             const w = try b.buffer(b.f32_t, 2);
             const history = try b.storageBuffer(b.f32_t, 3, true);
             const h = try b.imm(.imul, i, p.history());
             const base = try b.imm(.imul, i, p.taps);
-            var sum = if (p.bias) try b.read(try b.buffer(b.f32_t, 4), i) else try b.f(0);
+            const bias = if (p.bias) try b.read(try b.buffer(b.f32_t, 4), i) else try b.f(0);
+            const row = if (p.steps == 1) null else try b.loopBegin(try b.u(0), try b.u(p.steps), &.{}, &.{});
+            const item = if (row) |r| try b.ui(.iadd, i, try b.imm(.imul, r.i, p.channels)) else i;
+            const x = try b.read(input, item);
+            var sum = bias;
             for (0..p.taps) |tap| {
                 const val = if (tap == p.taps - 1) x else try b.read(history, try b.imm(.iadd, h, @as(u32, @intCast(tap)) * p.dilation));
                 const coeff = try b.read(w, try b.imm(.iadd, base, @intCast(tap)));
@@ -3692,12 +3826,13 @@ fn extraWords(a: Alloc, spec: Extra, local: u32, count: u32) ![]u32 {
                 try b.decorate(product, 42, &.{}); // NoContraction: match replay's separate nodes
                 try b.decorate(sum, 42, &.{});
             }
-            try b.write(out, i, sum);
+            try b.write(out, item, sum);
             const shift = try b.loopBegin(try b.u(0), try b.u(p.history() - 1), &.{}, &.{});
             const dst = try b.ui(.iadd, h, shift.i);
             try b.write(history, dst, try b.read(history, try b.imm(.iadd, dst, 1)));
             try b.loopEnd(shift, 1, &.{}, &.{});
             try b.write(history, try b.imm(.iadd, h, p.history() - 1), x);
+            if (row) |r| try b.loopEnd(r, 1, &.{}, &.{});
         },
         .delta_scan => |p| try deltaScanSpv(&b, i, p),
         .topk => |p| {
@@ -3715,7 +3850,7 @@ fn extraWords(a: Alloc, spec: Extra, local: u32, count: u32) ![]u32 {
             try b.loopEnd(loop, 1, &rank, &.{try b.fp(.fadd, rank[0].value, try b.select(b.f32_t, earlier, try b.f(1), try b.f(0)))});
             const selected = try b.ifBegin(try b.cmp(.ford_greater, try b.f(@floatFromInt(p.k)), rank[0].value));
             const index = try b.result(.convert_f_to_u, b.u32_t, &.{rank[0].value});
-            try b.write(out, try b.ui(.iadd, try b.imm(.imul, row, p.k), index), j);
+            try b.write(out, try b.ui(.iadd, try b.imm(.imul, row, p.outputStride()), index), j);
             try b.ifEnd(selected);
         },
         .row_gather => |plan| {
@@ -3955,7 +4090,8 @@ fn routedExl3Words(a: Alloc, p: RoutedExl3, local: u32) ![]u32 {
     try b.label(b.id());
     const g = try b.result(.load, vec3_t, &.{group});
     const route = try b.result(.extract, b.u32_t, &.{ g, 1 });
-    const id = try b.read(try b.buffer(b.u32_t, 3), route);
+    const route_index = if (p.routeStride() == p.top_k) route else try b.ui(.iadd, try b.imm(.imul, try b.imm(.udiv, route, p.top_k), p.routeStride()), try b.imm(.umod, route, p.top_k));
+    const id = try b.read(try b.buffer(b.u32_t, 3), route_index);
     const valid = try b.cmp(.ult, id, try b.u(p.experts));
     const s: RoutedSpv = .{
         .b = &b,
@@ -3994,7 +4130,7 @@ fn deltaScanSpv(b: *SdpaSpv, ch: SdpaSpv.Id, p: DeltaScan) !void {
     const t = try b.loopBegin(zero, try b.u(p.steps), &.{}, &.{});
     const qk = try b.imm(.imul, try b.ui(.iadd, try b.imm(.imul, t.i, p.key_heads), kh), p.keys);
     const vi = try b.ui(.iadd, try b.imm(.imul, t.i, p.value_heads * p.values), ch);
-    const gate = try b.ui(.iadd, try b.imm(.imul, t.i, p.value_heads), vh);
+    const gate = try b.ui(.iadd, try b.imm(.imul, t.i, p.gateStride()), vh);
     const decay = try b.read(f[4], gate);
     var acc: [1]SdpaSpv.Carry = undefined;
     const pred = try b.loopBegin(zero, end, &.{try b.f(0)}, &acc);

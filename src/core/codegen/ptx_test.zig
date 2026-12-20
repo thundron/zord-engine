@@ -13,6 +13,25 @@ const codecs = [_]shared.CodecId{
     .exl3_mul1_r7, .exl3_mul1_r8, .exl3_mul1_r10, .exl3_mul1_r12, .lbf11,
 };
 
+test "PTX DAG emits separate roots, packed inputs, and a counted reduction" {
+    var p: shared.fused_dag.Dag = .{ .len = 5, .output_count = 2, .binding_count = 4, .outputs = .{ 4, 2, 0, 0 } };
+    p.instructions[0..5].* = .{
+        .{ .len = 24, .op = .{ .load = .{ .binding = 2, .dtype = .bf16 } } },
+        .{ .len = 12, .op = .{ .gather = .{ .x = 0, .indices = 3, .width = 4, .count = 2, .inner = 2, .signed = true } } },
+        .{ .len = 6, .op = .{ .reduce = .{ .x = 1, .kind = .sum, .width = 2, .inner = 2 } } },
+        .{ .len = 12, .op = .{ .broadcast = .{ .x = 2, .repeat = 2 } } },
+        .{ .len = 12, .op = .{ .binary = .{ .op = .mul, .x = 1, .y = 3 } } },
+    };
+    const text = try ptx.emitDag(gpa, &p, target);
+    defer gpa.free(text);
+    const d = try ptx.dispatchDag(&p, target);
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, d.groups);
+    for ([_][]const u8{ ".entry zord_kernel", "DAG_LOOP_", "ld.global.u16", "mul.rn.f32", "ld.param.u64 %buf3", "add.u64 %a, %buf1" }) |part|
+        try std.testing.expect(std.mem.indexOf(u8, text, part) != null);
+    p.instructions[4].op.binary.op = .pow;
+    try std.testing.expectError(error.UnsupportedKernel, ptx.emitDag(gpa, &p, target));
+}
+
 fn pipelineEpilogue() !shared.EpilogueChain {
     var ep: shared.EpilogueChain = .{};
     try ep.append(.{ .add_bias = 31 });

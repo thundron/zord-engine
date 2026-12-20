@@ -301,6 +301,192 @@ pub fn emitCodegen(allocator: std.mem.Allocator, spec: CodegenSpec, options: Opt
     return s.bytes.toOwnedSliceSentinel(allocator, 0);
 }
 
+const dag = contract.fused_dag;
+
+pub fn dispatchDag(p: *const dag.Dag, options: Options) Error!Dispatch {
+    _ = try options.version();
+    _ = try p.layout();
+    for (p.ops()) |inst| if (inst.op == .binary and inst.op.binary.op == .pow) return error.UnsupportedKernel;
+    return .{ .groups = grid(ceilDiv(p.workItems(), scalar_block)), .local = .{ scalar_block, 1, 1 } };
+}
+
+pub fn emitDag(allocator: std.mem.Allocator, p: *const dag.Dag, options: Options) EmitError![:0]u8 {
+    const launch = try dispatchDag(p, options);
+    var body: Source = .{ .allocator = allocator };
+    defer body.bytes.deinit(allocator);
+    var e: DagPtx = .{ .s = &body };
+    var walker: dag.Evaluate(DagPtx) = .{ .emitter = &e, .dag = p };
+    var slot: usize = 0;
+    while (slot < p.output_count) {
+        const n = p.instructions[p.outputs[slot]].len;
+        const done = slot;
+        try body.print("    setp.ge.u32 %p0, %di0, {d};\n    @%p0 bra DAG_OUT_{d};\n", .{ n, done });
+        walker.used = 0;
+        while (slot < p.output_count and p.instructions[p.outputs[slot]].len == n) : (slot += 1) {
+            const v = try walker.eval(p.outputs[slot], 0);
+            try body.print("    mul.wide.u32 %a, %di0, 4;\n    add.u64 %a, %buf{d}, %a;\n    st.global.f32 [%a], %df{d};\n", .{ slot, v });
+        }
+        try body.print("DAG_OUT_{d}:\n", .{done});
+    }
+    var s: Source = .{ .allocator = allocator };
+    defer s.bytes.deinit(allocator);
+    try s.print(".version 8.{d}\n.target sm_{d}{d}\n.address_size 64\n.visible .entry {s}(\n", .{
+        try options.version(), options.sm_major, options.sm_minor, entry_point,
+    });
+    for (0..p.binding_count) |i| try s.print("    .param .u64 .ptr .global .align 4 p{d}{s}\n", .{ i, if (i + 1 == p.binding_count) "" else "," });
+    try s.print(
+        \\).reqntid {d}, 1, 1
+        \\{{
+        \\    .reg .b32 %di<{d}>, %r<30>;
+        \\    .reg .b64 %buf<{d}>, %a;
+        \\    .reg .b16 %h;
+        \\    .reg .f32 %df<{d}>, %f<16>;
+        \\    .reg .pred %dp<{d}>, %p<8>;
+        \\
+    , .{ launch.local[0], e.next, p.binding_count, e.next, e.next });
+    for (0..p.binding_count) |i| try s.print("    ld.param.u64 %buf{d}, [p{d}];\n", .{ i, i });
+    try s.print("    mov.u32 %r0, %ctaid.x;\n    mov.u32 %r1, %tid.x;\n    mad.lo.u32 %di0, %r0, {d}, %r1;\n", .{launch.local[0]});
+    try s.write(body.bytes.items);
+    try s.write("    ret;\n}\n");
+    return s.bytes.toOwnedSliceSentinel(allocator, 0);
+}
+
+const DagPtx = struct {
+    pub const Index = u32;
+    pub const Float = u32;
+    pub const symbolic = true;
+    const Loop = struct { index: Index, acc: Float, width: u32 };
+    s: *Source,
+    next: u32 = 1,
+
+    fn temp(e: *DagPtx) u32 {
+        defer e.next += 1;
+        return e.next;
+    }
+    fn opcode(op: dag.IndexOp) []const u8 {
+        return switch (op) {
+            .add => "add",
+            .sub => "sub",
+            .mul => "mul.lo",
+            .div => "div",
+            .mod => "rem",
+        };
+    }
+    pub fn index(e: *DagPtx, n: u32) !Index {
+        const r = e.temp();
+        try e.s.print("    mov.u32 %di{d}, {d};\n", .{ r, n });
+        return r;
+    }
+    pub fn imm(e: *DagPtx, op: dag.IndexOp, x: Index, k: u32) !Index {
+        const r = e.temp();
+        try e.s.print("    {s}.u32 %di{d}, %di{d}, {d};\n", .{ opcode(op), r, x, k });
+        return r;
+    }
+    pub fn ix(e: *DagPtx, op: dag.IndexOp, x: Index, y: Index) !Index {
+        const r = e.temp();
+        try e.s.print("    {s}.u32 %di{d}, %di{d}, %di{d};\n", .{ opcode(op), r, x, y });
+        return r;
+    }
+    pub fn lt(e: *DagPtx, x: Index, k: u32) !u32 {
+        const r = e.temp();
+        try e.s.print("    setp.lt.u32 %dp{d}, %di{d}, {d};\n", .{ r, x, k });
+        return r;
+    }
+    pub fn chooseIndex(e: *DagPtx, p: u32, yes: Index, no: Index) !Index {
+        const r = e.temp();
+        try e.s.print("    selp.u32 %di{d}, %di{d}, %di{d}, %dp{d};\n", .{ r, yes, no, p });
+        return r;
+    }
+    pub fn chooseFloat(e: *DagPtx, p: u32, yes: Float, no: Float) !Float {
+        const r = e.temp();
+        try e.s.print("    selp.f32 %df{d}, %df{d}, %df{d}, %dp{d};\n", .{ r, yes, no, p });
+        return r;
+    }
+    fn address(e: *DagPtx, slot: u8, i: Index, bytes: u32) !void {
+        try e.s.print("    mul.wide.u32 %a, %di{d}, {d};\n    add.u64 %a, %buf{d}, %a;\n", .{ i, bytes, slot });
+    }
+    pub fn loadIndex(e: *DagPtx, slot: u8, i: Index) !Index {
+        const r = e.temp();
+        try e.address(slot, i, 4);
+        try e.s.print("    ld.global.u32 %di{d}, [%a];\n", .{r});
+        return r;
+    }
+    pub fn load(e: *DagPtx, slot: u8, ty: dag.LoadType, i: Index) !Float {
+        const r = e.temp();
+        try e.address(slot, i, if (ty == .f16 or ty == .bf16) 2 else 4);
+        switch (ty) {
+            .f32 => try e.s.print("    ld.global.f32 %df{d}, [%a];\n", .{r}),
+            .f16 => try e.s.print("    ld.global.b16 %h, [%a];\n    cvt.f32.f16 %df{d}, %h;\n", .{r}),
+            .bf16 => try e.s.print("    ld.global.u16 %r20, [%a];\n    shl.b32 %r20, %r20, 16;\n    mov.b32 %df{d}, %r20;\n", .{r}),
+            .u32 => try e.s.print("    ld.global.u32 %r20, [%a];\n    cvt.rn.f32.u32 %df{d}, %r20;\n", .{r}),
+        }
+        return r;
+    }
+    pub fn literal(e: *DagPtx, x: f32) !Float {
+        const r = e.temp();
+        try e.s.print("    mov.f32 %df{d}, 0f{x:0>8};\n", .{ r, bits(x) });
+        return r;
+    }
+    pub fn unaryOp(e: *DagPtx, op: contract.ir.UnaryKind, x: Float) !Float {
+        if (op == .cast) return x;
+        const r = e.temp();
+        try e.s.print("    mov.f32 %f0, %df{d};\n", .{x});
+        try unary(e.s, op);
+        try e.s.print("    mov.f32 %df{d}, %f0;\n", .{r});
+        return r;
+    }
+    pub fn binaryOp(e: *DagPtx, op: contract.ir.BinaryKind, x: Float, y: Float) !Float {
+        const r = e.temp();
+        try e.s.print("    {s}.f32 %df{d}, %df{d}, %df{d};\n", .{ switch (op) {
+            .add => "add.rn",
+            .sub => "sub.rn",
+            .mul => "mul.rn",
+            .div => "div.rn",
+            .min => "min",
+            .max => "max",
+            .pow => return error.UnsupportedKernel,
+        }, r, x, y });
+        return r;
+    }
+    pub fn castOp(e: *DagPtx, ty: contract.ir.DType, x: Float) !Float {
+        if (ty == .f32) return x;
+        const r = e.temp();
+        if (ty == .f16) {
+            try e.s.print("    cvt.rn.f16.f32 %h, %df{d};\n    cvt.f32.f16 %df{d}, %h;\n", .{ x, r });
+        } else {
+            try e.s.print(
+                \\    mov.b32 %r20, %df{d};
+                \\    and.b32 %r21, %r20, 0x7fffffff;
+                \\    setp.gt.u32 %p4, %r21, 0x7f800000;
+                \\    bfe.u32 %r21, %r20, 16, 1;
+                \\    @!%p4 add.u32 %r20, %r20, 0x7fff;
+                \\    @!%p4 add.u32 %r20, %r20, %r21;
+                \\    @%p4 or.b32 %r20, %r20, 0x00400000;
+                \\    and.b32 %r20, %r20, 0xffff0000;
+                \\    mov.b32 %df{d}, %r20;
+                \\
+            , .{ x, r });
+        }
+        return r;
+    }
+    pub fn where(e: *DagPtx, cond: Float, yes: Float, no: Float) !Float {
+        const p = e.temp();
+        try e.s.print("    setp.neu.f32 %dp{d}, %df{d}, 0f00000000;\n", .{ p, cond });
+        return e.chooseFloat(p, yes, no);
+    }
+    pub fn loopBegin(e: *DagPtx, width: u32, initial: Float) !Loop {
+        const i = try e.index(0);
+        const acc = e.temp();
+        try e.s.print("    mov.f32 %df{d}, %df{d};\nDAG_LOOP_{d}:\n", .{ acc, initial, i });
+        return .{ .index = i, .acc = acc, .width = width };
+    }
+    pub fn loopEnd(e: *DagPtx, loop: Loop, value: Float) !void {
+        try e.s.print("    mov.f32 %df{d}, %df{d};\n    add.u32 %di{d}, %di{d}, 1;\n", .{ loop.acc, value, loop.index, loop.index });
+        const p = try e.lt(loop.index, loop.width);
+        try e.s.print("    @%dp{d} bra DAG_LOOP_{d};\n", .{ p, loop.index });
+    }
+};
+
 pub fn dispatchLbf11Pack(spec: contract.Lbf11Pack, options: Options) Error!Dispatch {
     _ = try options.version();
     return .{ .groups = grid(ceilDiv(try spec.blocks(), scalar_block)), .local = .{ scalar_block, 1, 1 } };

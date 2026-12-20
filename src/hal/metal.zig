@@ -318,7 +318,7 @@ const Mac = struct {
         defer _ = IOObjectRelease(service);
         const count = try computeUnits(service);
         const identity = try fingerprint(ctx, service, count);
-        const baseline = try makePipeline(ctx, "kernel void cap_main(device uint *out [[buffer(0)]]) { *out = 1u; }", "cap_main", null);
+        const baseline = try makePipeline(ctx, "kernel void cap_main(device uint *out [[buffer(0)]]) { *out = 1u; }", "cap_main", null, false);
         defer release(baseline);
         const width = std.math.cast(u32, send(usize, baseline, "threadExecutionWidth", .{})) orelse return error.MetalLimitsUnavailable;
         const threads = std.math.cast(u32, send(usize, baseline, "maxTotalThreadsPerThreadgroup", .{})) orelse return error.MetalLimitsUnavailable;
@@ -409,13 +409,22 @@ const Mac = struct {
         return send(Obj, raw, "initWithBytes:length:encoding:", .{ text.ptr, text.len, @as(usize, 4) }) orelse error.InvalidMetalSource;
     }
 
-    fn makePipeline(ctx: *const Context, source: []const u8, entry: []const u8, reflection: ?*Obj) !*anyopaque {
+    fn makePipeline(ctx: *const Context, source: []const u8, entry: []const u8, reflection: ?*Obj, precise_math: bool) !*anyopaque {
         const text = try makeString(source);
         defer release(text);
         const name = try makeString(entry);
         defer release(name);
+        const options = if (!precise_math) ctx.compile_options else blk: {
+            const opt = send(Obj, objc_getClass("MTLCompileOptions"), "new", .{}) orelse return error.MetalCompileOptionsUnavailable;
+            if (responds(opt, "setMathMode:") and responds(opt, "setMathFloatingPointFunctions:")) {
+                send(void, opt, "setMathMode:", .{@as(isize, 0)}); // MTLMathModeSafe
+                send(void, opt, "setMathFloatingPointFunctions:", .{@as(isize, 1)}); // MTLMathFloatingPointFunctionsPrecise
+            } else send(void, opt, "setFastMathEnabled:", .{@as(u8, 0)});
+            break :blk opt;
+        };
+        defer if (precise_math) release(options);
         var diagnostic: Obj = null;
-        const library = send(Obj, ctx.device, "newLibraryWithSource:options:error:", .{ text, ctx.compile_options, &diagnostic }) orelse {
+        const library = send(Obj, ctx.device, "newLibraryWithSource:options:error:", .{ text, options, &diagnostic }) orelse {
             logError("library compilation failed", diagnostic);
             return error.MetalLibraryCompilationFailed;
         };
@@ -469,7 +478,7 @@ const Mac = struct {
     }
 
     fn supportsShader(ctx: *const Context, source: []const u8) !bool {
-        const pipeline = makePipeline(ctx, source, "cap_main", null) catch |err| switch (err) {
+        const pipeline = makePipeline(ctx, source, "cap_main", null, false) catch |err| switch (err) {
             error.MetalLibraryCompilationFailed, error.MetalPipelineCreationFailed => return false,
             else => return err,
         };
@@ -524,7 +533,7 @@ const Mac = struct {
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var reflection: Obj = null;
-        const pipeline = try makePipeline(ctx, msl.source, msl.entry, &reflection);
+        const pipeline = try makePipeline(ctx, msl.source, msl.entry, &reflection, msl.precise_math);
         errdefer release(pipeline);
         const kernel = try reflect(pipeline, reflection);
         const id = try resourceId();

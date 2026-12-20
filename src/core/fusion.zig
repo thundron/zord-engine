@@ -336,7 +336,21 @@ fn isMatrix(op: ir.Op) bool {
     };
 }
 
-fn eliminable(desc: ir.TensorDesc) bool {
+/// Partition pure-kernel motion at explicit fences. A transform must still
+/// obey SSA dependencies and must not absorb or move effectful operations.
+pub fn fenceSegments(a: Allocator, graph: *const ir.Graph) ![]u32 {
+    const segments = try a.alloc(u32, graph.nodes.items.len);
+    var segment: u32 = 0;
+    for (segments, graph.nodes.items) |*out, node| {
+        if (node.op == .barrier_sync) segment += 1;
+        out.* = segment;
+    }
+    return segments;
+}
+
+/// Materialization may be elided only when the caller has also proved that
+/// there are no external observers or consumers outside the region.
+pub fn eliminable(desc: ir.TensorDesc) bool {
     return desc.kind == .activation and desc.storage_bytes == 0 and desc.storage_offset == 0 and desc.storage_shard == 0;
 }
 

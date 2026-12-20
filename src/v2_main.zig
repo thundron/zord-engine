@@ -45,6 +45,7 @@ const usage =
     \\  --backend auto|metal|vulkan|cpu  Default auto (not used by inspect).
     \\  --context N                     Compile-time context capacity (except probe/inspect).
     \\  --attention auto|single          Allow two-pass Split-K, or use one workgroup per head.
+    \\  --prefill-chunk N                Incremental only: 0 auto, 1 streaming, 2–64 tiled.
     \\  --decode-mode incremental|replay Safetensors only; default incremental.
     \\  --budget-s N                     Tuning budget (0..120, tune: 60, run/bench: 0).
     \\  --cache FILE                     Load and atomically replace a verdict snapshot.
@@ -96,6 +97,7 @@ const Options = struct {
         backend,
         context,
         attention,
+        @"prefill-chunk",
         @"decode-mode",
         @"budget-s",
         cache,
@@ -111,6 +113,7 @@ const Options = struct {
     backend: Backend = .auto,
     context: ?u32 = null,
     attention: ?Attention = null,
+    prefill_chunk: ?u8 = null,
     decode_mode: ?DecodeMode = null,
     budget_s: u32,
     cache: ?[]const u8 = null,
@@ -147,7 +150,7 @@ const Options = struct {
                 .@"budget-s", .cache => cmd == .tune or cmd.runs(),
                 .runs, .warmup, .@"logits-out" => cmd.runs(),
                 .seed => cmd.runs() and cmd != .@"run-gguf",
-                .@"prompt-ids", .@"max-tokens", .attention => cmd.runs() and cmd != .@"run-onnx",
+                .@"prompt-ids", .@"max-tokens", .@"prefill-chunk", .attention => cmd.runs() and cmd != .@"run-onnx",
                 .@"decode-mode" => cmd == .run or cmd == .bench,
             };
             if (!allowed or seen.contains(key)) return error.InvalidArguments;
@@ -161,6 +164,11 @@ const Options = struct {
                 .backend => opt.backend = std.meta.stringToEnum(Backend, val) orelse return error.InvalidArguments,
                 .context => opt.context = try nonzero(u32, val),
                 .attention => opt.attention = std.meta.stringToEnum(Attention, val) orelse return error.InvalidArguments,
+                .@"prefill-chunk" => {
+                    const n = try decimal(u8, val);
+                    if (n > 64) return error.InvalidArguments;
+                    opt.prefill_chunk = n;
+                },
                 .@"decode-mode" => opt.decode_mode = std.meta.stringToEnum(DecodeMode, val) orelse return error.InvalidArguments,
                 .@"budget-s" => {
                     opt.budget_s = try decimal(u32, val);
@@ -254,7 +262,7 @@ fn execute(init: std.process.Init, out: *Writer) !void {
     if (cmd.runs()) {
         if (vocab != null and opt.seed != null) return error.InvalidArguments;
         if (vocab == null and (opt.prompt_ids != null or opt.max_tokens != null)) return error.InvalidArguments;
-        if (opt.attention != null and src.decode == null and !incremental) return error.InvalidArguments;
+        if ((opt.attention != null or opt.prefill_chunk != null) and src.decode == null and !incremental) return error.InvalidArguments;
     }
 
     const prompt = if (vocab) |n| try parsePrompt(a, opt.prompt_ids orelse "0", n) else &.{};
@@ -741,7 +749,7 @@ fn runDecode(
     var tg: Timing = .{};
     // Reset sequence state between runs, not weights or prepared kernels.
     const setup_start = nowNs();
-    const prefill_chunk: u8 = if (src.decode != null and dev.kind() != .cpu and prompt.len > 8) 8 else 0;
+    const prefill_chunk: u8 = if (opt.prefill_chunk) |n| if (n != 0) n else defaultPrefillChunk(src, dev, prompt.len) else defaultPrefillChunk(src, dev, prompt.len);
     var session = try v2.runtime.Session.init(a, dev, program, src, .{
         .sequence_inputs = if (src.decode == null) decode else null,
         .cache = cache,
@@ -770,13 +778,23 @@ fn runDecode(
         try logits.download(&session);
         try logits.dump(io, path);
     }
-    try out.print("mode=incremental prompt_tokens={d} prefill_chunk={d} attention={s} runs={d} warmup={d}\nids:", .{
-        prompt.len, prefill_chunk, if (session.split_kernels.items.len == 0) "single" else "split-k", opt.runs, opt.warmup,
+    try out.print("mode=incremental prompt_tokens={d} prefill_chunk={d} attention={s} runs={d} warmup={d}\n", .{
+        prompt.len,                                                        if (session.prefill_plan != null and prompt.len > session.prefill_chunk) session.prefill_chunk else 0,
+        if (session.split_kernels.items.len == 0) "single" else "split-k", opt.runs,
+        opt.warmup,
+    });
+    try out.print("decode_dispatches={d} prepared={any} host_gathers={d} prefill_tile_dispatches={d}\nids:", .{
+        session.decodeDispatchCount(),                     session.prepared != null, session.mapped_gathers.items.len,
+        if (session.prefill_plan) |plan| plan.used else 0,
     });
     for (generated) |id| try out.print(" {d}", .{id});
     try out.writeByte('\n');
     try pp.print(out, "pp", true);
     try tg.print(out, "tg", true);
+}
+
+fn defaultPrefillChunk(src: *const v2.source.Source, dev: v2.device.Device, len: usize) u8 {
+    return if (src.decode != null and dev.kind() != .cpu and len > 8) 8 else 0;
 }
 
 fn decodeOnce(session: *v2.runtime.Session, token_id: ValueId, position_id: ?ValueId, prompt: []const u32, generated: []u32, pp: *Timing, tg: *Timing) !void {

@@ -63,6 +63,11 @@ pub const TensorOverride = struct {
     } = .inferred,
 };
 
+/// Move one materialization to the node that now writes it. The caller must
+/// remap the producer's input dependencies and clear the old producer's reads.
+/// Both output ranges are allocated at the new writer's wave.
+pub const CoProduced = struct { value: ir.ValueId, writer: ir.NodeId };
+
 pub const Step = struct {
     node: ir.NodeId,
     /// A barrier for each listed node: it must complete and its effects must
@@ -114,6 +119,10 @@ pub const ScratchPlan = struct {
     /// IDs must match their indices, as assigned by Graph.addValue and Graph.addNode.
     /// Each scratch lifetime gets the lowest aligned offset that fits.
     pub fn init(allocator: Allocator, graph: *const ir.Graph, overrides: []const TensorOverride) Error!ScratchPlan {
+        return initWithOutputs(allocator, graph, overrides, &.{});
+    }
+
+    pub fn initWithOutputs(allocator: Allocator, graph: *const ir.Graph, overrides: []const TensorOverride, outputs: []const CoProduced) Error!ScratchPlan {
         const values = try allocator.alloc(ValueInfo, graph.values.items.len);
         defer allocator.free(values);
         @memset(values, .{});
@@ -123,7 +132,7 @@ pub const ScratchPlan = struct {
         var deps: Dependencies = .{ .allocator = allocator, .values = values, .nodes = nodes };
         defer deps.edges.deinit(allocator);
         defer deps.readers.deinit(allocator);
-        try deps.index(graph, overrides);
+        try deps.index(graph, overrides, outputs);
 
         const order = try allocator.alloc(ir.NodeId, nodes.len);
         defer allocator.free(order);
@@ -143,15 +152,11 @@ pub const ScratchPlan = struct {
             while (edge != none) : (edge = deps.edges.items[edge].next_in) {
                 try layout.wait(node, deps.edges.items[edge].before);
             }
-            const value = graph.nodes.items[node].output;
-            if (!values[value].external) {
-                const desc = graph.values.items[value];
-                const over = values[value].override;
-                const natural_alignment: u64 = desc.dtype.byteSize() orelse 1;
-                const alignment = over.alignment orelse natural_alignment;
-                const bytes = over.bytes orelse try tensorBytes(desc);
-                ranges[value] = try layout.place(node, value, bytes, alignment);
-            }
+            const primary = graph.nodes.items[node].output;
+            if (values[primary].producer == node) try placeOutput(graph, values, ranges, &layout, node, primary);
+            var value = info.extra_output;
+            while (value != ir.invalid_id) : (value = values[value].next_output)
+                try placeOutput(graph, values, ranges, &layout, node, value);
             std.mem.sort(ir.NodeId, layout.waits.items[info.wait_begin..], {}, std.sort.asc(ir.NodeId));
         }
 
@@ -163,6 +168,15 @@ pub const ScratchPlan = struct {
             steps[i] = .{ .node = node, .wait_for = waits[nodes[node].wait_begin..end] };
         }
         return .{ .allocator = allocator, .arena = layout.arena, .steps = steps, .ranges = ranges, .wait_storage = waits };
+    }
+
+    fn placeOutput(graph: *const ir.Graph, values: []const ValueInfo, ranges: []?ScratchRange, layout: *Layout, node: ir.NodeId, value: ir.ValueId) Error!void {
+        if (values[value].external) return;
+        const desc = graph.values.items[value];
+        const over = values[value].override;
+        const alignment: u64 = over.alignment orelse desc.dtype.byteSize() orelse 1;
+        const bytes = over.bytes orelse try tensorBytes(desc);
+        ranges[value] = try layout.place(node, value, bytes, alignment);
     }
 
     pub fn deinit(self: *ScratchPlan) void {
@@ -197,6 +211,7 @@ fn tensorBytes(desc: ir.TensorDesc) ScratchPlan.Error!u64 {
 const none = std.math.maxInt(usize);
 const ValueInfo = struct {
     producer: ir.NodeId = ir.invalid_id,
+    next_output: ir.ValueId = ir.invalid_id,
     read_head: usize = none,
     external: bool = false,
     retained: bool = false,
@@ -206,6 +221,7 @@ const ValueInfo = struct {
 };
 const NodeInfo = struct {
     indegree: usize = 0,
+    extra_output: ir.ValueId = ir.invalid_id,
     out_head: usize = none,
     out_tail: usize = none,
     in_head: usize = none,
@@ -259,7 +275,7 @@ const Dependencies = struct {
         if (info.producer != ir.invalid_id) try self.edge(info.producer, node);
     }
 
-    fn index(self: *Dependencies, graph: *const ir.Graph, overrides: []const TensorOverride) ScratchPlan.Error!void {
+    fn index(self: *Dependencies, graph: *const ir.Graph, overrides: []const TensorOverride, outputs: []const CoProduced) ScratchPlan.Error!void {
         for (graph.values.items, self.values, 0..) |desc, *value, i| {
             if (desc.id != i or desc.id == ir.invalid_id) return error.InvalidValueId;
             if (desc.shape.rank > ir.max_rank) return error.InvalidShape;
@@ -271,6 +287,19 @@ const Dependencies = struct {
             const value = &self.values[node.output];
             if (value.producer != ir.invalid_id) return error.DuplicateOutputDef;
             value.producer = node.id;
+        }
+        var moved: std.DynamicBitSetUnmanaged = .{};
+        defer moved.deinit(self.allocator);
+        if (outputs.len != 0) moved = try .initEmpty(self.allocator, self.values.len);
+        for (outputs) |entry| {
+            if (entry.writer >= self.nodes.len) return error.InvalidNodeId;
+            if (entry.value >= self.values.len) return error.InvalidValueRef;
+            const v = &self.values[entry.value];
+            if (v.producer == ir.invalid_id or v.producer == entry.writer or moved.isSet(entry.value)) return error.InvalidValueRef;
+            moved.set(entry.value);
+            v.producer = entry.writer;
+            v.next_output = self.nodes[entry.writer].extra_output;
+            self.nodes[entry.writer].extra_output = entry.value;
         }
         for (graph.graph_inputs.items) |id| {
             if (id >= self.values.len) return error.InvalidValueRef;

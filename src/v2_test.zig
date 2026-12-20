@@ -412,6 +412,163 @@ test "Wave 3 generated Metal and Vulkan kernels pass offline validation" {
     }
 }
 
+const dag_contract = @import("core/codegen/msl.zig").fused_dag;
+
+fn sampleDag() dag_contract.Dag {
+    var p: dag_contract.Dag = .{ .len = 8, .output_count = 2, .binding_count = 4, .outputs = .{ 7, 4, 0, 0 } };
+    p.instructions[0..8].* = .{
+        .{ .len = 10, .op = .{ .load = .{ .binding = 2, .dtype = .bf16 } } },
+        .{ .len = 6, .op = .{ .slice = .{ .x = 0, .width = 5, .start = 1, .count = 3 } } },
+        .{ .len = 6, .op = .{ .gather = .{ .x = 1, .indices = 3, .width = 3, .count = 3, .inner = 1, .signed = true } } },
+        .{ .len = 12, .op = .{ .concat = .{ .x = 1, .y = 2, .left = 3, .right = 3 } } },
+        .{ .len = 2, .op = .{ .reduce = .{ .x = 3, .width = 6, .inner = 1, .kind = .sum } } },
+        .{ .len = 12, .op = .{ .broadcast = .{ .x = 4, .repeat = 6 } } },
+        .{ .len = 12, .op = .{ .binary = .{ .op = .add, .x = 3, .y = 5 } } },
+        .{ .len = 12, .op = .{ .cast = .{ .dtype = .f16, .x = 6 } } },
+    };
+    return p;
+}
+
+const dag_ids = [_]i32{ -1, 0, 9 };
+const dag_expected = [_]f32{ 17, 18, 19, 19, 17, 15, 47, 48, 49, 49, 47, 40 };
+const dag_sums = [_]f32{ 15, 40 };
+
+fn dagInput(out: []u16, scale: f32) void {
+    for (out, 1..) |*x, j| {
+        const bits: u32 = @bitCast(scale * @as(f32, @floatFromInt(j)));
+        x.* = @truncate(bits >> 16);
+    }
+}
+
+test "fused DAG SIMD tail, fan-out and validation before writes" {
+    const cpu = @import("core/codegen/cpu_simd.zig");
+    var p = sampleDag();
+    var out: [12]f32 = @splat(-1);
+    var sums: [2]f32 = @splat(-1);
+    var input: [10]u16 = undefined;
+    var indices = dag_ids;
+    dagInput(&input, 1);
+    const buffers = [_][]u8{ std.mem.asBytes(&out), std.mem.asBytes(&sums), std.mem.asBytes(&input), std.mem.asBytes(&indices) };
+    var bad = buffers;
+    bad[2] = bad[2][0..18];
+    try t.expectError(error.InvalidBufferSize, cpu.runDag(&p, &bad));
+    try t.expectEqual(@as(f32, -1), out[0]);
+    try cpu.runDag(&p, &buffers);
+    try t.expectEqualSlices(f32, &dag_expected, &out);
+    try t.expectEqualSlices(f32, &dag_sums, &sums);
+    p.instructions[4].op.reduce.x = 4;
+    try t.expectError(error.InvalidShape, cpu.runDag(&p, &buffers));
+    p = sampleDag();
+    p.instructions[1].op.slice.start = 3;
+    try t.expectError(error.InvalidShape, p.layout());
+}
+
+test "compiler schedules two co-produced outputs before consumers, never across a fence" {
+    const a = t.allocator;
+    const dev = try v2.runtime.openDevice(a, .cpu);
+    defer dev.deinit();
+    const caps = try dev.queryCaps();
+    for ([_]bool{ false, true }) |fenced| {
+        var src = testSource(.zgraph);
+        defer src.deinit();
+        const g = &src.graph;
+        const x = try tensor(g, .input, .f32, &.{4});
+        const y = try tensor(g, .activation, .f32, &.{4});
+        const z = try tensor(g, .activation, .f32, &.{4});
+        const result = try tensor(g, .activation, .f32, &.{4});
+        try g.graph_inputs.append(a, x);
+        try g.graph_outputs.appendSlice(a, &.{ y, z, result });
+        _ = try g.addNode(.{ .binary = .add }, &.{ x, x }, y);
+        if (fenced) {
+            const fence = try tensor(g, .activation, .f32, &.{});
+            _ = try g.addNode(.{ .barrier_sync = .{} }, &.{}, fence);
+        }
+        _ = try g.addNode(.{ .binary = .mul }, &.{ x, x }, z);
+        _ = try g.addNode(.{ .binary = .add }, &.{ y, z }, result);
+        const bindings = try src.arena.allocator().alloc(v2.source.Binding, g.values.items.len);
+        @memset(bindings, .none);
+        src.bindings = bindings;
+        var program = try v2.compiler.compile(a, g, caps, .{});
+        defer program.deinit();
+        const yr = program.scratch.range(program.rewritten.value_map[y]).?;
+        const zr = program.scratch.range(program.rewritten.value_map[z]).?;
+        try t.expect(yr.offset + yr.bytes <= zr.offset or zr.offset + zr.bytes <= yr.offset);
+        var session = try v2.runtime.Session.init(a, dev, &program, &src, .{ .budget_s = 0 });
+        defer session.deinit();
+        try t.expectEqual(@as(usize, if (fenced) 3 else 2), session.decodeDispatchCount());
+        try session.upload(x, std.mem.asBytes(&[_]f32{ -2, -1, 0, 3 }));
+        _ = try session.step();
+        var out: [4]f32 = undefined;
+        try session.download(result, std.mem.asBytes(&out));
+        try t.expectEqualSlices(f32, &.{ 0, -1, 0, 15 }, &out);
+    }
+}
+
+fn checkDagGpu(backend: v2.runtime.Backend) !void {
+    const a = t.allocator;
+    const dev = v2.runtime.openDevice(a, backend) catch |err| switch (err) {
+        error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.deinit();
+    const p = sampleDag();
+    const batch: dag_contract.Batch = .{ .rows = 2, .strides = .{ 16, 8, 16, 0, 0, 0, 0, 0 } };
+    var input: [32]u16 = @splat(0);
+    dagInput(input[0..10], 1);
+    dagInput(input[16..26], 2);
+    const sizes = [_]u64{ 128, 64, @sizeOf(@TypeOf(input)), @sizeOf(@TypeOf(dag_ids)) };
+    var ids: [4]hal.BufferId = undefined;
+    var count: usize = 0;
+    defer for (ids[0..count]) |id| dev.freeBuffer(id);
+    for (sizes, &ids) |size, *id| {
+        id.* = try dev.allocBuffer(size, .host_shared);
+        count += 1;
+    }
+    try dev.upload(ids[2], 0, std.mem.asBytes(&input));
+    try dev.upload(ids[3], 0, std.mem.asBytes(&dag_ids));
+    const k = try @import("v2_tune.zig").compileDag(a, dev, &p, batch);
+    defer dev.destroyKernel(k.id);
+    _ = try dev.submitBatch(&.{.{ .kernel = k.id, .buffers = &ids, .launch = k.launch }});
+    for (0..2) |row| {
+        var y: [12]f32 = undefined;
+        var sums: [2]f32 = undefined;
+        try dev.download(ids[0], row * 64, std.mem.asBytes(&y));
+        try dev.download(ids[1], row * 32, std.mem.asBytes(&sums));
+        const scale: f32 = @floatFromInt(row + 1);
+        for (y, dag_expected) |value, want| try t.expectEqual(scale * want, value);
+        for (sums, dag_sums) |value, want| try t.expectEqual(scale * want, value);
+    }
+}
+
+test "Metal fused DAG evaluates two roots over strided rows" {
+    try checkDagGpu(.metal);
+}
+test "Vulkan fused DAG evaluates two roots over strided rows" {
+    try checkDagGpu(.vulkan);
+}
+
+test "fused DAG and batched trellis SPIR-V and MSL pass offline validation" {
+    const a = t.allocator;
+    const msl = @import("core/codegen/msl.zig");
+    const spirv = @import("core/codegen/spirv.zig");
+    const p = sampleDag();
+    const batch: dag_contract.Batch = .{ .rows = 2, .strides = .{ 16, 8, 16, 0, 0, 0, 0, 0 } };
+    const words = try spirv.emitDagBatch(a, &p, batch);
+    defer a.free(words);
+    const vk: []const []const u8 = &.{ "spirv-val", "--target-env", "vulkan1.1", "-" };
+    try validateShader(vk, std.mem.sliceAsBytes(words));
+    for ([_]msl.CodecId{ .exl3_mul1_r3, .exl3_mul1_r8, .exl3_mul1_r12 }) |codec| {
+        const w = try spirv.emit(a, .{ .matmul_tiled = .{ .m = 16, .k = 128, .n = 32, .codec_id = codec } });
+        defer a.free(w);
+        try validateShader(vk, std.mem.sliceAsBytes(w));
+    }
+    if (@import("builtin").os.tag == .macos) {
+        const code = try msl.emitDagBatch(a, &p, batch);
+        defer a.free(code);
+        try validateShader(&.{ "xcrun", "metal", "-std=metal3.1", "-Werror", "-x", "metal", "-c", "-o", "/dev/null", "-" }, code);
+    }
+}
+
 fn checkForward(backend: v2.runtime.Backend) !void {
     const a = t.allocator;
     const dev = v2.runtime.openDevice(a, backend) catch |err| switch (err) {

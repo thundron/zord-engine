@@ -10,6 +10,7 @@ const caps = @import("core/caps.zig");
 const host = @import("pal/host_os.zig");
 const msl = @import("core/codegen/msl.zig");
 const tune = @import("v2_tune.zig");
+const dag = msl.fused_dag;
 const A = std.mem.Allocator;
 
 pub const Options = struct {
@@ -31,7 +32,7 @@ pub fn bindingStride(bytes: u64) !u64 {
 }
 
 pub const Kernel = struct {
-    pub const Expression = union(enum) { weighted_rms: msl.WeightedRms, gathered_rotation: u32, pointwise: msl.Pointwise };
+    pub const Expression = union(enum) { weighted_rms: msl.WeightedRms, gathered_rotation: u32, fused_dag: *const dag.Dag };
     pub const MappedGather = struct { rows: u32, width: u32, order: u32, heads: u32, steps: u32, codec: msl.CodecId };
 
     spec: msl.KernelSpec = undefined,
@@ -46,6 +47,10 @@ pub const Kernel = struct {
     key: sched.ShapeKey = undefined,
     slots: [max_bindings]ir.ValueId = @splat(ir.invalid_id),
     count: u8 = 0,
+
+    pub fn outputCount(self: Kernel) u8 {
+        return if (self.expression) |expr| if (expr == .fused_dag) expr.fused_dag.output_count else 1 else 1;
+    }
 
     pub fn effectiveSpec(self: Kernel) msl.CodegenSpec {
         if (self.factorized_scan) |p| return .{ .scan_linear = .{
@@ -98,6 +103,7 @@ pub const Program = struct {
         self.allocator.free(self.weight_layouts);
         for (self.literals) |literal| self.allocator.free(literal.values);
         self.allocator.free(self.literals);
+        freeExpressions(self.allocator, self.kernels);
         self.allocator.free(self.kernels);
         self.placement.deinit(self.allocator);
         self.scratch.deinit();
@@ -166,7 +172,11 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
     const vals = g.values.items;
     const nodes = g.nodes.items;
     const kernels = try a.alloc(?Kernel, nodes.len);
-    errdefer a.free(kernels);
+    @memset(kernels, null);
+    errdefer {
+        freeExpressions(a, kernels);
+        a.free(kernels);
+    }
     const bytes = try a.alloc(u64, vals.len);
     errdefer a.free(bytes);
     const weight_layouts = try a.alloc(WeightLayout, vals.len);
@@ -311,11 +321,13 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
         }
         alias.* = root;
     };
+    const segments = try fusion.fenceSegments(temp, g);
+    const dag_capable = device.fingerprint.backend == .cpu or (device.max_workgroup_threads.value >= 64 and
+        (device.fingerprint.backend == .metal or device.fingerprint.backend == .vulkan));
     if (device.max_workgroup_threads.value >= 128 and (device.fingerprint.backend == .vulkan or
         (device.fingerprint.backend == .metal and device.warp_size.value == 32)))
-        try fuseExpressions(&rewritten, kernels, producers, token_counts, options.context);
-    if (device.fingerprint.backend == .metal or device.fingerprint.backend == .vulkan)
-        try fusePointwise(&rewritten, kernels, producers, token_counts, options.context);
+        try fuseExpressions(&rewritten, kernels, producers, token_counts, segments, options.context);
+    if (dag_capable) try fuseDags(a, temp, &rewritten, kernels, producers, aliases, segments, options.context);
     // Plan physical reads against the root so all alias consumers (including
     // graph output readback) extend its scratch lifetime. Lowering still sees
     // the original shapes; neither source maps nor kernel bindings change.
@@ -323,14 +335,23 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
     physical.nodes.items = try temp.dupe(ir.Node, nodes);
     physical.graph_outputs.items = try temp.dupe(ir.ValueId, g.graph_outputs.items);
     for (physical.nodes.items, kernels) |*n, k| {
-        if (k) |kernel| if (kernel.expression != null) {
-            n.input_count = 0;
-            for (kernel.slots[1..kernel.count]) |input| {
-                if (input == ir.invalid_id) continue;
-                n.inputs[n.input_count] = input;
-                n.input_count += 1;
+        if (k) |kernel| {
+            if (kernel.expression != null) {
+                n.input_count = 0;
+                n.epilogue = .{};
+                for (kernel.slots[1..kernel.count]) |input| {
+                    if (input == ir.invalid_id) continue;
+                    n.inputs[n.input_count] = input;
+                    n.input_count += 1;
+                }
             }
-        };
+        } else if (aliases[n.output] == null and n.op != .state_read and n.op != .state_write and n.op != .barrier_sync) {
+            // Fused-away SSA values aren't materialized. Keep the node ID
+            // stable, but do not allocate its result or retain its operands.
+            n.input_count = 0;
+            n.epilogue = .{};
+            bytes[n.output] = 0;
+        }
         for (n.inputs[0..n.input_count]) |*id| id.* = aliases[id.*] orelse id.*;
         for (n.epilogue.ops[0..n.epilogue.len]) |*ep| switch (ep.*) {
             .add_bias, .add_residual, .mul_scale => |*id| id.* = aliases[id.*] orelse id.*,
@@ -353,6 +374,14 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
     };
     var scratch = try exec.ScratchPlan.init(a, &physical, overrides);
     errdefer scratch.deinit();
+    if (dag_capable) {
+        const outputs = try packDags(a, temp, &rewritten, kernels, aliases, &physical, scratch.steps, options.context);
+        if (outputs.len != 0) {
+            var next = try exec.ScratchPlan.initWithOutputs(a, &physical, overrides, outputs);
+            std.mem.swap(exec.ScratchPlan, &scratch, &next);
+            next.deinit();
+        }
+    }
     const domain: placement.MemoryDomain = if (device.unified_memory.value or device.fingerprint.backend == .cpu) .host_ram else .{ .device = 0 };
     const pinned = try temp.alloc(?placement.MemoryDomain, vals.len);
     @memset(pinned, domain);
@@ -418,10 +447,14 @@ pub fn prefillLive(a: A, program: *const Program) ![]bool {
     while (i != 0) {
         i -= 1;
         const node = graph.nodes.items[program.scratch.steps[i].node];
+        const maybe = program.kernels[node.id];
         live[node.id] = node.op == .state_write or node.op == .barrier_sync or values[node.output];
+        if (maybe) |kernel| for (kernel.slots[0..kernel.outputCount()]) |id| {
+            live[node.id] = live[node.id] or values[id];
+        };
         if (!live[node.id]) continue;
-        if (program.kernels[node.id]) |kernel| {
-            for (kernel.slots[1..kernel.count]) |id| {
+        if (maybe) |kernel| {
+            for (kernel.slots[kernel.outputCount()..kernel.count]) |id| {
                 if (id != ir.invalid_id) values[program.aliases[id] orelse id] = true;
             }
         } else if (node.op == .state_write) {
@@ -439,11 +472,13 @@ pub fn prefillMatmul(program: *const Program, kernel: Kernel, rows: u32) !?msl.K
     const decode = kernel.effectiveSpec();
     if (decode != .matvec_quant) return null;
     const p = decode.matvec_quant;
+    const trellis = @import("core/quant_codec.zig").exl3Rate(p.codec_id) != null;
     switch (program.fingerprint.backend) {
-        .metal => {},
-        // Q4_K amortizes unpacking across the eight rows. On the measured
-        // Vulkan device, Q6_K is better as replicated subgroup GEMV.
-        .vulkan => if (rows != 8 or p.codec_id != .gguf_q4_k) return null,
+        .metal => if (trellis and (p.n % 32 != 0 or p.k % 128 != 0 or p.epilogue.len != 0 or rows % 4 != 0)) return null,
+        // Packed prefill is opt-in per codec. Other formats can still use the
+        // layer-major plan with their tuned decode kernels.
+        .vulkan => if (!(trellis and rows % 4 == 0 and program.device_caps.max_workgroup_threads.value >= 128 and
+            program.device_caps.shared_mem_bytes.value >= 128 * 8 * 4) and (rows != 8 or p.codec_id != .gguf_q4_k)) return null,
         else => return null,
     }
     const g = &program.rewritten.graph;
@@ -458,7 +493,9 @@ pub fn prefillMatmul(program: *const Program, kernel: Kernel, rows: u32) !?msl.K
             if (program.scratch.range(program.aliases[id] orelse id) == null or program.bytes[id] != 4 * @as(u64, p.n)) return null;
         } else if (g.values.items[id].kind != .constant and g.values.items[id].kind != .weight) return null;
     }
-    return .{ .matmul_tiled = .{ .m = rows, .k = p.k, .n = p.n, .codec_id = p.codec_id, .epilogue = p.epilogue, .tile_m = rows, .tile_n = 16, .tile_k = 32 } };
+    // A tile is allowed to be smaller than the logical batch. This keeps the
+    // generic fallback within workgroup limits even at 64 sequence rows.
+    return .{ .matmul_tiled = .{ .m = rows, .k = p.k, .n = p.n, .codec_id = p.codec_id, .epilogue = p.epilogue, .tile_m = @min(rows, 8), .tile_n = 16, .tile_k = 32 } };
 }
 
 const Pattern = struct {
@@ -466,10 +503,13 @@ const Pattern = struct {
     kernels: []const ?Kernel,
     producers: []const ?ir.NodeId,
     uses: []const u32,
+    segments: []const u32,
+    segment: u32,
 
     fn single(self: Pattern, id: ir.ValueId) ?ir.Node {
-        if (self.uses[id] != 1) return null;
+        if (self.uses[id] != 1 or !fusion.eliminable(self.graph.values.items[id])) return null;
         const node = self.graph.nodes.items[self.producers[id] orelse return null];
+        if (self.segments[node.id] != self.segment) return null;
         const k = self.kernels[node.id] orelse return null;
         if (k.expression != null or k.codegen != null or k.factorized_scan != null or node.epilogue.len != 0) return null;
         return node;
@@ -560,14 +600,15 @@ fn matchRotation(p: Pattern, n: ir.Node) ?ExpressionMatch {
     return .{ .kind = .{ .gathered_rotation = g.width }, .inputs = .{ x, cos.id, sin.id, gather.inputs[1] }, .dead = .{ left.id, right.id, gather.id, ir.invalid_id, ir.invalid_id, ir.invalid_id } };
 }
 
-fn fuseExpressions(rewritten: *const fusion.Rewritten, kernels: []?Kernel, producers: []const ?ir.NodeId, uses: []const u32, context: u32) !void {
+fn fuseExpressions(rewritten: *const fusion.Rewritten, kernels: []?Kernel, producers: []const ?ir.NodeId, uses: []const u32, segments: []const u32, context: u32) !void {
     const graph = &rewritten.graph;
-    const p: Pattern = .{ .graph = graph, .kernels = kernels, .producers = producers, .uses = uses };
+    var p: Pattern = .{ .graph = graph, .kernels = kernels, .producers = producers, .uses = uses, .segments = segments, .segment = 0 };
     var i = graph.nodes.items.len;
     while (i != 0) {
         i -= 1;
         const n = graph.nodes.items[i];
         if (kernels[n.id] == null or kernels[n.id].?.codegen != null or kernels[n.id].?.factorized_scan != null) continue;
+        p.segment = segments[n.id];
         const expr = matchRms(p, n) orelse matchRotation(p, n) orelse continue;
         const original = kernels[n.id].?.spec;
         // 65,535 workgroups in X is the Vulkan portable minimum.
@@ -587,131 +628,394 @@ fn fuseExpressions(rewritten: *const fusion.Rewritten, kernels: []?Kernel, produ
     }
 }
 
-const PointwiseBuilder = struct {
+fn freeExpressions(a: A, kernels: []const ?Kernel) void {
+    for (kernels) |maybe| if (maybe) |kernel| if (kernel.expression) |expr| {
+        if (expr == .fused_dag) a.destroy(expr.fused_dag);
+    };
+}
+
+const DagBuilder = struct {
+    graph: *const ir.Graph,
     kernels: []const ?Kernel,
+    aliases: []const ?ir.ValueId,
     producers: []const ?ir.NodeId,
     uses: []const u32,
-    plan: msl.Pointwise,
+    segments: []const u32,
+    segment: u32,
+    plan: dag.Dag = .{ .output_count = 1, .binding_count = 1 },
     slots: [max_bindings]ir.ValueId = @splat(ir.invalid_id),
-    dead: [msl.Pointwise.capacity]ir.NodeId = undefined,
-    dead_count: u8 = 0,
+    folded: [dag.capacity]struct { node: ir.NodeId, ref: dag.Ref } = undefined,
+    folded_count: usize = 0,
 
-    const Full = error{RegionFull};
-    const Broadcast = msl.Elementwise.Broadcast;
+    const Ref = dag.Ref;
+    const RefError = error{RegionFull};
 
-    fn append(b: *PointwiseBuilder, inst: msl.Pointwise.Instruction) Full!u8 {
+    fn append(b: *DagBuilder, len: u32, op: @FieldType(dag.Instruction, "op")) RefError!Ref {
         const i = b.plan.len;
-        if (i == msl.Pointwise.capacity) return error.RegionFull;
-        b.plan.instructions[i] = inst;
+        if (i == dag.capacity) return error.RegionFull;
+        b.plan.instructions[i] = .{ .len = len, .op = op };
         b.plan.len += 1;
         return i;
     }
 
-    fn supports(k: Kernel) bool {
-        if (k.expression != null or k.codegen != null or k.factorized_scan != null or k.mapped_gather != null) return false;
-        if (k.extra) |e| return e == .select_scalar_else;
-        if (k.spec != .elementwise) return false;
-        const p = k.spec.elementwise;
-        if (p.op != .unary and p.op != .binary and p.op != .swiglu) return false;
-        for (p.epilogue.slice()) |op| switch (op) {
-            .cast, .unary => {},
-            else => return false,
-        };
-        return true;
+    fn slot(b: *DagBuilder, id: ir.ValueId) RefError!u8 {
+        for (b.plan.output_count..b.plan.binding_count) |i| if (b.slots[i] == id) return @intCast(i);
+        const i = b.plan.binding_count;
+        if (i == max_bindings) return error.RegionFull;
+        b.slots[i] = id;
+        b.plan.binding_count += 1;
+        return i;
     }
 
-    fn operand(b: *PointwiseBuilder, id: ir.ValueId, map: Broadcast, depth: u8) Full!u8 {
-        // A shared producer retains its scheduled materialization. A varying
-        // broadcast can become a load, but cannot move a producer to another
-        // lane's coordinate. Scalars are safe to recompute in every lane.
-        const scalar = map.period == 1;
-        if (depth != 0 and b.uses[id] == 1 and (scalar or (map.repeat == 1 and map.period == b.plan.count))) {
-            if (b.producers[id]) |node| if (b.kernels[node]) |k| if (supports(k)) {
-                const result = try b.emit(k, scalar, depth - 1);
-                b.dead[b.dead_count] = node;
-                b.dead_count += 1;
-                return result;
+    fn load(b: *DagBuilder, id: ir.ValueId) RefError!Ref {
+        const v = b.graph.values.items[id];
+        const ty: dag.LoadType = switch (v.dtype) {
+            .f32 => .f32,
+            .f16 => .f16,
+            .bf16 => .bf16,
+            .u32 => .u32,
+            else => return error.RegionFull,
+        };
+        const binding = try b.slot(id);
+        for (b.plan.ops(), 0..) |op, i| if (op.op == .load and op.op.load.binding == binding) return @intCast(i);
+        return b.append(elems(v) catch return error.RegionFull, .{ .load = .{ .binding = binding, .dtype = ty } });
+    }
+
+    fn operand(b: *DagBuilder, value: ir.ValueId, depth: u8) RefError!Ref {
+        const id = b.aliases[value] orelse value;
+        if (depth > 0 and b.uses[id] == 1) if (b.producers[id]) |node| {
+            const desc = b.graph.values.items[id];
+            if (fusion.eliminable(desc) and b.segments[node] == b.segment) if (b.kernels[node]) |k| {
+                for (b.folded[0..b.folded_count]) |part| if (part.node == node) return part.ref;
+                const rollback = .{ b.plan.len, b.plan.binding_count, b.folded_count };
+                if (b.emit(node, k, depth - 1, false)) |r| {
+                    if (b.folded_count < b.folded.len) {
+                        b.folded[b.folded_count] = .{ .node = node, .ref = r };
+                        b.folded_count += 1;
+                        return r;
+                    }
+                } else |_| {}
+                b.plan.len, b.plan.binding_count, b.folded_count = rollback;
             };
-        }
-        var slot: u8 = 1;
-        while (slot <= b.plan.inputs and b.slots[slot] != id) : (slot += 1) {}
-        if (slot > b.plan.inputs) {
-            if (slot == max_bindings) return error.RegionFull;
-            b.slots[slot] = id;
-            b.plan.inputs = slot;
-        }
-        for (b.plan.instructions[0..b.plan.len], 0..) |op, i| {
-            if (op == .load and op.load.binding == slot and std.meta.eql(op.load.map, map)) return @intCast(i);
-        }
-        return b.append(.{ .load = .{ .binding = slot, .map = map } });
+        };
+        return b.load(id);
     }
 
-    fn emit(b: *PointwiseBuilder, k: Kernel, scalar: bool, depth: u8) Full!u8 {
-        const one: Broadcast = .{ .period = 1, .repeat = 1 };
-        const identity: Broadcast = if (scalar) one else .{ .period = b.plan.count, .repeat = 1 };
-        if (k.extra != null) {
-            const cond = try b.operand(k.slots[1], identity, depth);
-            const yes = try b.operand(k.slots[2], identity, depth);
-            const no = try b.operand(k.slots[3], one, depth);
-            return b.append(.{ .select = .{ .cond = cond, .yes = yes, .no = no } });
+    fn mapped(b: *DagBuilder, r: Ref, count: u32, repeat: u32) RefError!Ref {
+        if (b.plan.instructions[r].len == count and repeat == 1) return r;
+        for (b.plan.ops(), 0..) |op, i| if (op.len == count and op.op == .broadcast and op.op.broadcast.x == r and op.op.broadcast.repeat == repeat) return @intCast(i);
+        return b.append(count, .{ .broadcast = .{ .x = r, .repeat = repeat } });
+    }
+
+    fn emit(b: *DagBuilder, node: ir.NodeId, k: Kernel, depth: u8, root: bool) RefError!Ref {
+        if (k.expression != null or k.codegen != null or k.factorized_scan != null or k.mapped_gather != null) return error.RegionFull;
+        const n = b.graph.nodes.items[node];
+        const count = elems(b.graph.values.items[n.output]) catch return error.RegionFull;
+        if (k.extra) |e| return switch (e) {
+            .select_scalar_else => b.append(count, .{ .select = .{
+                .cond = try b.operand(k.slots[1], depth),
+                .yes = try b.operand(k.slots[2], depth),
+                .no = try b.mapped(try b.operand(k.slots[3], depth), count, 1),
+            } }),
+            .row_gather => |p| b.append(count, .{ .gather = .{
+                .x = try b.operand(k.slots[1], depth),
+                .indices = try b.slot(b.aliases[k.slots[2]] orelse k.slots[2]),
+                .width = p.indices.width,
+                .count = p.indices.k,
+                .inner = 1,
+                .per_row = true,
+            } }),
+            else => error.RegionFull,
+        };
+        switch (k.spec) {
+            .tensor => |t| return switch (t) {
+                .decode => |p| if (n.op == .unary and (p.codec_id == .f16 or p.codec_id == .bf16)) b.load(k.slots[1]) else error.RegionFull,
+                .u32_to_f32 => b.load(k.slots[1]),
+                .reduce_sum, .reduce_max => |p| if (p.width <= @as(u32, if (root) 256 else 16)) b.append(count, .{ .reduce = .{
+                    .x = try b.operand(k.slots[1], depth),
+                    .width = p.width,
+                    .inner = p.inner,
+                    .kind = if (t == .reduce_sum) .sum else .max,
+                } }) else error.RegionFull,
+                .gather_last => |p| b.append(count, .{ .gather = .{
+                    .x = try b.operand(k.slots[1], depth),
+                    .indices = try b.slot(b.aliases[k.slots[3]] orelse k.slots[3]),
+                    .width = p.width,
+                    .count = p.count,
+                    .inner = p.inner,
+                    .signed = p.signed,
+                } }),
+                .concat_last => |p| b.append(count, .{ .concat = .{
+                    .x = try b.operand(k.slots[1], depth),
+                    .y = try b.operand(k.slots[2], depth),
+                    .left = p.left,
+                    .right = p.right,
+                } }),
+                else => error.RegionFull,
+            },
+            .elementwise => |p| {
+                if (p.op == .rope) return error.RegionFull;
+                const x = try b.mapped(try b.operand(k.slots[1], depth), count, p.lhsBroadcast().repeat);
+                var r = switch (p.op) {
+                    .unary => |op| if (op == .cast) x else try b.append(count, .{ .unary = .{ .op = op, .x = x } }),
+                    .binary => |op| try b.append(count, .{ .binary = .{
+                        .op = op,
+                        .x = x,
+                        .y = try b.mapped(try b.operand(k.slots[2], depth), count, p.rhsBroadcast().repeat),
+                    } }),
+                    .swiglu => try b.append(count, .{ .binary = .{
+                        .op = .mul,
+                        .x = try b.append(count, .{ .unary = .{ .op = .silu, .x = x } }),
+                        .y = try b.operand(k.slots[2], depth),
+                    } }),
+                    .rope => unreachable,
+                };
+                for (p.epilogue.slice()) |ep| r = switch (ep) {
+                    .unary => |op| try b.append(count, .{ .unary = .{ .op = op, .x = r } }),
+                    .cast => |ty| try b.append(count, .{ .cast = .{ .dtype = ty, .x = r } }),
+                    .add_bias, .add_residual, .mul_scale => |id| try b.append(count, .{ .binary = .{
+                        .op = if (ep == .mul_scale) .mul else .add,
+                        .x = r,
+                        .y = try b.mapped(try b.operand(id, depth), count, 1),
+                    } }),
+                    .orth_transform => r, // Legacy lowering allows only .none.
+                    else => return error.RegionFull,
+                };
+                return r;
+            },
+            else => return error.RegionFull,
         }
-        const p = k.spec.elementwise;
-        const x = try b.operand(k.slots[1], if (scalar) one else p.lhsBroadcast(), depth);
-        var value = switch (p.op) {
-            .unary => |op| try b.append(.{ .unary = .{ .op = op, .x = x } }),
-            .binary => |op| blk: {
-                const y = try b.operand(k.slots[2], if (scalar) one else p.rhsBroadcast(), depth);
-                break :blk try b.append(.{ .binary = .{ .op = op, .x = x, .y = y } });
-            },
-            .swiglu => blk: {
-                const gate = try b.append(.{ .unary = .{ .op = .silu, .x = x } });
-                const y = try b.operand(k.slots[2], identity, depth);
-                break :blk try b.append(.{ .binary = .{ .op = .mul, .x = gate, .y = y } });
-            },
-            .rope => unreachable,
-        };
-        for (p.epilogue.slice()) |op| value = switch (op) {
-            .unary => |u| try b.append(.{ .unary = .{ .op = u, .x = value } }),
-            .cast => |dt| try b.append(.{ .cast = .{ .dtype = dt, .x = value } }),
-            else => unreachable,
-        };
-        return value;
     }
 };
 
-fn fusePointwise(rewritten: *const fusion.Rewritten, kernels: []?Kernel, producers: []const ?ir.NodeId, uses: []const u32, context: u32) !void {
+fn fuseDags(a: A, temp: A, rewritten: *const fusion.Rewritten, kernels: []?Kernel, producers: []const ?ir.NodeId, aliases: []const ?ir.ValueId, segments: []const u32, context: u32) !void {
     const graph = &rewritten.graph;
-    var i = graph.nodes.items.len;
+    const uses = try temp.alloc(u32, graph.values.items.len);
+    @memset(uses, 0);
+    const stamps = try temp.alloc(?ir.NodeId, uses.len);
+    @memset(stamps, null);
+    for (graph.nodes.items, kernels) |n, maybe| {
+        if (aliases[n.output] != null) continue;
+        var refs: [ir.max_inputs + ir.max_epilogue_ops]ir.ValueId = undefined;
+        var count: usize = 0;
+        if (maybe != null and maybe.?.expression != null) {
+            for (maybe.?.slots[1..maybe.?.count]) |id| if (id != ir.invalid_id) {
+                refs[count] = id;
+                count += 1;
+            };
+        } else if (maybe != null or n.op == .state_read or n.op == .state_write) {
+            @memcpy(refs[0..n.input_count], n.inputSlice());
+            count = n.input_count;
+            for (n.epilogue.slice()) |ep| if (msl.bindingValue(ep)) |id| {
+                refs[count] = id;
+                count += 1;
+            };
+        }
+        for (refs[0..count]) |value| {
+            const id = aliases[value] orelse value;
+            if (stamps[id] == n.id) continue;
+            stamps[id] = n.id;
+            uses[id] += 1;
+        }
+    }
+    for (graph.graph_inputs.items) |id| uses[aliases[id] orelse id] += 1;
+    for (graph.graph_outputs.items) |id| uses[aliases[id] orelse id] += 1;
+    var i = kernels.len;
     while (i != 0) {
         i -= 1;
         const k = kernels[i] orelse continue;
-        if (!PointwiseBuilder.supports(k)) continue;
         const n = graph.nodes.items[i];
-        const count = try k.spec.outputLen();
-        for ([_]u8{ 8, 4, 2, 1 }) |depth| {
-            var b: PointwiseBuilder = .{ .kernels = kernels, .producers = producers, .uses = uses, .plan = .{ .count = count } };
-            _ = b.emit(k, count == 1, depth) catch continue;
-            if (b.dead_count == 0) break;
-            _ = try b.plan.bindingBytes();
+        for ([_]u8{ 16, 8, 4, 2, 1 }) |depth| {
+            var b: DagBuilder = .{ .graph = graph, .kernels = kernels, .aliases = aliases, .producers = producers, .uses = uses, .segments = segments, .segment = segments[i] };
+            b.plan.outputs[0] = b.emit(n.id, k, depth, true) catch continue;
+            if (b.folded_count == 0) break;
+            _ = b.plan.layout() catch continue;
+            const count = b.plan.workItems();
+            const spec: msl.KernelSpec = .{ .tensor = .{ .copy = count } };
+            var key = try shapeKey(rewritten, n, spec.codegen(), context);
+            key.variant_hash = dagHash(key.variant_hash, &b.plan);
+            const owned = try a.create(dag.Dag);
+            owned.* = b.plan;
             b.slots[0] = n.output;
-            var fused: Kernel = .{
-                .spec = .{ .tensor = .{ .copy = count } },
-                .expression = .{ .pointwise = b.plan },
-                .slots = b.slots,
-                .count = b.plan.inputs + 1,
-            };
-            fused.key = try shapeKey(rewritten, n, fused.effectiveSpec(), context);
-            var hash = std.hash.Fnv1a_64.init();
-            hashScalar(&hash, fused.key.variant_hash);
-            hashScalar(&hash, std.meta.Tag(Kernel.Expression).pointwise);
-            hashScalar(&hash, b.plan.inputs);
-            for (b.plan.instructions[0..b.plan.len]) |op| hashScalar(&hash, op);
-            fused.key.variant_hash = hash.final();
-            kernels[i] = fused;
-            for (b.dead[0..b.dead_count]) |node| kernels[node] = null;
+            kernels[i] = .{ .spec = spec, .expression = .{ .fused_dag = owned }, .slots = b.slots, .count = b.plan.binding_count, .key = key };
+            for (b.folded[0..b.folded_count]) |part| kernels[part.node] = null;
             break;
         }
     }
+}
+
+pub const BoundDag = struct {
+    plan: dag.Dag,
+    slots: [max_bindings]ir.ValueId,
+};
+
+fn pointDag(graph: *const ir.Graph, aliases: []const ?ir.ValueId, n: ir.NodeId, k: Kernel) ?BoundDag {
+    if (k.expression) |e| return if (e == .fused_dag) .{ .plan = e.fused_dag.*, .slots = k.slots } else null;
+    var b: DagBuilder = .{ .graph = graph, .kernels = &.{}, .producers = &.{}, .uses = &.{}, .segments = &.{}, .aliases = aliases, .segment = 0 };
+    b.plan.outputs[0] = b.emit(n, k, 0, true) catch return null;
+    _ = b.plan.layout() catch return null;
+    b.slots[0] = graph.nodes.items[n].output;
+    return .{ .plan = b.plan, .slots = b.slots };
+}
+
+/// The same virtual point expression can run over strided prefill rows even
+/// if it had no profitable fusion partner for single-token decode.
+pub fn prefillDag(program: *const Program, node: ir.NodeId, k: Kernel) ?BoundDag {
+    return pointDag(&program.rewritten.graph, program.aliases, node, k);
+}
+
+const DagPack = struct {
+    plan: dag.Dag = .{},
+    inputs: [max_bindings]ir.ValueId = @splat(ir.invalid_id),
+    ids: [dag.max_outputs]ir.NodeId = undefined,
+    outputs: [dag.max_outputs]ir.ValueId = undefined,
+
+    fn add(pack: *DagPack, p: BoundDag, node: ir.NodeId) !void {
+        // A participant is an intact scheduled region. All reads must be
+        // available before the anchor, and we never split a region here.
+        if (p.plan.output_count != 1 or pack.plan.output_count == dag.max_outputs) return error.RegionFull;
+        const out = pack.plan.output_count;
+        pack.plan.output_count += 1;
+        var bindings: [max_bindings]u8 = undefined;
+        for (p.slots[1..p.plan.binding_count], 1..) |value, src| {
+            for (pack.inputs, 0..) |id, i| {
+                if (id == value or id == ir.invalid_id) {
+                    if (i + pack.plan.output_count >= max_bindings) return error.RegionFull;
+                    bindings[src] = @intCast(i);
+                    if (id == ir.invalid_id) {
+                        pack.inputs[i] = value;
+                        pack.plan.binding_count += 1;
+                    }
+                    break;
+                }
+            } else return error.RegionFull;
+        }
+        if (pack.plan.output_count + pack.plan.binding_count > max_bindings) return error.RegionFull;
+        var refs: [dag.capacity]dag.Ref = undefined;
+        for (p.plan.ops(), 0..) |original, i| {
+            var inst = original;
+            switch (inst.op) {
+                .load => |*v| v.binding = bindings[v.binding],
+                .unary => |*v| v.x = refs[v.x],
+                .binary => |*v| {
+                    v.x = refs[v.x];
+                    v.y = refs[v.y];
+                },
+                .cast => |*v| v.x = refs[v.x],
+                .select => |*v| {
+                    v.cond = refs[v.cond];
+                    v.yes = refs[v.yes];
+                    v.no = refs[v.no];
+                },
+                .broadcast => |*v| v.x = refs[v.x],
+                .slice => |*v| v.x = refs[v.x],
+                .gather => |*v| {
+                    v.x = refs[v.x];
+                    v.indices = bindings[v.indices];
+                },
+                .concat => |*v| {
+                    v.x = refs[v.x];
+                    v.y = refs[v.y];
+                },
+                .reduce => |*v| v.x = refs[v.x],
+            }
+            const r = for (pack.plan.ops(), 0..) |present, j| {
+                if (std.meta.eql(inst, present)) break j;
+            } else blk: {
+                const next = pack.plan.len;
+                if (next == dag.capacity) return error.RegionFull;
+                pack.plan.instructions[next] = inst;
+                pack.plan.len += 1;
+                break :blk next;
+            };
+            refs[i] = @intCast(r);
+        }
+        pack.plan.outputs[out] = refs[p.plan.outputs[0]];
+        pack.outputs[out] = p.slots[0];
+        pack.ids[out] = node;
+    }
+
+    fn finish(pack: *const DagPack) !BoundDag {
+        var plan = pack.plan;
+        const n = plan.output_count;
+        for (plan.instructions[0..plan.len]) |*inst| switch (inst.op) {
+            .load => |*v| v.binding += n,
+            .gather => |*v| v.indices += n,
+            else => {},
+        };
+        plan.binding_count += n;
+        _ = try plan.layout();
+        var slots: [max_bindings]ir.ValueId = @splat(ir.invalid_id);
+        @memcpy(slots[0..n], pack.outputs[0..n]);
+        @memcpy(slots[n..plan.binding_count], pack.inputs[0..pack.plan.binding_count]);
+        return .{ .plan = plan, .slots = slots };
+    }
+};
+
+fn packDags(a: A, temp: A, rew: *const fusion.Rewritten, kernels: []?Kernel, aliases: []const ?ir.ValueId, physical: *ir.Graph, steps: []const exec.Step, context: u32) ![]const exec.CoProduced {
+    const graph = &rew.graph;
+    var moved: std.ArrayList(exec.CoProduced) = .empty;
+    const order = try temp.alloc(usize, steps.len);
+    for (steps, 0..) |step, i| order[step.node] = i;
+    for (steps, 0..) |head, i| {
+        const first = kernels[head.node] orelse continue;
+        const p = pointDag(graph, aliases, head.node, first) orelse continue;
+        var pack: DagPack = .{};
+        pack.add(p, head.node) catch continue;
+        const n = p.plan.workItems();
+        for (steps[i + 1 .. @min(i + 16, steps.len)]) |next| {
+            const v = graph.nodes.items[next.node];
+            if (v.op == .barrier_sync) break;
+            const k = kernels[next.node] orelse continue;
+            // A wait on anything at or after the anchor means it cannot run
+            // at the anchor's position. This also covers storage reuse waits.
+            const ready = for (next.wait_for) |prior| {
+                if (order[prior] >= i) break false;
+            } else true;
+            if (!ready) continue;
+            const q = pointDag(graph, aliases, next.node, k) orelse continue;
+            // Avoid combining a tiny scalar with a long vector or a
+            // gather that would leave most lanes idle in all but one arm.
+            if (q.plan.workItems() != n and @max(n, q.plan.workItems()) > 64) continue;
+            var trial = pack;
+            trial.add(q, next.node) catch continue;
+            _ = trial.finish() catch continue;
+            pack = trial;
+            if (pack.plan.output_count == dag.max_outputs) break;
+        }
+        if (pack.plan.output_count < 2) continue;
+        const bound = try pack.finish();
+        const spec: msl.KernelSpec = .{ .tensor = .{ .copy = bound.plan.workItems() } };
+        var key = try shapeKey(rew, graph.nodes.items[head.node], spec.codegen(), context);
+        key.variant_hash = dagHash(key.variant_hash, &bound.plan);
+        const owned = try a.create(dag.Dag);
+        owned.* = bound.plan;
+        const prefix = owned.output_count;
+        const leader = &physical.nodes.items[head.node];
+        leader.epilogue = .{};
+        leader.input_count = owned.binding_count - prefix;
+        @memcpy(leader.inputs[0..leader.input_count], bound.slots[prefix..owned.binding_count]);
+        freeExpressions(a, kernels[head.node..][0..1]);
+        kernels[head.node] = .{ .spec = spec, .expression = .{ .fused_dag = owned }, .slots = bound.slots, .count = owned.binding_count, .key = key };
+        for (pack.ids[1..prefix], pack.outputs[1..prefix]) |id, value| {
+            try moved.append(temp, .{ .value = value, .writer = head.node });
+            freeExpressions(a, kernels[id..][0..1]);
+            kernels[id] = null;
+            physical.nodes.items[id].input_count = 0;
+            physical.nodes.items[id].epilogue = .{};
+        }
+    }
+    return moved.items;
+}
+
+pub fn dagHash(seed: u64, plan: *const dag.Dag) u64 {
+    var hash = std.hash.Fnv1a_64.init();
+    hashScalar(&hash, @as(u32, 0xdaf1));
+    hashScalar(&hash, seed);
+    hashScalar(&hash, plan.binding_count);
+    for (plan.roots()) |output| hashScalar(&hash, output);
+    for (plan.ops()) |op| hashScalar(&hash, op);
+    return hash.final();
 }
 
 /// Resolve only the declared sequence axis and keep original ValueIds for source bindings.
@@ -796,9 +1100,18 @@ const SequenceLegalize = struct {
         if (x.dtype != .f32 or out.dtype != .f32 or x.shape.rank != out.shape.rank or n.epilogue.len != 0) return error.UnsupportedView;
         const perm = n.op.pad_slice_reshape.perm;
         var used: [ir.max_rank]bool = @splat(false);
+        var prior: ?u8 = null;
+        var contiguous = true;
         for (0..out.shape.rank) |i| {
             if (perm[i] >= out.shape.rank or used[perm[i]] or try dim(out, i) != try dim(x, perm[i])) return error.ShapeMismatch;
             used[perm[i]] = true;
+            if (try dim(out, i) == 1) continue;
+            if (prior) |axis| contiguous = contiguous and axis < perm[i];
+            prior = perm[i];
+        }
+        if (contiguous) {
+            _ = try g.addNode(.{ .pad_slice_reshape = .{ .kind = .reshape } }, &.{x.id}, out.id);
+            return;
         }
         const count = try elems(out);
         if (count > 1_048_576) return error.UnsupportedView;

@@ -320,7 +320,7 @@ const Loop = struct {
     end: Id,
     index: Id,
     next_index: Id,
-    slots: [4]struct { ty: Id, id: Id, next: Id } = undefined,
+    slots: [8]struct { ty: Id, id: Id, next: Id } = undefined,
     count: usize,
 
     fn get(self: Loop, i: usize) Id {
@@ -729,6 +729,139 @@ fn emitLbf11Records(b: *SpirvBuilder, i: Id) !void {
     for (0..planes.len) |pi| try b.write(out, try b.imm(.iadd, payload, @intCast(pi)), pack.get(pi));
     try b.ifEnd(packed_branch);
 }
+
+const dag = contract.fused_dag;
+
+pub fn dispatchDag(p: *const dag.Dag) contract.Error!contract.Dispatch {
+    return dispatchDagBatch(p, .{});
+}
+
+pub fn dispatchDagBatch(p: *const dag.Dag, batch: dag.Batch) contract.Error!contract.Dispatch {
+    const work = try batch.validate(p, try p.layout());
+    return .{ .groups = grid(work), .local = local_size };
+}
+
+pub fn emitDag(allocator: Allocator, p: *const dag.Dag) Error![]u32 {
+    return emitDagBatch(allocator, p, .{});
+}
+
+pub fn emitDagBatch(allocator: Allocator, p: *const dag.Dag, batch: dag.Batch) Error![]u32 {
+    const layout = try p.layout();
+    const work = try batch.validate(p, layout);
+    var b: SpirvBuilder = .{ .allocator = allocator };
+    defer b.deinit();
+    const gid = try b.start(.{ .groups = grid(work), .local = local_size }, false, 0);
+    const tile = if (batch.rows > 1) try b.ifBegin(try b.cmp(.ult, gid, try b.u(work))) else null;
+    const i = if (tile != null) try b.imm(.umod, gid, p.workItems()) else gid;
+    var e: DagWords = .{ .b = &b };
+    if (tile != null) {
+        const row = try b.imm(.udiv, gid, p.workItems());
+        for (batch.strides[0..p.binding_count], 0..) |stride, slot| if (stride != 0) {
+            e.bases[slot] = try b.imm(.imul, row, stride);
+        };
+    }
+    for (layout.types[0..p.binding_count], 0..) |ty, slot| e.buffers[slot] =
+        try b.buffer(if (ty == .f32) .float else .uint, @intCast(slot), slot >= p.output_count);
+    var walker: dag.Evaluate(DagWords) = .{ .emitter = &e, .dag = p };
+    var slot: usize = 0;
+    while (slot < p.output_count) {
+        const n = p.instructions[p.outputs[slot]].len;
+        const live = try b.ifBegin(try e.lt(i, n));
+        walker.used = 0;
+        while (slot < p.output_count and p.instructions[p.outputs[slot]].len == n) : (slot += 1) {
+            try b.write(e.buffers[slot], try e.address(@intCast(slot), i), try walker.eval(p.outputs[slot], i));
+        }
+        try b.ifEnd(live);
+    }
+    if (tile) |branch| try b.ifEnd(branch);
+    return b.finish();
+}
+
+const DagWords = struct {
+    pub const Index = Id;
+    pub const Float = Id;
+    pub const symbolic = true;
+    const DagLoop = struct { index: Id, acc: Id, handle: Loop };
+    b: *SpirvBuilder,
+    buffers: [dag.bindings]Buffer = undefined,
+    bases: [dag.bindings]?Id = @splat(null),
+
+    fn address(e: *DagWords, slot: u8, i: Id) !Id {
+        return if (e.bases[slot]) |base| e.b.ui(.iadd, i, base) else i;
+    }
+
+    fn opcode(op: dag.IndexOp) Op {
+        return switch (op) {
+            .add => .iadd,
+            .sub => .isub,
+            .mul => .imul,
+            .div => .udiv,
+            .mod => .umod,
+        };
+    }
+    pub fn index(e: *DagWords, n: u32) !Id {
+        return e.b.u(n);
+    }
+    pub fn imm(e: *DagWords, op: dag.IndexOp, x: Id, k: u32) !Id {
+        return e.b.imm(opcode(op), x, k);
+    }
+    pub fn ix(e: *DagWords, op: dag.IndexOp, x: Id, y: Id) !Id {
+        return e.b.ui(opcode(op), x, y);
+    }
+    pub fn lt(e: *DagWords, x: Id, k: u32) !Id {
+        return e.b.cmp(.ult, x, try e.b.u(k));
+    }
+    pub fn chooseIndex(e: *DagWords, p: Id, yes: Id, no: Id) !Id {
+        return e.b.choose(.uint, p, yes, no);
+    }
+    pub fn chooseFloat(e: *DagWords, p: Id, yes: Id, no: Id) !Id {
+        return e.b.choose(.float, p, yes, no);
+    }
+    pub fn loadIndex(e: *DagWords, slot: u8, i: Id) !Id {
+        return e.b.read(e.buffers[slot], try e.address(slot, i));
+    }
+    pub fn load(e: *DagWords, slot: u8, ty: dag.LoadType, i: Id) !Id {
+        const b = e.b;
+        switch (ty) {
+            .f32 => return e.loadIndex(slot, i),
+            .u32 => return b.asFloat(try e.loadIndex(slot, i)),
+            .f16, .bf16 => {
+                const at = try e.address(slot, i);
+                const word = try b.read(e.buffers[slot], try b.imm(.shift_right_logical, at, 1));
+                const shift = try b.imm(.shift_left_logical, try b.imm(.bit_and, at, 1), 4);
+                const bits = try b.ui(.shift_right_logical, word, shift);
+                return if (ty == .f16) unpackHalf(b, bits) else b.result(.bitcast, b.ty_f32, &.{try b.imm(.shift_left_logical, bits, 16)});
+            },
+        }
+    }
+    pub fn literal(e: *DagWords, x: f32) !Id {
+        return e.b.f(x);
+    }
+    pub fn unaryOp(e: *DagWords, op: ir.UnaryKind, x: Id) !Id {
+        return unary(e.b, op, x);
+    }
+    pub fn binaryOp(e: *DagWords, op: ir.BinaryKind, x: Id, y: Id) !Id {
+        const v = try binary(e.b, op, x, y);
+        switch (op) {
+            .add, .sub, .mul, .div => try e.b.decorate(v, .no_contraction, &.{}),
+            else => {},
+        }
+        return v;
+    }
+    pub fn castOp(e: *DagWords, ty: ir.DType, x: Id) !Id {
+        return cast(e.b, ty, x);
+    }
+    pub fn where(e: *DagWords, cond: Id, yes: Id, no: Id) !Id {
+        return e.chooseFloat(try e.b.cmp(.funord_not_equal, cond, try e.b.f(0)), yes, no);
+    }
+    pub fn loopBegin(e: *DagWords, width: u32, initial: Id) !DagLoop {
+        const loop = try e.b.loopBegin(try e.b.u(width), &.{.{ .ty = e.b.ty_f32, .id = initial }});
+        return .{ .index = loop.index, .acc = loop.get(0), .handle = loop };
+    }
+    pub fn loopEnd(e: *DagWords, loop: DagLoop, value: Id) !void {
+        try e.b.loopEnd(loop.handle, &.{value});
+    }
+};
 
 pub fn dispatchPointwise(p: contract.Pointwise) contract.Error!contract.Dispatch {
     _ = try p.bindingBytes();
@@ -1426,12 +1559,21 @@ const Trellis = struct {
     n: u32,
     rows: u32,
     rate: u32,
+    batch: u32 = 1,
     grouped: ?contract.GroupedMatmul = null,
     epilogue: ir.EpilogueChain = .{},
 
     fn fromSpec(spec: CodegenSpec) ?Trellis {
         return switch (spec) {
             .matvec_quant => |p| if (p.split_k == 1) .{ .k = p.k, .n = p.n, .rows = 1, .rate = quant_codec.exl3Rate(p.codec_id) orelse return null, .epilogue = p.epilogue } else null,
+            .matmul_tiled => |p| if (p.m >= 4 and p.m % 4 == 0) .{
+                .k = p.k,
+                .n = p.n,
+                .rows = p.m,
+                .batch = 4,
+                .rate = quant_codec.exl3Rate(p.codec_id) orelse return null,
+                .epilogue = p.epilogue,
+            } else null,
             .grouped_matmul => |p| .{ .k = p.k, .n = p.n, .rows = p.tokens * (if (p.weighted_reduce) @as(u32, 1) else p.top_k), .rate = quant_codec.exl3Rate(p.codec_id) orelse return null, .grouped = p },
             else => null,
         };
@@ -1442,7 +1584,7 @@ const Trellis = struct {
     }
 
     fn dispatch(p: Trellis) contract.Dispatch {
-        return .{ .groups = workgroupGrid(p.n / 16 * p.rows), .local = .{ p.parts() * 32, 1, 1 } };
+        return .{ .groups = workgroupGrid(p.n / 16 * (p.rows / p.batch)), .local = .{ p.parts() * 32, 1, 1 } };
     }
 };
 
@@ -1451,15 +1593,18 @@ fn emitTrellis(b: *SpirvBuilder, group: Id, p: Trellis) !void {
     const x = try b.buffer(.float, 1, true);
     const w = try b.buffer(.uint, 2, true);
     const tiles = p.n / 16;
-    const live = try b.ifBegin(try b.cmp(.ult, group, try b.u(tiles * p.rows)));
+    const live = try b.ifBegin(try b.cmp(.ult, group, try b.u(tiles * (p.rows / p.batch))));
     const tile = try b.imm(.umod, group, tiles);
     const row = try b.imm(.udiv, group, tiles);
     const lid = b.local_index;
     const lane = try b.imm(.bit_and, lid, 31);
     const part = try b.imm(.shift_right_logical, lid, 5);
     const zero = try b.f(0);
-    var acc: [2]Id = undefined;
-    if (p.grouped) |g| {
+    var acc: [8]Id = undefined;
+    if (p.batch == 4) {
+        const input = try b.imm(.imul, row, 4 * p.k);
+        acc = try trellisDotRows(4, b, w, x, p, try b.u(0), tile, input, lane, part);
+    } else if (p.grouped) |g| {
         const indices = try b.buffer(.uint, 3, true);
         const token = if (g.weighted_reduce) row else try b.imm(.udiv, row, g.top_k);
         const input = try b.imm(.imul, token, p.k);
@@ -1483,7 +1628,7 @@ fn emitTrellis(b: *SpirvBuilder, group: Id, p: Trellis) !void {
             var next: [2]Id = undefined;
             for (&next, merged, 0..) |*dst, v, j| dst.* = try b.result(.merge_value, b.ty_f32, &.{ v, yes, loop.get(j), valid.from });
             try b.loopEnd(loop, &next);
-            acc = .{ loop.get(0), loop.get(1) };
+            acc[0..2].* = .{ loop.get(0), loop.get(1) };
         } else {
             const e = try b.read(indices, row);
             const valid = try b.ifBegin(try b.cmp(.ult, e, try b.u(g.experts)));
@@ -1492,12 +1637,12 @@ fn emitTrellis(b: *SpirvBuilder, group: Id, p: Trellis) !void {
             const yes = b.current_label;
             try b.instruction(.branch, &.{valid.merge});
             try b.label(valid.merge);
-            for (&acc, dot) |*dst, v| dst.* = try b.result(.merge_value, b.ty_f32, &.{ v, yes, zero, valid.from });
+            for (acc[0..2], dot) |*dst, v| dst.* = try b.result(.merge_value, b.ty_f32, &.{ v, yes, zero, valid.from });
         }
-    } else acc = try trellisDot(b, w, x, p, try b.u(0), tile, try b.u(0), lane, part);
+    } else acc[0..2].* = try trellisDot(b, w, x, p, try b.u(0), tile, try b.u(0), lane, part);
     const stride = 32 * p.parts();
-    const scratch = try b.floatArray(.workgroup, stride * 2);
-    for (acc, 0..) |v, half| {
+    const scratch = try b.floatArray(.workgroup, stride * 2 * p.batch);
+    for (acc[0 .. p.batch * 2], 0..) |v, half| {
         const address = try b.floatAddress(scratch, try b.imm(.iadd, lid, @intCast(half * stride)));
         try b.instruction(.store, &.{ address, v });
     }
@@ -1505,20 +1650,27 @@ fn emitTrellis(b: *SpirvBuilder, group: Id, p: Trellis) !void {
     const writer = try b.ifBegin(try b.cmp(.ult, lid, try b.u(16)));
     const start = try b.imm(.imul, try b.imm(.bit_and, lid, 7), 4);
     const at = try b.ui(.iadd, start, try b.imm(.imul, try b.imm(.udiv, lid, 8), stride));
-    var sum = zero;
-    for (0..p.parts()) |split| {
-        var v: [4]Id = undefined;
-        for (&v, 0..) |*value, j| value.* = try b.result(.load, b.ty_f32, &.{try b.floatAddress(scratch, try b.imm(.iadd, at, @intCast(32 * split + j)))});
-        sum = try b.fi(.fadd, sum, try b.fi(.fadd, try b.fi(.fadd, v[0], v[1]), try b.fi(.fadd, v[2], v[3])));
-    }
     const channel = try b.ui(.iadd, try b.imm(.imul, tile, 16), lid);
-    const i = try b.ui(.iadd, try b.imm(.imul, row, p.n), channel);
-    try b.write(out, i, try applyEpilogue(b, p.epilogue, sum, i, channel));
+    const first = try b.ui(.iadd, try b.imm(.imul, row, p.n * p.batch), channel);
+    for (0..p.batch) |token| {
+        var sum = zero;
+        for (0..p.parts()) |split| {
+            var v: [4]Id = undefined;
+            for (&v, 0..) |*value, j| value.* = try b.result(.load, b.ty_f32, &.{try b.floatAddress(scratch, try b.imm(.iadd, at, @intCast(token * 2 * stride + 32 * split + j)))});
+            sum = try b.fi(.fadd, sum, try b.fi(.fadd, try b.fi(.fadd, v[0], v[1]), try b.fi(.fadd, v[2], v[3])));
+        }
+        const i = if (token == 0) first else try b.imm(.iadd, first, @intCast(token * p.n));
+        try b.write(out, i, try applyEpilogue(b, p.epilogue, sum, i, channel));
+    }
     try b.ifEnd(writer);
     try b.ifEnd(live);
 }
 
 fn trellisDot(b: *SpirvBuilder, w: Buffer, x: Buffer, p: Trellis, base: Id, tile: Id, input: Id, lane: Id, part: Id) ![2]Id {
+    return trellisDotRows(1, b, w, x, p, base, tile, input, lane, part);
+}
+
+fn trellisDotRows(comptime rows: usize, b: *SpirvBuilder, w: Buffer, x: Buffer, p: Trellis, base: Id, tile: Id, input: Id, lane: Id, part: Id) ![2 * rows]Id {
     const words = 4 * p.rate;
     const first = try b.imm(.iadd, try b.imm(.imul, lane, words), 32 * words - 16);
     const bit = try b.imm(.bit_and, first, 31);
@@ -1531,7 +1683,7 @@ fn trellisDot(b: *SpirvBuilder, w: Buffer, x: Buffer, p: Trellis, base: Id, tile
     const parts = p.parts();
     const tiles_k = p.k / 16;
     const trips = if (tiles_k % parts == 0) try b.u(tiles_k / parts) else try b.choose(.uint, try b.cmp(.ult, part, try b.u(tiles_k % parts)), try b.u(ceilDiv(tiles_k, parts)), try b.u(tiles_k / parts));
-    const loop = try b.loopBegin(trips, &.{ .{ .ty = b.ty_f32, .id = zero }, .{ .ty = b.ty_f32, .id = zero } });
+    const loop = try b.loopBegin(trips, &@as([2 * rows]Value, @splat(.{ .ty = b.ty_f32, .id = zero })));
     const kt = try b.ui(.iadd, try b.imm(.imul, loop.index, parts), part);
     const w_tile = try b.ui(.iadd, base, try b.imm(.imul, try b.ui(.iadd, try b.imm(.imul, kt, p.n / 16), tile), words));
     const wa = try b.read(w, try b.ui(.iadd, w_tile, a));
@@ -1540,21 +1692,27 @@ fn trellisDot(b: *SpirvBuilder, w: Buffer, x: Buffer, p: Trellis, base: Id, tile
     const hi = try b.ui(.bit_or, try b.ui(.shift_left_logical, wa, bit), try b.ui(.shift_right_logical, try b.imm(.shift_right_logical, wb, 1), back));
     const lo = try b.ui(.bit_or, try b.ui(.shift_left_logical, wb, bit), try b.ui(.shift_right_logical, try b.imm(.shift_right_logical, wc, 1), back));
     const x0 = try b.ui(.iadd, input, try b.ui(.iadd, try b.imm(.imul, kt, 16), k0));
-    var sums = [2]Id{ loop.get(0), loop.get(1) };
+    var sums: [2 * rows]Id = undefined;
+    for (&sums, 0..) |*sum, j| sum.* = loop.get(j);
     for ([_]u32{ 0, 1, 8, 9 }, 0..) |j, i| {
-        const act = try b.read(x, try b.imm(.iadd, x0, j));
-        for (&sums, 0..) |*sum, col| {
+        var act: [rows]Id = undefined;
+        for (&act, 0..) |*v, token| v.* = try b.read(x, try b.imm(.iadd, x0, j + @as(u32, @intCast(token)) * p.k));
+        for (0..2) |col| {
             const end: u32 = @intCast((1 + i + 4 * col) * p.rate / 2);
             const window = if (end <= 16) try b.imm(.shift_right_logical, hi, 16 - end) else if (end < 48)
                 try b.ui(.bit_or, try b.imm(.shift_left_logical, hi, end - 16), try b.imm(.shift_right_logical, lo, 48 - end))
             else
                 lo;
             const weight = try exl3Mul1(b, try b.imm(.bit_and, window, 65535));
-            sum.* = try b.xf(.fma, &.{ weight, act, sum.* });
+            for (act, 0..) |v, token| {
+                const sum = &sums[token * 2 + col];
+                sum.* = try b.xf(.fma, &.{ weight, v, sum.* });
+            }
         }
     }
     try b.loopEnd(loop, &sums);
-    return .{ loop.get(0), loop.get(1) };
+    for (&sums, 0..) |*sum, j| sum.* = loop.get(j);
+    return sums;
 }
 
 fn withSign(b: *SpirvBuilder, positive: Id, sign: Id) !Id {

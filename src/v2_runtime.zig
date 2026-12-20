@@ -38,10 +38,9 @@ pub const Options = struct {
     /// Append a device-side greedy reduction to a decode graph. The original
     /// logits remain downloadable; callers needing only the ID can read 4 bytes.
     greedy: bool = false,
-    /// Explicit layer-major prefix tile size. Zero selects the default: an
-    /// eight-row tile for compatible incremental Metal graphs at longer
-    /// contexts, otherwise single-token replay. The final prompt token
-    /// always produces the normal outputs.
+    /// Layer-major prefix tile: zero selects the automatic policy; one
+    /// forces streaming; 2–64 requests an explicit tile. The final prompt
+    /// token always computes the normal outputs.
     prefill_chunk: u8 = 0,
     /// Allow a separate workgroup-parallel attention plan for decode replay.
     split_decode: bool = true,
@@ -121,7 +120,7 @@ const KeyContext = struct {
 const Compiled = struct {
     id: hal.KernelId,
     launch: hal.LaunchConfig,
-    spec: union(enum) { legacy: msl.KernelSpec, codegen: msl.CodegenSpec, factorized_scan: tune.FactorizedScan, extra: tune.Extra },
+    spec: union(enum) { legacy: msl.KernelSpec, codegen: msl.CodegenSpec, factorized_scan: tune.FactorizedScan, extra: tune.Extra, fused_dag: *const msl.fused_dag.Dag },
 
     fn legacy(item: tune.Compiled) Compiled {
         return .{ .id = item.id, .launch = item.launch, .spec = .{ .legacy = item.spec } };
@@ -143,6 +142,7 @@ const Compiled = struct {
             .codegen => |spec| try tune.codegenBindingBytes(spec),
             .factorized_scan => |spec| try spec.bindingBytes(),
             .extra => |spec| try spec.bindingBytes(),
+            .fused_dag => |plan| (try plan.layout()).sizes,
         };
     }
 };
@@ -268,6 +268,7 @@ pub const Session = struct {
     present: []bool,
     position_inputs: []bool,
     dispatch_count: usize = 0,
+    split_dispatch_count: usize = 0,
     prepared: ?hal.GraphId = null,
     greedy_output: ?hal.BufferId = null,
     prefill_plan: ?Prefill = null,
@@ -287,7 +288,7 @@ pub const Session = struct {
     /// The caller retains the device and program until session deinit. Source
     /// payloads are copied exactly once; the source itself need not outlive init.
     pub fn init(a: A, dev: hal.Device, program: *const compiler.Program, source: *const model.Source, options: Options) !Session {
-        if (options.prefill_chunk == 1 or options.prefill_chunk > 16) return error.InvalidPrefillChunk;
+        if (options.prefill_chunk > 64) return error.InvalidPrefillChunk;
         if (!std.meta.eql((try dev.queryCaps()).fingerprint, program.fingerprint)) return error.DeviceMismatch;
         if (source.graph.values.items.len != program.source_value_count or source.bindings.len != program.source_value_count) return error.BindingTableMismatch;
         const g = &program.rewritten.graph;
@@ -327,12 +328,22 @@ pub const Session = struct {
             self.token = tok;
             self.vocab = d.vocab;
         }
-        self.prefill_chunk = options.prefill_chunk;
+        self.prefill_chunk = if (options.prefill_chunk > 1) options.prefill_chunk else 0;
         const simple_inputs = self.token != null and g.graph_inputs.items.len == 1 + @as(usize, @intFromBool(self.position != null));
         if (self.prefill_chunk != 0 and !simple_inputs) return error.UnsupportedPrefillGraph;
-        if (options.prefill_chunk == 0 and simple_inputs and self.incremental and dev.kind() == .metal and program.context >= 64) {
-            self.prefill_chunk = 8;
-            self.lazy_prefill = true;
+        if (options.prefill_chunk == 0 and simple_inputs and self.incremental and program.context >= 64 and
+            (dev.kind() == .metal or dev.kind() == .vulkan))
+        {
+            const trellis = for (program.kernels) |maybe| {
+                const k = maybe orelse continue;
+                const spec = k.effectiveSpec();
+                if (spec == .matvec_quant and @import("core/quant_codec.zig").exl3Rate(spec.matvec_quant.codec_id) != null) break true;
+            } else false;
+            const rows: u8 = if (trellis) 16 else if (dev.kind() == .metal) 8 else 0;
+            if (rows != 0 and try compiler.bindingStride(program.scratch.arena.bytes) <= dev.storageLimit() / rows) {
+                self.prefill_chunk = rows;
+                self.lazy_prefill = true;
+            }
         }
         try self.bindValues(source);
         if (self.prefill_chunk != 0 and self.mapped_gathers.items.len != 0) {
@@ -747,7 +758,7 @@ pub const Session = struct {
             const i = self.dispatch_count;
             const arg = &self.args[i];
             const binding_bytes: ?[compiler.max_bindings]usize = if (kernel.expression) |expr| switch (expr) {
-                .pointwise => |plan| try plan.bindingBytes(),
+                .fused_dag => |plan| (try plan.layout()).sizes,
                 .weighted_rms => |plan| try plan.bindingBytes(),
                 .gathered_rotation => null,
             } else try object.bindingBytes();
@@ -919,7 +930,13 @@ pub const Session = struct {
             return .{ .id = item.id, .launch = item.launch, .spec = .{ .factorized_scan = p } };
         }
         if (kernel.codegen) |spec| return .codegen(try tuner.compileWave(spec, kernel.key));
-        if (kernel.expression) |kind| return .legacy(try self.compileExpression(kernel.spec, kind));
+        if (kernel.expression) |kind| {
+            if (kind == .fused_dag) {
+                const obj = try tune.compileDag(self.allocator, self.dev, kind.fused_dag, .{});
+                return .{ .id = obj.id, .launch = obj.launch, .spec = .{ .fused_dag = kind.fused_dag } };
+            }
+            return .legacy(try self.compileExpression(kernel.spec, kind));
+        }
         return .legacy(try tuner.compile(kernel.spec, kernel.key));
     }
 
@@ -984,28 +1001,13 @@ pub const Session = struct {
             }
         }
         @memcpy(ds[used..], self.dispatches[base_index..self.dispatch_count]); // optional GPU greedy
-        return self.prepareBatch(ds);
+        const prepared = try self.prepareBatch(ds);
+        if (prepared != null) self.split_dispatch_count = count;
+        return prepared;
     }
 
     fn compileExpression(self: *Session, spec: msl.KernelSpec, kind: compiler.Kernel.Expression) !tune.Compiled {
         const a = self.allocator;
-        if (kind == .pointwise) {
-            const p = kind.pointwise;
-            const dispatch = if (self.dev.kind() == .vulkan) try spirv.dispatchPointwise(p) else msl.Dispatch{
-                .groups = .{ 1 + (p.count - 1) / 64, 1, 1 },
-                .local = .{ 64, 1, 1 },
-            };
-            const id = if (self.dev.kind() == .vulkan) blk: {
-                const words = try spirv.emitPointwise(a, p);
-                defer a.free(words);
-                break :blk try self.dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } });
-            } else blk: {
-                const source = try msl.emitPointwise(a, p);
-                defer a.free(source);
-                break :blk try self.dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } });
-            };
-            return .{ .id = id, .spec = spec, .launch = .{ .grid = dispatch.groups, .block = dispatch.local } };
-        }
         if (kind == .weighted_rms and (kind.weighted_rms.rows != 1 or kind.weighted_rms.gain_period == 0)) {
             const p = kind.weighted_rms;
             const dispatch = if (self.dev.kind() == .vulkan) try spirv.dispatchWeightedRms(p) else msl.Dispatch{
@@ -1027,7 +1029,7 @@ pub const Session = struct {
         const width = switch (kind) {
             .weighted_rms => |p| p.width,
             .gathered_rotation => |width| width,
-            .pointwise => unreachable,
+            .fused_dag => unreachable,
         };
         const groups = if (kind == .weighted_rms) 1 else count / 128 + @intFromBool(count % 128 != 0);
         const launch: hal.LaunchConfig = .{ .grid = .{ groups, 1, 1 }, .block = .{ 128, 1, 1 } };
@@ -1035,7 +1037,7 @@ pub const Session = struct {
             const code: []const u32 = switch (kind) {
                 .weighted_rms => &rms_spirv,
                 .gathered_rotation => &rotation_spirv,
-                .pointwise => unreachable,
+                .fused_dag => unreachable,
             };
             return .{ .id = try self.compileVulkanTemplate(code, width, count), .spec = spec, .launch = launch };
         }
@@ -1044,7 +1046,7 @@ pub const Session = struct {
         const source = try std.mem.concat(a, u8, &.{ prefix, switch (kind) {
             .weighted_rms => weighted_rms_msl,
             .gathered_rotation => gathered_rotation_msl,
-            .pointwise => unreachable,
+            .fused_dag => unreachable,
         } });
         defer a.free(source);
         return .{
@@ -1072,6 +1074,52 @@ pub const Session = struct {
             j += instruction_words;
         }
         return self.dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = "main" } });
+    }
+
+    fn prefillDagBatch(self: *const Session, bound: *const compiler.BoundDag, rows: u32) !?msl.fused_dag.Batch {
+        const dag = &bound.plan;
+        const layout = try dag.layout();
+        var batch: msl.fused_dag.Batch = .{ .rows = rows };
+        for (bound.slots[0..dag.binding_count], layout.types[0..dag.binding_count], batch.strides[0..dag.binding_count]) |id, ty, *dst| {
+            dst.* = std.math.cast(u32, self.addresses[id].stride / @as(u64, if (ty == .f16 or ty == .bf16) 2 else 4)) orelse return null;
+        }
+        _ = batch.validate(dag, layout) catch return null;
+        return batch;
+    }
+
+    fn prefillExtra(self: *const Session, kernel: compiler.Kernel, rows: u32) !?tune.Extra {
+        var extra = kernel.extra orelse return null;
+        if (self.dev.kind() != .metal and self.dev.kind() != .vulkan) return null;
+        const addr = self.addresses;
+        const slots = kernel.slots;
+        const bytes = self.program.bytes;
+        if (extra != .topk and addr[slots[0]].stride != bytes[slots[0]]) return null;
+        if (addr[slots[1]].stride != bytes[slots[1]]) return null;
+        switch (extra) {
+            .routed_exl3 => |*e| {
+                if (e.tokens != 1 or addr[slots[2]].stride != 0 or addr[slots[3]].stride == 0 or addr[slots[4]].stride != 0) return null;
+                e.tokens = rows;
+                e.route_stride = std.math.cast(u32, addr[slots[3]].stride / 4) orelse return null;
+            },
+            .delta_scan => |*e| {
+                if (e.steps != 1 or !e.persistent or addr[slots[2]].stride != bytes[slots[2]] or addr[slots[3]].stride != bytes[slots[3]] or
+                    addr[slots[4]].stride == 0 or addr[slots[4]].stride != addr[slots[5]].stride or addr[slots[6]].stride != 0) return null;
+                e.steps = rows;
+                e.gate_stride = std.math.cast(u32, addr[slots[4]].stride / 4) orelse return null;
+            },
+            .conv_history => |*e| {
+                if (e.steps != 1 or addr[slots[2]].stride != 0 or addr[slots[3]].stride != 0 or (e.bias and addr[slots[4]].stride != 0)) return null;
+                e.steps = rows;
+            },
+            .topk => |*e| {
+                if (e.rows != 1 or addr[slots[0]].stride == 0) return null;
+                e.rows = rows;
+                e.output_stride = std.math.cast(u32, addr[slots[0]].stride / 4) orelse return null;
+            },
+            else => return null,
+        }
+        _ = extra.bindingBytes() catch return null;
+        return extra;
     }
 
     fn makePrefill(self: *Session) !Prefill {
@@ -1147,8 +1195,76 @@ pub const Session = struct {
             if (barrier) epoch = plan.used + 1;
             fenced = false;
             seen[node] = plan.used + 1;
+            if (self.dev.kind() == .metal or self.dev.kind() == .vulkan) if (compiler.prefillDag(p, node, kernel)) |bound| {
+                if (try self.prefillDagBatch(&bound, rows)) |batch| {
+                    var key = kernel.key;
+                    var hash = std.hash.Fnv1a_64.init();
+                    std.hash.autoHash(&hash, compiler.dagHash(key.variant_hash, &bound.plan));
+                    std.hash.autoHash(&hash, batch);
+                    key.variant_hash = hash.final();
+                    const entry = try compiled.getOrPut(a, key);
+                    if (!entry.found_existing) {
+                        try plan.kernels.ensureUnusedCapacity(a, 1);
+                        const obj = try tune.compileDag(a, self.dev, &bound.plan, batch);
+                        plan.kernels.appendAssumeCapacity(obj.id);
+                        entry.value_ptr.* = .{ .id = obj.id, .spec = kernel.spec, .launch = obj.launch };
+                    }
+                    const obj = entry.value_ptr.*;
+                    const nargs = bound.plan.binding_count;
+                    const arg = &plan.args[plan.used];
+                    for (bound.slots[0..nargs], 0..) |value, slot| {
+                        const address = self.addresses[value];
+                        arg.ids[slot] = address.id;
+                        arg.offsets[slot] = address.offset;
+                    }
+                    plan.dispatches[plan.used] = .{
+                        .kernel = obj.id,
+                        .buffers = arg.ids[0..nargs],
+                        .offsets = arg.offsets[0..nargs],
+                        .launch = obj.launch,
+                        .barrier_before = barrier,
+                    };
+                    plan.used += 1;
+                    continue;
+                }
+            };
+            if (try self.prefillExtra(kernel, rows)) |op| {
+                var key = kernel.key;
+                var hash = std.hash.Fnv1a_64.init();
+                std.hash.autoHash(&hash, key.variant_hash);
+                std.hash.autoHash(&hash, op);
+                key.variant_hash = hash.final();
+                const entry = try compiled.getOrPut(a, key);
+                if (!entry.found_existing) {
+                    try plan.kernels.ensureUnusedCapacity(a, 1);
+                    const obj = try tune.compileExtra(a, self.dev, p.device_caps, op);
+                    plan.kernels.appendAssumeCapacity(obj.id);
+                    entry.value_ptr.* = .{ .id = obj.id, .spec = kernel.spec, .launch = obj.launch };
+                }
+                const obj = entry.value_ptr.*;
+                plan.dispatches[plan.used] = .{ .kernel = obj.id, .buffers = base.buffers, .offsets = base.offsets, .launch = obj.launch, .barrier_before = barrier };
+                plan.used += 1;
+                continue;
+            }
+            if (kernel.codegen) |spec| if (spec == .orth_transform and (self.dev.kind() == .metal or self.dev.kind() == .vulkan)) orth: {
+                for (kernel.slots[0..kernel.count]) |id| if (self.addresses[id].stride != p.bytes[id]) break :orth;
+                var extended = spec;
+                extended.orth_transform.rows = try std.math.mul(u32, spec.orth_transform.rows, rows);
+                const entry = try compiled.getOrPut(a, kernel.key);
+                if (!entry.found_existing) {
+                    try plan.kernels.ensureUnusedCapacity(a, 1);
+                    const obj = try tune.compileCodegen(a, self.dev, p.device_caps, extended);
+                    plan.kernels.appendAssumeCapacity(obj.id);
+                    entry.value_ptr.* = .{ .id = obj.id, .spec = kernel.spec, .launch = obj.launch };
+                }
+                const obj = entry.value_ptr.*;
+                plan.dispatches[plan.used] = .{ .kernel = obj.id, .buffers = base.buffers, .offsets = base.offsets, .launch = obj.launch, .barrier_before = barrier };
+                plan.used += 1;
+                continue;
+            };
             if (try compiler.prefillMatmul(p, kernel, rows)) |spec| gemm: {
-                if (self.dev.kind() == .vulkan and tune.vulkanPrefillMatmulDispatch(spec, p.device_caps) == null) break :gemm;
+                if (self.dev.kind() == .vulkan and @import("core/quant_codec.zig").exl3Rate(spec.matmul_tiled.codec_id) == null and
+                    tune.vulkanPrefillMatmulDispatch(spec, p.device_caps) == null) break :gemm;
                 const entry = try compiled.getOrPut(a, kernel.key);
                 if (!entry.found_existing) {
                     try plan.kernels.ensureUnusedCapacity(a, 1);
@@ -1218,6 +1334,14 @@ pub const Session = struct {
         };
         self.dispatch_count += 1;
         self.greedy_output = output;
+    }
+
+    /// Actual dispatches in one result-producing step, including device
+    /// gathers, extra split-attention passes and the optional greedy kernel.
+    pub fn decodeDispatchCount(self: *const Session) usize {
+        var n = self.dispatch_count + self.split_dispatch_count;
+        for (self.device_gathers.items) |gather| n += gather.dispatches.len;
+        return n;
     }
 
     /// Read the greedy token computed in the same submission as the logits.
