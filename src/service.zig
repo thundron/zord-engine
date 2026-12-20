@@ -368,7 +368,15 @@ pub const Service = struct {
             .arena = std.heap.ArenaAllocator.init(self.a),
             .started = started,
             .ids = ids,
-            .kind = .{ .generation = .{ .sampling = opts, .limit = limit, .stops = request.stop, .media = if (prepared) |*p| p else null, .streaming = sink != null, .on_start = request.on_start } },
+            .kind = .{ .generation = .{
+                .sampling = opts,
+                .limit = limit,
+                .stops = request.stop,
+                .media = if (prepared) |*p| p else null,
+                .streaming = sink != null,
+                .on_start = request.on_start,
+                .require_thought = request.thinking and self.model.close_think_token != null,
+            } },
         };
         defer job.arena.deinit();
         if (prepared) |p| if (p == .qwen) {
@@ -591,7 +599,7 @@ pub const Service = struct {
                 const slot = &self.running[step.lane];
                 const job = slot.*.?;
                 const gen = &job.kind.generation;
-                const next = if (self.cancelled(job)) error.Canceled else if (step_error) |err| err else self.model.select(step.lane, self.candidates, gen.sampling, gen.random.random());
+                const next = if (self.cancelled(job)) error.Canceled else if (step_error) |err| err else gen.select(&self.model, step.lane, self.candidates);
                 if (next) |token| {
                     gen.next = token;
                     active = true;
@@ -606,7 +614,7 @@ pub const Service = struct {
         if (job.cursor < job.ids.len) {
             const out: Backend.Output = switch (job.kind) {
                 .embedding => .hidden,
-                .generation => |gen| gen.output(),
+                .generation => |gen| gen.stepOutput(),
             };
             const media = if (job.kind == .generation) job.kind.generation.media else null;
             const spans = if (media) |p| p.spans() else &.{};
@@ -635,7 +643,7 @@ pub const Service = struct {
                     return true;
                 },
                 .generation => |*gen| {
-                    gen.next = try self.model.select(lane, self.candidates, gen.sampling, gen.random.random());
+                    gen.next = try gen.select(&self.model, lane, self.candidates);
                     if (gen.output() == .greedy and gen.media == null and self.model.options.speculation != .off) {
                         gen.draft = try speculative.Drafter.init(a, @intCast(self.model.options.context), 2);
                         try gen.draft.?.start(job.ids);
@@ -646,29 +654,34 @@ pub const Service = struct {
         }
         const gen = &job.kind.generation;
         if (gen.draft) |*drafter| {
-            const budget = @min(5, gen.limit - gen.count);
-            const mode = self.model.options.speculation;
-            var tree = try drafter.propose(gen.next, budget, self.model.eos, if (mode == .tree) .tree else .sam);
-            if (mode == .cascade and tree.count <= 1) tree = try self.model.neuralPropose(lane, gen.next, budget);
-            if (tree.count > 1) {
-                self.queue.setBatchSize(1);
-                const verified = verified: {
-                    defer self.queue.setBatchSize(0);
-                    break :verified try self.model.verify(lane, &tree, budget);
-                };
-                if (self.cancelled(job)) return error.Canceled;
-                gen.stats.accepted += verified.accepted;
-                gen.stats.proposed += verified.proposed;
-                for (verified.tokens[0..verified.count]) |token| if (try self.emit(job, token)) return true;
-                try drafter.commit(verified.tokens[0..verified.count]);
-                gen.next = verified.winner;
-                return false;
+            if (gen.require_thought) {
+                // Index the anchor, but verification needs an unmasked target winner.
+                try drafter.prepareAnchor(gen.next);
+            } else {
+                const budget = @min(5, gen.limit - gen.count);
+                const mode = self.model.options.speculation;
+                var tree = try drafter.propose(gen.next, budget, self.model.eos, if (mode == .tree) .tree else .sam);
+                if (mode == .cascade and tree.count <= 1) tree = try self.model.neuralPropose(lane, gen.next, budget);
+                if (tree.count > 1) {
+                    self.queue.setBatchSize(1);
+                    const verified = verified: {
+                        defer self.queue.setBatchSize(0);
+                        break :verified try self.model.verify(lane, &tree, budget);
+                    };
+                    if (self.cancelled(job)) return error.Canceled;
+                    gen.stats.accepted += verified.accepted;
+                    gen.stats.proposed += verified.proposed;
+                    for (verified.tokens[0..verified.count]) |token| if (try self.emit(job, token)) return true;
+                    try drafter.commit(verified.tokens[0..verified.count]);
+                    gen.next = verified.winner;
+                    return false;
+                }
             }
         }
         const token = gen.next;
         if (try self.emit(job, token)) return true;
         if (gen.draft) |*draft| try draft.commit(&.{token});
-        job.advance = .{ .lane = lane, .token = token, .output = gen.output() };
+        job.advance = .{ .lane = lane, .token = token, .output = gen.stepOutput() };
         return false;
     }
 
@@ -793,7 +806,9 @@ pub const Service = struct {
             self.queue.recordToken(first, delay);
             gen.count += 1;
             var scratch: [1]u8 = undefined;
-            const chunk = try gen.text.push(a, self.model.piece(token, &scratch), gen.stops);
+            const piece = self.model.piece(token, &scratch);
+            gen.noteThoughtPiece(piece);
+            const chunk = try gen.text.push(a, piece, gen.stops);
             try self.publish(job, chunk);
             if (!gen.text.stopped and gen.count < gen.limit) return false;
             gen.finish = if (gen.text.stopped) .stop else .length;
@@ -868,9 +883,27 @@ const Generation = struct {
     last: ?Clock = null,
     finish: ?Finish = null,
     draft: ?speculative.Drafter = null,
+    require_thought: bool = false,
+    thought_ws_steps: u8 = 0,
 
-    fn output(self: Generation) Backend.Output {
+    fn output(self: *const Generation) Backend.Output {
         return if (self.sampling.temperature == 0 or self.sampling.top_k == 1) .greedy else .logits;
+    }
+
+    fn stepOutput(self: *const Generation) Backend.Output {
+        return if (self.require_thought) .logits else self.output();
+    }
+
+    fn select(self: *Generation, model: *Backend, lane: usize, work: []sampling.Candidate) !u32 {
+        const rng = self.random.random();
+        return if (self.require_thought) model.selectMasked(lane, work, self.sampling, rng) else model.select(lane, work, self.sampling, rng);
+    }
+
+    fn noteThoughtPiece(self: *Generation, piece: []const u8) void {
+        if (!self.require_thought) return;
+        if (self.thought_ws_steps >= 4 or std.mem.trim(u8, piece, " \n\r\t").len != 0) {
+            self.require_thought = false;
+        } else self.thought_ws_steps += 1;
     }
 };
 
@@ -884,6 +917,65 @@ fn normalize(v: []f32) !void {
     if (!std.math.isFinite(norm) or norm == 0) return error.InvalidEmbedding;
     norm = @sqrt(norm);
     for (v) |*x| x.* = @floatCast(x.* / norm);
+}
+
+test "thinking masks close-think and every EOS until the first non-whitespace token" {
+    const t = std.testing;
+    var logits: [256]f32 = @splat(-std.math.inf(f32));
+    const s = try Service.open(t.io, std.heap.smp_allocator, .{ .synthetic = true }, 0);
+    defer s.close();
+    s.model.close_think_token = '>'; // Synthetic pieces are individual bytes.
+    s.model.eos = &.{ '!', '?' };
+    s.model.data.synthetic.test_logits = &logits;
+    logits['T'] = 1;
+    logits['!'] = 3;
+    logits['?'] = 4;
+    var request: Request = .{
+        .messages = &.{.{ .role = .user, .content = "Compute 1+2." }},
+        .max_tokens = 2,
+        .thinking = true,
+    };
+
+    logits['>'] = 5;
+    const close_after_thought = try s.generate(t.allocator, request, null);
+    defer t.allocator.free(close_after_thought.text);
+    try t.expectEqualStrings("T>", close_after_thought.text);
+    request.thinking = false;
+    const close_immediately = try s.generate(t.allocator, request, null);
+    defer t.allocator.free(close_immediately.text);
+    try t.expectEqualStrings(">>", close_immediately.text);
+
+    logits['>'] = 2;
+    request.thinking = true;
+    const eos_after_thought = try s.generate(t.allocator, request, null);
+    defer t.allocator.free(eos_after_thought.text);
+    try t.expectEqualStrings("T", eos_after_thought.text);
+    try t.expectEqual(.stop, eos_after_thought.finish_reason);
+    request.thinking = false;
+    const eos_immediately = try s.generate(t.allocator, request, null);
+    defer t.allocator.free(eos_immediately.text);
+    try t.expectEqualStrings("", eos_immediately.text);
+    try t.expectEqual(.stop, eos_immediately.finish_reason);
+}
+
+test "thinking guard gives up after five whitespace tokens" {
+    const t = std.testing;
+    var logits: [256]f32 = @splat(-std.math.inf(f32));
+    const s = try Service.open(t.io, std.heap.smp_allocator, .{ .synthetic = true }, 0);
+    defer s.close();
+    s.model.close_think_token = '>';
+    // Exercise drafter bookkeeping without GPU verification (last-step budget is one).
+    s.model.options.speculation = .sam;
+    s.model.data.synthetic.test_logits = &logits;
+    logits['\t'] = 1;
+    logits['>'] = 2;
+    const result = try s.generate(t.allocator, .{
+        .messages = &.{.{ .role = .user, .content = "Compute 1+2." }},
+        .max_tokens = 6,
+        .thinking = true,
+    }, null);
+    defer t.allocator.free(result.text);
+    try t.expectEqualStrings("\t\t\t\t\t>", result.text);
 }
 
 test "synthetic Flash cascade proposes neural drafts but returns only canonical target tokens" {

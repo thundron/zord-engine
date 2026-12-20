@@ -93,6 +93,8 @@ With `--vision` on Qwen4 Metal, a request can contain up to 32 ordered images or
 
 For multi-turn tool use, replay the assistant's `reasoning_content` alongside its text and tool calls (or replay Anthropic `thinking` blocks). Qwen4 native efforts are `xhigh`, `high`, `low`, and `off`; `medium` maps to `high`, `minimal` to `low`, and `none` is an alias for `off`. Chat Completions reports the model-tokenized reasoning count in `usage.completion_tokens_details.reasoning_tokens`. Set `stream_options.include_usage` to receive it in the final SSE usage chunk.
 
+Since v1.25.4, thinking requests briefly mask `</think>` and end-of-sequence tokens when `</think>` is a single model token, so switching thinking on mid-conversation no longer lets greedy decoding end it immediately.
+
 ```sh
 curl -N http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
@@ -140,4 +142,4 @@ To enable live checkpoint integration tests, export `ZORD_QWEN4_CHECKPOINT`, `ZO
 
 ## License
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE)

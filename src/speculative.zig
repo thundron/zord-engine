@@ -182,20 +182,26 @@ pub const Drafter = struct {
         self.ready = true;
     }
 
-    /// `max_path` includes the pending greedy anchor. The same anchor can be
-    /// proposed repeatedly (for example after failed verification) without
-    /// indexing it twice. Only this anchor, never its drafts, enters the SAM.
-    /// A root-only tree is a genuine miss; the caller can explicitly advance
-    /// one target token and then commit just the anchor to this drafter.
-    pub fn propose(self: *Drafter, anchor: u32, max_path: usize, eos: []const usize, mode: DraftMode) !CandidateTree {
+    /// Index a target anchor without proposing drafts, e.g. while the target
+    /// applies a logit mask that speculative verification cannot reproduce.
+    pub fn prepareAnchor(self: *Drafter, anchor: u32) !void {
         if (!self.ready) return error.DrafterStartRequired;
-        if (max_path == 0) return error.EmptyDraftBudget;
         if (self.pending) |pending| {
             if (anchor != pending) return error.PendingAnchorMismatch;
         } else {
             try self.extend(&.{anchor});
             self.pending = anchor;
         }
+    }
+
+    /// `max_path` includes the pending greedy anchor. The same anchor can be
+    /// proposed repeatedly (for example after failed verification) without
+    /// indexing it twice. Only this anchor, never its drafts, enters the SAM.
+    /// A root-only tree is a genuine miss; the caller can explicitly advance
+    /// one target token and then commit just the anchor to this drafter.
+    pub fn propose(self: *Drafter, anchor: u32, max_path: usize, eos: []const usize, mode: DraftMode) !CandidateTree {
+        if (max_path == 0) return error.EmptyDraftBudget;
+        try self.prepareAnchor(anchor);
         const depth = @min(max_path, max_nodes);
         var path: [max_nodes]u32 = undefined;
         path[0] = anchor;
@@ -207,7 +213,7 @@ pub const Drafter = struct {
     }
 
     /// Call only after the backend commits. The slice includes the anchor
-    /// already indexed by propose; rejected rows never enter the index.
+    /// already indexed by prepareAnchor or propose; rejected rows never enter the index.
     pub fn commit(self: *Drafter, retained: []const u32) !void {
         const anchor = self.pending orelse return error.NoPendingAnchor;
         if (retained.len == 0 or retained[0] != anchor) return error.PendingAnchorMismatch;
