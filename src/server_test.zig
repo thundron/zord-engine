@@ -27,8 +27,13 @@ const StandIn = struct {
         stats: serving.Stats = .{},
     };
 
-    pub fn generate(_: StandIn, _: Allocator, r: Request, sink: ?Sink) !Result {
+    pub fn generate(_: StandIn, a: Allocator, r: Request, sink: ?Sink) !Result {
         const last = r.messages[r.messages.len - 1];
+        if (std.mem.eql(u8, last.content, "verify replay")) {
+            const formatted = try prompt.formatWithEffort(a, .qwen4, r.messages, r.thinking, r.reasoning_effort, r.tools, r.json_object);
+            defer a.free(formatted);
+            try contains(formatted, "<|im_start|>assistant\n<think>first\nsecond</think>answer<|im_end|>\n");
+        }
         if (last.media) |media| switch (media) {
             .image => |uri| if (!std.mem.startsWith(u8, uri, "data:image/png;base64,")) return error.TestUnexpectedMedia,
             .video => |frames| if (frames.len != 2 or !std.mem.startsWith(u8, frames[0], "data:image/png;base64,")) return error.TestUnexpectedMedia,
@@ -68,7 +73,7 @@ const StandIn = struct {
                 try (s.idle orelse return error.TestMissingIdle)(s.context);
                 for (text) |byte| try s.write(s.context, &.{byte});
             }
-            return .{ .text = text };
+            return .{ .text = text, .completion_tokens = 20 };
         }
         if (sink) |s| {
             try s.write(s.context, "hello ");
@@ -77,6 +82,12 @@ const StandIn = struct {
             try s.write(s.context, "\x98\x80");
         }
         return .{ .text = "hello 😀", .finish_reason = if (r.max_tokens == 1) .length else .stop };
+    }
+
+    pub fn countTokens(_: StandIn, _: Allocator, text: []const u8) !usize {
+        // Keep this deliberately different from a byte or whitespace count.
+        try testing.expectEqualStrings("plan 😀", text);
+        return 3;
     }
 
     pub fn embed(_: StandIn, _: Allocator, input: []const u8) !struct { embedding: []const f32, prompt_tokens: usize } {
@@ -467,7 +478,7 @@ test "server tool SSE emits keepalive, split UTF-8 reasoning, content, and live 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const live = try post(chat_path, "{\"stream\":true,\"reasoning_effort\":\"high\",\"messages\":[{\"role\":\"user\",\"content\":\"thinking tools\"}]," ++ weather ++ "}");
+    const live = try post(chat_path, "{\"stream\":true,\"stream_options\":{\"include_usage\":true},\"reasoning_effort\":\"high\",\"messages\":[{\"role\":\"user\",\"content\":\"thinking tools\"}]," ++ weather ++ "}");
     defer live.deinit();
     try live.status("200");
     const wire = try live.decode(a);
@@ -479,11 +490,22 @@ test "server tool SSE emits keepalive, split UTF-8 reasoning, content, and live 
     var reasoning: std.ArrayList(u8) = .empty;
     var count: usize = 0;
     var stopped = false;
+    var saw_usage = false;
     var lines = std.mem.splitScalar(u8, wire, '\n');
     while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "data: {") or stopped) continue;
+        if (!std.mem.startsWith(u8, line, "data: {")) continue;
         const value = try std.json.parseFromSliceLeaky(Value, a, line[6..], .{});
-        const choice = field(value, "choices").array.items[0];
+        const choices = field(value, "choices").array.items;
+        const usage = field(value, "usage");
+        if (choices.len == 0) {
+            try testing.expect(stopped and !saw_usage);
+            try testing.expectEqual(@as(i64, 3), field(field(usage, "completion_tokens_details"), "reasoning_tokens").integer);
+            try testing.expectEqual(@as(i64, 20), field(usage, "completion_tokens").integer);
+            saw_usage = true;
+            continue;
+        }
+        try testing.expect(!stopped and usage == .null);
+        const choice = choices[0];
         const delta = field(choice, "delta");
         const text = field(delta, "content");
         const thought = field(delta, "reasoning_content");
@@ -508,14 +530,18 @@ test "server tool SSE emits keepalive, split UTF-8 reasoning, content, and live 
             stopped = true;
         }
     }
-    try testing.expect(stopped);
+    try testing.expect(stopped and saw_usage);
     try testing.expectEqualStrings("Checking  Done.", content.items);
     try testing.expect(std.mem.endsWith(u8, wire, "data: [DONE]\n\n"));
 
     const full = try post(chat_path, "{\"enable_thinking\":true,\"messages\":[{\"role\":\"user\",\"content\":\"explicit reasoning\"}]," ++ weather ++ "}");
     defer full.deinit();
     try full.status("200");
-    const msg = field(field(try full.json(a), "choices").array.items[0], "message");
+    const full_json = try full.json(a);
+    const msg = field(field(full_json, "choices").array.items[0], "message");
+    const usage = field(full_json, "usage");
+    try testing.expectEqual(@as(i64, 3), field(field(usage, "completion_tokens_details"), "reasoning_tokens").integer);
+    try testing.expectEqual(@as(i64, 20), field(usage, "completion_tokens").integer);
     try testing.expectEqualStrings("plan 😀", field(msg, "reasoning_content").string);
     try testing.expectEqualStrings("Checking  Done.", field(msg, "content").string);
     try testing.expectEqual(@as(usize, 1), field(msg, "tool_calls").array.items.len);
@@ -524,6 +550,7 @@ test "server tool SSE emits keepalive, split UTF-8 reasoning, content, and live 
     defer disabled.deinit();
     try disabled.status("200");
     try no(disabled.wire, "reasoning_content");
+    try testing.expectEqual(@as(i64, 0), field(field(field(try disabled.json(a), "usage"), "completion_tokens_details"), "reasoning_tokens").integer);
 
     const invalid = try post(chat_path,
         \\{"reasoning_effort":"extreme","messages":[{"role":"user","content":"hi"}]}
@@ -531,6 +558,38 @@ test "server tool SSE emits keepalive, split UTF-8 reasoning, content, and live 
     defer invalid.deinit();
     try invalid.status("400");
     try contains(invalid.wire, "reasoning_effort");
+}
+
+test "server replays assistant reasoning across Chat Completions, Responses and Messages" {
+    const chat_messages =
+        \\{"messages":[{"role":"user","content":"first question"},{"role":"assistant","content":"answer","reasoning_content":"  first\nsecond\n","reasoning":"ignored"},{"role":"user","content":"verify replay"}]}
+    ;
+    const chat_alias =
+        \\{"messages":[{"role":"user","content":"first question"},{"role":"assistant","content":"answer","reasoning_content":null,"reasoning":" first\nsecond "},{"role":"user","content":"verify replay"}]}
+    ;
+    const anthropic_messages =
+        \\{"max_tokens":32,"messages":[{"role":"user","content":"first question"},{"role":"assistant","content":[{"type":"thinking","thinking":"  first","signature":"sig"},{"type":"thinking","thinking":"second\n"},{"type":"text","text":"answer"}]},{"role":"user","content":"verify replay"}]}
+    ;
+    const response_items =
+        \\{"input":[{"role":"user","content":"first question"},{"role":"assistant","content":"answer","reasoning":" first\nsecond "},{"role":"user","content":"verify replay"}]}
+    ;
+    const cases = .{
+        .{ chat_path, chat_messages },           .{ chat_path, chat_alias },
+        .{ anthropic_path, anthropic_messages }, .{ responses_path, response_items },
+    };
+    inline for (cases) |item| {
+        const response = try post(item[0], item[1]);
+        defer response.deinit();
+        try response.status("200");
+        try contains(response.wire, "hello");
+    }
+
+    const bad = try post(chat_path,
+        \\{"messages":[{"role":"assistant","content":"answer","reasoning_content":[]},{"role":"user","content":"verify replay"}]}
+    );
+    defer bad.deinit();
+    try bad.status("400");
+    try contains(bad.wire, "reasoning_content");
 }
 
 test "server Responses defaults to 4096 max_output_tokens" {
@@ -582,6 +641,8 @@ test "server logs request start and completion with the default clamped to conte
     try testing.expectEqual(@as(i64, 3), field(start_json, "max_tokens").integer);
     try testing.expect(!field(start_json, "stream").bool);
     try testing.expect(!field(start_json, "tools").bool);
+    try testing.expect(!field(start_json, "thinking").bool);
+    try testing.expectEqual(.null, std.meta.activeTag(start_json.object.get("reasoning_effort").?));
     try testing.expect(!field(complete_json, "prefix_cache_hit").bool);
     const rate = field(complete_json, "prefill_tok_per_s");
     try testing.expect(switch (rate) {
@@ -612,13 +673,41 @@ test "server logs request start and completion with the default clamped to conte
     try testing.expectEqualStrings("context_length_exceeded", field(rejected, "failure").string);
 }
 
+test "server logs xhigh thinking and reports reasoning tokens at the length limit" {
+    const service = try serving.Service.open(testing.io, std.heap.smp_allocator, .{ .synthetic = true, .context = 256, .slots = 1 }, 0);
+    defer service.close();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var log: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer log.deinit();
+    const wire = try postRequest(a, chat_path,
+        \\{"reasoning_effort":"xhigh","max_tokens":3,"messages":[{"role":"user","content":"Hi"}]}
+    );
+    const response = try rawWithLog(service, wire, &log.writer);
+    defer response.deinit();
+    try response.status("200");
+    const result = try response.json(a);
+    const choice = field(result, "choices").array.items[0];
+    try testing.expectEqualStrings("length", field(choice, "finish_reason").string);
+    try testing.expectEqual(@as(usize, 3), field(field(choice, "message"), "reasoning_content").string.len);
+    try testing.expectEqual(@as(i64, 3), field(field(field(result, "usage"), "completion_tokens_details"), "reasoning_tokens").integer);
+    const prefix = "zord-engine request ";
+    var lines = std.mem.splitScalar(u8, log.written(), '\n');
+    const line = lines.next().?;
+    try testing.expect(std.mem.startsWith(u8, line, prefix));
+    const start = try std.json.parseFromSliceLeaky(Value, a, line[prefix.len..], .{});
+    try testing.expect(field(start, "thinking").bool);
+    try testing.expectEqualStrings("xhigh", field(start, "reasoning_effort").string);
+}
+
 test "server checkpoint templates receive reasoning effort alongside tools" {
     const a = testing.allocator;
     const messages: []const prompt.Message = &.{.{ .role = .user, .content = "Weather?" }};
     const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"weather\"}}]";
     const qwen = try prompt.formatWithEffort(a, .qwen4, messages, true, .minimal, tools, false);
     defer a.free(qwen);
-    try contains(qwen, "Reasoning effort is set to minimal.");
+    try contains(qwen, "Reasoning effort is set to low.");
     try contains(qwen, "<tool_call>");
     try testing.expect(std.mem.endsWith(u8, qwen, "<think>"));
     const deepseek = try prompt.formatWithEffort(a, .deepseek_v4, messages, true, .medium, tools, false);
@@ -702,6 +791,10 @@ const GatedService = struct {
         var control: serving.Control = .{ .probe = Probe.check, .ctx = &probe };
         r.control = &control;
         return self.inner.generate(a, r, sink);
+    }
+
+    pub fn countTokens(self: *GatedService, a: Allocator, text: []const u8) !usize {
+        return self.inner.countTokens(a, text);
     }
 
     pub fn embed(self: *GatedService, a: Allocator, input: []const u8) !serving.Embedding {

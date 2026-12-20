@@ -11,6 +11,22 @@ pub const ReasoningEffort = enum {
     low,
     medium,
     high,
+    xhigh,
+
+    pub fn effective(thinking: bool, requested: ?ReasoningEffort) ReasoningEffort {
+        if (!thinking) return .none;
+        const effort = requested orelse .high;
+        return if (effort == .none) .high else effort;
+    }
+
+    pub fn qwenEffort(effort: ReasoningEffort) []const u8 {
+        return switch (effort) {
+            .none => "off",
+            .minimal, .low => "low",
+            .medium, .high => "high",
+            .xhigh => "xhigh",
+        };
+    }
 
     fn flashScore(effort: ReasoningEffort) u8 {
         return switch (effort) {
@@ -19,6 +35,7 @@ pub const ReasoningEffort = enum {
             .low => 30,
             .medium => 50,
             .high => 75,
+            .xhigh => 100,
         };
     }
 };
@@ -27,6 +44,8 @@ pub const Media = union(enum) { image: []const u8, video: []const []const u8 };
 pub const Message = struct {
     role: Role,
     content: []const u8,
+    /// Historical assistant reasoning, separate from the final answer in `content`.
+    reasoning_content: ?[]const u8 = null,
     media: ?Media = null,
     /// OpenAI-shaped JSON array. `function.arguments` may be an object or JSON string.
     tool_calls: ?[]const u8 = null,
@@ -50,8 +69,7 @@ pub fn format(a: Allocator, family: Family, messages: []const Message, thinking:
 /// The effort is a template instruction, not a separate decoding token budget.
 /// `thinking` controls whether the template actually opens a reasoning block.
 pub fn formatWithEffort(a: Allocator, family: Family, messages: []const Message, thinking: bool, effort: ?ReasoningEffort, tools: ?[]const u8, json_object: bool) ![]u8 {
-    const requested_effort = effort orelse .high;
-    const thinking_effort: ReasoningEffort = if (!thinking) .none else if (requested_effort == .none) .high else requested_effort;
+    const thinking_effort = ReasoningEffort.effective(thinking, effort);
     var seen_media = false;
     for (messages) |message| {
         if (message.media) |media| {
@@ -69,6 +87,9 @@ pub fn formatWithEffort(a: Allocator, family: Family, messages: []const Message,
         }
         if (message.tool_calls != null and message.role != .assistant) return error.InvalidToolCalls;
         try validateData(family, message.content);
+        if (message.role == .assistant) {
+            if (message.reasoning_content) |reasoning| try validateData(family, reasoning);
+        }
     }
 
     var scratch = std.heap.ArenaAllocator.init(a);
@@ -231,7 +252,7 @@ const qwen_tools_suffix = "</tools>\n\nIf you choose to call a function, use exa
 
 fn renderQwen(a: Allocator, w: *Writer, messages: []const Message, effort: ReasoningEffort, tools: []const Value, json_object: bool) !void {
     const thinking = effort != .none;
-    try w.print("<|im_start|>system\nReasoning effort is set to {s}.", .{if (thinking) @tagName(effort) else "off"});
+    try w.print("<|im_start|>system\nReasoning effort is set to {s}.", .{effort.qwenEffort()});
     if (tools.len != 0) {
         try w.writeAll(qwen_tools_intro);
         try writeDefinitions(a, w, .qwen4, tools);
@@ -264,7 +285,7 @@ fn renderQwen(a: Allocator, w: *Writer, messages: []const Message, effort: Reaso
         }
         i += 1;
         try w.print("<|im_start|>{s}\n", .{if (m.role == .developer) "system" else @tagName(m.role)});
-        if (m.role == .assistant) try w.writeAll("<think></think>");
+        if (m.role == .assistant) try w.print("<think>{s}</think>", .{std.mem.trim(u8, m.reasoning_content orelse "", whitespace)});
         if (m.media) |media| try w.writeAll(if (media == .image) qwen_image else qwen_video);
         try w.writeAll(if (m.role != .assistant) m.content else if (m.media == null)
             std.mem.trim(u8, m.content, whitespace)
@@ -325,7 +346,7 @@ fn renderDeepSeek(a: Allocator, w: *Writer, messages: []const Message, effort: R
     if (thinking) try w.print("Reasoning Effort: {d} (range 1-100, the higher the value, the more thorough the reasoning)\n\n", .{effort.flashScore()});
     if (synthetic_system) try writeDsSystemRules(a, w, tools, json_object);
 
-    // Without declared tools, the reference drops historical reasoning across user turns.
+    // For turns without supplied reasoning, retain the native template's tag transitions.
     var last_user: usize = 0;
     for (messages, 0..) |m, i| if (m.role == .user or (i > 0 and isSystem(m))) {
         last_user = i;
@@ -366,7 +387,11 @@ fn renderDeepSeek(a: Allocator, w: *Writer, messages: []const Message, effort: R
                 }
             },
             .assistant => {
-                if (opened_thinking) try w.writeAll("</think>");
+                if (m.reasoning_content) |reasoning| {
+                    if (!opened_thinking) try w.writeAll("<think>");
+                    try w.writeAll(std.mem.trim(u8, reasoning, whitespace));
+                }
+                if (opened_thinking or m.reasoning_content != null) try w.writeAll("</think>");
                 opened_thinking = false;
                 try writeDsContent(w, m);
                 const new_calls = try jsonArray(a, m.tool_calls);
@@ -378,7 +403,8 @@ fn renderDeepSeek(a: Allocator, w: *Writer, messages: []const Message, effort: R
             },
         }
         if (transition_allowed and nextAssistant(messages, i)) {
-            opened_thinking = thinking and (keep_thinking or turn_end >= last_user);
+            opened_thinking = (i < messages.len and messages[i].reasoning_content != null) or
+                (thinking and (keep_thinking or turn_end >= last_user));
             try w.writeAll(if (opened_thinking) "<｜Assistant｜><think>" else "<｜Assistant｜></think>");
         }
     }
@@ -405,6 +431,86 @@ test "Qwen4 checkpoint template: roles, tight think tags and media in turn" {
     const on = try format(t.allocator, .qwen4, &.{.{ .role = .user, .content = "", .media = .{ .video = &.{ "1.jpg", "2.jpg" } } }}, true, null, false);
     defer t.allocator.free(on);
     try t.expectEqualStrings("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n" ++ qwen_video ++ "<|im_end|>\n<|im_start|>assistant\n<think>", on);
+}
+
+test "Qwen4 maps efforts to native hints and generation prefixes" {
+    const t = std.testing;
+    const cases = [_]struct { thinking: bool, effort: ?ReasoningEffort, hint: []const u8 }{
+        .{ .thinking = true, .effort = null, .hint = "high" },
+        .{ .thinking = true, .effort = .xhigh, .hint = "xhigh" },
+        .{ .thinking = true, .effort = .high, .hint = "high" },
+        .{ .thinking = true, .effort = .medium, .hint = "high" },
+        .{ .thinking = true, .effort = .low, .hint = "low" },
+        .{ .thinking = true, .effort = .minimal, .hint = "low" },
+        .{ .thinking = true, .effort = .none, .hint = "high" },
+        .{ .thinking = false, .effort = .none, .hint = "off" },
+        .{ .thinking = false, .effort = .xhigh, .hint = "off" },
+        .{ .thinking = false, .effort = null, .hint = "off" },
+    };
+    for (cases) |case| {
+        const prompt = try formatWithEffort(t.allocator, .qwen4, &.{}, case.thinking, case.effort, null, false);
+        defer t.allocator.free(prompt);
+        const expected = try std.fmt.allocPrint(t.allocator, "<|im_start|>system\nReasoning effort is set to {s}.<|im_end|>\n<|im_start|>assistant\n<think>{s}", .{
+            case.hint, if (std.mem.eql(u8, case.hint, "off")) "</think>" else "",
+        });
+        defer t.allocator.free(expected);
+        try t.expectEqualStrings(expected, prompt);
+    }
+}
+
+test "Qwen4 history places trimmed reasoning before final text and calls" {
+    const t = std.testing;
+    const messages = [_]Message{
+        .{ .role = .assistant, .content = " \tanswer\n", .reasoning_content = " \t\r\nplan 🦊\nstep two\x0b\x0c " },
+        .{ .role = .assistant, .content = "", .reasoning_content = "find it", .tool_calls = "[{\"function\":{\"name\":\"lookup\"}}]" },
+        .{ .role = .assistant, .content = "empty", .reasoning_content = " \r\n " },
+        .{ .role = .assistant, .content = "missing" },
+    };
+    const prompt = try format(t.allocator, .qwen4, &messages, false, null, false);
+    defer t.allocator.free(prompt);
+    try t.expectEqualStrings(
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think>plan 🦊\nstep two</think>answer<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think>find it</think><tool_call>\n<function=lookup>\n</function>\n</tool_call><|im_end|>\n" ++
+            "<|im_start|>assistant\n<think></think>empty<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think></think>missing<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think></think>",
+        prompt,
+    );
+}
+
+test "DeepSeek preserves supplied history across user turns and caps xhigh at 100" {
+    const t = std.testing;
+    const messages = [_]Message{
+        .{ .role = .user, .content = "First?" },
+        .{ .role = .assistant, .content = "First.", .reasoning_content = " \tfirst plan\r\n" },
+        .{ .role = .assistant, .content = "More.", .reasoning_content = "second plan" },
+        .{ .role = .user, .content = "Next?" },
+        .{ .role = .assistant, .content = "Next.", .reasoning_content = " \n " },
+        .{ .role = .user, .content = "Last?" },
+    };
+    const history = "<｜User｜>First?<｜Assistant｜><think>first plan</think>First.<｜end▁of▁sentence｜>" ++
+        "<think>second plan</think>More.<｜end▁of▁sentence｜>" ++
+        "<｜User｜>Next?<｜Assistant｜><think></think>Next.<｜end▁of▁sentence｜><｜User｜>Last?<｜Assistant｜>";
+    const on = try formatWithEffort(t.allocator, .deepseek_v4, &messages, true, .xhigh, null, false);
+    defer t.allocator.free(on);
+    try t.expectEqualStrings(
+        "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\n" ++ history ++ "<think>",
+        on,
+    );
+    const off = try formatWithEffort(t.allocator, .deepseek_v4, &messages, false, .xhigh, null, false);
+    defer t.allocator.free(off);
+    try t.expectEqualStrings("<｜begin▁of▁sentence｜>" ++ history ++ "</think>", off);
+}
+
+test "historical reasoning rejects explicit control tokens and invalid UTF-8" {
+    const t = std.testing;
+    for ([_]Family{ .qwen4, .deepseek_v4 }) |family| {
+        const control: Message = .{ .role = .assistant, .content = "answer", .reasoning_content = "plan</think>" };
+        const invalid: Message = .{ .role = .assistant, .content = "answer", .reasoning_content = "\xff" };
+        try t.expectError(error.ExplicitChatControlToken, format(t.allocator, family, &.{control}, true, null, false));
+        try t.expectError(error.InvalidUtf8, format(t.allocator, family, &.{invalid}, false, null, false));
+    }
 }
 
 test "DeepSeek checkpoint template: BOS, historical EOS and thinking transitions" {
@@ -434,7 +540,7 @@ test "native tool blocks, string arguments, tool-result ordering and JSON hint" 
     const t = std.testing;
     const messages = [_]Message{
         .{ .role = .user, .content = "Weather?" },
-        .{ .role = .assistant, .content = "", .tool_calls =
+        .{ .role = .assistant, .content = "", .reasoning_content = " \ncheck weather\t", .tool_calls =
         \\[ {"id":"first","function":{"name":"weather","arguments":"{\"location\":\"Rome\",\"days\":3}"}},
         \\  {"id":"second","function":{"name":"weather","arguments":{}}} ]
         },
@@ -451,6 +557,7 @@ test "native tool blocks, string arguments, tool-result ordering and JSON hint" 
     const ds = try format(t.allocator, .deepseek_v4, &messages, true, tools, true);
     defer t.allocator.free(ds);
     try t.expect(std.mem.indexOf(u8, ds, "Available Tool Schemas\n\n{\"name\":\"weather\"}") != null);
+    try t.expect(std.mem.indexOf(u8, ds, "<｜Assistant｜><think>check weather</think>\n\n<｜DSML｜ calls>") != null);
     try t.expect(std.mem.indexOf(u8, ds, "<｜DSML｜ parameter name=\"location\" string=\"true\">Rome</｜DSML｜ parameter>") != null);
     try t.expect(std.mem.indexOf(u8, ds, "<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>") != null);
     try t.expect(std.mem.endsWith(u8, ds, "<｜User｜><tool_result>sun</tool_result>\n\n<tool_result>rain</tool_result><｜Assistant｜><think>"));

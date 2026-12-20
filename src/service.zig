@@ -375,6 +375,13 @@ pub const Service = struct {
         return .{ .text = try a.dupe(u8, gen.text.bytes.items), .prompt_tokens = ids.len, .completion_tokens = gen.count, .finish_reason = gen.finish.?, .stats = gen.stats };
     }
 
+    /// Tokenize an isolated output segment with the loaded model's tokenizer.
+    pub fn countTokens(self: *const Service, a: Allocator, text: []const u8) !usize {
+        const ids = try self.model.encode(a, text);
+        defer a.free(ids);
+        return ids.len;
+    }
+
     pub fn embed(self: *Service, a: Allocator, input: []const u8) !Embedding {
         return self.embedControlled(a, input, null, null);
     }

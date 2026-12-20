@@ -43,6 +43,8 @@ pub const Observation = struct {
         inference: inference.Start,
         stream: bool,
         tools: bool,
+        thinking: bool,
+        reasoning_effort: ?[]const u8,
     };
     pub const StartObserver = struct {
         context: *const anyopaque,
@@ -340,11 +342,23 @@ const Validator = struct {
         try list.appendSlice(v.a, bytes);
     }
 
-    fn textContent(v: *Validator, content: Value, route: Route, param: []const u8) ![]const u8 {
-        return v.contentParts(content, route, param, null);
+    fn optionalReasoning(v: *Validator, val: Value, param: []const u8) !?[]const u8 {
+        if (val == .null) return null;
+        const text = string(val) orelse return v.fail(param, "Expected a reasoning text string or null.");
+        return if (text.len == 0) null else text;
     }
 
-    fn contentParts(v: *Validator, content: Value, route: Route, param: []const u8, media_out: ?*?Media) ![]const u8 {
+    fn appendReasoning(v: *Validator, list: *std.ArrayList(u8), text: []const u8) !void {
+        if (text.len == 0) return;
+        if (list.items.len != 0) try list.append(v.a, '\n');
+        try v.appendText(list, text);
+    }
+
+    fn textContent(v: *Validator, content: Value, route: Route, param: []const u8) ![]const u8 {
+        return v.contentParts(content, route, param, null, null);
+    }
+
+    fn contentParts(v: *Validator, content: Value, route: Route, param: []const u8, media_out: ?*?Media, reasoning_out: ?*std.ArrayList(u8)) ![]const u8 {
         if (string(content)) |text| return text;
         if (content != .array or content.array.items.len == 0 or content.array.items.len > max_messages) return v.fail(param, "Expected text or a non-empty array of content blocks.");
         var text: std.ArrayList(u8) = .empty;
@@ -352,6 +366,11 @@ const Validator = struct {
             const kind = field(part, "type");
             if (is(kind, "text") or (route == .responses and (is(kind, "input_text") or is(kind, "output_text")))) {
                 try v.appendText(&text, string(field(part, "text")) orelse return v.fail(param, "Expected text in each text block."));
+                continue;
+            }
+            if (route == .responses and is(kind, "reasoning_text")) {
+                const dst = reasoning_out orelse return v.fail(param, "Unsupported content block for this role.");
+                if (try v.optionalReasoning(field(part, "text"), param)) |thought| try v.appendReasoning(dst, thought);
                 continue;
             }
             const dst = media_out orelse return v.fail(param, "Unsupported content block for this role.");
@@ -385,6 +404,25 @@ const Validator = struct {
         try msgs.append(v.a, message);
     }
 
+    fn responsesReasoning(v: *Validator, entry: Value, reasoning: *std.ArrayList(u8)) !void {
+        // Only cleartext content is replayable as native model reasoning.
+        // An ID, encrypted content, or a summary alone need not contain it.
+        const content = field(entry, "content");
+        if (content == .null) return;
+        if (content != .array or content.array.items.len > max_messages)
+            return v.fail("input", "Expected a bounded array of reasoning_text blocks in reasoning content.");
+        for (content.array.items) |part| {
+            if (!is(field(part, "type"), "reasoning_text")) return v.fail("input", "Expected a reasoning_text block.");
+            if (try v.optionalReasoning(field(part, "text"), "input")) |text| try v.appendReasoning(reasoning, text);
+        }
+    }
+
+    fn flushResponsesReasoning(v: *Validator, msgs: *std.ArrayList(Message), reasoning: *std.ArrayList(u8)) !void {
+        if (reasoning.items.len == 0) return;
+        try v.appendMessage(msgs, .{ .role = .assistant, .content = "", .reasoning_content = reasoning.items });
+        reasoning.* = .empty;
+    }
+
     fn messageList(v: *Validator, data: Value, route: Route) ![]const Message {
         const key: []const u8 = if (route == .responses) "input" else "messages";
         var msgs: std.ArrayList(Message) = .empty;
@@ -407,9 +445,16 @@ const Validator = struct {
         };
         if (input != .array or input.array.items.len == 0 or input.array.items.len > max_messages)
             return v.fail(key, "Expected a non-empty bounded message array.");
+        var response_reasoning: std.ArrayList(u8) = .empty;
         for (input.array.items) |entry| {
             const kind = field(entry, "type");
-            if (route == .responses and kind != .null and !is(kind, "message")) return v.unsupported(key);
+            if (route == .responses) {
+                if (is(kind, "reasoning")) {
+                    try v.responsesReasoning(entry, &response_reasoning);
+                    continue;
+                }
+                if (kind != .null and !is(kind, "message")) return v.unsupported(key);
+            }
             const role_name = string(field(entry, "role")) orelse return v.fail(key, "Each message must have a role.");
             const role = std.meta.stringToEnum(@FieldType(Message, "role"), role_name) orelse return v.fail(key, "Unknown message role.");
             if (route == .messages and role != .user and role != .assistant) return v.fail(key, "Anthropic messages must use the user or assistant role.");
@@ -438,16 +483,35 @@ const Validator = struct {
                     if (call_id == null or call_id.?.len == 0) return v.fail(key, "Expected tool_call_id on tool messages.");
                 }
             }
+            var reasoning: ?[]const u8 = null;
+            if ((route == .chat or route == .responses) and role == .assistant) {
+                const preferred = try v.optionalReasoning(field(entry, "reasoning_content"), "reasoning_content");
+                const fallback = try v.optionalReasoning(field(entry, "reasoning"), "reasoning");
+                reasoning = preferred orelse fallback;
+            }
+            const response_assistant = route == .responses and role == .assistant;
+            // Pair preceding Responses reasoning items with their assistant message.
+            // Don't carry them through a user or system boundary into a later turn.
+            if (route == .responses and !response_assistant) try v.flushResponsesReasoning(&msgs, &response_reasoning);
             var media: ?Media = null;
-            const text = if (calls != null and content == .null) "" else try v.contentParts(content, route, key, if (role == .user) &media else null);
-            try v.appendMessage(&msgs, .{ .role = role, .content = text, .media = media, .tool_calls = calls, .tool_call_id = call_id });
+            const text = if (content == .null and (calls != null or reasoning != null or (response_assistant and response_reasoning.items.len != 0)))
+                ""
+            else
+                try v.contentParts(content, route, key, if (role == .user) &media else null, if (response_assistant) &response_reasoning else null);
+            if (response_assistant and response_reasoning.items.len != 0) {
+                reasoning = response_reasoning.items;
+                response_reasoning = .empty;
+            }
+            try v.appendMessage(&msgs, .{ .role = role, .content = text, .reasoning_content = reasoning, .media = media, .tool_calls = calls, .tool_call_id = call_id });
         }
+        try v.flushResponsesReasoning(&msgs, &response_reasoning);
         return msgs.items;
     }
 
     fn anthropicMessage(v: *Validator, msgs: *std.ArrayList(Message), role: @FieldType(Message, "role"), parts: []const Value) !void {
         if (parts.len == 0 or parts.len > max_messages) return v.fail("messages", "Expected a non-empty bounded content array.");
         var text: std.ArrayList(u8) = .empty;
+        var reasoning: std.ArrayList(u8) = .empty;
         var calls: std.ArrayList(ChatTool) = .empty;
         var media: ?Media = null;
         for (parts) |part| {
@@ -463,9 +527,7 @@ const Validator = struct {
                 const uri = try std.fmt.allocPrint(v.a, "data:{s};base64,{s}", .{ mime, bytes });
                 media = .{ .image = try v.inlineImage(.{ .string = uri }, "messages") };
             } else if (role == .assistant and is(kind, "thinking")) {
-                if (string(field(part, "thinking")) == null) return v.fail("messages", "Expected text in each thinking block.");
-                // The native assistant-history template takes final text and calls,
-                // not prior reasoning blocks replayed by an Anthropic client.
+                try v.appendReasoning(&reasoning, string(field(part, "thinking")) orelse return v.fail("messages", "Expected text in each thinking block."));
             } else if (role == .assistant and is(kind, "tool_use")) {
                 const id = string(field(part, "id")) orelse "";
                 const name = string(field(part, "name")) orelse "";
@@ -488,7 +550,13 @@ const Validator = struct {
             }
         }
         if (role == .assistant or text.items.len > 0 or media != null)
-            try v.appendMessage(msgs, .{ .role = role, .content = text.items, .media = media, .tool_calls = if (calls.items.len == 0) null else try std.json.Stringify.valueAlloc(v.a, calls.items, .{}) });
+            try v.appendMessage(msgs, .{
+                .role = role,
+                .content = text.items,
+                .reasoning_content = if (reasoning.items.len == 0) null else reasoning.items,
+                .media = media,
+                .tool_calls = if (calls.items.len == 0) null else try std.json.Stringify.valueAlloc(v.a, calls.items, .{}),
+            });
     }
 
     fn toolSpec(v: *Validator, data: Value, route: Route) !ToolSpec {
@@ -542,8 +610,11 @@ const Validator = struct {
 
     fn effort(v: *Validator, val: Value, param: []const u8) !?ReasoningEffort {
         if (val == .null) return null;
-        if (string(val)) |level| if (std.meta.stringToEnum(ReasoningEffort, level)) |e| return e;
-        return v.fail(param, "Expected one of none, minimal, low, medium, or high.");
+        if (string(val)) |level| {
+            if (eql(u8, level, "off")) return .none;
+            if (std.meta.stringToEnum(ReasoningEffort, level)) |e| return e;
+        }
+        return v.fail(param, "Expected one of none, off, minimal, low, medium, high, or xhigh.");
     }
 
     const ThinkingMode = struct { enabled: bool, effort: ?ReasoningEffort };
@@ -654,9 +725,20 @@ const ChatTool = struct {
 const Tokens = struct {
     input: usize = 0,
     output: usize = 0,
+    reasoning: usize = 0,
 
-    fn chat(t: Tokens) struct { prompt_tokens: usize, completion_tokens: usize, total_tokens: usize } {
-        return .{ .prompt_tokens = t.input, .completion_tokens = t.output, .total_tokens = t.input +| t.output };
+    fn chat(t: Tokens) struct {
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        total_tokens: usize,
+        completion_tokens_details: struct { reasoning_tokens: usize },
+    } {
+        return .{
+            .prompt_tokens = t.input,
+            .completion_tokens = t.output,
+            .total_tokens = t.input +| t.output,
+            .completion_tokens_details = .{ .reasoning_tokens = t.reasoning },
+        };
     }
     fn messages(t: Tokens) struct { input_tokens: usize, output_tokens: usize } {
         return .{ .input_tokens = t.input, .output_tokens = t.output };
@@ -668,7 +750,12 @@ const Tokens = struct {
         input_tokens_details: struct { cached_tokens: usize = 0 } = .{},
         output_tokens_details: struct { reasoning_tokens: usize = 0 } = .{},
     } {
-        return .{ .input_tokens = t.input, .output_tokens = t.output, .total_tokens = t.input +| t.output };
+        return .{
+            .input_tokens = t.input,
+            .output_tokens = t.output,
+            .total_tokens = t.input +| t.output,
+            .output_tokens_details = .{ .reasoning_tokens = t.reasoning },
+        };
     }
 };
 
@@ -798,6 +885,19 @@ const Output = struct {
             .tool => {},
         };
         return if (out.items.len != 0) out.items else first orelse "";
+    }
+
+    fn countReasoningTokens(output: Output, a: Allocator, service: anytype) !usize {
+        // Tokenize each isolated reasoning span. Do not count the think tags,
+        // answer text or tool markup, or merge tokens across separate spans.
+        var count: usize = 0;
+        for (output.blocks) |block| switch (block) {
+            .segment => |s| if (s.kind == .reasoning) {
+                count += try service.countTokens(a, s.bytes.items);
+            },
+            .tool => {},
+        };
+        return count;
     }
 
     fn responseItems(output: Output, a: Allocator, status: []const u8) ![]const OutputItem {
@@ -1759,10 +1859,18 @@ const GenerationStart = struct {
     observer: Observation.StartObserver,
     stream: bool,
     tools: bool,
+    thinking: bool,
+    reasoning_effort: ?[]const u8,
 
     fn notify(ctx: *const anyopaque, start: inference.Start) void {
         const self: *const GenerationStart = @ptrCast(@alignCast(ctx));
-        self.observer.notify(self.observer.context, .{ .inference = start, .stream = self.stream, .tools = self.tools });
+        self.observer.notify(self.observer.context, .{
+            .inference = start,
+            .stream = self.stream,
+            .tools = self.tools,
+            .thinking = self.thinking,
+            .reasoning_effort = self.reasoning_effort,
+        });
     }
 };
 
@@ -1778,7 +1886,14 @@ fn serveGeneration(io: std.Io, a: Allocator, service: anytype, req: *HttpRequest
     request.control = control;
     request.context_usage = &usage;
     request.progress = &progress;
-    const start: ?GenerationStart = if (obs.on_start) |observer| .{ .observer = observer, .stream = opts.stream, .tools = r.tools != null } else null;
+    const effective_effort = ReasoningEffort.effective(r.thinking, r.reasoning_effort);
+    const start: ?GenerationStart = if (obs.on_start) |observer| .{
+        .observer = observer,
+        .stream = opts.stream,
+        .tools = r.tools != null,
+        .thinking = r.thinking,
+        .reasoning_effort = if (!r.thinking and r.reasoning_effort == null) null else if (starts(service.model_family, "qwen4")) effective_effort.qwenEffort() else @tagName(effective_effort),
+    } else null;
     if (start) |*event| request.on_start = .{ .context = event, .notify = GenerationStart.notify };
     const result = service.generate(a, request, if (opts.stream and !r.json_object) .{
         .context = &parser,
@@ -1789,7 +1904,7 @@ fn serveGeneration(io: std.Io, a: Allocator, service: anytype, req: *HttpRequest
         observeGeneration(obs, usage.prompt_tokens, progress.completion_tokens, progress.stats, progress.finish_reason);
         return generationFailure(&sse, parser.callback_error orelse err);
     };
-    const tokens: Tokens = .{ .input = result.prompt_tokens, .output = result.completion_tokens };
+    var tokens: Tokens = .{ .input = result.prompt_tokens, .output = result.completion_tokens };
     const reason: Finish = switch (result.finish_reason) {
         .stop => .stop,
         .length => .length,
@@ -1798,6 +1913,9 @@ fn serveGeneration(io: std.Io, a: Allocator, service: anytype, req: *HttpRequest
     if (parser.callback_error) |err| return generationFailure(&sse, err);
     const output = finishOutput(&parser, r.json_object, result.text) catch |err| return generationFailure(&sse, err);
     obs.finish_reason = chatStop(reason, output.calls.len != 0);
+    if (route == .responses or (route == .chat and (!opts.stream or opts.include_usage))) {
+        tokens.reasoning = output.countReasoningTokens(a, service) catch |err| return generationFailure(&sse, err);
+    }
     if (opts.stream) return sse.finish(a, output, reason, tokens) catch |err| generationFailure(&sse, err);
     try nonStreaming(a, req, route, meta, output, reason, tokens);
 }
@@ -2010,24 +2128,223 @@ test "server HTTP parser rejects truncated tool blocks and keeps JSON object mod
     try t.expectError(error.InvalidModelOutput, jsonOutput(a, "```json\n[]\n```"));
 }
 
+test "server HTTP chat input replays assistant reasoning and function calls separately from the answer" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var v: Validator = .{ .a = a };
+    const data = try parseJson(a,
+        \\{"messages":[
+        \\  {"role":"user","content":"Weather?","reasoning_content":false},
+        \\  {"role":"assistant","content":null,"reasoning_content":"plan 😀","reasoning":"ignored",
+        \\   "tool_calls":[{"type":"function","id":"call_0","function":{"name":"weather","arguments":"{}"}}]},
+        \\  {"role":"tool","tool_call_id":"call_0","content":"sunny"},
+        \\  {"role":"assistant","content":"Sunny!","reasoning_content":null,"reasoning":"fallback"},
+        \\  {"role":"assistant","content":"More","reasoning_content":"","reasoning":"also fallback"},
+        \\  {"role":"assistant","content":"Done","reasoning_content":"","reasoning":null},
+        \\  {"role":"assistant","content":"Legacy"},
+        \\  {"role":"assistant","content":null,"reasoning_content":"thought only","tool_calls":null}
+        \\]}
+    );
+    const opts = try v.generation(data, .chat);
+    const msgs = opts.request.messages;
+    try t.expectEqual(@as(usize, 8), msgs.len);
+    try t.expectEqual(null, msgs[0].reasoning_content);
+    try t.expectEqualStrings("plan 😀", msgs[1].reasoning_content.?);
+    try t.expectEqualStrings("", msgs[1].content);
+    const calls = try parseJson(a, msgs[1].tool_calls.?);
+    try t.expectEqualStrings("call_0", field(calls.array.items[0], "id").string);
+    try t.expectEqualStrings("call_0", msgs[2].tool_call_id.?);
+    try t.expectEqualStrings("sunny", msgs[2].content);
+    try t.expectEqualStrings("fallback", msgs[3].reasoning_content.?);
+    try t.expectEqualStrings("Sunny!", msgs[3].content);
+    try t.expectEqualStrings("also fallback", msgs[4].reasoning_content.?);
+    try t.expectEqual(null, msgs[5].reasoning_content);
+    try t.expectEqual(null, msgs[6].reasoning_content);
+    try t.expectEqualStrings("thought only", msgs[7].reasoning_content.?);
+    try t.expectEqualStrings("", msgs[7].content);
+    try t.expect(!opts.request.thinking); // Replaying history doesn't enable new thinking.
+}
+
+test "server HTTP chat input rejects non-string assistant reasoning even on the unused alias" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var v: Validator = .{ .a = a };
+    const cases = [_]struct { extra: []const u8, param: []const u8 }{
+        .{ .extra = "\"reasoning_content\":42", .param = "reasoning_content" },
+        .{ .extra = "\"reasoning_content\":{}", .param = "reasoning_content" },
+        .{ .extra = "\"reasoning\":[]", .param = "reasoning" },
+        .{ .extra = "\"reasoning_content\":\"preferred\",\"reasoning\":false", .param = "reasoning" },
+    };
+    for (cases) |case| {
+        const body = try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"assistant\",\"content\":\"test\",{s}}}]}}", .{case.extra});
+        try t.expectError(error.InvalidRequest, v.generation(try parseJson(a, body), .chat));
+        try t.expectEqual(.bad_request, v.issue.status);
+        try t.expectEqualStrings(case.param, v.issue.param.?);
+        try t.expectEqualStrings("Expected a reasoning text string or null.", v.issue.message);
+    }
+}
+
+test "server HTTP Anthropic input joins thinking blocks without including answers or tool data" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var v: Validator = .{ .a = a };
+    const data = try parseJson(a,
+        \\{"max_tokens":32,"messages":[
+        \\  {"role":"user","content":"Weather?"},
+        \\  {"role":"assistant","content":[{"type":"thinking","thinking":""},
+        \\    {"type":"thinking","thinking":"first","signature":"opaque"},
+        \\    {"type":"text","text":"Checking"},
+        \\    {"type":"thinking","thinking":""},
+        \\    {"type":"thinking","thinking":"second 😀"},
+        \\    {"type":"tool_use","id":"tool_0","name":"weather","input":{"city":"Rome"}}]},
+        \\  {"role":"user","content":[{"type":"tool_result","tool_use_id":"tool_0","content":"sunny"}]},
+        \\  {"role":"assistant","content":[{"type":"thinking","thinking":""},{"type":"text","text":"Sunny!"}]}
+        \\]}
+    );
+    const msgs = (try v.generation(data, .messages)).request.messages;
+    try t.expectEqual(@as(usize, 4), msgs.len);
+    try t.expectEqualStrings("first\nsecond 😀", msgs[1].reasoning_content.?);
+    try t.expectEqualStrings("Checking", msgs[1].content);
+    const calls = try parseJson(a, msgs[1].tool_calls.?);
+    try t.expectEqualStrings("tool_0", field(calls.array.items[0], "id").string);
+    try t.expectEqual(.tool, msgs[2].role);
+    try t.expectEqualStrings("tool_0", msgs[2].tool_call_id.?);
+    try t.expectEqualStrings("sunny", msgs[2].content);
+    try t.expectEqual(null, msgs[3].reasoning_content);
+    try t.expectEqualStrings("Sunny!", msgs[3].content);
+
+    const bad = try parseJson(a,
+        \\{"max_tokens":32,"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":true}]}]}
+    );
+    try t.expectError(error.InvalidRequest, v.generation(bad, .messages));
+    try t.expectEqual(.bad_request, v.issue.status);
+    try t.expectEqualStrings("Expected text in each thinking block.", v.issue.message);
+}
+
+test "server HTTP Responses input replays cleartext reasoning items without crossing turns" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var v: Validator = .{ .a = a };
+    const data = try parseJson(a,
+        \\{"input":[
+        \\  {"role":"user","content":[{"type":"input_text","text":"First?"}]},
+        \\  {"type":"reasoning","id":"rs_0","status":"completed","summary":[],
+        \\   "content":[{"type":"reasoning_text","text":"plan"},{"type":"reasoning_text","text":""}]},
+        \\  {"type":"reasoning","id":"rs_1","status":"completed","summary":[],
+        \\   "content":[{"type":"reasoning_text","text":null},{"type":"reasoning_text","text":"evaluate"}]},
+        \\  {"type":"message","id":"msg_0","role":"assistant","status":"completed",
+        \\   "content":[{"type":"reasoning_text","text":"check"},{"type":"output_text","text":"First!","annotations":[]}]},
+        \\  {"type":"reasoning","content":[{"type":"reasoning_text","text":"unfinished thought"}]},
+        \\  {"role":"user","content":"Second?"},
+        \\  {"type":"reasoning","id":"rs_2","summary":[{"type":"summary_text","text":"not raw reasoning"}],"encrypted_content":"opaque"},
+        \\  {"type":"reasoning","content":null},
+        \\  {"type":"reasoning","content":[]},
+        \\  {"role":"assistant","content":"Second!"},
+        \\  {"type":"reasoning","content":[{"type":"reasoning_text","text":"last"}]}
+        \\]}
+    );
+    const msgs = (try v.generation(data, .responses)).request.messages;
+    try t.expectEqual(@as(usize, 6), msgs.len);
+    try t.expectEqualStrings("First?", msgs[0].content);
+    try t.expectEqualStrings("First!", msgs[1].content);
+    try t.expectEqualStrings("plan\nevaluate\ncheck", msgs[1].reasoning_content.?);
+    try t.expectEqual(.assistant, msgs[2].role);
+    try t.expectEqualStrings("", msgs[2].content);
+    try t.expectEqualStrings("unfinished thought", msgs[2].reasoning_content.?);
+    try t.expectEqual(.user, msgs[3].role);
+    try t.expectEqual(null, msgs[3].reasoning_content);
+    try t.expectEqualStrings("Second!", msgs[4].content);
+    try t.expectEqual(null, msgs[4].reasoning_content);
+    try t.expectEqual(.assistant, msgs[5].role);
+    try t.expectEqualStrings("last", msgs[5].reasoning_content.?);
+}
+
+test "server HTTP Responses input rejects malformed reasoning content" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var v: Validator = .{ .a = a };
+    const entries = [_][]const u8{
+        \\{"type":"reasoning","content":"not a block array"}
+        ,
+        \\{"type":"reasoning","content":[{"type":"summary_text","text":"not reasoning_text"}]}
+        ,
+        \\{"type":"reasoning","content":[{"type":"reasoning_text","text":true}]}
+        ,
+        \\{"role":"assistant","content":[{"type":"reasoning_text","text":{}}]}
+        ,
+        \\{"role":"user","content":[{"type":"reasoning_text","text":"assistant only"}]}
+        ,
+    };
+    for (entries) |entry| {
+        const body = try std.fmt.allocPrint(a, "{{\"input\":[{s}]}}", .{entry});
+        try t.expectError(error.InvalidRequest, v.generation(try parseJson(a, body), .responses));
+        try t.expectEqual(.bad_request, v.issue.status);
+        try t.expectEqualStrings("input", v.issue.param.?);
+    }
+}
+
 test "server HTTP reasoning effort validates levels and an explicit boolean takes precedence" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var v: Validator = .{ .a = a };
-    for ([_][]const u8{ "minimal", "low", "medium", "high" }) |level| {
+    for ([_][]const u8{ "minimal", "low", "medium", "high", "xhigh" }) |level| {
         const body = try std.fmt.allocPrint(a, "{{\"reasoning_effort\":\"{s}\",\"thinking\":false}}", .{level});
         const mode = try v.thinkingMode(try parseJson(a, body), .chat);
         try t.expect(mode.enabled);
         try t.expectEqualStrings(level, @tagName(mode.effort.?));
     }
-    try t.expect(!(try v.thinkingMode(try parseJson(a, "{\"enable_thinking\":false,\"reasoning_effort\":\"high\"}"), .chat)).enabled);
+    try t.expect(!(try v.thinkingMode(try parseJson(a, "{\"enable_thinking\":false,\"reasoning_effort\":\"xhigh\"}"), .chat)).enabled);
     try t.expect((try v.thinkingMode(try parseJson(a, "{\"enable_thinking\":true,\"reasoning_effort\":\"none\"}"), .chat)).enabled);
     try t.expect(!(try v.thinkingMode(try parseJson(a, "{\"reasoning_effort\":\"none\",\"thinking\":true}"), .chat)).enabled);
-    try t.expect((try v.thinkingMode(try parseJson(a, "{\"reasoning\":{\"effort\":\"low\"}}"), .responses)).enabled);
+    const nested = try v.thinkingMode(try parseJson(a, "{\"reasoning\":{\"effort\":\"xhigh\"}}"), .responses);
+    try t.expect(nested.enabled);
+    try t.expectEqual(.xhigh, nested.effort.?);
+    const off = try v.thinkingMode(try parseJson(a, "{\"reasoning_effort\":\"off\",\"reasoning\":{\"effort\":\"xhigh\"}}"), .responses);
+    try t.expect(!off.enabled);
+    try t.expectEqual(.none, off.effort.?);
+    const override = try v.thinkingMode(try parseJson(a, "{\"enable_thinking\":true,\"reasoning\":{\"effort\":\"off\"}}"), .responses);
+    try t.expect(override.enabled);
+    try t.expectEqual(.none, override.effort.?);
     try t.expectError(error.InvalidRequest, v.thinkingMode(try parseJson(a, "{\"reasoning_effort\":\"extreme\"}"), .chat));
     try t.expectEqualStrings("reasoning_effort", v.issue.param.?);
+}
+
+test "server HTTP xhigh and off respect JSON object mode compatibility" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var v: Validator = .{ .a = a };
+    const base =
+        \\{"messages":[{"role":"user","content":"Return JSON"}],"response_format":{"type":"json_object"},
+    ;
+    const xhigh = try parseJson(a, base ++ "\"reasoning_effort\":\"xhigh\"}");
+    try t.expectError(error.InvalidRequest, v.generation(xhigh, .chat));
+    try t.expectEqualStrings("thinking", v.issue.param.?);
+
+    const disabled = try parseJson(a, base ++ "\"reasoning_effort\":\"xhigh\",\"enable_thinking\":false}");
+    const disabled_request = (try v.generation(disabled, .chat)).request;
+    try t.expect(disabled_request.json_object);
+    try t.expect(!disabled_request.thinking);
+    try t.expectEqual(.xhigh, disabled_request.reasoning_effort.?);
+
+    const off = try parseJson(a, base ++ "\"reasoning_effort\":\"off\",\"thinking\":true}");
+    const off_request = (try v.generation(off, .chat)).request;
+    try t.expect(off_request.json_object);
+    try t.expect(!off_request.thinking);
+    try t.expectEqual(.none, off_request.reasoning_effort.?);
 }
 
 test "server HTTP observation distinguishes context rejection before and after SSE commitment" {
