@@ -16,6 +16,8 @@ pub const Options = struct {
     context: u32 = 256,
     /// Resolve the structural graph's sequence symbol (0), not GGUF KV capacity.
     sequence: ?u32 = null,
+    /// Retain causal state between evaluations instead of replaying the prefix.
+    incremental: bool = false,
 };
 pub const max_bindings = 8;
 // Storage-buffer offsets must satisfy both the GPU ABI and the scratch planner.
@@ -27,12 +29,15 @@ pub fn bindingStride(bytes: u64) !u64 {
 
 pub const Kernel = struct {
     pub const Expression = union(enum) { weighted_rms, gathered_rotation: u32 };
+    pub const MappedGather = struct { rows: u32, width: u32, order: u32, heads: u32, steps: u32, codec: msl.CodecId };
 
     spec: msl.KernelSpec = undefined,
     codegen: ?msl.CodegenSpec = null,
     // The six-operand scan uses compact head/group coefficients instead of
     // the expanded [time, channel, state, 3] portable codegen binding.
     factorized_scan: ?tune.FactorizedScan = null,
+    extra: ?tune.Extra = null,
+    mapped_gather: ?MappedGather = null,
     expression: ?Expression = null,
 
     key: sched.ShapeKey = undefined,
@@ -80,6 +85,7 @@ pub const Program = struct {
     fingerprint: caps.HardwareFingerprint,
     device_caps: caps.DeviceCaps,
     context: u32,
+    incremental: bool,
 
     pub fn deinit(self: *Program) void {
         self.allocator.free(self.state_slots);
@@ -109,7 +115,9 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
     }
     if (options.sequence) |sequence| {
         if (sequence == 0 or sequence > options.context) return error.InvalidSequence;
-        specialized = try specializeSequence(a, original, &literals, sequence);
+        specialized = try specializeSequence(a, original, &literals, options, sequence);
+    } else if (options.incremental) {
+        return error.InvalidSequence;
     }
     const graph = if (specialized) |*g| g else original;
     var space = try fusion.discover(a, graph);
@@ -213,15 +221,17 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
     var slots: std.AutoHashMapUnmanaged(u32, ir.ValueId) = .empty;
     for (vals, bytes, 0..) |v, *size, i| {
         if (state_slots[i]) |slot| {
-            if (v.kind != .state or v.dtype != .f32 or v.shape.rank != 3 or v.shape.dims[1] != .symbolic) return error.UnsupportedState;
+            const fixed = v.shape.rank == 1 and v.shape.dims[0] == .static;
+            if (v.kind != .state or v.dtype != .f32 or (!fixed and (v.shape.rank != 3 or v.shape.dims[1] != .symbolic))) return error.UnsupportedState;
             const n = nodes[producers[i].?];
-            if (n.op == .state_read and token_counts[i] != 1) return error.UnsupportedState;
+            if (n.op == .state_read and token_counts[i] != @as(u32, if (fixed) 2 else 1)) return error.UnsupportedState;
+            if (fixed and n.op == .state_write and token_counts[i] != 0) return error.UnsupportedState;
             if (n.op == .state_write) {
                 const entry = try slots.getOrPut(temp, slot);
                 if (entry.found_existing) return error.MultipleStateWrites;
                 entry.value_ptr.* = v.id;
             }
-            size.* = 4 * @as(u64, try mul(try dim(v, 0), try mul(try dim(v, 2), options.context)));
+            size.* = if (fixed) try valueBytes(v, false) else 4 * @as(u64, try mul(try dim(v, 0), try mul(try dim(v, 2), options.context)));
         } else if (producers[i] != null and nodes[producers[i].?].op == .barrier_sync) {
             if (token_counts[i] != 0) return error.UnsupportedFenceValue;
             size.* = 0;
@@ -237,7 +247,8 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
         };
         if (k.*) |*kernel| {
             const expected = if (n.op == .state_write) bytes[n.output] / 4 else try elems(vals[n.output]);
-            if (try kernel.effectiveSpec().outputLen() != expected) return error.ShapeMismatch;
+            const actual = if (kernel.extra) |p| (try p.bindingBytes())[0] / 4 else try kernel.effectiveSpec().outputLen();
+            if (actual != expected) return error.ShapeMismatch;
             if (n.op == .pad_slice_reshape and n.op.pad_slice_reshape.kind == .reshape) {
                 // Lowering already checked equal dtype/volume and contiguous
                 // flat copy semantics. Preserve both logical descriptors.
@@ -250,6 +261,12 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
                     }
                 }
                 kernel.key = try shapeKey(&rewritten, n, kernel.effectiveSpec(), options.context);
+                if (kernel.extra) |p| {
+                    var h = std.hash.Fnv1a_64.init();
+                    hashScalar(&h, kernel.key.variant_hash);
+                    hashScalar(&h, p);
+                    kernel.key.variant_hash = h.final();
+                }
                 if (kernel.factorized_scan) |p| {
                     var h = std.hash.Fnv1a_64.init();
                     hashScalar(&h, kernel.key.variant_hash);
@@ -295,7 +312,12 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
         .bytes = size,
         // Satisfies Metal vector ABI and Vulkan's guaranteed worst-case storage alignment.
         .alignment = binding_alignment,
-        .lifetime = if (state != null or size == 0 or aliases[i] != null) .external else .inferred,
+        .lifetime = if (state != null or vals[i].kind == .state or size == 0 or aliases[i] != null) .external else .inferred,
+    };
+    for (nodes, kernels) |n, k| if (k != null and k.?.mapped_gather != null) {
+        // A host-produced gather is uploaded before the prepared dispatches;
+        // earlier GPU scratch writes must not overwrite those bytes.
+        overrides[n.output].lifetime = .external;
     };
     var scratch = try exec.ScratchPlan.init(a, &physical, overrides);
     errdefer scratch.deinit();
@@ -346,6 +368,7 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
         .fingerprint = device.fingerprint,
         .device_caps = device,
         .context = options.context,
+        .incremental = options.incremental,
     };
 }
 
@@ -369,6 +392,10 @@ pub fn prefillLive(a: A, program: *const Program) ![]bool {
             for (kernel.slots[1..kernel.count]) |id| {
                 if (id != ir.invalid_id) values[program.aliases[id] orelse id] = true;
             }
+        } else if (node.op == .state_write) {
+            // Fixed-state commits are fused into the stateful producer, but
+            // retain its SSA dependency for state-only prefill.
+            for (node.inputSlice()) |id| values[program.aliases[id] orelse id] = true;
         }
     }
     return live;
@@ -501,7 +528,10 @@ fn fuseExpressions(rewritten: *const fusion.Rewritten, kernels: []?Kernel, produ
 }
 
 /// Resolve only the declared sequence axis and keep original ValueIds for source bindings.
-fn specializeSequence(a: A, source: *const ir.Graph, literals: *std.ArrayList(SequenceLiteral), sequence: u32) !ir.Graph {
+fn specializeSequence(a: A, source: *const ir.Graph, literals: *std.ArrayList(SequenceLiteral), options: Options, sequence: u32) !ir.Graph {
+    if (options.incremental and sequence != 1) return error.InvalidSequence;
+    var next_slot: u32 = 0;
+    const position = if (options.incremental and source.graph_inputs.items.len == 2) source.graph_inputs.items[1] else null;
     var g = ir.Graph.init(a);
     errdefer g.deinit();
     for (source.values.items) |v| {
@@ -518,7 +548,7 @@ fn specializeSequence(a: A, source: *const ir.Graph, literals: *std.ArrayList(Se
     try g.graph_inputs.appendSlice(a, source.graph_inputs.items);
     try g.graph_outputs.appendSlice(a, source.graph_outputs.items);
     for (source.nodes.items) |n| {
-        if (try SequenceLegalize.rewrite(&g, literals, n)) continue;
+        if (try SequenceLegalize.rewrite(&g, literals, n, options.incremental, position, &next_slot)) continue;
         const id = try g.addNode(n.op, n.inputSlice(), n.output);
         g.nodes.items[id].epilogue = n.epilogue;
     }
@@ -623,7 +653,38 @@ const SequenceLegalize = struct {
         return id;
     }
 
-    fn depthwise(g: *ir.Graph, literals: *std.ArrayList(SequenceLiteral), n: ir.Node) !void {
+    const RecurrentState = struct {
+        id: ir.ValueId,
+        slot: ?u32,
+
+        fn init(g: *ir.Graph, words: u32, next_slot: ?*u32) !RecurrentState {
+            const id = try g.addValue(.{ .id = undefined, .kind = .state, .dtype = .f32, .shape = .fromStatic(&.{words}) });
+            const slot = if (next_slot) |counter| counter.* else return .{ .id = id, .slot = null };
+            _ = try g.addNode(.{ .state_read = .{ .slot_id = slot } }, &.{}, id);
+            next_slot.?.* = try std.math.add(u32, slot, 1);
+            return .{ .id = id, .slot = slot };
+        }
+
+        fn commit(self: RecurrentState, g: *ir.Graph, effect: ir.ValueId) !void {
+            const slot = self.slot orelse return;
+            const next = try g.addValue(g.values.items[self.id]);
+            _ = try g.addNode(.{ .state_write = .{ .slot_id = slot } }, &.{ self.id, effect }, next);
+        }
+    };
+
+    fn appendCache(g: *ir.Graph, input: ir.ValueId, position: ir.ValueId, slot: u32) !ir.ValueId {
+        var shape = g.values.items[input].shape;
+        if (shape.rank != 3 or try dim(g.values.items[input], 1) != 1) return error.UnsupportedAttention;
+        shape.dims[1] = .{ .symbolic = 1 };
+        const desc: ir.TensorDesc = .{ .id = undefined, .kind = .state, .dtype = .f32, .shape = shape };
+        const prior = try g.addValue(desc);
+        _ = try g.addNode(.{ .state_read = .{ .slot_id = slot } }, &.{position}, prior);
+        const next = try g.addValue(desc);
+        _ = try g.addNode(.{ .state_write = .{ .slot_id = slot } }, &.{ prior, input, position }, next);
+        return next;
+    }
+
+    fn depthwise(g: *ir.Graph, literals: *std.ArrayList(SequenceLiteral), n: ir.Node, next_slot: ?*u32) !void {
         const attr = n.op.conv_nd;
         if ((n.input_count != 2 and n.input_count != 3) or attr.transposed or attr.strides[0] != 1 or attr.pads[3] != 0 or attr.dilations[0] == 0 or n.epilogue.len != 0) return error.UnsupportedConvolution;
         const x = g.values.items[n.inputs[0]];
@@ -635,6 +696,17 @@ const SequenceLegalize = struct {
         const steps = try dim(x, 2);
         const taps = try dim(w, 2);
         if (taps > 64 or steps > 1_048_576 or attr.pads[0] != try mul(taps - 1, attr.dilations[0])) return error.UnsupportedConvolution;
+        if (next_slot != null and attr.pads[0] != 0) {
+            const weight = try float(g, w.id);
+            const history = try RecurrentState.init(g, try mul(channels, attr.pads[0]), next_slot);
+            if (n.input_count == 3) {
+                _ = try g.addNode(n.op, &.{ x.id, weight, history.id, try float(g, n.inputs[2]) }, n.output);
+            } else {
+                _ = try g.addNode(n.op, &.{ x.id, weight, history.id }, n.output);
+            }
+            try history.commit(g, n.output);
+            return;
+        }
         const weights = try add(g, .{ .pad_slice_reshape = .{ .kind = .reshape } }, &.{try float(g, w.id)}, .fromStatic(&.{ 1, channels, taps }));
         var accum: ?ir.ValueId = null;
         if (n.input_count == 3) {
@@ -667,7 +739,7 @@ const SequenceLegalize = struct {
         _ = try g.addNode(.{ .pad_slice_reshape = .{ .kind = .reshape } }, &.{accum.?}, out.id);
     }
 
-    fn rewrite(g: *ir.Graph, literals: *std.ArrayList(SequenceLiteral), n: ir.Node) !bool {
+    fn rewrite(g: *ir.Graph, literals: *std.ArrayList(SequenceLiteral), n: ir.Node, incremental: bool, position: ?ir.ValueId, next_slot: *u32) !bool {
         const out = g.values.items[n.output];
         switch (n.op) {
             .pad_slice_reshape => |attr| if (attr.kind == .transpose) {
@@ -675,12 +747,39 @@ const SequenceLegalize = struct {
                 return true;
             },
             .conv_nd => |attr| if (attr.spatial_rank == 1) {
-                try depthwise(g, literals, n);
+                try depthwise(g, literals, n, if (incremental) next_slot else null);
                 return true;
             },
-            .sdpa => {
+            .scan_linear => |attr| {
+                if (attr.delta_rule and n.input_count == 5) {
+                    if (attr.reverse) return error.UnsupportedScan;
+                    const q = g.values.items[n.inputs[0]];
+                    const state = try RecurrentState.init(g, try mul(try mul(try dim(out, 1), try dim(out, 2)), try dim(q, 2)), if (incremental) next_slot else null);
+                    _ = try g.addNode(n.op, &(n.inputs[0..5].* ++ .{state.id}), n.output);
+                    try state.commit(g, n.output);
+                    return true;
+                }
+                if (incremental and n.input_count == 6 and !attr.delta_rule) {
+                    if (attr.reverse) return error.NonCausalSequence;
+                    const b = g.values.items[n.inputs[3]];
+                    const state = try RecurrentState.init(g, try mul(try mul(try dim(out, 1), try dim(out, 2)), try dim(b, 2)), next_slot);
+                    _ = try g.addNode(n.op, &(n.inputs[0..6].* ++ .{state.id}), n.output);
+                    try state.commit(g, n.output);
+                    return true;
+                }
+            },
+            .sdpa => |attr| {
                 try requireArity(n, 3);
                 if (n.epilogue.len != 0) return error.UnsupportedEpilogue;
+                if (incremental) {
+                    if (!attr.causal) return error.NonCausalSequence;
+                    const pos = position orelse return error.UnsupportedStatePosition;
+                    const k = try appendCache(g, n.inputs[1], pos, next_slot.*);
+                    const v = try appendCache(g, n.inputs[2], pos, next_slot.* + 1);
+                    next_slot.* += 2;
+                    _ = try g.addNode(n.op, &.{ n.inputs[0], k, v }, n.output);
+                    return true;
+                }
                 var inputs: [3]ir.ValueId = undefined;
                 for (n.inputSlice(), &inputs) |id, *dst| {
                     dst.* = try g.addValue(.{ .id = undefined, .dtype = .f32, .shape = try swappedShape(g.values.items[id]) });
@@ -861,7 +960,26 @@ fn codec(v: ir.TensorDesc) !msl.CodecId {
     return id;
 }
 
+pub fn hpleCodeBytes(id: msl.CodecId) ?u32 {
+    return switch (id) {
+        .hple_2b => 32,
+        .hple_2_5b => 43,
+        .hple_3b => 48,
+        .hple_4b => 64,
+        else => null,
+    };
+}
+
 fn valueBytes(v: ir.TensorDesc, separate_scales: bool) !u64 {
+    if (v.dtype == .packed_quant) {
+        const id = std.enums.fromInt(msl.CodecId, v.codec_id) orelse return error.UnsupportedCodec;
+        if (hpleCodeBytes(id) != null) {
+            if (v.kind != .weight or v.shape.rank != 2 or v.storage_bytes == 0) return error.InvalidStorageSize;
+            // Validated against the mapped range at bind time; never allocate
+            // a device buffer for this weight or charge it to device placement.
+            return 0;
+        }
+    }
     const count = v.shape.staticElems() orelse return error.UnresolvedDimension;
     if (count == 0) return error.InvalidShape;
     const bytes = if (v.dtype.byteSize()) |size| try std.math.mul(u64, count, size) else blk: {
@@ -934,6 +1052,38 @@ fn broadcast(v: ir.TensorDesc, out: ir.TensorDesc) !struct { period: u32, repeat
     return .{ .period = period, .repeat = repeat };
 }
 
+fn lowerRoutedExl3(g: *const ir.Graph, n: ir.Node, stage: @FieldType(tune.RoutedExl3, "stage")) !Kernel {
+    try requireArity(n, 4);
+    const vals = g.values.items;
+    const x, const bank, const routes, const meta, const out = .{ vals[n.inputs[0]], vals[n.inputs[1]], vals[n.inputs[2]], vals[n.inputs[3]], vals[n.output] };
+    if (x.dtype != .f32 or out.dtype != .f32 or routes.dtype != .u32 or bank.dtype != .u8 or meta.dtype != .u32 or
+        routes.shape.rank != 2 or out.shape.rank != 3 or bank.shape.rank != 1 or meta.shape.rank != 2 or try dim(meta, 1) != 5 or
+        (x.shape.rank != 3 and !(x.shape.rank == 2 and stage == .rotate_input))) return error.InvalidExpertShape;
+    const tokens = try dim(routes, 0);
+    const top_k = try dim(routes, 1);
+    const broadcast_input = x.shape.rank == 2;
+    const input_width = try dim(x, x.shape.rank - 1);
+    const output_width = try dim(out, 2);
+    if (try dim(x, 0) != tokens or try dim(out, 0) != tokens or try dim(out, 1) != top_k or
+        (!broadcast_input and try dim(x, 1) != top_k) or (stage != .dot and input_width != output_width)) return error.InvalidExpertShape;
+    var kernel: Kernel = .{
+        .extra = .{ .routed_exl3 = .{
+            .tokens = tokens,
+            .top_k = top_k,
+            .experts = try dim(meta, 0),
+            .bank_bytes = try dim(bank, 0),
+            .input_width = input_width,
+            .output_width = output_width,
+            .stage = stage,
+            .broadcast_input = broadcast_input,
+        } },
+        .spec = .{ .tensor = .{ .copy = try elems(out) } },
+    };
+    kernel.bind(0, n.output);
+    for (n.inputSlice(), 1..) |id, slot| kernel.bind(@intCast(slot), id);
+    return kernel;
+}
+
 fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options: Options) !?Kernel {
     const vals = g.values.items;
     const out = vals[n.output];
@@ -947,11 +1097,28 @@ fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options:
     switch (n.op) {
         .barrier_sync => return null,
         .state_read => {
+            if (out.shape.rank == 1 and options.incremental) {
+                try requireArity(n, 0);
+                return null;
+            }
             try requireArity(n, 1);
             if (vals[n.inputs[0]].dtype != .u32 or try elems(vals[n.inputs[0]]) != 1) return error.UnsupportedState;
             return null;
         },
         .state_write => |attr| {
+            if (out.shape.rank == 1 and options.incremental) {
+                try requireArity(n, 2);
+                const read = g.nodes.items[producers[n.inputs[0]] orelse return error.UnsupportedState];
+                const effect = g.nodes.items[producers[n.inputs[1]] orelse return error.UnsupportedState];
+                if (read.op != .state_read or read.op.state_read.slot_id != attr.slot_id or !sameShape(vals[read.output], out)) return error.UnsupportedState;
+                const state_input = switch (effect.op) {
+                    .conv_nd => if (effect.op.conv_nd.spatial_rank == 1 and effect.input_count >= 3) effect.inputs[2] else return error.UnsupportedState,
+                    .scan_linear => if (effect.input_count == (if (effect.op.scan_linear.delta_rule) @as(u8, 6) else 7)) effect.inputs[effect.input_count - 1] else return error.UnsupportedState,
+                    else => return error.UnsupportedState,
+                };
+                if (state_input != read.output) return error.UnsupportedState;
+                return null;
+            }
             try requireArity(n, 3);
             const prior = g.nodes.items[producers[n.inputs[0]] orelse return error.UnsupportedState];
             const source = vals[n.inputs[1]];
@@ -984,6 +1151,16 @@ fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options:
             kernel.spec = if (rows == 1) .{ .matvec_quant = .{ .k = depth, .n = columns, .codec_id = id, .epilogue = n.epilogue } } else .{ .matmul_tiled = .{ .m = rows, .k = depth, .n = columns, .codec_id = id, .epilogue = n.epilogue } };
         },
         .conv_nd => |attr| {
+            if (options.incremental and attr.spatial_rank == 1) {
+                if (n.input_count != 3 and n.input_count != 4) return error.InvalidArity;
+                const x, const w, const state = .{ vals[n.inputs[0]], vals[n.inputs[1]], vals[n.inputs[2]] };
+                if (x.dtype != .f32 or w.dtype != .f32 or state.kind != .state or state.dtype != .f32 or n.epilogue.len != 0) return error.UnsupportedConvolution;
+                const plan: tune.ConvHistory = .{ .channels = try dim(x, 1), .taps = try dim(w, 2), .dilation = attr.dilations[0], .bias = n.input_count == 4 };
+                for (n.inputSlice(), 1..) |id, slot| kernel.bind(@intCast(slot), id);
+                kernel.extra = .{ .conv_history = plan };
+                kernel.spec = .{ .tensor = .{ .copy = try elems(out) } };
+                return kernel;
+            }
             try requireArity(n, 2);
             const x, const w = .{ vals[n.inputs[0]], vals[n.inputs[1]] };
             if (x.dtype != .f32 or w.dtype != .f32 or attr.spatial_rank != 2 or attr.transposed or attr.dilations[0] != 1 or attr.dilations[1] != 1 or
@@ -1027,10 +1204,34 @@ fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options:
             kernel.spec = .{ .tensor = .{ .decode = .{ .codec_id = try codec(x), .width = width, .rows = (try elems(x)) / width } } };
         },
         .gather => |attr| {
+            if (n.input_count == 6 and options.sequence != null) {
+                const table, const tokens = .{ vals[n.inputs[0]], vals[n.inputs[1]] };
+                const id = std.enums.fromInt(msl.CodecId, table.codec_id) orelse return error.UnsupportedCodec;
+                if (table.dtype != .packed_quant or hpleCodeBytes(id) == null or attr.axis != 0 or tokens.kind != .input or tokens.dtype != .u32 or
+                    tokens.shape.rank != 1 or out.shape.rank != 2) return error.UnsupportedGather;
+                const width = try dim(table, 1);
+                const heads = try dim(vals[n.inputs[3]], 0);
+                const order = try dim(vals[n.inputs[2]], 0);
+                const steps = try dim(tokens, 0);
+                if (width % 128 != 0 or order < 2 or heads % (order - 1) != 0 or !sameShape(vals[n.inputs[3]], vals[n.inputs[4]]) or
+                    try dim(out, 0) != steps or try dim(out, 1) != try mul(width, heads) or vals[n.inputs[5]].dtype != .u32 or try elems(vals[n.inputs[5]]) != 1) return error.ShapeMismatch;
+                for (n.inputSlice(), 1..) |value, slot| kernel.bind(@intCast(slot), value);
+                kernel.mapped_gather = .{ .rows = try dim(table, 0), .width = width, .order = order, .heads = heads, .steps = steps, .codec = id };
+                kernel.spec = .{ .tensor = .{ .copy = try elems(out) } };
+                return kernel;
+            }
             try requireArity(n, 2);
             const x, const indices = .{ vals[n.inputs[0]], vals[n.inputs[1]] };
             if (indices.dtype != .u32 and indices.dtype != .i32) return error.UnsupportedIndices;
             const axis = try axisIndex(attr.axis, x.shape.rank);
+            if (indices.dtype == .u32 and x.dtype == .f32 and x.shape.rank == 2 and axis == 1 and sameShape(indices, out) and
+                out.shape.rank == 2 and try dim(x, 0) == try dim(out, 0))
+            {
+                kernel.bind(2, indices.id);
+                kernel.extra = .{ .row_gather = .{ .indices = .{ .rows = try dim(x, 0), .width = try dim(x, 1), .k = try dim(out, 1) } } };
+                kernel.spec = .{ .tensor = .{ .copy = try elems(out) } };
+                return kernel;
+            }
             if (@as(usize, x.shape.rank) - 1 + indices.shape.rank != out.shape.rank) return error.ShapeMismatch;
             for (x.shape.slice()[0..axis], out.shape.slice()[0..axis]) |lhs, rhs| if (!lhs.eql(rhs)) return error.ShapeMismatch;
             const middle = axis + indices.shape.rank;
@@ -1075,10 +1276,28 @@ fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options:
             try requireArity(n, 1);
             const x = vals[n.inputs[0]];
             const axis = try axisIndex(attr.axis, x.shape.rank);
-            if (!attr.largest or attr.k != 1 or axis + 1 != x.shape.rank or x.dtype != .f32 or out.dtype != .u32) return error.UnsupportedTopK;
-            if (x.shape.rank != out.shape.rank or try dim(out, axis) != 1) return error.ShapeMismatch;
+            if (!attr.largest or attr.k == 0 or axis + 1 != x.shape.rank or x.dtype != .f32 or out.dtype != .u32) return error.UnsupportedTopK;
+            const width = try dim(x, axis);
+            const rows = try volume(x, 0, axis);
+            if (attr.k > width or x.shape.rank != out.shape.rank or try dim(out, axis) != attr.k) return error.ShapeMismatch;
             for (x.shape.slice()[0..axis], out.shape.slice()[0..axis]) |lhs, rhs| if (!lhs.eql(rhs)) return error.ShapeMismatch;
-            kernel.spec = .{ .reduce_norm = .{ .kind = .argmax, .width = try dim(x, axis), .rows = try volume(x, 0, axis) } };
+            if (attr.k == 1) {
+                kernel.spec = .{ .reduce_norm = .{ .kind = .argmax, .width = width, .rows = rows } };
+            } else {
+                kernel.extra = .{ .topk = .{ .rows = rows, .width = width, .k = attr.k } };
+                kernel.spec = .{ .tensor = .{ .copy = try elems(out) } };
+                return kernel;
+            }
+        },
+        .where => {
+            try requireArity(n, 3);
+            for (n.inputSlice()) |id| if (vals[id].dtype != .f32) return error.UnsupportedType;
+            if (!sameShape(vals[n.inputs[0]], out) or !sameShape(vals[n.inputs[1]], out) or try elems(vals[n.inputs[2]]) != 1) return error.ShapeMismatch;
+            kernel.bind(2, n.inputs[1]);
+            kernel.bind(3, n.inputs[2]);
+            kernel.extra = .{ .select_scalar_else = .{ .count = try elems(out) } };
+            kernel.spec = .{ .tensor = .{ .copy = try elems(out) } };
+            return kernel;
         },
         .pad_slice_reshape => |attr| switch (attr.kind) {
             .reshape => {
@@ -1099,6 +1318,7 @@ fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options:
             else => return error.UnsupportedView,
         },
         .orth_transform => |attr| {
+            if (n.input_count == 4 and attr.kind == .had128) return try lowerRoutedExl3(g, n, if (attr.inverse) .rotate_output else .rotate_input);
             try requireArity(n, 1);
             const x = vals[n.inputs[0]];
             const width: u32 = switch (attr.kind) {
@@ -1111,7 +1331,22 @@ fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options:
             return kernel;
         },
         .scan_linear => |attr| {
-            if (n.input_count == 6 and !attr.delta_rule) {
+            if (options.sequence != null and n.input_count == 6 and attr.delta_rule) {
+                if (attr.axis != 0 or attr.reverse or out.shape.rank != 3) return error.UnsupportedScan;
+                const q, const k, const v, const decay, const beta, const state = .{
+                    vals[n.inputs[0]], vals[n.inputs[1]], vals[n.inputs[2]], vals[n.inputs[3]], vals[n.inputs[4]], vals[n.inputs[5]],
+                };
+                for (n.inputSlice()) |id| if (vals[id].dtype != .f32) return error.UnsupportedScan;
+                const steps = try dim(out, 0);
+                const heads = try dim(out, 1);
+                if (!sameShape(q, k) or q.shape.rank != 3 or !sameShape(v, out) or !sameShape(decay, beta) or decay.shape.rank != 2 or
+                    try dim(q, 0) != steps or try dim(decay, 0) != steps or try dim(decay, 1) != heads or state.kind != .state) return error.ShapeMismatch;
+                for (n.inputSlice(), 1..) |id, slot| kernel.bind(@intCast(slot), id);
+                kernel.extra = .{ .delta_scan = .{ .steps = steps, .key_heads = try dim(q, 1), .value_heads = heads, .keys = try dim(q, 2), .values = try dim(out, 2), .persistent = options.incremental } };
+                kernel.spec = .{ .tensor = .{ .copy = try elems(out) } };
+                return kernel;
+            }
+            if ((n.input_count == 6 or (options.incremental and n.input_count == 7)) and !attr.delta_rule) {
                 if (attr.axis != 0 or out.shape.rank != 3) return error.UnsupportedScan;
                 const x, const decay, const dt, const b, const c, const d = .{
                     vals[n.inputs[0]], vals[n.inputs[1]], vals[n.inputs[2]], vals[n.inputs[3]], vals[n.inputs[4]], vals[n.inputs[5]],
@@ -1121,7 +1356,7 @@ fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options:
                 const heads = try dim(out, 1);
                 if (!sameShape(x, out) or !sameShape(decay, dt) or !sameShape(b, c) or decay.shape.rank != 2 or b.shape.rank != 3 or d.shape.rank != 1 or
                     try dim(decay, 0) != steps or try dim(decay, 1) != heads or try dim(b, 0) != steps or try dim(d, 0) != heads) return error.ShapeMismatch;
-                const plan: tune.FactorizedScan = .{ .steps = steps, .heads = heads, .head_dim = try dim(out, 2), .groups = try dim(b, 1), .state = try dim(b, 2), .reverse = attr.reverse };
+                const plan: tune.FactorizedScan = .{ .steps = steps, .heads = heads, .head_dim = try dim(out, 2), .groups = try dim(b, 1), .state = try dim(b, 2), .reverse = attr.reverse, .persistent = n.input_count == 7 };
                 _ = try plan.bindingBytes();
                 for (n.inputSlice(), 1..) |id, slot| kernel.bind(@intCast(slot), id);
                 kernel.factorized_scan = plan;
@@ -1145,6 +1380,7 @@ fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options:
             return kernel;
         },
         .grouped_matmul => |attr| {
+            if (n.input_count == 4 and attr.transpose_b and attr.groups_axis == 1) return try lowerRoutedExl3(g, n, .dot);
             if ((n.input_count != 3 and n.input_count != 4) or !attr.transpose_b or attr.groups_axis != 0) return error.UnsupportedGroupedMatmul;
             const x, const bank, const routes = .{ vals[n.inputs[0]], vals[n.inputs[1]], vals[n.inputs[2]] };
             if (x.dtype != .f32 or routes.dtype != .u32 or x.shape.rank != 2 or bank.shape.rank != 3 or routes.shape.rank != 2) return error.ShapeMismatch;
@@ -1168,7 +1404,7 @@ fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options:
         .sdpa => |attr| {
             try requireArity(n, 3);
             const q, const k, const v = .{ vals[n.inputs[0]], vals[n.inputs[1]], vals[n.inputs[2]] };
-            if (options.sequence != null) {
+            if (options.sequence != null and !options.incremental) {
                 if (q.dtype != .f32 or q.shape.rank != 3 or k.shape.rank != 3 or !sameShape(k, v) or !sameShape(q, out) or attr.softcap != 0) return error.UnsupportedAttention;
                 const tokens = try dim(k, 0);
                 const queries = try dim(q, 0);
@@ -1183,7 +1419,7 @@ fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options:
                 return kernel;
             }
             if (q.dtype != .f32 or k.dtype != .f32 or v.dtype != .f32 or q.shape.rank != 3 or k.shape.rank != 3 or v.shape.rank != 3 or try dim(q, 1) != 1 or
-                attr.sliding_window != 0 or attr.softcap != 0 or !sameShape(q, out)) return error.UnsupportedAttention;
+                (attr.sliding_window != 0 and attr.sliding_window < options.context) or attr.softcap != 0 or !sameShape(q, out)) return error.UnsupportedAttention;
             const head_dim = try dim(q, 2);
             const kv = try dim(k, 0);
             if (try dim(k, 2) != head_dim or try dim(v, 2) != head_dim or try dim(v, 0) != kv or (attr.kv_heads != 0 and attr.kv_heads != kv)) return error.ShapeMismatch;

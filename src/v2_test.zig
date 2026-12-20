@@ -12,6 +12,213 @@ fn tensor(g: *ir.Graph, kind: ir.ValueKind, dtype: ir.DType, dims: []const u64) 
     return g.addValue(.{ .id = undefined, .shape = .fromStatic(dims), .kind = kind, .dtype = dtype });
 }
 
+fn sequenceTensor(g: *ir.Graph, kind: ir.ValueKind, dtype: ir.DType, dims: []const u64, axis: usize) !ir.ValueId {
+    var s = ir.Shape.fromStatic(dims);
+    s.dims[axis] = .{ .symbolic = 0 };
+    return g.addValue(.{ .id = undefined, .shape = s, .kind = kind, .dtype = dtype });
+}
+
+fn checkStructuralState(backend: v2.runtime.Backend) !void {
+    const a = t.allocator;
+    const dev = v2.runtime.openDevice(a, backend) catch |err| switch (err) {
+        error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.deinit();
+    const caps = try dev.queryCaps();
+    var source = testSource(.safetensors);
+    defer source.deinit();
+    const g = &source.graph;
+    const token = try sequenceTensor(g, .input, .u32, &.{1}, 0);
+    const pos = try sequenceTensor(g, .input, .u32, &.{1}, 0);
+    const embed = try tensor(g, .constant, .f32, &.{ 4, 4 });
+    const conv_weight = try tensor(g, .constant, .f32, &.{ 4, 1, 3 });
+    const meta = try tensor(g, .constant, .f32, &.{ 4, 2 });
+    const bc = try tensor(g, .constant, .f32, &.{ 4, 1, 2 });
+    const d = try tensor(g, .constant, .f32, &.{2});
+    const x = try sequenceTensor(g, .activation, .f32, &.{ 1, 4 }, 0);
+    const xt = try sequenceTensor(g, .activation, .f32, &.{ 4, 1 }, 1);
+    const xc = try sequenceTensor(g, .activation, .f32, &.{ 1, 4, 1 }, 2);
+    const conv = try sequenceTensor(g, .activation, .f32, &.{ 1, 4, 1 }, 2);
+    const flat = try sequenceTensor(g, .activation, .f32, &.{ 4, 1 }, 1);
+    const xt2 = try sequenceTensor(g, .activation, .f32, &.{ 1, 4 }, 0);
+    const scan_in = try sequenceTensor(g, .activation, .f32, &.{ 1, 2, 2 }, 0);
+    const tm = try sequenceTensor(g, .activation, .f32, &.{ 1, 2 }, 0);
+    const tb = try sequenceTensor(g, .activation, .f32, &.{ 1, 1, 2 }, 0);
+    const y = try sequenceTensor(g, .activation, .f32, &.{ 1, 2, 2 }, 0);
+    const heads = try sequenceTensor(g, .activation, .f32, &.{ 2, 1, 2 }, 1);
+    const ctx = try sequenceTensor(g, .activation, .f32, &.{ 2, 1, 2 }, 1);
+    const ctx_t = try sequenceTensor(g, .activation, .f32, &.{ 1, 2, 2 }, 0);
+    const logits = try sequenceTensor(g, .activation, .f32, &.{ 1, 4 }, 0);
+    const transpose: ir.Op = .{ .pad_slice_reshape = .{ .kind = .transpose, .perm = .{ 1, 0, 2, 3, 4, 5 } } };
+    const reshape: ir.Op = .{ .pad_slice_reshape = .{ .kind = .reshape } };
+    _ = try g.addNode(.{ .gather = .{} }, &.{ embed, token }, x);
+    _ = try g.addNode(transpose, &.{x}, xt);
+    _ = try g.addNode(reshape, &.{xt}, xc);
+    _ = try g.addNode(.{ .conv_nd = .{ .spatial_rank = 1, .groups = 4, .dilations = .{ 2, 1, 1 }, .pads = .{ 4, 0, 0, 0, 0, 0 } } }, &.{ xc, conv_weight }, conv);
+    _ = try g.addNode(reshape, &.{conv}, flat);
+    _ = try g.addNode(transpose, &.{flat}, xt2);
+    _ = try g.addNode(reshape, &.{xt2}, scan_in);
+    _ = try g.addNode(.{ .gather = .{} }, &.{ meta, token }, tm);
+    _ = try g.addNode(.{ .gather = .{} }, &.{ bc, token }, tb);
+    _ = try g.addNode(.{ .scan_linear = .{ .axis = 0 } }, &.{ scan_in, tm, tm, tb, tb, d }, y);
+    _ = try g.addNode(transpose, &.{y}, heads);
+    _ = try g.addNode(.{ .sdpa = .{ .kv_heads = 2 } }, &.{ heads, heads, heads }, ctx);
+    _ = try g.addNode(transpose, &.{ctx}, ctx_t);
+    _ = try g.addNode(reshape, &.{ctx_t}, logits);
+    try g.graph_inputs.appendSlice(a, &.{ token, pos });
+    try g.graph_outputs.append(a, logits);
+    const bindings = try source.arena.allocator().alloc(v2.source.Binding, g.values.items.len);
+    @memset(bindings, .none);
+    bindings[embed] = .{ .inline_bytes = std.mem.sliceAsBytes(&[_]f32{ 1, -2, 3, -4, 4, 3, 2, 1, -1, 2, -3, 4, 2, 4, 1, 3 }) };
+    bindings[conv_weight] = .{ .inline_bytes = std.mem.sliceAsBytes(&[_]f32{ 0.1, 0.2, 0.3, 0.2, -0.5, 0.1, -0.6, 0.2, 0.7, 0.1, 0.2, 0.4 }) };
+    bindings[meta] = .{ .inline_bytes = std.mem.sliceAsBytes(&[_]f32{ 0.5, 0.6, 0.6, 0.7, 0.2, 0.3, 0.7, 0.8 }) };
+    bindings[bc] = .{ .inline_bytes = std.mem.sliceAsBytes(&[_]f32{ 1, 0.2, -0.6, 0.4, 0.7, 0.1, -0.5, 0.3 }) };
+    bindings[d] = .{ .inline_bytes = std.mem.sliceAsBytes(&[_]f32{ 0.1, 0.4 }) };
+    source.bindings = bindings;
+    const ids = [_]u32{ 1, 0, 2, 3, 0, 2 };
+    const positions = [_]u32{ 0, 1, 2, 3, 4, 5 };
+    var replay_program = try v2.compiler.compile(a, g, caps, .{ .context = ids.len, .sequence = ids.len });
+    defer replay_program.deinit();
+    var replay = try v2.runtime.Session.init(a, dev, &replay_program, &source, .{});
+    defer replay.deinit();
+    try replay.upload(token, std.mem.asBytes(&ids));
+    try replay.upload(pos, std.mem.asBytes(&positions));
+    _ = try replay.step();
+    var expected: [ids.len][4]f32 = undefined;
+    try replay.download(logits, std.mem.asBytes(&expected));
+    var program = try v2.compiler.compile(a, g, caps, .{ .context = ids.len, .sequence = 1, .incremental = true });
+    defer program.deinit();
+    var commits: usize = 0;
+    for (program.rewritten.graph.nodes.items) |node| commits += @intFromBool(node.op == .state_write);
+    try t.expectEqual(4, commits); // convolution, diagonal SSM, K and V
+    var session = try v2.runtime.Session.init(a, dev, &program, &source, .{
+        .sequence_inputs = .{ .token = token, .position = pos, .logits = logits, .vocab = 4 },
+        .greedy = true,
+    });
+    defer session.deinit();
+    try t.expectError(error.NoResult, session.greedyToken());
+    for ([_]usize{ 1, 4, 6, 2 }) |prefill_len| {
+        session.reset();
+        try t.expectError(error.TokenOutOfRange, session.prefill(&.{ 1, 4 }));
+        _ = try session.prefill(ids[0..prefill_len]);
+        for (prefill_len - 1..ids.len) |i| {
+            if (i >= prefill_len) {
+                try session.upload(token, std.mem.asBytes(&ids[i]));
+                try t.expectError(error.NonSequentialPosition, session.upload(pos, std.mem.asBytes(&positions[0])));
+                try session.upload(pos, std.mem.asBytes(&positions[i]));
+                _ = try session.step();
+            }
+            var actual: [4]f32 = undefined;
+            try session.download(logits, std.mem.asBytes(&actual));
+            var best: u32 = 0;
+            for (expected[i], actual, 0..) |xv, yv, j| {
+                try t.expectApproxEqAbs(xv, yv, 3e-6);
+                if (xv > expected[i][best]) best = @intCast(j);
+            }
+            try t.expectEqual(best, try session.greedyToken());
+        }
+        try t.expectError(error.ContextExceeded, session.prefill(&.{1}));
+    }
+}
+
+test "structural incremental convolution, SSM and KV retain only causal state on CPU" {
+    try checkStructuralState(.cpu);
+}
+
+test "structural incremental convolution, SSM and KV match replay on Metal" {
+    try checkStructuralState(.metal);
+}
+
+test "structural incremental convolution, SSM and KV match replay on Vulkan" {
+    try checkStructuralState(.vulkan);
+}
+
+test "mapped HPLE gather preserves EOS-bounded history and resets without uploading the table" {
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const row_bytes = 50;
+    const rows = 7;
+    const offset = 64;
+    var image: [offset + rows * row_bytes]u8 = @splat(0xff);
+    for (0..rows) |row| {
+        const scale: f16 = @floatFromInt(row + 1);
+        std.mem.writeInt(u16, image[offset + row * row_bytes + 48 ..][0..2], @bitCast(scale), .little);
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "table.hple", .data = &image });
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPathFile(t.io, "table.hple", &path);
+    var source = testSource(.safetensors);
+    defer source.deinit();
+    source.paths = &.{path[0..path_len]};
+    const g = &source.graph;
+    const ids = try sequenceTensor(g, .input, .u32, &.{1}, 0);
+    const table = try g.addValue(.{
+        .id = undefined,
+        .kind = .weight,
+        .dtype = .packed_quant,
+        .codec_id = @backingInt(v2.quant_codec.CodecId.hple_3b),
+        .shape = .fromStatic(&.{ rows, 128 }),
+        .storage_bytes = rows * row_bytes,
+    });
+    const multipliers = try tensor(g, .constant, .u8, &.{ 2, 8 });
+    const offsets = try tensor(g, .constant, .u8, &.{ 1, 8 });
+    const moduli = try tensor(g, .constant, .u8, &.{ 1, 8 });
+    const eos = try tensor(g, .constant, .u32, &.{});
+    const out = try sequenceTensor(g, .activation, .f32, &.{ 1, 128 }, 0);
+    try g.graph_inputs.append(a, ids);
+    try g.graph_outputs.append(a, out);
+    _ = try g.addNode(.{ .gather = .{} }, &.{ table, ids, multipliers, offsets, moduli, eos }, out);
+    source.bindings = &.{
+        .none,
+        .{ .file_range = .{ .shard = 0, .offset = offset, .bytes = rows * row_bytes } },
+        .{ .inline_bytes = std.mem.sliceAsBytes(&[_]i64{ 3, 5 }) },
+        .{ .inline_bytes = std.mem.sliceAsBytes(&[_]i64{0}) },
+        .{ .inline_bytes = std.mem.sliceAsBytes(&[_]i64{rows}) },
+        .{ .inline_bytes = std.mem.asBytes(&@as(u32, 3)) },
+        .none,
+    };
+    const dev = try v2.runtime.openDevice(a, .cpu);
+    defer dev.deinit();
+    const caps = try dev.queryCaps();
+    const tokens = [_]u32{ 2, 3, 1, 2 };
+    const indices = [_]usize{ 2, 3, 5, 3 };
+    var full = try v2.compiler.compile(a, g, caps, .{ .context = 4, .sequence = 4 });
+    defer full.deinit();
+    var reference = try v2.runtime.Session.init(a, dev, &full, &source, .{});
+    defer reference.deinit();
+    try reference.upload(ids, std.mem.asBytes(&tokens));
+    _ = try reference.step();
+    var expected: [4][128]f32 = undefined;
+    try reference.download(out, std.mem.asBytes(&expected));
+    for (expected, indices) |row, i| {
+        try t.expectApproxEqAbs(2.1519 * @sqrt(@as(f32, 128)) * @as(f32, @floatFromInt(i + 1)), row[0], 2e-5);
+        for (row[1..]) |x| try t.expectEqual(0, x);
+    }
+    var incremental = try v2.compiler.compile(a, g, caps, .{ .context = 4, .sequence = 1, .incremental = true });
+    defer incremental.deinit();
+    var session = try v2.runtime.Session.init(a, dev, &incremental, &source, .{
+        .sequence_inputs = .{ .token = ids, .position = null, .logits = out, .vocab = 128 },
+        .greedy = true,
+    });
+    defer session.deinit();
+    _ = try session.prefill(tokens[0..2]);
+    var observed: [128]f32 = undefined;
+    for (1..4) |i| {
+        if (i >= 2) {
+            try session.upload(ids, std.mem.asBytes(&tokens[i]));
+            _ = try session.step();
+        }
+        try session.download(out, std.mem.asBytes(&observed));
+        try t.expectEqualSlices(f32, &expected[i], &observed);
+    }
+    session.reset();
+    _ = try session.prefill(tokens[0..1]);
+    try session.download(out, std.mem.asBytes(&observed));
+    try t.expectEqualSlices(f32, &expected[0], &observed);
+}
+
 fn checkForward(backend: v2.runtime.Backend) !void {
     const a = t.allocator;
     const dev = v2.runtime.openDevice(a, backend) catch |err| switch (err) {

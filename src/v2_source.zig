@@ -16,6 +16,8 @@ pub const Binding = union(enum) {
     /// A complete tensor's bytes in little-endian wire order.
     inline_bytes: []const u8,
     file_range: FileRange,
+    /// A device tensor packed from disjoint whole-tensor ranges, in order.
+    packed_ranges: []const FileRange,
 };
 
 pub const FileRange = struct {
@@ -47,6 +49,7 @@ pub const TensorTable = struct {
         if (id >= self.bindings.len) return error.InvalidValueRef;
         return switch (self.bindings[id]) {
             .none => null,
+            .packed_ranges => error.NonContiguousBinding,
             .inline_bytes => |bytes| bytes,
             .file_range => |range| blk: {
                 if (range.shard >= self.regions.len) return error.InvalidSourceShard;
@@ -577,8 +580,18 @@ fn loadSafetensors(
         for (graph_info.literals) |literal| {
             bindings[literal.id] = .{ .inline_bytes = try a.dupe(u8, literal.bytes) };
         }
+        for (graph_info.banks) |bank| {
+            const ranges = try a.alloc(FileRange, bank.pieces.len);
+            for (bank.pieces, ranges) |id, *range| {
+                const desc = source.graph.values.items[id];
+                if (desc.storage_shard >= sizes.len) return error.InvalidSourceShard;
+                range.* = (try rangeBinding(desc, sizes[desc.storage_shard])).file_range;
+            }
+            bindings[bank.id] = .{ .packed_ranges = ranges };
+        }
     }
     for (source.graph.values.items, bindings) |desc, *binding| {
+        if (binding.* == .packed_ranges) continue;
         if (desc.kind != .weight) {
             if (desc.storage_bytes != 0) return error.UnexpectedSafetensorsPayload;
             continue;
@@ -965,6 +978,7 @@ fn testLiveStructure(key: []const u8, kind: Structure) !void {
     var weights: usize = 0;
     var nonempty: usize = 0;
     var expected_codec: usize = 0;
+    var banks: usize = 0;
     for (graph.values.items, source.bindings) |desc, binding| {
         if (desc.kind != .weight) {
             if (desc.kind == .constant) {
@@ -978,6 +992,19 @@ fn testLiveStructure(key: []const u8, kind: Structure) !void {
         }
         const range = switch (binding) {
             .file_range => |range| range,
+            .packed_ranges => |parts| {
+                try t.expectEqual(.u8, desc.dtype);
+                try t.expectError(error.NonContiguousBinding, mapped.get(desc.id));
+                var bytes: u64 = 0;
+                for (parts) |part| {
+                    const data = try part.slice(mapped.regions[part.shard]);
+                    try t.expect(data.len != 0 and data.len % 4 == 0);
+                    bytes += data.len;
+                }
+                try t.expectEqual(desc.shape.staticElems().?, bytes);
+                banks += 1;
+                continue;
+            },
             else => return error.MissingWeightRange,
         };
         try t.expectEqual(desc.storage_shard, range.shard);
@@ -1050,6 +1077,8 @@ fn testLiveStructure(key: []const u8, kind: Structure) !void {
             try t.expect(attn > 0 and delta > 0 and grouped > 0 and expected_codec > 0);
             try t.expectEqual(topology.layers, attn + delta);
             try t.expectEqual(topology.layers, topk);
+            try t.expectEqual(2 * topology.layers, grouped);
+            try t.expectEqual(grouped, banks);
             try t.expectEqual(1, hple);
         },
     }

@@ -416,7 +416,10 @@ fn maybeEXL3(weights: *const Weights, entry: *Weight, allocator: Allocator, scra
 /// One constant, in canonical little-endian wire order. The bytes are owned
 /// by Checkpoint; the source copies them into its small inline binding arena.
 pub const Literal = struct { id: ir.ValueId, bytes: []const u8 };
-pub const Topology = struct { layers: usize, literals: []const Literal = &.{} };
+/// Ordered, 4-byte-aligned physical ranges backing one flat byte tensor.
+/// The descriptors of the original checkpoint ranges remain unchanged.
+pub const PackedBank = struct { id: ir.ValueId, pieces: []const ir.ValueId };
+pub const Topology = struct { layers: usize, literals: []const Literal = &.{}, banks: []const PackedBank = &.{} };
 
 /// Aggregate headers before recognizing codecs, so partners can live in
 /// different shards. Weight IDs follow insertion order; physical ranges do not
@@ -748,6 +751,7 @@ const Lower = struct {
     cfg: ?std.json.Value,
     tie_embeddings: bool,
     literals: std.ArrayList(Literal) = .empty,
+    banks: std.ArrayList(PackedBank) = .empty,
     scalars: std.AutoHashMapUnmanaged(u32, Id) = .empty,
     indices: std.AutoHashMapUnmanaged(struct { u32, u32 }, Id) = .empty,
     epsilon: f32 = 1e-5,
@@ -840,6 +844,41 @@ const Lower = struct {
         return out;
     }
 
+    // A BF16 HC stack stores stream/projection boundaries in BF16 while
+    // keeping reductions, recurrence state and router probabilities in f32.
+    fn bf16Streams(b: *const Lower) bool {
+        return b.streams > 1 and eql(jsonText(b.cfg, "dtype") orelse jsonText(b.cfg, "torch_dtype") orelse "", "bfloat16");
+    }
+
+    fn boundary(b: *Lower, x: Id) !Id {
+        return if (b.bf16Streams()) b.roundBf16(x) else x;
+    }
+
+    fn typedSoftplus(b: *Lower, x: Id) !Id {
+        if (!b.bf16Streams()) return b.u(.softplus, x);
+        const e = try b.roundBf16(try b.u(.exp, try b.u(.neg, try b.u(.abs, x))));
+        const one = try b.scalar(1);
+        const one_plus = try b.bin(.add, e, one);
+        const diff = try b.bin(.sub, one_plus, one);
+        const ratio = try b.bin(.div, try b.u(.log, one_plus), try b.bin(.max, diff, try b.scalar(std.math.floatEps(f32))));
+        const gain = try b.emit(.{ .where = {} }, &.{ diff, ratio, one }, .f32, b.shape(e));
+        const logarithm = try b.roundBf16(try b.bin(.mul, e, gain));
+        return b.roundBf16(try b.bin(.add, try b.bin(.max, x, try b.scalar(0)), logarithm));
+    }
+
+    fn typedSigmoid(b: *Lower, x: Id) !Id {
+        if (!b.bf16Streams()) return b.u(.sigmoid, x);
+        const abs = try b.u(.abs, x);
+        const e = try b.roundBf16(try b.u(.exp, abs));
+        const one = try b.scalar(1);
+        const denominator = try b.roundBf16(try b.bin(.add, e, one));
+        const n = try b.roundBf16(try b.fop(.{ .binary = .div }, &.{ one, denominator }, &.{ seq, sizeAt(b.shape(x), 1) }));
+        const half = try b.scalar(0.5);
+        const sign = try b.bin(.div, x, try b.bin(.max, abs, try b.scalar(1e-30)));
+        const centered = try b.fop(.{ .binary = .sub }, &.{ half, n }, &.{ seq, sizeAt(b.shape(x), 1) });
+        return b.roundBf16(try b.bin(.add, try b.bin(.mul, sign, centered), half));
+    }
+
     fn bin(b: *Lower, op: ir.BinaryKind, x: Id, y: Id) !Id {
         const lhs = b.shape(x);
         const rhs = b.shape(y);
@@ -908,7 +947,7 @@ const Lower = struct {
 
     fn perStreamNorm(b: *Lower, x: Id, w: Id) !Id {
         const normalized = try b.normalize(try b.reshape(x, &.{ seq, b.streams, b.width }), try b.reshape(try b.float(w), &.{ b.streams, b.width }), true);
-        return b.reshape(normalized, &.{ seq, try std.math.mul(u64, b.streams, b.width) });
+        return b.reshape(try b.boundary(normalized), &.{ seq, try std.math.mul(u64, b.streams, b.width) });
     }
 
     fn matrix(b: *Lower, x: Id, p: Projection) !Id {
@@ -1017,13 +1056,13 @@ const Lower = struct {
             break :blk Projection{ .weight = emb };
         };
         if (sizeAt(b.shape(head.weight), 0) != vocab) return error.InvalidProjectionShape;
-        try b.g.graph_outputs.append(b.g.allocator, try b.matrix(x, head));
-        return .{ .layers = schema.layers, .literals = b.literals.items };
+        try b.g.graph_outputs.append(b.g.allocator, try b.boundary(try b.matrix(x, head)));
+        return .{ .layers = schema.layers, .literals = b.literals.items, .banks = b.banks.items };
     }
 
     fn inject(b: *Lower, residual: Id, delta: Id, gate: Id) !Id {
         const expanded = try b.fop(.{ .binary = .mul }, &.{ try b.reshape(delta, &.{ seq, 1, b.width }), gate }, &.{ seq, b.streams, b.width });
-        return b.bin(.add, residual, try b.reshape(expanded, &.{ seq, sizeAt(b.shape(residual), 1) }));
+        return b.boundary(try b.bin(.add, residual, try b.reshape(expanded, &.{ seq, sizeAt(b.shape(residual), 1) })));
     }
 };
 
@@ -1127,7 +1166,7 @@ const Scope = struct {
     }
 
     fn project(s: Scope, x: Id, stem: []const u8) !Id {
-        return s.b.matrix(x, try s.projection(stem));
+        return s.b.boundary(try s.b.matrix(x, try s.projection(stem)));
     }
 
     fn operator(layer: Scope, x: Id, i: usize) !Id {
@@ -1226,39 +1265,51 @@ const Scope = struct {
         if (try integer(b.cfg, "linear_num_key_heads")) |n| if (kh != n) return error.InvalidScanShape;
         if (try integer(b.cfg, "linear_num_value_heads")) |n| if (vh != n) return error.InvalidScanShape;
         if (try integer(b.cfg, "linear_value_head_dim")) |n| if (dv != n) return error.InvalidScanShape;
-        const c = try b.u(.silu, try b.depthwise(qkv, try s.require("conv1d.weight"), s.get("conv1d.bias"), 1));
+        const c = try b.boundary(try b.u(.silu, try b.depthwise(qkv, try s.require("conv1d.weight"), s.get("conv1d.bias"), 1)));
         const q = try b.reshape(try b.slice(c, 0, qw), &.{ seq, kh, dk });
         const k = try b.reshape(try b.slice(c, qw, qw), &.{ seq, kh, dk });
         const v = try b.reshape(try b.slice(c, 2 * qw, zd), &.{ seq, vh, dv });
         // L2 normalize Q/K and scale Q by 1/sqrt(key_dim).
         const qn = try s.l2(q, 1 / @sqrt(@as(f32, @floatFromInt(dk))));
         const kn = try s.l2(k, 1);
-        const beta = try b.u(.sigmoid, try s.project(x, "in_proj_b"));
+        const beta = try b.typedSigmoid(try s.project(x, "in_proj_b"));
         const a = try s.project(x, "in_proj_a");
         if (!sameShape(b.shape(a), sequenceShape(&.{ seq, vh })) or !sameShape(b.shape(a), b.shape(beta))) return error.InvalidScanShape;
-        const decay = try b.u(.exp, try b.bin(.mul, try b.u(.softplus, try b.bin(.add, a, dt)), try b.u(.neg, try b.u(.exp, A))));
+        const decay = try b.u(.exp, try b.bin(.mul, try b.typedSoftplus(try b.boundary(try b.bin(.add, a, dt))), try b.u(.neg, try b.u(.exp, A))));
         // Delta scan: r=decay*S; S'=r + beta*K outer (V-Kᵀr); y=QᵀS'.
         const y = try b.fop(.{ .scan_linear = .{ .axis = 0, .delta_rule = true } }, &.{ qn, kn, v, decay, beta }, &.{ seq, vh, dv });
         const gate = try b.u(.sigmoid, try b.reshape(try s.project(x, "in_proj_z"), &.{ seq, vh, dv }));
-        const gated = try b.bin(.mul, try b.normalize(y, norm, false), gate);
+        const gated = try b.boundary(try b.bin(.mul, try b.normalize(try b.boundary(y), norm, false), gate));
         return s.project(try b.reshape(gated, &.{ seq, zd }), "out_proj");
     }
 
     fn l2(s: Scope, x: Id, scale: f32) !Id {
         const b = s.b;
-        const sum = try b.reduce(try b.bin(.mul, x, x), b.shape(x).rank - 1, true, false);
+        const axis = b.shape(x).rank - 1;
+        const sum = try b.reduce(try b.bin(.mul, x, x), axis, true, false);
+        if (b.bf16Streams()) {
+            const inv_width = 1 / @as(f32, @floatFromInt(sizeAt(b.shape(x), axis)));
+            const mean = try b.bin(.mul, sum, try b.scalar(inv_width));
+            const inv = try b.u(.rsqrt, try b.bin(.add, mean, try b.scalar(b.epsilon * inv_width)));
+            const norm = try b.roundBf16(try b.bin(.mul, x, inv));
+            const gain = if (scale == 1) @sqrt(inv_width) else inv_width;
+            return b.roundBf16(try b.bin(.mul, norm, try b.roundBf16(try b.scalar(gain))));
+        }
         const rsqrt = try b.u(.rsqrt, try b.bin(.add, sum, try b.scalar(b.epsilon)));
         return b.bin(.mul, x, if (scale == 1) rsqrt else try b.bin(.mul, rsqrt, try b.scalar(scale)));
     }
 
     fn attention(s: Scope, x: Id, layer_index: usize) !Id {
         const b = s.b;
+        // Absolute position is also the append index for incremental KV state,
+        // even at layers whose rotary span is empty.
+        _ = try b.pos();
         const qp = try s.projection("q_proj");
         const kp = try s.projection("k_proj");
         const vp = try s.projection("v_proj");
-        const q0 = try b.matrix(x, qp);
-        const k0 = try b.matrix(x, kp);
-        const v0 = try b.matrix(x, vp);
+        const q0 = try b.boundary(try b.matrix(x, qp));
+        const k0 = try b.boundary(try b.matrix(x, kp));
+        const v0 = try b.boundary(try b.matrix(x, vp));
         const bf16 = qp.bf16Ternary(b) and kp.bf16Ternary(b) and vp.bf16Ternary(b);
         const qnorm = s.get("q_norm.weight");
         const knorm = s.get("k_norm.weight");
@@ -1280,16 +1331,16 @@ const Scope = struct {
         var q = if (doubled) try b.slice(qg, 0, dim) else qg;
         var k = try b.reshape(k0, &.{ seq, kv, dim });
         const v = try b.reshape(v0, &.{ seq, kv, value_dim });
-        if (qnorm) |w| q = try b.normalize(q, w, b.streams > 1);
-        if (knorm) |w| k = try b.normalize(k, w, b.streams > 1);
+        if (qnorm) |w| q = try b.boundary(try b.normalize(q, w, b.streams > 1));
+        if (knorm) |w| k = try b.boundary(try b.normalize(k, w, b.streams > 1));
         const typ = try layerType(b.cfg, layer_index);
         const rope = try Rotary.init(b, dim, typ);
         if (rope) |r| {
             q = try r.apply(b, q, hd);
             k = try r.apply(b, k, kv);
         }
-        if (bf16) {
-            // Offline BF16 ternary projections use BF16 attention operands
+        if (bf16 or b.bf16Streams()) {
+            // Offline BF16 ternary and BF16 HC projections use BF16 attention operands
             // and output, even though softmax and scratch buffers are f32.
             q = try b.roundBf16(q);
             k = try b.roundBf16(k);
@@ -1299,11 +1350,11 @@ const Scope = struct {
             .kv_heads = std.math.cast(u32, kv) orelse return error.InvalidAttentionShape,
             .sliding_window = std.math.cast(u32, window) orelse return error.InvalidAttentionShape,
         } }, &.{ try b.transpose(q, &.{ 1, 0, 2 }), try b.transpose(k, &.{ 1, 0, 2 }), try b.transpose(v, &.{ 1, 0, 2 }) }, &.{ hd, seq, value_dim });
-        if (bf16) ctx = try b.roundBf16(ctx);
+        if (bf16 or b.bf16Streams()) ctx = try b.roundBf16(ctx);
         var y = try b.transpose(ctx, &.{ 1, 0, 2 });
         if (doubled) {
             if (dim != value_dim) return error.InvalidAttentionShape;
-            y = try b.bin(.mul, y, try b.u(.sigmoid, try b.slice(qg, dim, dim)));
+            y = try b.boundary(try b.bin(.mul, y, try b.u(.sigmoid, try b.slice(qg, dim, dim))));
         }
         if (gate_proj) |p| {
             const gate = try b.matrix(x, p);
@@ -1329,7 +1380,7 @@ const Scope = struct {
         if (try s.projectionOptional(up_name)) |p| {
             const up = try b.matrix(x, p);
             if (!sameShape(b.shape(up), b.shape(h))) return error.InvalidFeedForwardShape;
-            h = try b.bin(.mul, h, up);
+            h = try b.boundary(try b.bin(.mul, try b.boundary(h), up));
         } else if (!relu2) return error.MissingProjection;
         if (s.get("ffn_sub_norm.weight")) |w| h = try b.normalize(h, w, false);
         return s.project(h, down_name);
@@ -1340,10 +1391,10 @@ const Scope = struct {
         const norm = try b.perStreamNorm(x, try s.require("hc_norm.weight"));
         const inv = try b.scalar(1 / @as(f32, @floatFromInt(b.streams)));
         const lo = try b.u(.silu, try b.bin(.mul, try s.project(norm, "input_mix_weight_down"), inv));
-        const hi = try b.u(.sigmoid, try s.project(lo, "input_mix_weight_up"));
+        const hi = try b.u(.sigmoid, try b.matrix(lo, try s.projection("input_mix_weight_up")));
         if (!sameShape(b.shape(hi), b.shape(norm))) return error.InvalidResidualShape;
         const stream_values = try b.reshape(try b.bin(.mul, norm, hi), &.{ seq, b.streams, b.width });
-        const mixed = try b.bin(.mul, try b.reduce(stream_values, 1, false, false), inv);
+        const mixed = try b.boundary(try b.bin(.mul, try b.reduce(stream_values, 1, false, false), inv));
         const weight = if (inject) try s.project(norm, "block_inject_weight") else return .{ .mixed = mixed, .inject = null };
         if (sizeAt(b.shape(weight), 1) != b.streams) return error.InvalidResidualShape;
         const gain = try b.bin(.mul, try b.u(.sigmoid, try b.bin(.mul, weight, inv)), try b.scalar(2));
@@ -1372,7 +1423,7 @@ const Scope = struct {
         // HPLE gather variant, selected by its table codec: n-gram gather
         // over the token sequence with signed (little-endian i64) multipliers,
         // offsets and moduli. EOS terminates lookback; row payloads stay mapped.
-        const raw = try b.fop(.{ .gather = .{} }, &.{ table_id, token, multipliers, offsets, moduli, pad }, &.{ seq, tw });
+        const raw = try b.boundary(try b.fop(.{ .gather = .{} }, &.{ table_id, token, multipliers, offsets, moduli, pad }, &.{ seq, tw }));
         const key = try b.perStreamNorm(try s.project(raw, "key_proj"), try s.require("norm_key.weight"));
         const query = try b.perStreamNorm(residual, try s.require("norm_query.weight"));
         const full = try std.math.mul(u64, b.width, b.streams);
@@ -1381,23 +1432,22 @@ const Scope = struct {
         // Sign-preserving square root with the exported floor for nonzero
         // scores. Use a safe denominator so a zero score yields exactly zero.
         const abs = try b.u(.abs, score);
-        const nz = try b.emit(.{ .unary = .cast }, &.{abs}, .bool_, b.shape(score));
-        const safe_abs = try b.emit(.{ .where = {} }, &.{ nz, abs, try b.scalar(1) }, .f32, b.shape(score));
+        const safe_abs = try b.emit(.{ .where = {} }, &.{ abs, abs, try b.scalar(1) }, .f32, b.shape(score));
         const sign = try b.bin(.div, score, safe_abs);
         const root = try b.u(.sqrt, try b.bin(.max, abs, try b.scalar(1e-6)));
         const gain = try b.u(.sigmoid, try b.bin(.mul, sign, root));
         const val = try b.reshape(try s.project(raw, "value_proj"), &.{ seq, 1, b.width });
         const gated = try b.fop(.{ .binary = .mul }, &.{ gain, val }, &.{ seq, b.streams, b.width });
-        const flat = try b.reshape(gated, &.{ seq, full });
+        const flat = try b.reshape(try b.boundary(gated), &.{ seq, full });
         const norm = try b.perStreamNorm(flat, try s.require("norm_conv.weight"));
         const conv = try b.depthwise(norm, try s.require("conv1d.weight"), s.get("conv1d.bias"), std.math.cast(u32, order) orelse return error.InvalidHpleIndexShape);
-        return b.bin(.add, try b.bin(.add, residual, flat), try b.u(.silu, conv));
+        return b.boundary(try b.bin(.add, try b.boundary(try b.bin(.add, residual, flat)), try b.boundary(try b.u(.silu, conv))));
     }
 
     fn moe(layer: Scope, x: Id, layer_index: usize) !Id {
         const b = layer.b;
         const mlp = try layer.child("mlp.");
-        const logits = try mlp.project(x, "gate");
+        const logits = try b.matrix(x, try mlp.projection("gate"));
         const experts = try nonzero(sizeAt(b.shape(logits), 1));
         const used = try nonzero(try requiredInteger(b.cfg, "num_experts_per_tok"));
         if (used > experts or experts > b.checkpoint.weights.entries().len or experts > std.math.maxInt(u32)) return error.InvalidExpertCount;
@@ -1418,47 +1468,81 @@ const Scope = struct {
         const first = try (try bank.numbered("", 0)).projection("gate_up");
         const ff = try exactDiv(sizeAt(b.shape(first.weight), 0), 2);
         if (try integer(b.cfg, "moe_intermediate_size")) |n| if (n != ff) return error.InvalidExpertShape;
-        // Keep every physical expert as a distinct, codec-tagged weight.
-        // grouped_matmul(x, matrix, route_ids, expert_index, ...) contributes
-        // only at matching routes (zeros otherwise). This encodes a mixed-rate
-        // bank without concatenating or copying differently packed matrices.
-        var fused: ?Id = null;
-        for (0..experts) |i| {
-            const e = try bank.numbered("", i);
-            const w = try e.projection("gate_up");
-            const y = try e.routed(x, w, ids, i, used, ff * 2);
-            fused = if (fused) |acc| try b.bin(.add, acc, y) else y;
-        }
-        const gate = try b.u(.silu, try b.slice(fused.?, 0, ff));
-        const gated = try b.bin(.mul, gate, try b.slice(fused.?, ff, ff));
-        var combined: ?Id = null;
-        for (0..experts) |i| {
-            const e = try bank.numbered("", i);
-            const y = try e.routed(gated, try e.projection("down"), ids, i, used, b.width);
-            combined = if (combined) |acc| try b.bin(.add, acc, y) else y;
-        }
-        const routed_sum = try b.reduce(try b.bin(.mul, combined.?, routes), 1, false, false);
+        const fused = try bank.routed(x, "gate_up", ids, experts, used, ff * 2);
+        const gate = try b.u(.silu, try b.slice(fused, 0, ff));
+        const gated = try b.boundary(try b.bin(.mul, gate, try b.slice(fused, ff, ff)));
+        const combined = try bank.routed(gated, "down", ids, experts, used, b.width);
+        const routed_sum = try b.reduce(try b.bin(.mul, combined, routes), 1, false, false);
         if (try mlp.projectionOptional("shared_expert_gate")) |p| {
             const shared = try (try mlp.child("shared_expert.")).dense(x, "gate_proj", "up_proj", "down_proj", false);
-            const strength = try b.matrix(x, p);
+            const strength = try b.boundary(try b.matrix(x, p));
             if (!sameShape(b.shape(strength), sequenceShape(&.{ seq, 1 }))) return error.InvalidExpertShape;
-            return b.bin(.add, routed_sum, try b.bin(.mul, shared, try b.u(.sigmoid, strength)));
+            return b.boundary(try b.bin(.add, routed_sum, try b.bin(.mul, shared, try b.u(.sigmoid, strength))));
         }
-        return routed_sum;
+        return b.boundary(routed_sum);
     }
 
-    fn routed(s: Scope, x: Id, w: Projection, routes: Id, expert: usize, k: u64, out: u64) !Id {
+    fn routed(s: Scope, x: Id, name: []const u8, routes: Id, experts: u64, top_k: u64, out: u64) !Id {
         const b = s.b;
         const xs = b.shape(x);
-        if (w.bias != null or !sameShape(b.shape(w.weight), .fromStatic(&.{ out, sizeAt(xs, xs.rank - 1) }))) return error.InvalidExpertShape;
-        const expert_id = try b.range(expert, 1);
-        var args: Operands = .{};
-        args.add(x);
-        args.add(w.weight);
-        args.add(routes);
-        args.add(expert_id);
-        w.addPartners(&args);
-        return b.fop(.{ .grouped_matmul = .{ .groups_axis = 1 } }, args.slice(), &.{ seq, k, out });
+        const width = sizeAt(xs, xs.rank - 1);
+        // Keep the structural per-expert representation for shapes that do
+        // not fit the packed Hadamard matrix ABI. Loading a graph does not
+        // require every backend to have an executable schedule for it.
+        if (width % 128 != 0 or out % 128 != 0) {
+            var sum: ?Id = null;
+            for (0..experts) |i| {
+                const w = try (try s.numbered("", i)).projection(name);
+                if (w.bias != null or !sameShape(b.shape(w.weight), .fromStatic(&.{ out, width }))) return error.InvalidExpertShape;
+                var args: Operands = .{};
+                args.add(x);
+                args.add(w.weight);
+                args.add(routes);
+                args.add(try b.range(i, 1));
+                w.addPartners(&args);
+                const y = try b.fop(.{ .grouped_matmul = .{ .groups_axis = 1 } }, args.slice(), &.{ seq, top_k, out });
+                sum = if (sum) |prior| try b.bin(.add, prior, y) else y;
+            }
+            return sum orelse error.InvalidExpertCount;
+        }
+        // Descriptor columns: trellis byte offset, rate×2, input sign offset,
+        // output sign offset, optional output scale byte offset (UINT_MAX if
+        // absent). Metadata vectors in this bank are little-endian FP16.
+        const a = b.arena();
+        const metadata = try a.alloc(u32, try std.math.mul(usize, @intCast(experts), 5));
+        var pieces: std.ArrayList(Id) = .empty;
+        var bytes: u32 = 0;
+        for (0..experts) |i| {
+            const expert = try s.numbered("", i);
+            const w = try expert.projection(name);
+            if (w.bias != null or !sameShape(b.shape(w.weight), .fromStatic(&.{ out, width }))) return error.InvalidExpertShape;
+            const desc = b.g.values.items[w.weight];
+            const codec = std.enums.fromInt(CodecId, desc.codec_id) orelse return error.UnsupportedTrellis;
+            const rate = @import("../core/quant_codec.zig").exl3Rate(codec) orelse return error.UnsupportedTrellis;
+            const row = metadata[i * 5 ..][0..5];
+            row.* = .{ bytes, rate, 0, 0, std.math.maxInt(u32) };
+            const wire = b.checkpoint.weights.entries();
+            if (desc.storage_bytes % 4 != 0) return error.InvalidStorageSize;
+            try pieces.append(a, w.weight);
+            bytes = try std.math.add(u32, bytes, std.math.cast(u32, desc.storage_bytes) orelse return error.InvalidStorageSize);
+            if (w.n_sidecars < 2) return error.InvalidExpertShape;
+            for (w.sidecars[0..@min(w.n_sidecars, 3)], 0..) |id, j| {
+                const partner = wire[id];
+                if (j == 2 and partner.desc.dtype != .f16 and partner.name.len >= 4 and
+                    (std.mem.endsWith(u8, partner.name, ".mcg") or std.mem.endsWith(u8, partner.name, ".mul1"))) break;
+                const columns = if (j == 0) width else out;
+                if (partner.desc.dtype != .f16 or partner.desc.storage_bytes != 2 * columns or !sameShape(partner.desc.shape, .fromStatic(&.{columns}))) return error.InvalidExpertShape;
+                row[2 + j] = bytes;
+                try pieces.append(a, id);
+                bytes = try std.math.add(u32, bytes, std.math.cast(u32, partner.desc.storage_bytes) orelse return error.InvalidStorageSize);
+            }
+        }
+        const bank = try b.g.addValue(.{ .id = undefined, .kind = .weight, .dtype = .u8, .shape = .fromStatic(&.{bytes}) });
+        try b.banks.append(a, .{ .id = bank, .pieces = pieces.items });
+        const meta = try b.literal(u32, metadata, &.{ experts, 5 });
+        const rotated = try b.fop(.{ .orth_transform = .{ .kind = .had128 } }, &.{ x, bank, routes, meta }, &.{ seq, top_k, width });
+        const product = try b.fop(.{ .grouped_matmul = .{ .groups_axis = 1 } }, &.{ rotated, bank, routes, meta }, &.{ seq, top_k, out });
+        return b.boundary(try b.fop(.{ .orth_transform = .{ .kind = .had128, .inverse = true } }, &.{ product, bank, routes, meta }, &.{ seq, top_k, out }));
     }
 };
 

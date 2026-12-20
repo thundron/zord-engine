@@ -13,12 +13,13 @@ const usage =
     \\  tune MODEL                Set up a session and report measured tuning statistics.
     \\  run-onnx MODEL            Execute a static ONNX graph and print first output's top 5.
     \\  run-gguf MODEL            Greedy GGUF prefill and decode; prints generated IDs.
-    \\  run | bench MODEL         Select GGUF decode, Safetensors prefix replay, or static graph.
+    \\  run | bench MODEL         Select incremental decode or static graph execution.
     \\
     \\Options:
     \\  --backend auto|metal|vulkan|cpu  Default auto (not used by inspect).
     \\  --context N                     Compile-time context capacity (except probe/inspect).
-    \\  --attention auto|single          GGUF: allow two-pass Split-K, or use one workgroup per head.
+    \\  --attention auto|single          Allow two-pass Split-K, or use one workgroup per head.
+    \\  --decode-mode incremental|replay Safetensors only; default incremental.
     \\  --budget-s N                     Tuning budget (0..120, tune: 60, run/bench: 0).
     \\  --cache FILE                     Load and atomically replace a verdict snapshot.
     \\  --runs N --warmup N              Runs: 1/0 warmups; bench: 3/1. Warmups excluded.
@@ -31,23 +32,19 @@ const usage =
     \\                                   default to NCHW [1,3,224,224].
     \\  --prompt-ids ID,ID,...           GGUF or structural Safetensors prompt (default 0).
     \\  --max-tokens N                    Greedy IDs (default 1; alias --decode-tokens).
-    \\                                   No tokenizer or EOS handling. GGUF pp counts prompt
-    \\                                   rows; tg counts steps after the first generated ID.
-    \\                                   GGUF timing includes reading the on-device greedy ID,
-    \\                                   not the optional final full-logit dump.
-    \\                                   Safetensors replays the causal full-prefix graph once
-    \\                                   per ID, processing all prompt size + N - 1 rows each
-    \\                                   time (subject to --context), including unused padding.
-    \\                                   pp is first replay latency; tg is later replay throughput.
-    \\                                   Wall time includes token upload, execution, full logits
-    \\                                   download and greedy selection. Position IDs, if required,
-    \\                                   are uploaded once before timing. --logits-out writes only
-    \\                                   the final vocabulary row.
+    \\                                   No tokenizer or EOS handling. Incremental pp counts
+    \\                                   prompt rows; tg counts steps after the first generated
+    \\                                   ID. Includes on-device greedy ID readback, not logit dump.
+    \\                                   Replay processes prompt size + N - 1 rows per ID, including
+    \\                                   causal padding; pp is first replay latency, tg is later
+    \\                                   replay throughput (including full-logit readback).
+    \\                                   --logits-out writes only the final vocabulary row.
     \\
 ;
 
 const Backend = enum { auto, metal, vulkan, cpu };
 const Attention = enum { auto, single };
+const DecodeMode = enum { incremental, replay };
 const Command = enum {
     probe,
     inspect,
@@ -73,6 +70,7 @@ const Options = struct {
         backend,
         context,
         attention,
+        @"decode-mode",
         @"budget-s",
         cache,
         runs,
@@ -87,6 +85,7 @@ const Options = struct {
     backend: Backend = .auto,
     context: ?u32 = null,
     attention: ?Attention = null,
+    decode_mode: ?DecodeMode = null,
     budget_s: u32,
     cache: ?[]const u8 = null,
     runs: u32,
@@ -123,6 +122,7 @@ const Options = struct {
                 .runs, .warmup, .@"logits-out" => cmd.runs(),
                 .seed => cmd.runs() and cmd != .@"run-gguf",
                 .@"prompt-ids", .@"max-tokens", .attention => cmd.runs() and cmd != .@"run-onnx",
+                .@"decode-mode" => cmd == .run or cmd == .bench,
             };
             if (!allowed or seen.contains(key)) return error.InvalidArguments;
             seen.insert(key);
@@ -135,6 +135,7 @@ const Options = struct {
                 .backend => opt.backend = std.meta.stringToEnum(Backend, val) orelse return error.InvalidArguments,
                 .context => opt.context = try nonzero(u32, val),
                 .attention => opt.attention = std.meta.stringToEnum(Attention, val) orelse return error.InvalidArguments,
+                .@"decode-mode" => opt.decode_mode = std.meta.stringToEnum(DecodeMode, val) orelse return error.InvalidArguments,
                 .@"budget-s" => {
                     opt.budget_s = try decimal(u32, val);
                     if (opt.budget_s > 120) return error.InvalidArguments;
@@ -213,11 +214,13 @@ fn execute(init: std.process.Init, out: *Writer) !void {
     if (cmd == .@"run-onnx" and src.format != .onnx) return error.ExpectedOnnx;
     if (cmd == .@"run-gguf" and (src.format != .gguf or src.decode == null)) return error.ExpectedGgufDecode;
     const prefix = if (cmd.runs() and src.format == .safetensors) try PrefixGraph.fromSource(&src) else null;
+    const incremental = prefix != null and opt.decode_mode != .replay;
+    if (opt.decode_mode != null and prefix == null) return error.InvalidArguments;
     const vocab: ?u32 = if (prefix) |graph| graph.vocab else if (cmd.runs() and src.decode != null) src.decode.?.vocab else null;
     if (cmd.runs()) {
         if (vocab != null and opt.seed != null) return error.InvalidArguments;
         if (vocab == null and (opt.prompt_ids != null or opt.max_tokens != null)) return error.InvalidArguments;
-        if (opt.attention != null and src.decode == null) return error.InvalidArguments;
+        if (opt.attention != null and src.decode == null and !incremental) return error.InvalidArguments;
     }
 
     const prompt = if (vocab) |n| try parsePrompt(a, opt.prompt_ids orelse "0", n) else &.{};
@@ -234,9 +237,10 @@ fn execute(init: std.process.Init, out: *Writer) !void {
         if (capacity == 0 or capacity > limit or capacity < required) return error.ContextExceeded;
     }
 
-    const sequence = if (prefix != null) try prefixLength(prompt.len, tokens, opt.context) else null;
-    if (sequence) |n| capacity = opt.context orelse n;
-    const compile_options: v2.compiler.Options = .{ .context = capacity, .sequence = sequence };
+    const prefix_length = if (prefix != null) try prefixLength(prompt.len, tokens, opt.context) else null;
+    if (prefix_length) |n| capacity = opt.context orelse n;
+    const sequence = if (incremental) 1 else prefix_length;
+    const compile_options: v2.compiler.Options = .{ .context = capacity, .sequence = sequence, .incremental = incremental };
 
     const dev = try openDevice(a, opt.backend);
     defer dev.deinit();
@@ -269,8 +273,14 @@ fn execute(init: std.process.Init, out: *Writer) !void {
         try out.print("cache_load_ns={d} loaded_entries={d}\n", .{ nowNs() -| start, cache.count() });
     }
     try out.print("format={s} backend={s} compile_ns={d}\n", .{ @tagName(src.format), @tagName(caps.fingerprint.backend), compile_ns });
-    if (cmd.runs() and src.decode != null) {
-        try runDecode(a, init.io, out, dev, &program, &src, &cache, opt, prompt, tokens);
+    if (cmd.runs() and (src.decode != null or incremental)) {
+        const inputs: v2.runtime.SequenceInputs = if (prefix) |graph|
+            .{ .token = graph.token, .position = graph.position, .logits = graph.logits, .vocab = graph.vocab }
+        else blk: {
+            const d = src.decode.?;
+            break :blk .{ .token = d.token, .position = d.position, .logits = d.logits, .vocab = d.vocab };
+        };
+        try runDecode(a, init.io, out, dev, &program, &src, &cache, opt, inputs, prompt, tokens);
     } else {
         const setup_start = nowNs();
         var session = try v2.runtime.Session.init(a, dev, &program, &src, .{ .cache = &cache, .budget_s = opt.budget_s });
@@ -672,18 +682,19 @@ fn runDecode(
     src: *const v2.source.Source,
     cache: *v2.verdict_cache.VerdictCache,
     opt: Options,
+    decode: v2.runtime.SequenceInputs,
     prompt: []const u32,
     tokens: u32,
 ) !void {
-    const decode = src.decode.?;
     const generated = try a.alloc(u32, tokens);
     defer a.free(generated);
     var pp: Timing = .{};
     var tg: Timing = .{};
-    // Reset only logical KV state between runs, not weights or kernel objects.
+    // Reset sequence state between runs, not weights or prepared kernels.
     const setup_start = nowNs();
-    const prefill_chunk: u8 = if (dev.kind() != .cpu and prompt.len > 8) 8 else 0;
+    const prefill_chunk: u8 = if (src.decode != null and dev.kind() != .cpu and prompt.len > 8) 8 else 0;
     var session = try v2.runtime.Session.init(a, dev, program, src, .{
+        .sequence_inputs = if (src.decode == null) decode else null,
         .cache = cache,
         .budget_s = opt.budget_s,
         .prefill_chunk = prefill_chunk,
@@ -692,6 +703,7 @@ fn runDecode(
     });
     defer session.deinit();
     try reportSetup(out, &session, nowNs() -| setup_start);
+    try out.flush();
     const iterations = @as(u64, opt.warmup) + opt.runs;
     var i: u64 = 0;
     while (i < iterations) : (i += 1) {
@@ -702,12 +714,14 @@ fn runDecode(
         try decodeOnce(&session, decode.token, decode.position, prompt, generated, if (measured) &pp else &ignored_pp, if (measured) &tg else &ignored_tg);
     }
     if (opt.logits_out) |path| {
-        const logits = try Logits.init(a, src.graph.values.items[decode.logits]);
+        var desc = program.rewritten.graph.values.items[program.rewritten.value_map[decode.logits]];
+        desc.id = decode.logits;
+        const logits = try Logits.init(a, desc);
         defer logits.deinit(a);
         try logits.download(&session);
         try logits.dump(io, path);
     }
-    try out.print("prompt_tokens={d} prefill_chunk={d} attention={s} runs={d} warmup={d}\nids:", .{
+    try out.print("mode=incremental prompt_tokens={d} prefill_chunk={d} attention={s} runs={d} warmup={d}\nids:", .{
         prompt.len, prefill_chunk, if (session.split_kernels.items.len == 0) "single" else "split-k", opt.runs, opt.warmup,
     });
     for (generated) |id| try out.print(" {d}", .{id});
@@ -716,7 +730,7 @@ fn runDecode(
     try tg.print(out, "tg", true);
 }
 
-fn decodeOnce(session: *v2.runtime.Session, token_id: ValueId, position_id: ValueId, prompt: []const u32, generated: []u32, pp: *Timing, tg: *Timing) !void {
+fn decodeOnce(session: *v2.runtime.Session, token_id: ValueId, position_id: ?ValueId, prompt: []const u32, generated: []u32, pp: *Timing, tg: *Timing) !void {
     const pp_start = nowNs();
     const pp_sample = try session.prefill(prompt);
     generated[0] = try session.greedyToken();
@@ -729,12 +743,14 @@ fn decodeOnce(session: *v2.runtime.Session, token_id: ValueId, position_id: Valu
     }
 }
 
-fn decodeStep(session: *v2.runtime.Session, token_id: ValueId, position_id: ValueId, token: u32, position: u32) !v2.device.SubmitTiming {
+fn decodeStep(session: *v2.runtime.Session, token_id: ValueId, position_id: ?ValueId, token: u32, position: u32) !v2.device.SubmitTiming {
     var bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &bytes, token, .little);
     try session.upload(token_id, &bytes);
-    std.mem.writeInt(u32, &bytes, position, .little);
-    try session.upload(position_id, &bytes);
+    if (position_id) |id| {
+        std.mem.writeInt(u32, &bytes, position, .little);
+        try session.upload(id, &bytes);
+    }
     return session.step();
 }
 

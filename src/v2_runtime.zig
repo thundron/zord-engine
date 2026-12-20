@@ -28,7 +28,10 @@ pub fn openDevice(a: std.mem.Allocator, backend: Backend) !hal.Device {
     return @import("hal/cpu.zig").init(a, host.clock);
 }
 
+pub const SequenceInputs = struct { token: ir.ValueId, position: ?ir.ValueId, logits: ir.ValueId, vocab: u32 };
+
 pub const Options = struct {
+    sequence_inputs: ?SequenceInputs = null,
     cache: ?*verdict.VerdictCache = null,
     budget_s: u32 = 120,
     /// Append a device-side greedy reduction to a decode graph. The original
@@ -115,7 +118,7 @@ const KeyContext = struct {
 const Compiled = struct {
     id: hal.KernelId,
     launch: hal.LaunchConfig,
-    spec: union(enum) { legacy: msl.KernelSpec, codegen: msl.CodegenSpec, factorized_scan: tune.FactorizedScan },
+    spec: union(enum) { legacy: msl.KernelSpec, codegen: msl.CodegenSpec, factorized_scan: tune.FactorizedScan, extra: tune.Extra },
 
     fn legacy(item: tune.Compiled) Compiled {
         return .{ .id = item.id, .launch = item.launch, .spec = .{ .legacy = item.spec } };
@@ -136,9 +139,107 @@ const Compiled = struct {
             .legacy => |spec| (try tune.cpuBindingBytes(spec))[0..compiler.max_bindings].*,
             .codegen => |spec| try tune.codegenBindingBytes(spec),
             .factorized_scan => |spec| try spec.bindingBytes(),
+            .extra => |spec| try spec.bindingBytes(),
         };
     }
 };
+
+const MappedGather = struct {
+    plan: compiler.Kernel.MappedGather,
+    region: pal.MappedRegion,
+    payload: []const u8,
+    tokens: ir.ValueId,
+    output: ir.ValueId,
+    multipliers: []i64,
+    offsets: []i64,
+    moduli: []i64,
+    pad: u32,
+    input: []u32,
+    history: []u32,
+    decoded: []f32,
+
+    fn deinit(self: MappedGather, a: std.mem.Allocator) void {
+        a.free(self.multipliers);
+        a.free(self.offsets);
+        a.free(self.moduli);
+        a.free(self.input);
+        a.free(self.history);
+        a.free(self.decoded);
+        self.region.deinit();
+    }
+
+    fn apply(self: *MappedGather, session: *Session) !void {
+        if (session.next_position == 0 or !session.incremental) @memset(self.history, self.pad);
+        const width = self.plan.width;
+        const heads_per_order = self.plan.heads / (self.plan.order - 1);
+        const bytes = compiler.hpleCodeBytes(self.plan.codec).?;
+        const row_bytes = (width / 128) * (bytes + 2);
+        for (self.input, 0..) |token, t| {
+            var mixed = @as(i64, token) *% self.multipliers[0];
+            var terminated = false;
+            for (self.history, 1..) |previous, lag| {
+                terminated = terminated or previous == self.pad;
+                mixed ^= @as(i64, if (terminated) self.pad else previous) *% self.multipliers[lag];
+                const first = (lag - 1) * heads_per_order;
+                for (first..first + heads_per_order) |head| {
+                    const index: usize = @intCast(@mod(mixed, self.moduli[head]) + self.offsets[head]);
+                    const row = self.payload[index * row_bytes ..][0..row_bytes];
+                    const out = self.decoded[(t * self.plan.heads + head) * width ..][0..width];
+                    decodeHpleRow(self.plan.codec, bytes, row, out);
+                }
+            }
+            @memmove(self.history[1..], self.history[0 .. self.history.len - 1]);
+            self.history[0] = token;
+        }
+        const out = session.addresses[self.output];
+        try session.dev.upload(out.id, out.offset, std.mem.sliceAsBytes(self.decoded));
+    }
+};
+
+fn decodeHpleRow(codec: msl.CodecId, code_bytes: usize, row: []const u8, out: []f32) void {
+    const signs: u128 = 0x5defba75aa0944513a4750183f52a0a3;
+    const centroids: []const f32 = switch (codec) {
+        .hple_2b => &.{ -1.5104, -0.4528, 0.4528, 1.5104 },
+        .hple_2_5b => &.{ -1.8435, -1.0196, -0.3266, 0.3266, 1.0196, 1.8435 },
+        .hple_3b => &.{ -2.1519, -1.3439, -0.7560, -0.2451, 0.2451, 0.7560, 1.3439, 2.1519 },
+        .hple_4b => &.{ -2.7326, -2.0690, -1.6180, -1.2562, -0.9423, -0.6568, -0.3880, -0.1284, 0.1284, 0.3880, 0.6568, 0.9423, 1.2562, 1.6180, 2.0690, 2.7326 },
+        else => unreachable,
+    };
+    const n = out.len / 128;
+    for (0..n) |block| {
+        const codes = row[block * code_bytes ..][0..code_bytes];
+        const scale: f16 = @bitCast(std.mem.readInt(u16, row[n * code_bytes + 2 * block ..][0..2], .little));
+        const values = out[block * 128 ..][0..128];
+        for (values, 0..) |*val, i| {
+            const code = switch (codec) {
+                .hple_2b => (codes[i / 4] >> @as(u3, @intCast((i % 4) * 2))) & 3,
+                .hple_2_5b => (@min(codes[i / 3], 215) / @as(u8, switch (i % 3) {
+                    0 => 1,
+                    1 => 6,
+                    else => 36,
+                })) % 6,
+                .hple_3b => (std.mem.readInt(u24, codes[(i / 8) * 3 ..][0..3], .little) >> @as(u5, @intCast((i % 8) * 3))) & 7,
+                .hple_4b => (codes[i / 2] >> @as(u3, @intCast((i % 2) * 4))) & 15,
+                else => unreachable,
+            };
+            val.* = centroids[code];
+        }
+        var span: usize = 1;
+        while (span < 128) : (span *= 2) {
+            var base: usize = 0;
+            while (base < 128) : (base += 2 * span) for (base..base + span) |i| {
+                const x = values[i];
+                const y = values[i + span];
+                values[i] = x + y;
+                values[i + span] = x - y;
+            };
+        }
+        for (values, 0..) |*val, i| {
+            const sign: f32 = if (signs & (@as(u128, 1) << @as(u7, @intCast(i))) != 0) 1 else -1;
+            val.* = (val.* * (1 / @sqrt(@as(f32, 128))) * sign) * @as(f32, scale);
+        }
+    }
+}
 
 pub const Session = struct {
     const A = std.mem.Allocator;
@@ -146,8 +247,10 @@ pub const Session = struct {
     dev: hal.Device,
     program: *const compiler.Program,
     owned_buffers: std.ArrayList(hal.BufferId) = .empty,
+    fixed_states: std.ArrayList(struct { id: hal.BufferId, bytes: u64 }) = .empty,
     kernels: std.ArrayList(Compiled) = .empty,
     split_kernels: std.ArrayList(hal.KernelId) = .empty,
+    mapped_gathers: std.ArrayList(MappedGather) = .empty,
     addresses: []Address,
     args: []Args,
     dispatches: []hal.DispatchDesc,
@@ -157,10 +260,14 @@ pub const Session = struct {
     prepared: ?hal.GraphId = null,
     greedy_output: ?hal.BufferId = null,
     prefill_plan: ?Prefill = null,
+    stream_prefill: ?struct { dispatches: []hal.DispatchDesc, prepared: ?hal.GraphId } = null,
     prefill_chunk: u8 = 0,
     position: ?ir.ValueId = null,
     next_position: u64 = 0,
     successful_step: bool = false,
+    clear_fixed_state: bool = true,
+    incremental: bool = false,
+    failed_step: bool = false,
     token: ?ir.ValueId = null,
     vocab: u32 = 0,
     tuning: tune.Stats = .{},
@@ -188,28 +295,37 @@ pub const Session = struct {
         @memset(position_inputs, false);
         var self: Session = .{ .allocator = a, .dev = dev, .program = program, .addresses = addresses, .args = args, .dispatches = dispatches, .present = present, .position_inputs = position_inputs };
         errdefer self.destroyDeviceObjects();
-        if (source.decode) |d| {
+        if (program.incremental != (options.sequence_inputs != null) or (program.incremental and source.decode != null)) return error.InvalidDecodeBindings;
+        self.incremental = program.incremental;
+        const inputs: ?SequenceInputs = options.sequence_inputs orelse if (source.decode) |d| .{ .token = d.token, .position = d.position, .logits = d.logits, .vocab = d.vocab } else null;
+        if (inputs) |d| {
             const tok = try self.translate(d.token);
-            const pos = try self.translate(d.position);
             const logits = try self.translate(d.logits);
-            if (tok == pos or d.vocab == 0 or program.bytes[tok] != 4 or program.bytes[pos] != 4 or program.bytes[logits] != 4 * @as(u64, d.vocab) or
-                g.values.items[tok].dtype != .u32 or g.values.items[pos].dtype != .u32 or g.values.items[logits].dtype != .f32 or
-                std.mem.findScalar(ir.ValueId, g.graph_inputs.items, tok) == null or std.mem.findScalar(ir.ValueId, g.graph_inputs.items, pos) == null or
+            if (d.vocab == 0 or program.bytes[tok] != 4 or program.bytes[logits] != 4 * @as(u64, d.vocab) or
+                g.values.items[tok].dtype != .u32 or g.values.items[logits].dtype != .f32 or
+                std.mem.findScalar(ir.ValueId, g.graph_inputs.items, tok) == null or
                 std.mem.findScalar(ir.ValueId, g.graph_outputs.items, logits) == null) return error.InvalidDecodeBindings;
+            if (d.position) |original| {
+                const pos = try self.translate(original);
+                if (tok == pos or program.bytes[pos] != 4 or g.values.items[pos].dtype != .u32 or
+                    std.mem.findScalar(ir.ValueId, g.graph_inputs.items, pos) == null) return error.InvalidDecodeBindings;
+                self.position = pos;
+                self.position_inputs[pos] = true;
+            }
             self.token = tok;
-            self.position = pos;
             self.vocab = d.vocab;
         }
         self.prefill_chunk = options.prefill_chunk;
-        if (self.prefill_chunk != 0 and (self.token == null or g.graph_inputs.items.len != 2)) return error.UnsupportedPrefillGraph;
+        if (self.prefill_chunk != 0 and (self.token == null or self.position == null or g.graph_inputs.items.len != 2 or options.sequence_inputs != null)) return error.UnsupportedPrefillGraph;
         try self.bindValues(source);
         var tuner = tune.Tuner.init(a, dev, program.device_caps, options.cache, options.budget_s);
         try self.makeBatch(&tuner, command_capacity);
         if (options.greedy) {
-            const decode = source.decode orelse return error.NotDecodeGraph;
+            const decode = inputs orelse return error.NotDecodeGraph;
             try self.appendGreedy(try self.translate(decode.logits), decode.vocab);
         }
         if (self.prefill_chunk != 0) self.prefill_plan = try self.makePrefill();
+        if (self.incremental) try self.makeStreamPrefill();
         if (self.dispatch_count != 0) {
             if (self.token != null and options.split_decode) self.prepared = try self.prepareSplitDecode();
             if (self.prepared == null) self.prepared = try dev.prepareBatch(self.dispatches[0..self.dispatch_count]);
@@ -230,12 +346,19 @@ pub const Session = struct {
 
     fn destroyDeviceObjects(self: *Session) void {
         if (self.prefill_plan) |*plan| plan.deinit(self.allocator, self.dev);
+        if (self.stream_prefill) |plan| {
+            if (plan.prepared) |id| self.dev.destroyPrepared(id);
+            self.allocator.free(plan.dispatches);
+        }
         if (self.prepared) |id| self.dev.destroyPrepared(id);
         for (self.kernels.items) |k| self.dev.destroyKernel(k.id);
         for (self.split_kernels.items) |id| self.dev.destroyKernel(id);
         for (self.owned_buffers.items) |id| self.dev.freeBuffer(id);
+        for (self.mapped_gathers.items) |gather| gather.deinit(self.allocator);
+        self.mapped_gathers.deinit(self.allocator);
         self.kernels.deinit(self.allocator);
         self.split_kernels.deinit(self.allocator);
+        self.fixed_states.deinit(self.allocator);
         self.owned_buffers.deinit(self.allocator);
     }
 
@@ -261,7 +384,11 @@ pub const Session = struct {
             if (alias != null) continue;
             if (slot) |s| {
                 const entry = try states.getOrPut(a, s);
-                if (!entry.found_existing) entry.value_ptr.* = .{ .id = try self.allocBuffer(bytes, .device_local) };
+                if (!entry.found_existing) {
+                    const id = try self.allocBuffer(bytes, .device_local);
+                    entry.value_ptr.* = .{ .id = id };
+                    if (v.shape.rank == 1) try self.fixed_states.append(a, .{ .id = id, .bytes = bytes });
+                }
                 self.addresses[v.id] = entry.value_ptr.*;
             } else if (p.scratch.range(v.id)) |range| {
                 self.addresses[v.id] = .{
@@ -307,6 +434,7 @@ pub const Session = struct {
         for (source.bindings, map) |binding, id| {
             if (id == ir.invalid_id) continue;
             const desc = g.values.items[id];
+            if (desc.kind == .weight and p.bytes[id] == 0) continue; // mapped HPLE table
             switch (p.weight_layouts[id]) {
                 .native => {},
                 .nvfp4_scale => |scale| {
@@ -341,8 +469,78 @@ pub const Session = struct {
                     }
                     try self.padWeight(id);
                 },
+                .packed_ranges => |ranges| {
+                    if (desc.kind != .weight or desc.dtype != .u8) return error.BindingSizeMismatch;
+                    const address = self.addresses[id];
+                    var dst: u64 = 0;
+                    for (ranges) |r| {
+                        if (r.bytes == 0 or r.bytes % 4 != 0 or r.bytes > p.bytes[id] - dst) return error.BindingSizeMismatch;
+                        const file = try openRange(r, source.paths, files);
+                        var read: u64 = 0;
+                        while (read < r.bytes) {
+                            const n: usize = @intCast(@min(chunk.len, r.bytes - read));
+                            try platform.io.preadAll(file, r.offset + read, chunk[0..n]);
+                            try device.upload(address.id, address.offset + dst + read, chunk[0..n]);
+                            read += n;
+                        }
+                        dst += r.bytes;
+                    }
+                    if (dst != p.bytes[id]) return error.BindingSizeMismatch;
+                },
             }
         }
+        for (p.kernels) |maybe| if (maybe) |kernel| {
+            if (kernel.mapped_gather) |plan| try self.bindMappedGather(plan, kernel.slots, source, source_ids, files);
+        };
+    }
+
+    fn bindMappedGather(self: *Session, p: compiler.Kernel.MappedGather, slots: [compiler.max_bindings]ir.ValueId, source: *const model.Source, source_ids: []const ir.ValueId, files: []?pal.FileHandle) !void {
+        const a = self.allocator;
+        const table = source_ids[slots[1]];
+        if (table == ir.invalid_id or source.bindings[table] != .file_range) return error.MissingHple;
+        const range = source.bindings[table].file_range;
+        const row_bytes = @as(u64, p.width / 128) * (compiler.hpleCodeBytes(p.codec).? + 2);
+        if (range.bytes != try std.math.mul(u64, p.rows, row_bytes)) return error.InvalidHpleLayout;
+        const region = try source.mapShard(range.shard);
+        errdefer region.deinit();
+        const payload = try range.slice(region);
+        const multipliers = try a.alloc(i64, p.order);
+        errdefer a.free(multipliers);
+        const offsets = try a.alloc(i64, p.heads);
+        errdefer a.free(offsets);
+        const moduli = try a.alloc(i64, p.heads);
+        errdefer a.free(moduli);
+        var pad: u32 = undefined;
+        const coefficients = [_][]u8{ std.mem.sliceAsBytes(multipliers), std.mem.sliceAsBytes(offsets), std.mem.sliceAsBytes(moduli), std.mem.asBytes(&pad) };
+        for (coefficients, slots[3..7]) |dst, value| {
+            const from = source_ids[value];
+            if (from == ir.invalid_id) return error.MissingWeightBinding;
+            const reader = try BindingReader.init(source.bindings[from], dst.len, source.paths, files);
+            try reader.read(0, dst);
+        }
+        for (offsets, moduli) |off, modulus| {
+            if (off < 0 or off >= p.rows or modulus <= 0 or modulus > @as(i64, p.rows) - off) return error.InvalidHpleIndexShape;
+        }
+        const input = try a.alloc(u32, p.steps);
+        errdefer a.free(input);
+        const history = try a.alloc(u32, p.order - 1);
+        errdefer a.free(history);
+        const decoded = try a.alloc(f32, self.program.bytes[slots[0]] / 4);
+        errdefer a.free(decoded);
+        try self.mapped_gathers.append(a, .{
+            .plan = p,
+            .region = region,
+            .payload = payload,
+            .tokens = slots[2],
+            .output = slots[0],
+            .multipliers = multipliers,
+            .offsets = offsets,
+            .moduli = moduli,
+            .pad = pad,
+            .input = input,
+            .history = history,
+            .decoded = decoded,
+        });
     }
 
     fn openRange(r: model.FileRange, paths: []const []const u8, files: []?pal.FileHandle) !pal.FileHandle {
@@ -362,6 +560,7 @@ pub const Session = struct {
         fn init(binding: model.Binding, expected: u64, paths: []const []const u8, files: []?pal.FileHandle) !BindingReader {
             return switch (binding) {
                 .none => error.MissingWeightBinding,
+                .packed_ranges => error.NonContiguousBinding,
                 .inline_bytes => |data| if (data.len != expected) error.BindingSizeMismatch else .{ .bytes = data },
                 .file_range => |r| if (r.bytes != expected) error.BindingSizeMismatch else .{ .file = .{ .handle = try openRange(r, paths, files), .offset = r.offset } },
             };
@@ -466,6 +665,7 @@ pub const Session = struct {
                 for (s.wait_for) |prior| seen[s.node] = @max(seen[s.node], seen[prior]);
                 continue;
             };
+            if (kernel.mapped_gather != null) continue;
             if (n.op == .state_write) {
                 const pos = n.inputs[2];
                 if (g.values.items[pos].kind != .input or std.mem.findScalar(ir.ValueId, g.graph_inputs.items, pos) == null) return error.UnsupportedStatePosition;
@@ -515,7 +715,40 @@ pub const Session = struct {
         }
     }
 
+    fn makeStreamPrefill(self: *Session) !void {
+        const a = self.allocator;
+        const p = self.program;
+        const live = try compiler.prefillLive(a, p);
+        defer a.free(live);
+        var list: std.ArrayList(hal.DispatchDesc) = .empty;
+        defer list.deinit(a);
+        var i: usize = 0;
+        var barrier = false;
+        for (p.scratch.steps) |step_desc| {
+            const kernel = p.kernels[step_desc.node] orelse continue;
+            if (kernel.mapped_gather != null) continue;
+            var desc = self.dispatches[i];
+            i += 1;
+            barrier = barrier or desc.barrier_before;
+            if (live[step_desc.node]) {
+                desc.barrier_before = barrier;
+                barrier = false;
+                try list.append(a, desc);
+            }
+        }
+        const dispatches = try list.toOwnedSlice(a);
+        errdefer a.free(dispatches);
+        self.stream_prefill = .{
+            .dispatches = dispatches,
+            .prepared = if (dispatches.len != 0) try self.dev.prepareBatch(dispatches) else null,
+        };
+    }
+
     fn compileNode(self: *Session, tuner: *tune.Tuner, kernel: compiler.Kernel) !Compiled {
+        if (kernel.extra) |p| {
+            const item = try tune.compileExtra(self.allocator, self.dev, self.program.device_caps, p);
+            return .{ .id = item.id, .launch = item.launch, .spec = .{ .extra = p } };
+        }
         if (kernel.factorized_scan) |p| {
             const item = try tune.compileFactorizedScan(self.allocator, self.dev, self.program.device_caps, p);
             return .{ .id = item.id, .launch = item.launch, .spec = .{ .factorized_scan = p } };
@@ -553,6 +786,7 @@ pub const Session = struct {
         var arg_index: usize = 0;
         for (p.scratch.steps) |step_desc| {
             const kernel = p.kernels[step_desc.node] orelse continue;
+            if (kernel.mapped_gather != null) continue;
             const base = self.dispatches[base_index];
             base_index += 1;
             const spec = kernel.effectiveSpec();
@@ -779,7 +1013,14 @@ pub const Session = struct {
         }
         const address = self.addresses[id];
         try self.dev.upload(address.id, address.offset, bytes);
+        self.mirrorGatherInput(id, bytes);
         self.present[id] = true;
+    }
+
+    fn mirrorGatherInput(self: *Session, id: ir.ValueId, bytes: []const u8) void {
+        for (self.mapped_gathers.items) |*gather| {
+            if (gather.tokens == id) @memcpy(std.mem.sliceAsBytes(gather.input), bytes);
+        }
     }
 
     pub fn download(self: *const Session, original: ir.ValueId, dst: []u8) !void {
@@ -792,10 +1033,34 @@ pub const Session = struct {
     }
 
     pub fn step(self: *Session) !hal.SubmitTiming {
+        return self.stepInternal(true);
+    }
+
+    fn stepInternal(self: *Session, result: bool) !hal.SubmitTiming {
+        if (self.failed_step) return error.ResetRequired;
+        if (self.token != null and self.next_position >= self.program.context) return error.ContextExceeded;
         for (self.program.rewritten.graph.graph_inputs.items) |id| if (!self.present[id]) return error.MissingInput;
         self.successful_step = false;
-        const timing = if (self.prepared) |id| try self.dev.submitPrepared(id) else try self.dev.submitBatch(self.dispatches[0..self.dispatch_count]);
-        self.successful_step = true;
+        errdefer if (self.incremental) {
+            self.failed_step = true;
+        };
+        if (self.clear_fixed_state) {
+            const zeros: [64 * 1024]u8 = @splat(0);
+            for (self.fixed_states.items) |state| {
+                var offset: u64 = 0;
+                while (offset < state.bytes) : (offset += zeros.len) {
+                    const size: usize = @intCast(@min(zeros.len, state.bytes - offset));
+                    try self.dev.upload(state.id, offset, zeros[0..size]);
+                }
+            }
+            self.clear_fixed_state = false;
+        }
+        for (self.mapped_gathers.items) |*gather| try gather.apply(self);
+        const timing = if (!result and self.stream_prefill != null) blk: {
+            const plan = self.stream_prefill.?;
+            break :blk if (plan.prepared) |id| try self.dev.submitPrepared(id) else try self.dev.submitBatch(plan.dispatches);
+        } else if (self.prepared) |id| try self.dev.submitPrepared(id) else try self.dev.submitBatch(self.dispatches[0..self.dispatch_count]);
+        self.successful_step = result;
         self.next_position += 1;
         for (self.position_inputs, self.present) |is_position, *present| {
             if (is_position) present.* = false;
@@ -809,8 +1074,9 @@ pub const Session = struct {
     /// touching state. As with step(), reset after a device execution error.
     pub fn prefill(self: *Session, tokens: []const u32) !hal.SubmitTiming {
         const tok = self.token orelse return error.NotDecodeGraph;
-        const pos = self.position orelse return error.NotDecodeGraph;
-        if (self.program.rewritten.graph.graph_inputs.items.len != 2) return error.UnsupportedPrefillGraph;
+        const pos = self.position;
+        if (self.failed_step) return error.ResetRequired;
+        if (self.program.rewritten.graph.graph_inputs.items.len != 1 + @as(usize, @intFromBool(pos != null))) return error.UnsupportedPrefillGraph;
         if (tokens.len == 0) return error.EmptyPrompt;
         if (tokens.len > self.program.context -| self.next_position) return error.ContextExceeded;
         for (tokens) |token| if (token >= self.vocab) return error.TokenOutOfRange;
@@ -821,7 +1087,7 @@ pub const Session = struct {
                 self.successful_step = false;
                 for (tokens[start..][0..self.prefill_chunk], 0..) |token, row| {
                     try self.uploadWord(tok, @intCast(row), token);
-                    try self.uploadWord(pos, @intCast(row), @intCast(self.next_position + row));
+                    try self.uploadWord(pos.?, @intCast(row), @intCast(self.next_position + row));
                 }
                 const timing = if (plan.prepared) |id| try self.dev.submitPrepared(id) else try self.dev.submitBatch(plan.dispatches[0..plan.used]);
                 total.gpu_ns +|= timing.gpu_ns;
@@ -829,12 +1095,14 @@ pub const Session = struct {
                 self.next_position += self.prefill_chunk;
             }
         }
-        for (tokens[start..]) |token| {
+        for (tokens[start..], start..) |token, i| {
             try self.uploadWord(tok, 0, token);
-            try self.uploadWord(pos, 0, @intCast(self.next_position));
+            if (pos) |id| {
+                try self.uploadWord(id, 0, @intCast(self.next_position));
+                self.present[id] = true;
+            }
             self.present[tok] = true;
-            self.present[pos] = true;
-            const timing = try self.step();
+            const timing = try self.stepInternal(self.stream_prefill == null or i + 1 == tokens.len);
             total.gpu_ns +|= timing.gpu_ns;
             total.host_ns +|= timing.host_ns;
         }
@@ -846,13 +1114,17 @@ pub const Session = struct {
         var bytes: [4]u8 = undefined;
         std.mem.writeInt(u32, &bytes, word, .little);
         try self.dev.upload(address.id, address.at(row), &bytes);
+        if (row == 0) self.mirrorGatherInput(id, &bytes);
     }
 
     /// Logical reset: subsequent writes reinitialize the visible prefix before
-    /// attention can read it. No device reallocation or buffer clear is needed.
+    /// attention can read it. Fixed-window and recurrent state are cleared on
+    /// the first step of the new sequence. No device reallocation is needed.
     pub fn reset(self: *Session) void {
         self.next_position = 0;
         self.successful_step = false;
+        self.clear_fixed_state = true;
+        self.failed_step = false;
         @memset(self.present, false);
     }
 };
