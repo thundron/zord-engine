@@ -24,8 +24,10 @@ pub const Buffers = struct {
     values: []const f32 = &.{},
     /// Packed weights, including slot-1 tensor decode and non-f32 gather_rows.
     weights: []const u8 = &.{},
-    /// SDPA K/V [token,kv_head,dim], packed little-endian even for f32.
-    /// The legacy sdpa_decode tag still reads rhs and values as f32 slices.
+    /// Packed output backing for a compact cache_append.
+    packed_out: []u8 = &.{},
+    /// SDPA K/V [token,kv_head,dim], packed little-endian. For f32
+    /// sdpa_decode continues to take rhs and values as native f32 slices.
     packed_k: []const u8 = &.{},
     packed_v: []const u8 = &.{},
     /// Gather/expert indices, raw i32 scatter indices, or a cache position.
@@ -453,9 +455,14 @@ pub fn runCodegen(spec: CodegenSpec, b: Buffers) Error!void {
                 break :blk @min(b.indices[0], p.tokens - 1) + 1;
             } else if (p.runtime_visible) @min(p.keyCount(), b.visible orelse return error.InvalidShape) else p.keyCount();
             const kv_rows = @as(usize, keys) * p.kv_heads;
-            if (b.input.len < @as(usize, p.q_heads) * p.head_dim or
-                b.rhs.len < kv_rows * p.head_dim or b.values.len < kv_rows * p.valueWidth()) return error.InvalidBufferSize;
-            sdpa(p, b, keys);
+            if (b.input.len < @as(usize, p.q_heads) * p.head_dim) return error.InvalidBufferSize;
+            if (p.kv_dtype == .f32) {
+                if (b.rhs.len < kv_rows * p.head_dim or b.values.len < kv_rows * p.valueWidth()) return error.InvalidBufferSize;
+                sdpa(null, p, b, keys);
+            } else {
+                if (b.packed_k.len < kv_rows * p.head_dim * 2 or b.packed_v.len < kv_rows * p.valueWidth() * 2) return error.InvalidBufferSize;
+                if (p.kv_dtype == .f16) sdpa(.f16, p, b, keys) else sdpa(.bf16, p, b, keys);
+            }
         },
         .gather => |p| {
             if (b.input.len < @as(usize, p.rows) * p.width or b.indices.len < p.count) return error.InvalidBufferSize;
@@ -490,6 +497,19 @@ fn tensor(t: contract.Tensor, b: Buffers, n: usize) Error!void {
     if (t == .copy and b.input_u32.len != 0) {
         if (b.input_u32.len < n or b.out_indices.len < n) return error.InvalidBufferSize;
         @memcpy(b.out_indices[0..n], b.input_u32[0..n]);
+        return;
+    }
+    if (t == .cache_append and t.cache_append.dtype != .f32) {
+        const p = t.cache_append;
+        if (b.packed_out.len < n * 2 or b.input.len < try p.inputLen() or b.indices.len == 0) return error.InvalidBufferSize;
+        const first: usize = b.indices[0] % p.capacity;
+        for (0..p.rows) |row| {
+            const base = (first + row) % p.capacity * p.width * 2;
+            for (b.input[row * p.input_stride ..][0..p.width], 0..) |x, i| {
+                const bits: u16 = if (p.dtype == .f16) @bitCast(@as(f16, @floatCast(x))) else @truncate(@as(u32, @bitCast(roundBf16(x))) >> 16);
+                std.mem.writeInt(u16, b.packed_out[base + 2 * i ..][0..2], bits, .little);
+            }
+        }
         return;
     }
     if (b.out.len < n) return error.InvalidBufferSize;
@@ -572,9 +592,12 @@ fn tensor(t: contract.Tensor, b: Buffers, n: usize) Error!void {
             tensorReduce(p, b, op == .reduce_max);
         },
         .cache_append => |p| {
-            if (b.input.len < p.width or b.indices.len == 0) return error.InvalidBufferSize;
-            const base = @as(usize, b.indices[0] % p.capacity) * p.width;
-            @memcpy(b.out[base..][0..p.width], b.input[0..p.width]);
+            if (b.input.len < try p.inputLen() or b.indices.len == 0) return error.InvalidBufferSize;
+            const first: usize = b.indices[0] % p.capacity;
+            for (0..p.rows) |row| {
+                const base = (first + row) % p.capacity * p.width;
+                @memcpy(b.out[base..][0..p.width], b.input[row * p.input_stride ..][0..p.width]);
+            }
         },
     }
 }
@@ -1670,7 +1693,7 @@ fn attentionCombine(p: contract.Attention, b: Buffers, heads: usize) void {
     }
 }
 
-fn sdpa(p: contract.Sdpa, b: Buffers, keys: u32) void {
+fn sdpa(comptime codec: ?CodecId, p: contract.Sdpa, b: Buffers, keys: u32) void {
     if (keys == 0) {
         @memset(b.out[0 .. @as(usize, p.q_heads) * p.valueWidth()], 0);
         return;
@@ -1688,16 +1711,16 @@ fn sdpa(p: contract.Sdpa, b: Buffers, keys: u32) void {
         var top = -std.math.inf(f32);
         for (first..keys) |t| {
             const row = t * p.kv_heads + h / heads_per_kv;
-            const k = b.rhs[row * dim ..][0..dim];
-            const v = b.values[row * dv ..][0..dv];
-            const score = dot(q, k) * scale;
+            const score = scale * if (codec) |c|
+                weightDot(c, q, b.packed_k[row * dim * 2 ..][0 .. dim * 2], 0, dim)
+            else
+                dot(q, b.rhs[row * dim ..][0..dim]);
             const next = @max(top, score);
             const old = if (t == first) 0 else @exp(top - next);
             const w = @exp(score - next);
             den = @mulAdd(f32, den, old, w);
-            var j: usize = 0;
-            while (dv - j >= lanes) : (j += lanes) store(acc, j, @mulAdd(Vec, broadcast(w), load(v, j), load(acc, j) * broadcast(old)));
-            while (j < dv) : (j += 1) acc[j] = @mulAdd(f32, w, v[j], acc[j] * old);
+            const v = if (codec != null) b.packed_v[row * dv * 2 ..][0 .. dv * 2] else b.values[row * dv ..][0..dv];
+            attentionAccumulate(codec, acc, v, old, w);
             top = next;
         }
         var j: usize = 0;

@@ -272,6 +272,7 @@ pub const Session = struct {
     prepared: ?hal.GraphId = null,
     greedy_output: ?hal.BufferId = null,
     prefill_plan: ?Prefill = null,
+    prefill_tail: ?struct { rows: u8, plan: Prefill } = null,
     stream_prefill: ?struct { dispatches: []hal.DispatchDesc, prepared: ?hal.GraphId } = null,
     prefill_chunk: u8 = 0,
     lazy_prefill: bool = false,
@@ -357,7 +358,7 @@ pub const Session = struct {
             const decode = inputs orelse return error.NotDecodeGraph;
             try self.appendGreedy(try self.translate(decode.logits), decode.vocab);
         }
-        if (self.prefill_chunk != 0 and !self.lazy_prefill) self.prefill_plan = try self.makePrefill();
+        if (self.prefill_chunk != 0 and !self.lazy_prefill) self.prefill_plan = try self.makePrefill(self.prefill_chunk);
         if (self.incremental) try self.makeStreamPrefill();
         if (self.dispatch_count != 0 or self.device_gathers.items.len != 0) {
             if (self.token != null and options.split_decode) self.prepared = try self.prepareSplitDecode();
@@ -379,6 +380,7 @@ pub const Session = struct {
 
     fn destroyDeviceObjects(self: *Session) void {
         if (self.prefill_plan) |*plan| plan.deinit(self.allocator, self.dev);
+        if (self.prefill_tail) |*tail| tail.plan.deinit(self.allocator, self.dev);
         if (self.stream_prefill) |plan| {
             if (plan.prepared) |id| self.dev.destroyPrepared(id);
             self.allocator.free(plan.dispatches);
@@ -1122,10 +1124,13 @@ pub const Session = struct {
         return extra;
     }
 
-    fn makePrefill(self: *Session) !Prefill {
+    fn makePrefill(self: *Session, rows: u8) !Prefill {
         const a = self.allocator;
         const p = self.program;
-        const rows = self.prefill_chunk;
+        std.debug.assert(rows != 0 and rows <= self.prefill_chunk);
+        // Narrow Vulkan slabs benefit from replaying the single-token
+        // auxiliary kernels. Reserve bulk cache/attention/RMS for wide slabs.
+        const batch_aux = rows >= if (self.dev.kind() == .vulkan) @as(u8, 24) else 16;
         const live = try compiler.prefillLive(a, p);
         defer a.free(live);
         // A KV slot is written at distinct positions and each reader sees
@@ -1228,6 +1233,84 @@ pub const Session = struct {
                     continue;
                 }
             };
+            if (batch_aux and (self.dev.kind() == .metal or self.dev.kind() == .vulkan)) append: {
+                var spec = kernel.effectiveSpec();
+                if (spec != .tensor or spec.tensor != .cache_append) break :append;
+                const cache = &spec.tensor.cache_append;
+                cache.rows = rows;
+                cache.input_stride = std.math.cast(u32, self.addresses[kernel.slots[1]].stride / 4) orelse break :append;
+                _ = spec.outputLen() catch break :append;
+                var key = kernel.key;
+                var hash = std.hash.Fnv1a_64.init();
+                std.hash.autoHash(&hash, key.variant_hash);
+                std.hash.autoHash(&hash, cache.*);
+                key.variant_hash = hash.final();
+                const entry = try compiled.getOrPut(a, key);
+                if (!entry.found_existing) {
+                    try plan.kernels.ensureUnusedCapacity(a, 1);
+                    // The runtime has already checked that every position in
+                    // this slab is consecutive and writes its own cache row.
+                    entry.value_ptr.* = try tune.compileKernel(a, self.dev, p.device_caps, .{ .tensor = spec.tensor });
+                    plan.kernels.appendAssumeCapacity(entry.value_ptr.id);
+                }
+                const obj = entry.value_ptr.*;
+                plan.dispatches[plan.used] = .{ .kernel = obj.id, .buffers = base.buffers, .offsets = base.offsets, .launch = obj.launch, .barrier_before = barrier };
+                plan.used += 1;
+                continue;
+            }
+            if (kernel.codegen) |spec| if (spec == .sdpa_decode and batch_aux) attention: {
+                // Both cache append producers have published the slab. Each
+                // query uses its own absolute position, masking future rows.
+                const stride = struct {
+                    fn get(session: *const Session, id: ir.ValueId) ?u32 {
+                        if (id == ir.invalid_id) return null;
+                        return std.math.cast(u32, session.addresses[id].stride / 4);
+                    }
+                }.get;
+                const batching: tune.PrefillQueries = .{
+                    .rows = rows,
+                    .query = stride(self, kernel.slots[1]) orelse break :attention,
+                    .out = stride(self, kernel.slots[0]) orelse break :attention,
+                    .position = stride(self, kernel.slots[4]) orelse break :attention,
+                };
+                var key = kernel.key;
+                var hash = std.hash.Fnv1a_64.init();
+                std.hash.autoHash(&hash, key.variant_hash);
+                std.hash.autoHash(&hash, batching);
+                key.variant_hash = hash.final();
+                const obj = compiled.get(key) orelse blk: {
+                    try plan.kernels.ensureUnusedCapacity(a, 1);
+                    try compiled.ensureUnusedCapacity(a, 1);
+                    const item = (try tune.compilePrefillQueries(a, self.dev, p.device_caps, spec, batching)) orelse break :attention;
+                    plan.kernels.appendAssumeCapacity(item.id);
+                    const result: tune.Compiled = .{ .id = item.id, .spec = .{ .sdpa_decode = spec.sdpa_decode }, .launch = item.launch };
+                    compiled.putAssumeCapacity(key, result);
+                    break :blk result;
+                };
+                plan.dispatches[plan.used] = .{ .kernel = obj.id, .buffers = base.buffers, .offsets = base.offsets, .launch = obj.launch, .barrier_before = barrier };
+                plan.used += 1;
+                continue;
+            };
+            if (batch_aux and (self.dev.kind() == .metal or self.dev.kind() == .vulkan)) if (kernel.expression) |expr| rms: {
+                if (expr != .weighted_rms) break :rms;
+                var op = expr.weighted_rms;
+                const stride = @as(u64, op.width) * op.rows * 4;
+                if (self.addresses[kernel.slots[0]].stride != stride or self.addresses[kernel.slots[1]].stride != stride or
+                    (op.gain_period != 0 and stride / 4 % op.gain_period != 0)) break :rms;
+                for (kernel.slots[2..5]) |id| if (id != ir.invalid_id and self.addresses[id].stride != 0) break :rms;
+                op.rows = try std.math.mul(u32, op.rows, rows);
+                if (op.rows > 65535) break :rms;
+                const entry = try compiled.getOrPut(a, kernel.key);
+                if (!entry.found_existing) {
+                    try plan.kernels.ensureUnusedCapacity(a, 1);
+                    entry.value_ptr.* = try self.compileExpression(kernel.spec, .{ .weighted_rms = op });
+                    plan.kernels.appendAssumeCapacity(entry.value_ptr.id);
+                }
+                const obj = entry.value_ptr.*;
+                plan.dispatches[plan.used] = .{ .kernel = obj.id, .buffers = base.buffers, .offsets = base.offsets, .launch = obj.launch, .barrier_before = barrier };
+                plan.used += 1;
+                continue;
+            };
             if (try self.prefillExtra(kernel, rows)) |op| {
                 var key = kernel.key;
                 var hash = std.hash.Fnv1a_64.init();
@@ -1264,7 +1347,7 @@ pub const Session = struct {
             };
             if (try compiler.prefillMatmul(p, kernel, rows)) |spec| gemm: {
                 if (self.dev.kind() == .vulkan and @import("core/quant_codec.zig").exl3Rate(spec.matmul_tiled.codec_id) == null and
-                    tune.vulkanPrefillMatmulDispatch(spec, p.device_caps) == null) break :gemm;
+                    !tune.hasVulkanPrefillMatmul(spec, p.device_caps)) break :gemm;
                 const entry = try compiled.getOrPut(a, kernel.key);
                 if (!entry.found_existing) {
                     try plan.kernels.ensureUnusedCapacity(a, 1);
@@ -1429,6 +1512,49 @@ pub const Session = struct {
         self.clear_fixed_state = false;
     }
 
+    /// Prepare a state-only remainder without adding dummy tokens or doing
+    /// up to a full chunk of decode steps. Benchmarks call this before timing.
+    pub fn preparePrefill(self: *Session, len: usize) !void {
+        if (self.prefill_chunk == 0 or len == 0) return;
+        if (self.lazy_prefill and len > self.prefill_chunk) {
+            self.prefill_plan = self.makePrefill(self.prefill_chunk) catch |err| switch (err) {
+                error.UnsupportedPrefillGraph => null,
+                else => return err,
+            };
+            self.lazy_prefill = false;
+        }
+        if (self.prefill_plan == null or self.prefill_chunk < 32) return;
+        const rows: u8 = @intCast((len - 1) % self.prefill_chunk);
+        if (rows < 16) return;
+        if (self.prefill_tail) |*tail| {
+            if (tail.rows == rows) return;
+            tail.plan.deinit(self.allocator, self.dev);
+            self.prefill_tail = null;
+        }
+        // Tail plans are an optimization; unusual lengths may not be
+        // supported by all the full-chunk graph's specializations.
+        const plan = self.makePrefill(rows) catch |err| switch (err) {
+            error.UnsupportedPrefillGraph => return,
+            else => return err,
+        };
+        self.prefill_tail = .{ .rows = rows, .plan = plan };
+    }
+
+    fn runPrefillSlab(self: *Session, plan: *const Prefill, tokens: []const u32) !hal.SubmitTiming {
+        errdefer if (self.incremental) {
+            self.failed_step = true;
+        };
+        try self.clearFixedStates();
+        self.successful_step = false;
+        for (tokens, 0..) |token, row| {
+            try self.uploadWord(self.token.?, @intCast(row), token);
+            if (self.position) |pos| try self.uploadWord(pos, @intCast(row), @intCast(self.next_position + row));
+        }
+        const timing = if (plan.prepared) |id| try self.dev.submitPrepared(id) else try self.dev.submitBatch(plan.dispatches[0..plan.used]);
+        self.next_position += @intCast(tokens.len);
+        return timing;
+    }
+
     /// Consume a known prompt, leaving logits (and optionally greedy ID) for
     /// the last token. Replays state-only tiles for the prefix; a short tail
     /// uses the ordinary step. All tokens and the capacity are checked before
@@ -1441,32 +1567,22 @@ pub const Session = struct {
         if (tokens.len == 0) return error.EmptyPrompt;
         if (tokens.len > self.program.context -| self.next_position) return error.ContextExceeded;
         for (tokens) |token| if (token >= self.vocab) return error.TokenOutOfRange;
-        if (self.lazy_prefill and tokens.len > self.prefill_chunk) {
-            self.prefill_plan = self.makePrefill() catch |err| switch (err) {
-                error.UnsupportedPrefillGraph => null,
-                else => return err,
-            };
-            self.lazy_prefill = false;
-        }
+        try self.preparePrefill(tokens.len);
         var total: hal.SubmitTiming = .{};
         var start: usize = 0;
-        if (self.prefill_plan) |plan| {
+        if (self.prefill_plan) |*plan| {
             while (tokens.len - start > self.prefill_chunk) : (start += self.prefill_chunk) {
-                errdefer if (self.incremental) {
-                    self.failed_step = true;
-                };
-                try self.clearFixedStates();
-                self.successful_step = false;
-                for (tokens[start..][0..self.prefill_chunk], 0..) |token, row| {
-                    try self.uploadWord(tok, @intCast(row), token);
-                    if (pos) |id| try self.uploadWord(id, @intCast(row), @intCast(self.next_position + row));
-                }
-                const timing = if (plan.prepared) |id| try self.dev.submitPrepared(id) else try self.dev.submitBatch(plan.dispatches[0..plan.used]);
+                const timing = try self.runPrefillSlab(plan, tokens[start..][0..self.prefill_chunk]);
                 total.gpu_ns +|= timing.gpu_ns;
                 total.host_ns +|= timing.host_ns;
-                self.next_position += self.prefill_chunk;
             }
         }
+        if (self.prefill_tail) |*tail| if (tail.rows == tokens.len - start - 1) {
+            const timing = try self.runPrefillSlab(&tail.plan, tokens[start..][0..tail.rows]);
+            total.gpu_ns +|= timing.gpu_ns;
+            total.host_ns +|= timing.host_ns;
+            start += tail.rows;
+        };
         for (tokens[start..], start..) |token, i| {
             try self.uploadWord(tok, 0, token);
             if (pos) |id| {

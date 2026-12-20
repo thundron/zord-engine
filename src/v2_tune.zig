@@ -894,6 +894,15 @@ pub fn compileKernel(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, re
                 if (try metalSdpaGroups(spec, device_caps)) |groups|
                     return compileMetalSdpa(a, dev, spec, groups);
             }
+            if (metalWideGemmDispatch(spec, device_caps)) |d| wide: {
+                const source = try msl.WideMatmul.emit(a, spec.matmul_tiled);
+                defer a.free(source);
+                const id = dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } }) catch |err| switch (err) {
+                    error.MetalLibraryCompilationFailed, error.MetalPipelineCreationFailed => break :wide,
+                    else => return err,
+                };
+                return .{ .id = id, .launch = .{ .grid = d.groups, .block = d.local }, .spec = spec };
+            }
             if (try metalKGemmDispatch(spec, device_caps)) |d| fast: {
                 const source = try emitMetalKGemm(a, spec.matmul_tiled);
                 defer a.free(source);
@@ -928,6 +937,15 @@ pub fn compileKernel(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, re
                 const launch = plan.dispatch(spec.sdpa_decode);
                 return .{ .id = id, .launch = .{ .grid = launch.groups, .block = launch.local }, .spec = spec };
             }
+            if (vulkanWideGemmDispatch(spec, device_caps)) |launch| wide: {
+                const words = try spirv.WideMatmul.emit(a, spec.matmul_tiled);
+                defer a.free(words);
+                const id = dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } }) catch |err| switch (err) {
+                    error.UnsupportedVulkan, error.VulkanFailure => break :wide,
+                    else => return err,
+                };
+                return .{ .id = id, .launch = .{ .grid = launch.groups, .block = launch.local }, .spec = spec };
+            }
             if (vulkanPrefillMatmulDispatch(spec, device_caps)) |launch| specialized: {
                 const words = try vulkanPrefillMatmulWords(a, spec.matmul_tiled, launch);
                 defer a.free(words);
@@ -949,7 +967,15 @@ pub fn compileKernel(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, re
     }
 }
 
+fn metalWideGemmDispatch(spec: msl.KernelSpec, c: caps.DeviceCaps) ?msl.Dispatch {
+    if (spec != .matmul_tiled or c.fingerprint.backend != .metal or c.warp_size.value != 32 or
+        !c.supports_subgroups.value or !c.supports_fp16.value or c.max_workgroup_threads.value < msl.WideMatmul.threads or
+        c.shared_mem_bytes.value < msl.WideMatmul.sharedBytes(spec.matmul_tiled)) return null;
+    return msl.WideMatmul.dispatch(spec.matmul_tiled);
+}
+
 fn metalDispatch(spec: msl.KernelSpec, device_caps: caps.DeviceCaps) !msl.Dispatch {
+    if (metalWideGemmDispatch(spec, device_caps)) |d| return d;
     if (try metalKGemmDispatch(spec, device_caps)) |d| return d;
     return metalDispatchRows(spec, device_caps, metalKGemvRows(spec, device_caps));
 }
@@ -987,12 +1013,11 @@ fn metalKGemvRows(spec: msl.KernelSpec, device_caps: caps.DeviceCaps) u32 {
 fn metalKGemvFamilyRows(p: msl.Matvec) u32 {
     if ((p.codec_id != .gguf_q4_k and p.codec_id != .gguf_q6_k) or p.k == 0 or p.k % 256 != 0) return 0;
     _ = msl.epilogueBindings(p.epilogue) catch return 0;
-    for (p.epilogue.slice()) |op| switch (op) {
+    if (p.codec_id == .gguf_q6_k) for (p.epilogue.slice()) |op| switch (op) {
         .add_residual, .add_bias, .mul_scale => {},
         else => return 0,
     };
     // 0 selects scalar MSL for bisect; 1, 2 and 4 select rows/SIMDgroup.
-    // One row measured best on M4 Max (more wavefronts, fewer live registers).
     if (std.c.getenv("ZORD_METAL_K_GEMV_ROWS")) |value| {
         const text = std.mem.span(value);
         if (text.len == 1) switch (text[0]) {
@@ -1002,7 +1027,7 @@ fn metalKGemvFamilyRows(p: msl.Matvec) u32 {
             else => {},
         };
     }
-    return @min(1, p.n);
+    return if (p.codec_id == .gguf_q4_k and p.k >= 4096 and p.n >= 1024) 4 else 1;
 }
 
 const metal_k_preamble =
@@ -1028,20 +1053,6 @@ const metal_k_q4 =
     \\        sc = (mid & 15u) | ((sc >> 6u) << 4u);
     \\        mn = (mid >> 4u) | ((mn >> 6u) << 4u);
     \\    }
-    \\}
-    \\
-;
-
-const metal_k_gemv_q4 =
-    \\inline float block_dot(device const uchar* b, uint strip, uint i,
-    \\                       float4 xl, float4 xh, float2 xsum) {
-    \\    // One four-byte nibble load supplies two 32-element groups.
-    \\    const uint4 q = load_u8x4(b + 16u + strip*32u + i);
-    \\    const float2 d = q4_d(b);
-    \\    uint2 sc, mn;
-    \\    q4_scale_min(b, strip, sc, mn);
-    \\    const float2 dots(dot(xl, float4(q & 15u)), dot(xh, float4(q >> 4u)));
-    \\    return d.x * dot(float2(sc), dots) - d.y * dot(float2(mn), xsum);
     \\}
     \\
 ;
@@ -1077,14 +1088,12 @@ const metal_k_gemv_q6 =
 ;
 
 fn emitMetalKGemv(a: Alloc, p: msl.Matvec, rows: u32) ![]u8 {
+    if (p.codec_id == .gguf_q4_k) return msl.emitQ4KMatvec(a, p, rows);
     const geom = try msl.geometry(p.codec_id);
     const bindings = try msl.epilogueBindings(p.epilogue);
-    const q4 = p.codec_id == .gguf_q4_k;
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(a);
-    try source.appendSlice(a, "#include <metal_stdlib>\nusing namespace metal;\n");
-    try source.appendSlice(a, metal_k_preamble);
-    try source.appendSlice(a, if (q4) metal_k_q4 ++ metal_k_gemv_q4 else metal_k_q6 ++ metal_k_gemv_q6);
+    try source.appendSlice(a, "#include <metal_stdlib>\nusing namespace metal;\n" ++ metal_k_preamble ++ metal_k_q6 ++ metal_k_gemv_q6);
     try source.print(a,
         \\constant uint N = {d}u, BLOCKS = {d}u, BLOCK_BYTES = {d}u, ROWS = {d}u, SIMD_GROUPS = {d}u;
         \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
@@ -1101,41 +1110,20 @@ fn emitMetalKGemv(a: Alloc, p: msl.Matvec, rows: u32) ![]u8 {
         \\    float acc[ROWS] = {0.0f};
         \\
     );
-    try source.appendSlice(a, if (q4)
-        \\    const uint strip = lane / 8u;
-        \\    const uint xoff = strip * 64u + i;
-        \\    const uint xspan = 32u;
-        \\
-    else
+    try source.appendSlice(a,
         \\    const uint tile = lane / 16u, plane = (lane / 8u) & 1u;
         \\    const uint xoff = tile * 128u + plane * 32u + i;
         \\    const uint xspan = 64u;
-        \\
-    );
-    try source.appendSlice(a,
         \\    const uint row_bytes = BLOCKS * BLOCK_BYTES;
         \\    for (uint k = 0u; k < BLOCKS; ++k) {
         \\        device const float* xk = x + k * 256u + xoff;
         \\        const float4 xl = float4(*(device const packed_float4*)xk);
         \\        const float4 xh = float4(*(device const packed_float4*)(xk + xspan));
-        \\
-    );
-    if (q4) try source.appendSlice(a,
-        \\        const float2 xsum(dot(xl, float4(1.0f)), dot(xh, float4(1.0f)));
-        \\
-    );
-    try source.appendSlice(a,
         \\        #pragma clang loop unroll(full)
         \\        for (uint r = 0u; r < ROWS; ++r) {
         \\            if (r >= live) break;
         \\            device const uchar* b = w + (row + r) * row_bytes + k * BLOCK_BYTES;
-        \\
-    );
-    try source.appendSlice(a, if (q4)
-        "            acc[r] += block_dot(b, strip, i, xl, xh, xsum);\n"
-    else
-        "            acc[r] += block_dot(b, tile, plane, i, xl, xh);\n");
-    try source.appendSlice(a,
+        \\            acc[r] += block_dot(b, tile, plane, i, xl, xh);
         \\        }
         \\    }
         \\    #pragma clang loop unroll(full)
@@ -1417,7 +1405,48 @@ fn compileMetalSdpa(a: Alloc, dev: hal.Device, spec: msl.KernelSpec, groups: u32
     };
 }
 
+/// Independent prompt queries sharing the already-published K/V slots.
+/// Strides are measured in 32-bit elements, not in cache storage units.
+pub const PrefillQueries = struct { rows: u32, query: u32, out: u32, position: u32 };
+
+pub fn compilePrefillQueries(a: Alloc, dev: hal.Device, c: caps.DeviceCaps, spec: msl.CodegenSpec, batch: PrefillQueries) !?CodegenCompiled {
+    if (spec != .sdpa_decode) return null;
+    const p = spec.sdpa_decode;
+    const values = try spec.outputLen();
+    const query_values = p.q_heads * p.head_dim;
+    if (!p.position_slot or batch.rows < 2 or batch.rows > 64 or batch.query < query_values or
+        batch.out < values or batch.position == 0) return null;
+    const tail: u64 = batch.rows - 1;
+    if (tail * batch.query + query_values > std.math.maxInt(u32) or
+        tail * batch.out + values > std.math.maxInt(u32) or tail * batch.position > std.math.maxInt(u32)) return null;
+    const launch: hal.LaunchConfig, const id = switch (dev.kind()) {
+        .metal => blk: {
+            // Prompt queries also provide parallelism along grid Y. Use
+            // fewer SIMDgroups per query than the one-token decode schedule.
+            const groups: u32 = @min(4, (try metalSdpaGroups(.{ .sdpa_decode = p }, c)) orelse return null);
+            const src = try emitMetalSdpaBatch(a, p, groups, 1, batch);
+            defer a.free(src);
+            const object = try dev.compileKernel(.{ .msl_source = .{ .source = src, .entry = msl.entry_point } });
+            break :blk .{ .{ .grid = .{ p.q_heads, batch.rows, 1 }, .block = .{ groups * 32, 1, 1 } }, object };
+        },
+        .vulkan => blk: {
+            var plan = vulkanSdpaPlan(.{ .sdpa_decode = p }, c) orelse return null;
+            plan.threads = 128;
+            const words = try vulkanSdpaWordsBatch(a, p, plan, 1, batch);
+            defer a.free(words);
+            const object = try dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } });
+            break :blk .{ .{ .grid = .{ p.q_heads, batch.rows, 1 }, .block = plan.dispatch(p).local }, object };
+        },
+        else => return null,
+    };
+    return .{ .id = id, .spec = spec, .launch = launch };
+}
+
 fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32, splits: u32) ![]u8 {
+    return emitMetalSdpaBatch(a, p, groups, splits, null);
+}
+
+fn emitMetalSdpaBatch(a: Alloc, p: msl.Sdpa, groups: u32, splits: u32, batch: ?PrefillQueries) ![]u8 {
     var s: std.ArrayList(u8) = .empty;
     defer s.deinit(a);
     try s.appendSlice(a,
@@ -1425,14 +1454,15 @@ fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32, splits: u32) ![]u8 {
         \\using namespace metal;
         \\
     );
+    try s.appendSlice(a, p.kv_dtype.mslRead());
     try s.appendSlice(a,
         \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* q [[buffer(1)]],
-        \\    device const float* k [[buffer(2)]], device const float* v [[buffer(3)]],
+        \\    device const Kv* k [[buffer(2)]], device const Kv* v [[buffer(3)]],
         \\
     );
     if (p.position_slot) try s.appendSlice(a, "    device const uint* position [[buffer(4)]],\n");
     if (p.runtime_visible) try s.appendSlice(a, "    constant uint& runtime_keys [[buffer(4)]],\n");
-    try s.appendSlice(a, if (splits > 1)
+    try s.appendSlice(a, if (splits > 1 or batch != null)
         \\    uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
         \\    uint lane [[thread_index_in_simdgroup]]) {
         \\    const uint head = group.x;
@@ -1449,6 +1479,7 @@ fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32, splits: u32) ![]u8 {
         \\    constexpr float SCALE = {e}f;
         \\
     , .{ p.head_dim, p.kv_heads, p.q_heads / p.kv_heads, p.keyCount(), groups, metal_sdpa_lanes, metal_sdpa_keys_per_group, p.factor() });
+    if (batch) |batched| try s.print(a, "    q += group.y*{d}u; out += group.y*{d}u; position += group.y*{d}u;\n", .{ batched.query, batched.out, batched.position });
     try s.appendSlice(a, if (p.position_slot)
         "    const uint prefix = min(position[0], KEYS - 1u) + 1u;\n"
     else if (p.runtime_visible)
@@ -1501,7 +1532,7 @@ fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32, splits: u32) ![]u8 {
         \\            #pragma unroll
         \\            for (uint c = 0u; c < CHUNKS; ++c) {
         \\                const uint d = i + c * LANES;
-        \\                dots = fma(float4(query[c]), float4(k[d], k[d+STRIDE], k[d+2u*STRIDE], k[d+3u*STRIDE]), dots);
+        \\                dots = fma(float4(query[c]), float4(kv_read(k[d]), kv_read(k[d+STRIDE]), kv_read(k[d+2u*STRIDE]), kv_read(k[d+3u*STRIDE])), dots);
         \\            }
         \\            const float4 scores = float4(simd_sum(dots.x), simd_sum(dots.y), simd_sum(dots.z), simd_sum(dots.w)) * SCALE;
         \\            const float next = max(top, max(max(scores.x, scores.y), max(scores.z, scores.w)));
@@ -1511,7 +1542,7 @@ fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32, splits: u32) ![]u8 {
         \\            #pragma unroll
         \\            for (uint c = 0u; c < CHUNKS; ++c) {
         \\                const uint d = i + c * LANES;
-        \\                acc[c] = acc[c] * old + dot(weights, float4(v[d], v[d+STRIDE], v[d+2u*STRIDE], v[d+3u*STRIDE]));
+        \\                acc[c] = acc[c] * old + dot(weights, float4(kv_read(v[d]), kv_read(v[d+STRIDE]), kv_read(v[d+2u*STRIDE]), kv_read(v[d+3u*STRIDE])));
         \\            }
         \\            top = next;
         \\        }
@@ -1519,12 +1550,12 @@ fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32, splits: u32) ![]u8 {
         \\            const uint i = t * STRIDE + kb;
         \\            float dot = 0.0f;
         \\            #pragma unroll
-        \\            for (uint c = 0u; c < CHUNKS; ++c) dot = fma(query[c], k[i + c * LANES], dot);
+        \\            for (uint c = 0u; c < CHUNKS; ++c) dot = fma(query[c], kv_read(k[i + c * LANES]), dot);
         \\            const float score = simd_sum(dot) * SCALE, next = max(top, score);
         \\            const float old = t == first ? 0.0f : exp(top - next), weight = exp(score - next);
         \\            den = fma(den, old, weight);
         \\            #pragma unroll
-        \\            for (uint c = 0u; c < CHUNKS; ++c) acc[c] = fma(weight, v[i + c * LANES], acc[c] * old);
+        \\            for (uint c = 0u; c < CHUNKS; ++c) acc[c] = fma(weight, kv_read(v[i + c * LANES]), acc[c] * old);
         \\            top = next;
         \\        }
         \\    }
@@ -1681,8 +1712,9 @@ fn codegenLayout(spec: msl.CodegenSpec) !Layout {
         .sdpa_decode => |p| blk: {
             const keys = p.keyCount();
             s[1] = Slot.floats(@as(usize, p.q_heads) * p.head_dim);
-            s[2] = Slot.floats(@as(usize, keys) * p.kv_heads * p.head_dim);
-            s[3] = Slot.floats(@as(usize, keys) * p.kv_heads * p.valueWidth());
+            const rows = @as(usize, keys) * p.kv_heads;
+            s[2] = if (p.kv_dtype == .f32) Slot.floats(rows * p.head_dim) else .{ .kind = .packed_bytes, .count = rows * p.head_dim * 2 };
+            s[3] = if (p.kv_dtype == .f32) Slot.floats(rows * p.valueWidth()) else .{ .kind = .packed_bytes, .count = rows * p.valueWidth() * 2 };
             if (p.position_slot or p.runtime_visible) s[4] = Slot.words(1);
             break :blk 0;
         },
@@ -1801,7 +1833,8 @@ fn tensorLayout(tensor: msl.Tensor, n: usize, s: *[slot_count]Slot) !void {
         },
         .reduce_sum, .reduce_max => |p| s[1] = Slot.floats(@as(usize, p.outer) * p.width * p.inner),
         .cache_append => |p| {
-            s[1] = Slot.floats(p.width);
+            if (p.dtype != .f32) s[0] = .{ .kind = .packed_bytes, .count = n * 2 };
+            s[1] = Slot.floats(try p.inputLen());
             s[3] = Slot.words(1);
         },
     }
@@ -1850,9 +1883,10 @@ fn runCodegenCpu(spec: msl.CodegenSpec, layout: Layout, ptrs: []const [*]u8) !vo
     if (spec == .tensor) {
         args.input_u32 = u[1];
         args.weights = b[1];
+        args.packed_out = b[0];
     }
     if (spec == .sdpa_decode and spec.sdpa_decode.position_slot) args.indices = u[4];
-    if (spec == .sdpa) {
+    if (spec == .sdpa or spec == .sdpa_decode) {
         args.packed_k = b[2];
         args.packed_v = b[3];
     }
@@ -2463,6 +2497,111 @@ fn checkCodegenPass(dev: hal.Device, device_caps: caps.DeviceCaps, spec: msl.Cod
     defer testing.allocator.free(result);
     try dev.download(ids[0], 0, result);
     try testing.expectEqualSlices(u8, expected, result);
+}
+
+fn checkWidePrefill(dev: hal.Device) !void {
+    const a = testing.allocator;
+    const c = testCaps(dev.kind());
+    const tuner = Tuner.init(a, dev, c, null, 10);
+    for ([_]msl.CodecId{ .gguf_q4_k, .gguf_q6_k, .gguf_q4_0, .f16, .bf16 }) |codec| {
+        const p: msl.Matmul = .{ .m = if (codec == .gguf_q4_k) 63 else 19, .n = 67, .k = 256, .codec_id = codec, .prefill = true, .epilogue = try vulkanPrefillTestEpilogue() };
+        const spec: msl.KernelSpec = .{ .matmul_tiled = p };
+        const geom = try msl.geometry(codec);
+        const key: schedule.ShapeKey = .{
+            .template = .matmul_tiled,
+            .m = p.m,
+            .n = p.n,
+            .k = p.k,
+            .rhs_codec_id = @backingInt(codec),
+            .rhs_block_elems = geom.block_elems,
+            .rhs_block_bytes = geom.block_bytes,
+        };
+        var fixture = try Fixture.init(&tuner, spec, key);
+        defer fixture.deinit();
+        const item = try compileKernel(a, dev, c, spec);
+        defer dev.destroyKernel(item.id);
+        const launch = if (dev.kind() == .metal) metalWideGemmDispatch(item.spec, c) else vulkanWideGemmDispatch(spec, c);
+        try testing.expectEqual(launch.?.groups, item.launch.grid);
+        try testing.expectEqual(launch.?.local, item.launch.block);
+        _ = try fixture.bench(&tuner, item);
+    }
+}
+
+fn checkCompactKv(dev: hal.Device) !void {
+    const c = testCaps(dev.kind());
+    for ([_]msl.KvDType{ .f16, .bf16 }) |dtype| {
+        const expected_words: [6]u16 = if (dtype == .f16)
+            .{ 0x4200, 0x4400, 0x4500, 0x4600, 0x3c00, 0xc000 }
+        else
+            .{ 0x4040, 0x4080, 0x40a0, 0x40c0, 0x3f80, 0xc000 };
+        try checkCodegenPass(dev, c, .{ .tensor = .{ .cache_append = .{
+            .capacity = 3,
+            .width = 2,
+            .rows = 3,
+            .input_stride = 4,
+            .dtype = dtype,
+        } } }, &.{
+            asBytes(f32, &.{ 1, -2, 99, 99, 3, 4, 99, 99, 5, 6 }), &.{}, asBytes(u32, &.{2}),
+        }, std.mem.asBytes(&expected_words));
+        try checkCodegenPass(dev, c, .{ .sdpa_decode = .{
+            .tokens = 3,
+            .head_dim = 2,
+            .q_heads = 1,
+            .kv_heads = 1,
+            .position_slot = true,
+            .sliding_window = 2,
+            .kv_dtype = dtype,
+        } }, &.{
+            asBytes(f32, &.{ 0, 0 }), std.mem.asBytes(&expected_words), std.mem.asBytes(&expected_words), asBytes(u32, &.{2}),
+        }, asBytes(f32, &.{ 3, 2 }));
+    }
+}
+
+fn checkPrefillQueries(dev: hal.Device) !void {
+    const a = testing.allocator;
+    const c = testCaps(dev.kind());
+    const batch: PrefillQueries = .{ .rows = 3, .query = 128, .out = 192, .position = 2 };
+    const p: msl.Sdpa = .{ .tokens = 128, .head_dim = 64, .q_heads = 2, .kv_heads = 1, .position_slot = true, .sliding_window = 2, .kv_dtype = .f16 };
+    const item = (try compilePrefillQueries(a, dev, c, .{ .sdpa_decode = p }, batch)) orelse return error.UnsupportedKernel;
+    defer dev.destroyKernel(item.id);
+    var result: [batch.rows * batch.out]f32 = @splat(-5);
+    const q: [batch.rows * batch.query]f32 = @splat(0);
+    const k: [128 * 64]f16 = @splat(0);
+    var v: [128 * 64]f16 = undefined;
+    for (&v, 0..) |*x, i| x.* = @floatFromInt(i / 64);
+    const pos = [_]u32{ 0, 999, 2, 999, 127 };
+    const data = [_][]const u8{ std.mem.asBytes(&result), std.mem.asBytes(&q), std.mem.asBytes(&k), std.mem.asBytes(&v), std.mem.asBytes(&pos) };
+    var ids: [data.len]hal.BufferId = undefined;
+    var count: usize = 0;
+    defer for (ids[0..count]) |id| dev.freeBuffer(id);
+    for (data, &ids) |bytes, *id| {
+        id.* = try allocCodegenTestBuffer(dev, bytes.len, bytes);
+        count += 1;
+    }
+    _ = try dev.submitBatch(&.{codegenDispatch(dev, &item, &ids)});
+    try dev.download(ids[0], 0, std.mem.asBytes(&result));
+    for ([_]f32{ 0, 1.5, 126.5 }, 0..) |want, r| {
+        for (result[r * batch.out ..][0..128]) |v0| try testing.expectApproxEqAbs(want, v0, 1e-4);
+        for (result[r * batch.out + 128 ..][0..64]) |v0| try testing.expectEqual(@as(f32, -5), v0);
+    }
+}
+
+test "wide Metal MMA tails and strided compact-cache prefill" {
+    const dev = @import("hal/metal.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
+    defer dev.deinit();
+    if (!(try dev.cooperativeCaps()).allowsSimdgroupMma()) return error.SkipZigTest;
+    try checkWidePrefill(dev);
+    try checkCompactKv(dev);
+    try checkPrefillQueries(dev);
+}
+
+test "wide Vulkan GEMM tails and strided compact-cache prefill" {
+    const dev = @import("hal/vulkan.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
+    defer dev.deinit();
+    try checkWidePrefill(dev);
+    try checkCompactKv(dev);
+    const c = try dev.queryCaps();
+    if (c.supports_subgroups.value and c.warp_size.value == 32) try checkPrefillQueries(dev);
 }
 
 fn checkTrellisBatch(dev: hal.Device) !void {
@@ -3445,8 +3584,10 @@ const SdpaShader = struct {
     v: SdpaSpv.Array,
     keys: SdpaSpv.Id,
     qb: SdpaSpv.Id,
+    ob: SdpaSpv.Id,
     kvb: SdpaSpv.Id,
     p: msl.Sdpa,
+    vk_half_pair: SdpaSpv.Id = undefined,
     spill: ?struct { begin: SdpaSpv.Id, dst: SdpaSpv.Id } = null,
 
     fn partition(s: SdpaShader, b: *SdpaSpv, head: SdpaSpv.Id, split: SdpaSpv.Id, splits: u32) !SdpaShader {
@@ -3460,6 +3601,16 @@ const SdpaShader = struct {
         const pair = try b.ui(.iadd, try b.imm(.imul, head, splits), split);
         result.spill = .{ .begin = begin, .dst = try b.imm(.imul, pair, s.p.head_dim + 2) };
         return result;
+    }
+
+    fn readKv(s: SdpaShader, b: *SdpaSpv, buffer: SdpaSpv.Array, index: SdpaSpv.Id) !SdpaSpv.Id {
+        if (s.p.kv_dtype == .f32) return b.read(buffer, index);
+        const word = try b.read(buffer, try b.imm(.shr, index, 1));
+        const shift = try b.imm(.shl, try b.imm(.bit_and, index, 1), 4);
+        const bits = try b.ui(.shr, word, shift);
+        if (s.p.kv_dtype == .bf16) return b.result(.bitcast, b.f32_t, &.{try b.imm(.shl, bits, 16)});
+        const half2 = try b.result(.ext_inst, s.vk_half_pair, &.{ b.ext, @backingInt(SdpaSpv.Ext.unpack_half2), bits });
+        return b.result(.extract, b.f32_t, &.{ half2, 0 });
     }
 
     fn tokenBase(s: SdpaShader, b: *SdpaSpv, token: SdpaSpv.Id) !SdpaSpv.Id {
@@ -3493,31 +3644,34 @@ const SdpaShader = struct {
         const tiles = try b.loopBegin(start, s.keys, initial[0..active.len], active);
         var bases: [tile]SdpaSpv.Id = undefined;
         var scores: [tile]SdpaSpv.Id = undefined;
+        var masks: [tile]?SdpaSpv.Id = @splat(null);
         var top = state[0].value;
-        for (&bases, &scores, 0..) |*base, *score, r_usize| {
+        for (&bases, &scores, &masks, 0..) |*base, *score, *mask, r_usize| {
             const r: u32 = @intCast(r_usize);
             const token = try b.imm(.iadd, tiles.i, r);
-            const masked = aliased_tail and r != 0;
-            const valid = if (masked) try b.cmp(.ult, token, s.keys) else undefined;
+            mask.* = if (aliased_tail and r != 0) try b.cmp(.ult, token, s.keys) else null;
             // Clamp the load, not just its contribution, to avoid reading
             // past the actual storage or beyond the initialized visible cache.
-            const safe = if (masked) try b.select(b.u32_t, valid, token, tiles.i) else token;
+            const safe = if (mask.*) |valid| try b.select(b.u32_t, valid, token, tiles.i) else token;
             base.* = try s.tokenBase(b, safe);
             var dot = zero;
             for (lane_dims[0..chunks], query[0..chunks]) |d, q| {
-                const k = try b.read(s.k, try b.ui(.iadd, base.*, d));
+                const k = try s.readKv(b, s.k, try b.ui(.iadd, base.*, d));
                 dot = try b.xf(.fma, &.{ q, k, dot });
             }
             const sum = try b.result(.subgroup_fadd, b.f32_t, &.{ try b.u(3), 0, dot }); // Subgroup, Reduce
-            const scaled = try b.fp(.fmul, sum, try b.f(s.p.factor()));
-            score.* = if (masked) try b.select(b.f32_t, valid, scaled, neg_inf) else scaled;
-            top = try b.xf(.max, &.{ top, score.* });
+            score.* = try b.fp(.fmul, sum, try b.f(s.p.factor()));
+            const updated = try b.xf(.max, &.{ top, score.* });
+            top = if (mask.*) |valid| try b.select(b.f32_t, valid, updated, top) else updated;
         }
         const old = try b.xf(.exp, &.{try b.fp(.fsub, state[0].value, top)});
         var weights: [tile]SdpaSpv.Id = undefined;
         var total = zero;
-        for (scores, &weights) |score, *w| {
-            w.* = try b.xf(.exp, &.{try b.fp(.fsub, score, top)});
+        for (scores, masks, &weights) |score, mask, *w| {
+            const weight = try b.xf(.exp, &.{try b.fp(.fsub, score, top)});
+            // Mask the weight directly. Driver fast math must not turn a
+            // masked score's exp(-inf) into a non-zero contribution.
+            w.* = if (mask) |valid| try b.select(b.f32_t, valid, weight, zero) else weight;
             total = try b.fp(.fadd, total, w.*);
         }
         var next: [state.len]SdpaSpv.Id = undefined;
@@ -3526,7 +3680,7 @@ const SdpaShader = struct {
         for (lane_dims[0..chunks], active[2..], next[2 .. 2 + chunks]) |d, acc, *dst| {
             var sum = try b.fp(.fmul, old, acc.value);
             for (bases, weights) |base, w| {
-                const v = try b.read(s.v, try b.ui(.iadd, base, d));
+                const v = try s.readKv(b, s.v, try b.ui(.iadd, base, d));
                 sum = try b.xf(.fma, &.{ w, v, sum });
             }
             dst.* = sum;
@@ -3577,7 +3731,7 @@ const SdpaShader = struct {
             acc = try b.xf(.fma, &.{ w, partial, acc });
         }
         if (s.p.runtime_visible) den = try b.select(b.f32_t, empty, try b.f(1), den);
-        try b.write(s.out, try b.ui(.iadd, s.qb, output.i), try b.fp(.fdiv, acc, den));
+        try b.write(s.out, try b.ui(.iadd, s.ob, output.i), try b.fp(.fdiv, acc, den));
         try b.loopEnd(output, plan.threads, &.{}, &.{});
     }
 
@@ -3588,7 +3742,7 @@ const SdpaShader = struct {
         const first = try b.u(0);
         const f0 = try b.f(0);
         const dim = try b.u(s.p.head_dim);
-        const dst_base = if (s.spill) |part| part.dst else s.qb;
+        const dst_base = if (s.spill) |part| part.dst else s.ob;
         const clear = try b.loopBegin(first, dim, &.{}, &.{});
         try b.write(s.out, try b.ui(.iadd, dst_base, clear.i), f0);
         try b.loopEnd(clear, 1, &.{}, &.{});
@@ -3599,7 +3753,7 @@ const SdpaShader = struct {
         var dot: [1]SdpaSpv.Carry = undefined;
         const d = try b.loopBegin(first, dim, &.{f0}, &dot);
         const q = try b.read(s.q, try b.ui(.iadd, s.qb, d.i));
-        const k = try b.read(s.k, try b.ui(.iadd, base, d.i));
+        const k = try s.readKv(b, s.k, try b.ui(.iadd, base, d.i));
         try b.loopEnd(d, 1, &dot, &.{try b.xf(.fma, &.{ q, k, dot[0].value })});
         const score = try b.fp(.fmul, dot[0].value, try b.f(s.p.factor()));
         const top = try b.xf(.max, &.{ state[0].value, score });
@@ -3608,7 +3762,7 @@ const SdpaShader = struct {
         const accum = try b.loopBegin(first, dim, &.{}, &.{});
         const dst = try b.ui(.iadd, dst_base, accum.i);
         const a = try b.fp(.fmul, old, try b.read(s.out, dst));
-        const v = try b.read(s.v, try b.ui(.iadd, base, accum.i));
+        const v = try s.readKv(b, s.v, try b.ui(.iadd, base, accum.i));
         try b.write(s.out, dst, try b.xf(.fma, &.{ w, v, a }));
         try b.loopEnd(accum, 1, &.{}, &.{});
         try b.loopEnd(keys, 1, &state, &.{ top, try b.xf(.fma, &.{ state[1].value, old, w }) });
@@ -3618,7 +3772,7 @@ const SdpaShader = struct {
             return;
         }
         const normalize = try b.loopBegin(first, dim, &.{}, &.{});
-        const elem = try b.ui(.iadd, s.qb, normalize.i);
+        const elem = try b.ui(.iadd, s.ob, normalize.i);
         const den = if (s.p.runtime_visible)
             try b.select(b.f32_t, try b.cmp(.equal, s.keys, first), try b.f(1), state[1].value)
         else
@@ -3633,6 +3787,10 @@ fn vulkanSdpaWords(a: Alloc, p: msl.Sdpa, plan: VulkanSdpaPlan) ![]u32 {
 }
 
 fn vulkanSdpaWordsSplit(a: Alloc, p: msl.Sdpa, plan: VulkanSdpaPlan, workgroups: u32) ![]u32 {
+    return vulkanSdpaWordsBatch(a, p, plan, workgroups, null);
+}
+
+fn vulkanSdpaWordsBatch(a: Alloc, p: msl.Sdpa, plan: VulkanSdpaPlan, workgroups: u32, batch: ?PrefillQueries) ![]u32 {
     const partitions = plan.partitions();
     const splits = workgroups * partitions;
     var b: SdpaSpv = .{ .a = a };
@@ -3659,13 +3817,15 @@ fn vulkanSdpaWordsSplit(a: Alloc, p: msl.Sdpa, plan: VulkanSdpaPlan, workgroups:
     try b.label(b.id());
     const workgroup = try b.result(.load, vec3_t, &.{group_var});
     const head = try b.result(.extract, b.u32_t, &.{ workgroup, 0 });
-    const first_split = if (workgroups > 1) try b.imm(.imul, try b.result(.extract, b.u32_t, &.{ workgroup, 1 }), partitions) else undefined;
+    const y = if (workgroups > 1 or batch != null) try b.result(.extract, b.u32_t, &.{ workgroup, 1 }) else undefined;
+    const first_split = if (workgroups > 1) try b.imm(.imul, y, partitions) else undefined;
     const local = try b.result(.load, b.u32_t, &.{local_var});
     const count = try b.result(.load, b.u32_t, &.{count_var});
     const subgroup = try b.result(.load, b.u32_t, &.{sg_var});
     const lane = try b.result(.load, b.u32_t, &.{lane_var});
     const prefix = if (p.position_slot) keys: {
-        const pos = try b.read(try b.buffer(b.u32_t, 4), try b.u(0));
+        const at = if (batch) |batched| try b.imm(.imul, y, batched.position) else try b.u(0);
+        const pos = try b.read(try b.buffer(b.u32_t, 4), at);
         break :keys try b.imm(.iadd, try b.minU(pos, try b.u(p.tokens - 1)), 1);
     } else if (p.runtime_visible)
         try b.minU(try b.pushU32(), try b.u(p.keyCount()))
@@ -3675,14 +3835,18 @@ fn vulkanSdpaWordsSplit(a: Alloc, p: msl.Sdpa, plan: VulkanSdpaPlan, workgroups:
     const first = try b.ui(.isub, prefix, keys);
     const kv_head = try b.imm(.udiv, head, p.q_heads / p.kv_heads);
     const first_row = try b.ui(.iadd, try b.imm(.imul, first, p.kv_heads), kv_head);
+    const kv_t = if (p.kv_dtype == .f32) b.f32_t else b.u32_t;
+    const base = try b.imm(.imul, head, p.head_dim);
     const shader: SdpaShader = .{
         .p = p,
+        .vk_half_pair = if (p.kv_dtype == .f16) try b.typ(.type_vector, &.{ b.f32_t, 2 }) else undefined,
         .out = try b.buffer(b.f32_t, 0),
         .q = try b.buffer(b.f32_t, 1),
-        .k = try b.buffer(b.f32_t, 2),
-        .v = try b.buffer(b.f32_t, 3),
+        .k = try b.buffer(kv_t, 2),
+        .v = try b.buffer(kv_t, 3),
         .keys = keys,
-        .qb = try b.imm(.imul, head, p.head_dim),
+        .qb = if (batch) |batched| try b.ui(.iadd, base, try b.imm(.imul, y, batched.query)) else base,
+        .ob = if (batch) |batched| try b.ui(.iadd, base, try b.imm(.imul, y, batched.out)) else base,
         .kvb = try b.imm(.imul, first_row, p.head_dim),
     };
     const full = try b.ifBegin(try b.cmp(.equal, count, try b.u(partitions)));
@@ -4792,41 +4956,36 @@ const VkKSpirv = struct {
     }
 
     fn q4(b: *VkKSpirv, lane: Id, block: Id, block_serial: Id) Id {
-        // A 32-lane pack covers a block. Each u32 payload contains four
-        // consecutive values from each of two groups (low and high nibbles).
-        const pair = b.imm(.shr, lane, 3);
-        const word = b.imm(.band, lane, 7);
+        // Eight lanes cover one superblock. The wave can read several
+        // superblocks in parallel and unpack all four nibble strips with
+        // one load of each scale word per lane.
         const base = b.imm(.imul, block_serial, 36);
-        const payload = b.read(b.weight, b.imm(.iadd, b.ui(.iadd, base, lane), 4));
+        const payload_base = b.ui(.iadd, base, lane);
         const d = b.ext(.unpack_half2, b.v2f_ty, &.{b.read(b.weight, base)});
         const d0 = b.r(.extract, b.f32_ty, &.{ d, 0 });
         const d1 = b.r(.extract, b.f32_ty, &.{ d, 1 });
         const scale_lo = b.read(b.weight, b.imm(.iadd, base, 1));
         const min_lo = b.read(b.weight, b.imm(.iadd, base, 2));
         const upper = b.read(b.weight, b.imm(.iadd, base, 3));
-        const lower_pairs = b.r(.ult, b.bool_ty, &.{ pair, b.u(2) });
-        const pair_shift = b.imm(.shl, b.imm(.band, pair, 1), 4);
-        const bytes = b.r(.composite, b.uv_ty, &.{ payload, payload, payload, payload });
-        const x_base = b.ui(.iadd, b.imm(.imul, block, 64), b.ui(.iadd, b.imm(.shl, pair, 4), word));
-        var dots: [2]Id = undefined;
-        for (0..2) |g| {
-            const group: u32 = @intCast(g);
-            const shift = b.imm(.iadd, pair_shift, group * 8);
-            const sc6 = b.field(scale_lo, shift, 6);
-            const mn6 = b.field(min_lo, shift, 6);
-            const high = b.imm(.iadd, shift, 6);
-            const sc_tail = b.ui(.bor, b.field(upper, shift, 4), b.imm(.shl, b.field(scale_lo, high, 2), 4));
-            const mn_tail = b.ui(.bor, b.field(upper, b.imm(.iadd, shift, 4), 4), b.imm(.shl, b.field(min_lo, high, 2), 4));
-            const sc = b.r(.select, b.u32_ty, &.{ lower_pairs, sc6, sc_tail });
-            const mn = b.r(.select, b.u32_ty, &.{ lower_pairs, mn6, mn_tail });
-            const scale = b.fi(.fmul, d0, b.r(.u_to_f, b.f32_ty, &.{sc}));
-            const minimum = b.fi(.fmul, d1, b.r(.u_to_f, b.f32_ty, &.{mn}));
-            const q = b.wordPlane(bytes, group * 4, 15);
-            // Dequantize in FP32 before the dot, without distributing the
-            // affine terms across the activation sum.
-            const scaled = b.r(.vector_scale, b.xv_ty, &.{ b.r(.u_to_f, b.xv_ty, &.{q}), scale });
-            const w = b.r(.fsub, b.xv_ty, &.{ scaled, b.r(.composite, b.xv_ty, &.{ minimum, minimum, minimum, minimum }) });
-            dots[g] = b.r(.dot, b.f32_ty, &.{ w, b.read(b.activation, b.imm(.iadd, x_base, group * 8)) });
+        const x_base = b.ui(.iadd, b.imm(.imul, block, 64), lane);
+        var dots: [2]Id = @splat(b.f(0));
+        for (0..4) |stripe_i| {
+            const stripe: u32 = @intCast(stripe_i);
+            const payload = b.read(b.weight, b.imm(.iadd, payload_base, 4 + stripe * 8));
+            const bytes = b.r(.composite, b.uv_ty, &.{ payload, payload, payload, payload });
+            for (&dots, 0..) |*sum, g| {
+                const group: u32 = @intCast(g);
+                const shift = (stripe % 2) * 16 + group * 8;
+                const sc = if (stripe < 2) b.field(scale_lo, b.u(shift), 6) else b.ui(.bor, b.field(upper, b.u(shift), 4), b.imm(.shl, b.field(scale_lo, b.u(shift + 6), 2), 4));
+                const mn = if (stripe < 2) b.field(min_lo, b.u(shift), 6) else b.ui(.bor, b.field(upper, b.u(shift + 4), 4), b.imm(.shl, b.field(min_lo, b.u(shift + 6), 2), 4));
+                const scale = b.fi(.fmul, d0, b.r(.u_to_f, b.f32_ty, &.{sc}));
+                const minimum = b.fi(.fmul, d1, b.r(.u_to_f, b.f32_ty, &.{mn}));
+                const q = b.wordPlane(bytes, group * 4, 15);
+                const scaled = b.r(.vector_scale, b.xv_ty, &.{ b.r(.u_to_f, b.xv_ty, &.{q}), scale });
+                const w = b.r(.fsub, b.xv_ty, &.{ scaled, b.r(.composite, b.xv_ty, &.{ minimum, minimum, minimum, minimum }) });
+                const x = b.read(b.activation, b.imm(.iadd, x_base, stripe * 16 + group * 8));
+                sum.* = b.fi(.fadd, sum.*, b.r(.dot, b.f32_ty, &.{ w, x }));
+            }
         }
         return b.fi(.fadd, dots[0], dots[1]);
     }
@@ -4907,7 +5066,7 @@ const VkKSpirv = struct {
         var b: VkKSpirv = .{};
         const block = cfg.rows * cfg.lanes;
         const quant4 = p.codec_id == .gguf_q4_k;
-        const pack_shift: u32 = if (quant4) 5 else 4;
+        const pack_shift: u32 = if (quant4) 3 else 4;
         b.glsl = b.id();
         for ([_]u32{ 1, 61, 63 }) |cap| b.header.op(.capability, &.{cap}, &.{}); // Shader, GroupNonUniform, GroupNonUniformArithmetic
         b.header.op(.import, &.{ b.glsl, 0x4c534c47, 0x6474732e, 0x3035342e, 0 }, &.{}); // GLSL.std.450
@@ -5119,10 +5278,18 @@ const vk_prefill_threads = vk_prefill_lanes * vk_prefill_channels;
 const vk_prefill_stride = vk_prefill_tokens + 1;
 const vk_prefill_scratch = vk_prefill_threads * vk_prefill_stride;
 
-/// Eligibility and geometry for callers that prefer replicated GEMV to
-/// scalar GEMM on fallback. compileKernel may still fall back on driver
-/// rejection; check the returned launch before preferring that pipeline.
-pub fn vulkanPrefillMatmulDispatch(spec: msl.KernelSpec, c: caps.DeviceCaps) ?msl.Dispatch {
+fn vulkanWideGemmDispatch(spec: msl.KernelSpec, c: caps.DeviceCaps) ?msl.Dispatch {
+    if (spec != .matmul_tiled or c.fingerprint.backend != .vulkan or
+        c.max_workgroup_threads.value < spirv.WideMatmul.threads or c.shared_mem_bytes.value < spirv.WideMatmul.shared_bytes) return null;
+    return spirv.WideMatmul.dispatch(spec.matmul_tiled);
+}
+
+/// The runtime may prefer replicated tuned GEMV to an unspecialized GEMM.
+pub fn hasVulkanPrefillMatmul(spec: msl.KernelSpec, c: caps.DeviceCaps) bool {
+    return vulkanWideGemmDispatch(spec, c) != null or vulkanPrefillMatmulDispatch(spec, c) != null;
+}
+
+fn vulkanPrefillMatmulDispatch(spec: msl.KernelSpec, c: caps.DeviceCaps) ?msl.Dispatch {
     if (spec != .matmul_tiled or c.fingerprint.backend != .vulkan or
         c.max_workgroup_threads.value < vk_prefill_threads or
         c.shared_mem_bytes.value < vk_prefill_scratch * @sizeOf(f32)) return null;

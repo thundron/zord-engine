@@ -471,6 +471,7 @@ const Mac = struct {
                 \\    sum = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 \\    simdgroup_multiply_accumulate(sum, a, b, sum);
                 \\    simdgroup_store(sum, out, 8);
+                \\}
                 \\
             );
         }

@@ -13,12 +13,17 @@ const tune = @import("v2_tune.zig");
 const dag = msl.fused_dag;
 const A = std.mem.Allocator;
 
+pub const KvDType = msl.KvDType;
+
 pub const Options = struct {
     context: u32 = 256,
     /// Resolve the structural graph's sequence symbol (0), not GGUF KV capacity.
     sequence: ?u32 = null,
     /// Retain causal state between evaluations instead of replaying the prefix.
     incremental: bool = false,
+    /// Physical storage for position-indexed attention state, not for
+    /// recurrent state or ordinary IR values.
+    kv_dtype: KvDType = .f32,
     /// Choose lossless BF16 storage for projection-only constant matrices.
     /// This changes the GPU binding ABI, not IR dtypes or arithmetic.
     compress_bf16: bool = false,
@@ -232,6 +237,15 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
         if (state_slots[id] != null) return error.UnsupportedStateOutput;
         token_counts[id] += 1;
     }
+    if (options.kv_dtype != .f32) for (nodes) |n| {
+        for (n.inputSlice(), 0..) |id, i| {
+            if (state_slots[id] == null or vals[id].shape.rank != 3) continue;
+            if (!((n.op == .state_write and i == 0) or (n.op == .sdpa and (i == 1 or i == 2)))) return error.UnsupportedState;
+        }
+        for (n.epilogue.slice()) |ep| if (msl.bindingValue(ep)) |id| {
+            if (state_slots[id] != null and vals[id].shape.rank == 3) return error.UnsupportedState;
+        };
+    };
     if (options.compress_bf16 and (device.fingerprint.backend == .metal or device.fingerprint.backend == .vulkan)) {
         const projections = try temp.alloc(u32, vals.len);
         @memset(projections, 0);
@@ -259,7 +273,13 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
                 if (entry.found_existing) return error.MultipleStateWrites;
                 entry.value_ptr.* = v.id;
             }
-            size.* = if (fixed) try valueBytes(v, false) else 4 * @as(u64, try mul(try dim(v, 0), try mul(try dim(v, 2), options.context)));
+            if (fixed) {
+                size.* = try valueBytes(v, false);
+            } else {
+                const width = try mul(try dim(v, 0), try dim(v, 2));
+                if (options.kv_dtype != .f32 and width % 2 != 0) return error.UnsupportedCacheWidth;
+                size.* = @as(u64, options.kv_dtype.bytes()) * try mul(width, options.context);
+            }
         } else if (producers[i] != null and nodes[producers[i].?].op == .barrier_sync) {
             if (token_counts[i] != 0) return error.UnsupportedFenceValue;
             size.* = 0;
@@ -282,7 +302,7 @@ pub fn compile(a: A, original: *const ir.Graph, device: caps.DeviceCaps, options
                 .matmul_tiled => |*p| p.codec_id = .lbf11,
                 else => return error.UnsupportedStorageLayout,
             };
-            const expected = if (n.op == .state_write) bytes[n.output] / 4 else try elems(vals[n.output]);
+            const expected = if (n.op == .state_write) bytes[n.output] / options.kv_dtype.bytes() else try elems(vals[n.output]);
             const actual = if (kernel.extra) |p| (try p.bindingBytes())[0] / 4 else try kernel.effectiveSpec().outputLen();
             if (actual != expected) return error.ShapeMismatch;
             if (n.op == .pad_slice_reshape and n.op.pad_slice_reshape.kind == .reshape) {
@@ -475,10 +495,10 @@ pub fn prefillMatmul(program: *const Program, kernel: Kernel, rows: u32) !?msl.K
     const trellis = @import("core/quant_codec.zig").exl3Rate(p.codec_id) != null;
     switch (program.fingerprint.backend) {
         .metal => if (trellis and (p.n % 32 != 0 or p.k % 128 != 0 or p.epilogue.len != 0 or rows % 4 != 0)) return null,
-        // Packed prefill is opt-in per codec. Other formats can still use the
-        // layer-major plan with their tuned decode kernels.
-        .vulkan => if (!(trellis and rows % 4 == 0 and program.device_caps.max_workgroup_threads.value >= 128 and
-            program.device_caps.shared_mem_bytes.value >= 128 * 8 * 4) and (rows != 8 or p.codec_id != .gguf_q4_k)) return null,
+        // Runtime checks whether the packed or trellis specialization fits
+        // the device; otherwise the layer-major graph can replay tuned GEMV.
+        .vulkan => if (trellis and (rows % 4 != 0 or program.device_caps.max_workgroup_threads.value < 128 or
+            program.device_caps.shared_mem_bytes.value < 128 * 8 * 4)) return null,
         else => return null,
     }
     const g = &program.rewritten.graph;
@@ -495,7 +515,7 @@ pub fn prefillMatmul(program: *const Program, kernel: Kernel, rows: u32) !?msl.K
     }
     // A tile is allowed to be smaller than the logical batch. This keeps the
     // generic fallback within workgroup limits even at 64 sequence rows.
-    return .{ .matmul_tiled = .{ .m = rows, .k = p.k, .n = p.n, .codec_id = p.codec_id, .epilogue = p.epilogue, .tile_m = @min(rows, 8), .tile_n = 16, .tile_k = 32 } };
+    return .{ .matmul_tiled = .{ .m = rows, .k = p.k, .n = p.n, .codec_id = p.codec_id, .epilogue = p.epilogue, .tile_m = @min(rows, 8), .tile_n = 16, .tile_k = 32, .prefill = true } };
 }
 
 const Pattern = struct {
@@ -1630,7 +1650,7 @@ fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options:
             if (try elems(source) != width) return error.ShapeMismatch;
             kernel.bind(1, source.id);
             kernel.bind(3, pos.id);
-            kernel.spec = .{ .tensor = .{ .cache_append = .{ .capacity = options.context, .width = width } } };
+            kernel.spec = .{ .tensor = .{ .cache_append = .{ .capacity = options.context, .width = width, .dtype = options.kv_dtype } } };
             return kernel;
         },
         else => {},
@@ -1935,6 +1955,7 @@ fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options:
             kernel.bind(4, kp.inputs[2]);
             kernel.codegen = .{ .sdpa_decode = .{
                 .head_dim = head_dim,
+                .kv_dtype = options.kv_dtype,
                 .value_dim = if (value_dim == head_dim) null else value_dim,
                 .q_heads = q_heads,
                 .kv_heads = kv,
@@ -2015,7 +2036,9 @@ fn shapeKey(rewritten: *const fusion.Rewritten, n: ir.Node, spec: msl.CodegenSpe
     };
     var h = std.hash.Fnv1a_64.init();
     // Change the revision on semantic/ABI changes to reject old measurements.
-    hashScalar(&h, @as(u32, 4));
+    hashScalar(&h, @as(u32, 5));
+    if (spec == .sdpa_decode) hashScalar(&h, spec.sdpa_decode.kv_dtype);
+    if (spec == .tensor and spec.tensor == .cache_append) hashScalar(&h, spec.tensor.cache_append.dtype);
     if (n.op == .state_write) {
         hashScalar(&h, std.meta.activeTag(n.op));
     } else hashScalar(&h, n.op);

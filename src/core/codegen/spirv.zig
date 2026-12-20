@@ -1386,6 +1386,10 @@ fn applyEpilogue(b: *SpirvBuilder, chain: ir.EpilogueChain, value: Id, index: Id
     const bindings = try contract.epilogueBindings(chain);
     var bufs: [ir.max_epilogue_ops]Buffer = undefined;
     for (bufs[0..bindings.len], 4..) |*buf, slot| buf.* = try b.buffer(.float, @intCast(slot), true);
+    return applyBoundEpilogue(b, chain, bindings, bufs[0..bindings.len], value, index, channel);
+}
+
+fn applyBoundEpilogue(b: *SpirvBuilder, chain: ir.EpilogueChain, bindings: contract.Bindings, bufs: []const Buffer, value: Id, index: Id, channel: Id) !Id {
     var v = value;
     for (chain.slice()) |op| {
         v = switch (op) {
@@ -1934,7 +1938,7 @@ fn emitGatherRows(b: *SpirvBuilder, i: Id, out: Buffer, w: Weights) !void {
 }
 
 fn emitTensor(b: *SpirvBuilder, i: Id, t: contract.Tensor) !void {
-    const out = try b.buffer(if (t == .copy) .uint else .float, 0, false);
+    const out = try b.buffer(if (t == .copy or (t == .cache_append and t.cache_append.dtype != .f32)) .uint else .float, 0, false);
     const words = switch (t) {
         .copy, .u32_to_f32 => true,
         .decode => |p| p.codec_id != .f32,
@@ -1989,9 +1993,32 @@ fn emitTensor(b: *SpirvBuilder, i: Id, t: contract.Tensor) !void {
         .cache_append => |p| {
             const indices = try b.buffer(.uint, 3, true);
             const position = try b.read(indices, try b.u(0));
-            const row = try b.imm(.umod, position, p.capacity);
-            const dst = try b.ui(.iadd, try b.imm(.imul, row, p.width), i);
-            try b.write(out, dst, try b.read(x, i));
+            const first = try b.imm(.umod, position, p.capacity);
+            const row_words = p.wordsPerRow();
+            const row = if (p.rows == 1) first else blk: {
+                const r = try b.imm(.udiv, i, row_words);
+                const left = try b.ui(.isub, try b.u(p.capacity), first);
+                break :blk try b.choose(.uint, try b.cmp(.ult, r, left), try b.ui(.iadd, first, r), try b.ui(.isub, r, left));
+            };
+            const col = if (p.rows == 1) i else try b.imm(.umod, i, row_words);
+            const src = if (p.rows == 1) col else try b.ui(.iadd, col, try b.imm(.imul, try b.imm(.udiv, i, row_words), p.input_stride / @as(u32, if (p.dtype == .f32) 1 else 2)));
+            const dst = try b.ui(.iadd, try b.imm(.imul, row, row_words), col);
+            if (p.dtype == .f32) {
+                try b.write(out, dst, try b.read(x, src));
+            } else {
+                const j = try b.imm(.imul, src, 2);
+                const lo = try b.read(x, j);
+                const hi = try b.read(x, try b.imm(.iadd, j, 1));
+                const word = if (p.dtype == .f16) blk: {
+                    const pair = try b.result(.composite_construct, b.ty_v2f, &.{ lo, hi });
+                    break :blk try b.ext(b.ty_u32, .pack_half2, &.{pair});
+                } else blk: {
+                    const l = try b.result(.bitcast, b.ty_u32, &.{try cast(b, .bf16, lo)});
+                    const h = try b.result(.bitcast, b.ty_u32, &.{try cast(b, .bf16, hi)});
+                    break :blk try b.ui(.bit_or, try b.imm(.shift_right_logical, l, 16), h);
+                };
+                try b.write(out, dst, word);
+            }
         },
     }
 }
@@ -2166,6 +2193,186 @@ fn emitMatvec(b: *SpirvBuilder, group: Id, mv: MatvecGeometry, p: contract.Matve
     try b.write(out, row, try applyEpilogue(b, p.epilogue, sum, row, row));
     try b.ifEnd(writer);
 }
+
+/// Portable packed prefill: two shared K slabs feed a 4-token by
+/// 2-channel register block per invocation. Neither subgroup size nor
+/// native half storage is part of the buffer or dispatch contract.
+pub const WideMatmul = struct {
+    const tm = 32;
+    const tn = 32;
+    const tk = 32;
+    pub const threads = 128;
+    pub const shared_bytes = (tm + tn) * tk * 4;
+
+    pub fn dispatch(p: contract.Matmul) ?contract.Dispatch {
+        if (!p.prefill or p.m < 16 or p.m > 64 or p.k % tk != 0 or p.n < tn) return null;
+        switch (p.codec_id) {
+            .gguf_q4_k, .gguf_q6_k, .gguf_q4_0, .f16, .bf16 => {},
+            else => return null,
+        }
+        _ = (CodegenSpec{ .matmul_tiled = p }).outputLen() catch return null;
+        const groups = ceilDiv(p.n, tn) * ceilDiv(p.m, tm);
+        if (groups > 65535) return null;
+        return .{ .groups = .{ groups, 1, 1 }, .local = .{ threads, 1, 1 } };
+    }
+
+    pub fn emit(allocator: Allocator, p: contract.Matmul) Error![]u32 {
+        const launch = WideMatmul.dispatch(p) orelse return error.UnsupportedKernel;
+        var b: SpirvBuilder = .{ .allocator = allocator };
+        defer b.deinit();
+        const group = try b.start(launch, true, 0);
+        try emitSlab(&b, group, p);
+        return b.finish();
+    }
+
+    // Four consecutive weights share a packed word and dequantization
+    // metadata. For 2-byte-aligned formats a +2 word straddle is legal.
+    fn word4(b: *SpirvBuilder, w: Buffer, addr: Id, aligned: bool) !Id {
+        const index = try b.imm(.shift_right_logical, addr, 2);
+        const lo = try b.read(w, index);
+        if (aligned) return lo;
+        const shifted = try b.cmp(.iequal, try b.imm(.bit_and, addr, 2), try b.u(2));
+        const hi = try b.read(w, try b.ui(.iadd, index, try b.choose(.uint, shifted, try b.u(1), try b.u(0))));
+        const joined = try b.ui(.bit_or, try b.imm(.shift_right_logical, lo, 16), try b.imm(.shift_left_logical, hi, 16));
+        return b.choose(.uint, shifted, joined, lo);
+    }
+
+    fn group4(b: *SpirvBuilder, w: Buffer, p: contract.Matmul, row: Id, k: Id) ![4]Id {
+        const codec = p.codec_id;
+        if (codec == .f16 or codec == .bf16) {
+            const off = try b.ui(.iadd, try b.imm(.imul, row, p.k / 2), try b.imm(.udiv, k, 2));
+            var result: [4]Id = undefined;
+            for (0..2) |i| {
+                const word = try b.read(w, try b.imm(.iadd, off, @intCast(i)));
+                if (codec == .f16) {
+                    const pair = try b.ext(b.ty_v2f, .unpack_half2, &.{word});
+                    result[2 * i] = try b.result(.composite_extract, b.ty_f32, &.{ pair, 0 });
+                    result[2 * i + 1] = try b.result(.composite_extract, b.ty_f32, &.{ pair, 1 });
+                } else {
+                    result[2 * i] = try b.result(.bitcast, b.ty_f32, &.{try b.imm(.shift_left_logical, word, 16)});
+                    result[2 * i + 1] = try b.result(.bitcast, b.ty_f32, &.{try b.imm(.bit_and, word, 0xffff0000)});
+                }
+            }
+            return result;
+        }
+        const geom = try contract.geometry(codec);
+        const block = try b.imm(.udiv, k, geom.block_elems);
+        const row_bytes = p.k / geom.block_elems * geom.block_bytes;
+        const base = try b.ui(.iadd, try b.imm(.imul, row, row_bytes), try b.imm(.imul, block, geom.block_bytes));
+        const strip = try b.imm(.bit_and, try b.imm(.udiv, k, tk), 7);
+        const j = try b.imm(.bit_and, k, tk - 1);
+        const scale, const bias, const raw, const shift, const upper = switch (codec) {
+            .gguf_q4_k => blk: {
+                const d, const m = try q4KScaleMin(b, w, base, strip, try q4KFactors(b, w, base));
+                const byte = try b.ui(.iadd, try b.imm(.imul, try b.imm(.udiv, strip, 2), 32), try b.imm(.iadd, j, 16));
+                const bits = try word4(b, w, try b.ui(.iadd, base, byte), true);
+                break :blk .{ d, m, bits, try b.imm(.imul, try b.imm(.bit_and, strip, 1), 4), @as(?Id, null) };
+            },
+            .gguf_q6_k => blk: {
+                const low_bytes = try b.ui(.iadd, try b.imm(.imul, try b.imm(.udiv, strip, 4), 64), try b.imm(.imul, try b.imm(.bit_and, strip, 1), 32));
+                const high_bytes = try b.imm(.iadd, try b.imm(.imul, try b.imm(.udiv, strip, 4), 32), 128);
+                const ptr = try b.ui(.iadd, base, j);
+                const lo = try word4(b, w, try b.ui(.iadd, ptr, low_bytes), false);
+                const hi = try word4(b, w, try b.ui(.iadd, ptr, high_bytes), false);
+                const sc_i = try b.ui(.iadd, try b.imm(.imul, strip, 2), try b.imm(.udiv, j, 16));
+                const sc = try signedByteFloat(b, try byteField(b, w, base, try b.imm(.iadd, sc_i, 192)));
+                const d = try b.fi(.fmul, try halfField(b, w, base, 208), sc);
+                const hi_shift = try b.imm(.imul, try b.imm(.bit_and, strip, 3), 2);
+                break :blk .{ d, try b.fi(.fmul, d, try b.f(32)), lo, try b.imm(.imul, try b.imm(.bit_and, try b.imm(.udiv, strip, 2), 1), 4), @as(?Id, try b.ui(.shift_right_logical, hi, hi_shift)) };
+            },
+            .gguf_q4_0 => blk: {
+                const d = try halfField(b, w, base, 0);
+                const addr = try b.ui(.iadd, base, try b.imm(.iadd, try b.imm(.bit_and, j, 15), 2));
+                break :blk .{ d, try b.fi(.fmul, d, try b.f(8)), try word4(b, w, addr, false), try b.imm(.imul, try b.imm(.udiv, j, 16), 4), @as(?Id, null) };
+            },
+            else => unreachable,
+        };
+        const bits = try b.ui(.shift_right_logical, raw, shift);
+        var values: [4]Id = undefined;
+        for (&values, 0..) |*v, i| {
+            const off: u32 = @intCast(i * 8);
+            var q = try b.imm(.bit_and, try b.imm(.shift_right_logical, bits, off), 15);
+            if (upper) |hi| {
+                const h = try b.imm(.bit_and, try b.imm(.shift_right_logical, hi, off), 3);
+                q = try b.ui(.bit_or, q, try b.imm(.shift_left_logical, h, 4));
+            }
+            v.* = try b.fi(.fsub, try b.fi(.fmul, scale, try b.asFloat(q)), bias);
+        }
+        return values;
+    }
+
+    fn emitSlab(b: *SpirvBuilder, group: Id, p: contract.Matmul) !void {
+        const out = try b.buffer(.float, 0, false);
+        const x = try b.buffer(.float, 1, true);
+        const w = try b.buffer(.uint, 2, true);
+        const a = try b.floatArray(.workgroup, tm * tk);
+        const c = try b.floatArray(.workgroup, tn * tk);
+        const v4 = try b.typ(.type_vector, &.{ b.ty_f32, 4 });
+        const bindings = try contract.epilogueBindings(p.epilogue);
+        var bufs: [ir.max_epilogue_ops]Buffer = undefined;
+        for (bufs[0..bindings.len], 4..) |*buf, slot| buf.* = try b.buffer(.float, @intCast(slot), true);
+        const zero = try b.f(0);
+        const z4 = try b.result(.composite_construct, v4, &.{ zero, zero, zero, zero });
+        const groups_n = ceilDiv(p.n, tn);
+        const m0 = try b.imm(.imul, try b.imm(.udiv, group, groups_n), tm);
+        const n0 = try b.imm(.imul, try b.imm(.umod, group, groups_n), tn);
+        const lid = b.local_index;
+        const tiles = try b.loopBegin(try b.u(p.k / tk), &.{ .{ .ty = v4, .id = z4 }, .{ .ty = v4, .id = z4 } });
+        const k0 = try b.imm(.imul, tiles.index, tk);
+        const wk = try b.imm(.imul, try b.imm(.umod, lid, tk / 4), 4);
+        const wn = try b.imm(.udiv, lid, tk / 4);
+        const w_depth = try b.ui(.iadd, k0, wk);
+        for (0..tn * tk / (4 * threads)) |pass| {
+            const cn = try b.imm(.iadd, wn, @intCast(pass * threads / (tk / 4)));
+            const row = try b.ui(.iadd, n0, cn);
+            // Clamp the load for the final channel tile; its output is masked.
+            const live = if (p.n % tn == 0) row else try umin(b, row, try b.u(p.n - 1));
+            const values = try group4(b, w, p, live, w_depth);
+            const dst = try b.ui(.iadd, try b.imm(.imul, wk, tn), cn);
+            for (values, 0..) |v, j| try b.writeFloat(c, try b.imm(.iadd, dst, @intCast(j * tn)), v);
+        }
+        const ax = try b.loopBegin(try b.u(tm * tk / threads), &.{});
+        const am = try b.ui(.iadd, try b.imm(.udiv, lid, tk), try b.imm(.imul, ax.index, threads / tk));
+        const ak = try b.imm(.umod, lid, tk);
+        const ar = try b.ui(.iadd, m0, am);
+        const row = if (p.m % tm == 0) ar else try umin(b, ar, try b.u(p.m - 1));
+        const at = try b.ui(.iadd, try b.imm(.imul, row, p.k), try b.ui(.iadd, k0, ak));
+        try b.writeFloat(a, try b.ui(.iadd, try b.imm(.imul, ak, tm), am), try b.read(x, at));
+        try b.loopEnd(ax, &.{});
+
+        try b.workgroupBarrier();
+        const nc = try b.imm(.umod, lid, tn / 2);
+        const mr = try b.imm(.udiv, lid, tn / 2);
+        const dot = try b.loopBegin(try b.u(tk), &.{ .{ .ty = v4, .id = tiles.get(0) }, .{ .ty = v4, .id = tiles.get(1) } });
+        const xbase = try b.ui(.iadd, try b.imm(.imul, dot.index, tm), mr);
+        const wbase = try b.ui(.iadd, try b.imm(.imul, dot.index, tn), nc);
+        var lhs: [4]Id = undefined;
+        for (&lhs, 0..) |*v, j| v.* = try b.readFloat(a, try b.imm(.iadd, xbase, @intCast(j * tm / 4)));
+        const av = try b.result(.composite_construct, v4, &lhs);
+        var next: [2]Id = undefined;
+        for (&next, 0..) |*v, j| {
+            const bv = try b.readFloat(c, try b.imm(.iadd, wbase, @intCast(j * tn / 2)));
+            const weights = try b.result(.composite_construct, v4, &.{ bv, bv, bv, bv });
+            v.* = try b.ext(v4, .fma, &.{ av, weights, dot.get(j) });
+        }
+        try b.loopEnd(dot, &next);
+        try b.workgroupBarrier();
+        try b.loopEnd(tiles, &.{ dot.get(0), dot.get(1) });
+        for (0..2) |j| {
+            const n = try b.ui(.iadd, n0, try b.imm(.iadd, nc, @intCast(j * tn / 2)));
+            const col_live = if (p.n % tn == 0) null else try b.ifBegin(try b.cmp(.ult, n, try b.u(p.n)));
+            for (0..4) |i| {
+                const m = try b.ui(.iadd, m0, try b.imm(.iadd, mr, @intCast(i * tm / 4)));
+                const row_live = if (p.m % tm == 0) null else try b.ifBegin(try b.cmp(.ult, m, try b.u(p.m)));
+                const index = try b.ui(.iadd, try b.imm(.imul, m, p.n), n);
+                const v = try b.result(.composite_extract, b.ty_f32, &.{ tiles.get(j), @intCast(i) });
+                try b.write(out, index, try applyBoundEpilogue(b, p.epilogue, bindings, bufs[0..bindings.len], v, index, n));
+                if (row_live) |l| try b.ifEnd(l);
+            }
+            if (col_live) |l| try b.ifEnd(l);
+        }
+    }
+};
 
 fn emitMatmul(b: *SpirvBuilder, group: Id, mm: MatmulGeometry, p: contract.Matmul) !void {
     const out = try b.buffer(.float, 0, false);
@@ -3081,9 +3288,18 @@ fn emitAttentionCombine(b: *SpirvBuilder, qh: Id, out: Buffer, parts: Buffer, p:
 
 // Single invocation per query head. Its disjoint output row doubles as the
 // accumulator, so the portable path has no private variable-sized arrays.
+fn readKv(b: *SpirvBuilder, buf: Buffer, at: Id, ty: contract.KvDType) !Id {
+    if (ty == .f32) return b.read(buf, at);
+    const word = try b.read(buf, try b.imm(.udiv, at, 2));
+    const shift = try b.imm(.imul, try b.imm(.bit_and, at, 1), 16);
+    const bits = try b.ui(.shift_right_logical, word, shift);
+    return if (ty == .f16) unpackHalf(b, bits) else b.result(.bitcast, b.ty_f32, &.{try b.imm(.shift_left_logical, bits, 16)});
+}
+
 fn emitSdpa(b: *SpirvBuilder, h: Id, out: Buffer, q: Buffer, p: contract.Sdpa) !void {
-    const k = try b.buffer(.float, 2, true);
-    const v = try b.buffer(.float, 3, true);
+    const kind: BufferKind = if (p.kv_dtype == .f32) .float else .uint;
+    const k = try b.buffer(kind, 2, true);
+    const v = try b.buffer(kind, 3, true);
     const h_kv = try b.imm(.udiv, h, p.q_heads / p.kv_heads);
     const qb = try b.imm(.imul, h, p.head_dim);
     const dim = try b.u(p.head_dim);
@@ -3119,7 +3335,7 @@ fn emitSdpa(b: *SpirvBuilder, h: Id, out: Buffer, q: Buffer, p: contract.Sdpa) !
     const vb = try b.imm(.imul, row, p.valueWidth());
     const dot = try b.loopBegin(dim, &.{.{ .ty = b.ty_f32, .id = zero }});
     const qi = try b.read(q, try b.ui(.iadd, qb, dot.index));
-    const ki = try b.read(k, try b.ui(.iadd, kb, dot.index));
+    const ki = try readKv(b, k, try b.ui(.iadd, kb, dot.index), p.kv_dtype);
     try b.loopEnd(dot, &.{try b.xf(.fma, &.{ qi, ki, dot.get(0) })});
     const score = try b.fi(.fmul, dot.get(0), try b.f(p.factor()));
     const top = try b.xf(.fmax, &.{ score, tok.get(0) });
@@ -3128,7 +3344,7 @@ fn emitSdpa(b: *SpirvBuilder, h: Id, out: Buffer, q: Buffer, p: contract.Sdpa) !
     const acc = try b.loopBegin(dv, &.{});
     const dst = try b.ui(.iadd, ob, acc.index);
     const a = try b.fi(.fmul, try b.read(out, dst), old);
-    const vi = try b.read(v, try b.ui(.iadd, vb, acc.index));
+    const vi = try readKv(b, v, try b.ui(.iadd, vb, acc.index), p.kv_dtype);
     try b.write(out, dst, try b.xf(.fma, &.{ w, vi, a }));
     try b.loopEnd(acc, &.{});
     try b.loopEnd(tok, &.{ top, try b.xf(.fma, &.{ tok.get(1), old, w }) });

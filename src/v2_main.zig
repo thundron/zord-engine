@@ -46,6 +46,7 @@ const usage =
     \\  --context N                     Compile-time context capacity (except probe/inspect).
     \\  --attention auto|single          Allow two-pass Split-K, or use one workgroup per head.
     \\  --prefill-chunk N                Incremental only: 0 auto, 1 streaming, 2–64 tiled.
+    \\  --kv-dtype f16|bf16|f32          Incremental attention cache storage (default: f32).
     \\  --decode-mode incremental|replay Safetensors only; default incremental.
     \\  --budget-s N                     Tuning budget (0..120, tune: 60, run/bench: 0).
     \\  --cache FILE                     Load and atomically replace a verdict snapshot.
@@ -103,6 +104,7 @@ const Options = struct {
         context,
         attention,
         @"prefill-chunk",
+        @"kv-dtype",
         @"decode-mode",
         @"budget-s",
         cache,
@@ -123,6 +125,7 @@ const Options = struct {
     context: ?u32 = null,
     attention: ?Attention = null,
     prefill_chunk: ?u8 = null,
+    kv_dtype: ?v2.compiler.KvDType = null,
     decode_mode: ?DecodeMode = null,
     budget_s: u32,
     cache: ?[]const u8 = null,
@@ -160,7 +163,7 @@ const Options = struct {
                 .@"budget-s", .cache => cmd == .tune or cmd.runs(),
                 .runs, .warmup, .@"logits-out" => cmd.runs(),
                 .seed => cmd.runs() and cmd != .@"run-gguf",
-                .@"prompt-ids", .@"max-tokens", .@"prefill-chunk", .attention => cmd.runs() and cmd != .@"run-onnx",
+                .@"prompt-ids", .@"max-tokens", .@"prefill-chunk", .attention, .@"kv-dtype" => cmd.runs() and cmd != .@"run-onnx",
                 .@"decode-mode" => cmd == .run or cmd == .bench,
                 .@"gguf-embedding-norm", .@"gguf-post-norm-epsilon", .@"gguf-rope", .@"gguf-rope-layout" => cmd != .probe and cmd != .@"run-onnx",
             };
@@ -180,6 +183,7 @@ const Options = struct {
                     if (n > 64) return error.InvalidArguments;
                     opt.prefill_chunk = n;
                 },
+                .@"kv-dtype" => opt.kv_dtype = std.meta.stringToEnum(v2.compiler.KvDType, val) orelse return error.InvalidArguments,
                 .@"decode-mode" => opt.decode_mode = std.meta.stringToEnum(DecodeMode, val) orelse return error.InvalidArguments,
                 .@"budget-s" => {
                     opt.budget_s = try decimal(u32, val);
@@ -285,7 +289,7 @@ fn execute(init: std.process.Init, out: *Writer) !void {
     if (cmd.runs()) {
         if (vocab != null and opt.seed != null) return error.InvalidArguments;
         if (vocab == null and (opt.prompt_ids != null or opt.max_tokens != null)) return error.InvalidArguments;
-        if ((opt.attention != null or opt.prefill_chunk != null) and src.decode == null and !incremental) return error.InvalidArguments;
+        if ((opt.attention != null or opt.prefill_chunk != null or opt.kv_dtype != null) and src.decode == null and !incremental) return error.InvalidArguments;
     }
 
     const prompt = if (vocab) |n| try parsePrompt(a, opt.prompt_ids orelse "0", n) else &.{};
@@ -305,7 +309,7 @@ fn execute(init: std.process.Init, out: *Writer) !void {
     const prefix_length = if (prefix != null) try prefixLength(prompt.len, tokens, opt.context) else null;
     if (prefix_length) |n| capacity = opt.context orelse n;
     const sequence = if (incremental) 1 else prefix_length;
-    const compile_options: v2.compiler.Options = .{ .context = capacity, .sequence = sequence, .incremental = incremental };
+    const compile_options: v2.compiler.Options = .{ .context = capacity, .sequence = sequence, .incremental = incremental, .kv_dtype = opt.kv_dtype orelse .f32 };
 
     const dev = try openDevice(a, opt.backend);
     defer dev.deinit();
@@ -782,6 +786,7 @@ fn runDecode(
         .split_decode = opt.attention != .single,
     });
     defer session.deinit();
+    try session.preparePrefill(prompt.len);
     try reportSetup(out, &session, nowNs() -| setup_start);
     try out.flush();
     const iterations = @as(u64, opt.warmup) + opt.runs;
@@ -817,7 +822,9 @@ fn runDecode(
 }
 
 fn defaultPrefillChunk(src: *const v2.source.Source, dev: v2.device.Device, len: usize) u8 {
-    return if (src.decode != null and dev.kind() != .cpu and len > 8) 8 else 0;
+    if (src.decode == null or dev.kind() == .cpu or len <= 8) return 0;
+    if (src.format == .gguf and len >= 32) return if (dev.kind() == .metal and len >= 128) 64 else 32;
+    return 8;
 }
 
 fn decodeOnce(session: *v2.runtime.Session, token_id: ValueId, position_id: ?ValueId, prompt: []const u32, generated: []u32, pp: *Timing, tg: *Timing) !void {

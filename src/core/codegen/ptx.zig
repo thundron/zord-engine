@@ -180,6 +180,7 @@ const Plan = struct {
                 blocks = ceilDiv(p.rows, block / warp_size);
             },
             .sdpa_decode => |p| {
+                if (p.kv_dtype != .f32) return error.UnsupportedCodec;
                 if (p.head_dim > 1024 or p.valueWidth() > 1024) return error.InvalidShape;
                 block = warp_size;
                 blocks = p.q_heads;
@@ -199,6 +200,7 @@ const Plan = struct {
                     mask = 0b1011;
                 },
                 .gather_last, .cache_append => {
+                    if (t == .cache_append and (t.cache_append.dtype != .f32 or t.cache_append.rows != 1)) return error.UnsupportedKernel;
                     mask = 0b1011;
                     blocks = ceilDiv(t.workItems(output), block);
                 },
