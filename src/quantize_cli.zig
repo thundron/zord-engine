@@ -126,7 +126,7 @@ fn rate(rate_x2: u32) f64 {
 fn readSamples(a: Allocator, path: []const u8, expect: ?usize) ![]f32 {
     // Check an input's extent before reading, and avoid holding a duplicate
     // allocation of raw bytes alongside the decoded working matrix.
-    const max_input = 512 * 1024 * 1024;
+    const max_input: usize = 4 * 1024 * 1024 * 1024;
     const bytes_expected = if (expect) |n| try std.math.mul(usize, n, @sizeOf(f32)) else null;
     if ((bytes_expected orelse 0) > max_input) return error.QuantizerInputTooLarge;
     const source = try RegularFile.open(a, path);
