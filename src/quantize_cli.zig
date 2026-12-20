@@ -12,10 +12,11 @@ const max_prefix_len = 200;
 pub const usage =
     \\  zord-engine quantize --input F32LE --output FILE --rate 1|1.5|2|2.5|3|3.5|4|5|6
     \\                       [--backend auto|cpu|metal|vulkan] [--threads N]
-    \\                       [--in-features K --out-features N [--hessian F32LE] [--prefix NAME]]
+    \\                       [--in-features K --out-features N [--hessian F32LE] [--prefix NAME] [--fold-svh]]
     \\    No dimensions: encode 256 ring-order samples per tile as ZEXL3T01.
     \\    With dimensions: encode an input-major K×N projection as safetensors.
     \\    --hessian supplies the optional K×K input Gram matrix for LDLQ.
+    \\    --fold-svh folds out_scales into svh and emits standard ExLlamaV3 mul1 metadata.
     \\    --threads N caps CPU projection workers (positive integer; default: CPU count).
     \\
 ;
@@ -36,7 +37,7 @@ const Backend = enum {
     }
 };
 
-const Flag = enum { input, output, rate, backend, threads, @"in-features", @"out-features", hessian, prefix };
+const Flag = enum { input, output, rate, backend, threads, @"in-features", @"out-features", hessian, prefix, @"fold-svh" };
 const Options = struct {
     input: []const u8 = "",
     output: []const u8 = "",
@@ -47,18 +48,26 @@ const Options = struct {
     n: usize = 0,
     hessian: ?[]const u8 = null,
     prefix: []const u8 = "weight",
+    fold_svh: bool = false,
 
     fn parse(args: []const [:0]const u8) !Options {
         var self: Options = .{};
         var seen: std.EnumSet(Flag) = .empty;
-        if (args.len % 2 != 0) return error.InvalidArguments;
         var i: usize = 0;
-        while (i < args.len) : (i += 2) {
+        while (i < args.len) {
             if (!std.mem.startsWith(u8, args[i], "--")) return error.InvalidArguments;
             const key = std.meta.stringToEnum(Flag, args[i][2..]) orelse return error.InvalidArguments;
-            const v = args[i + 1];
-            if (v.len == 0 or seen.contains(key)) return error.InvalidArguments;
+            if (seen.contains(key)) return error.InvalidArguments;
             seen.insert(key);
+            if (key == .@"fold-svh") {
+                self.fold_svh = true;
+                i += 1;
+                continue;
+            }
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            const v = args[i + 1];
+            if (v.len == 0) return error.InvalidArguments;
+            i += 2;
             switch (key) {
                 .input => self.input = v,
                 .output => self.output = v,
@@ -79,11 +88,12 @@ const Options = struct {
                     for (v) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '.' and c != '-') return error.InvalidArguments;
                     self.prefix = v;
                 },
+                .@"fold-svh" => unreachable,
             }
         }
         if (self.input.len == 0 or self.output.len == 0 or self.rate_x2 == 0) return error.InvalidArguments;
         if ((self.k == 0) != (self.n == 0)) return error.InvalidArguments;
-        if (self.k == 0 and (self.hessian != null or seen.contains(.prefix))) return error.InvalidArguments;
+        if (self.k == 0 and (self.hessian != null or seen.contains(.prefix) or self.fold_svh)) return error.InvalidArguments;
         return self;
     }
 };
@@ -131,7 +141,7 @@ pub fn execute(a: Allocator, io: std.Io, out: *Writer, args: []const [:0]const u
             .hessian = if (hessian) |h| h.values else null,
         });
         defer matrix.deinit();
-        try writeProjection(&file.interface, opt.prefix, matrix);
+        try writeProjection(a, &file.interface, opt.prefix, matrix, opt.fold_svh);
         try file.interface.flush();
         try dest.link(io);
         try out.print("{s}: {d}×{d} EXL3 projection, {d:.1} bpw, SQNR {d:.3} dB (safetensors, LDLQ={any})\n", .{ @tagName(matrix.backend), matrix.k, matrix.n, rate(matrix.rate_x2), matrix.sqnr_db, hessian != null });
@@ -174,16 +184,26 @@ fn readSamples(a: Allocator, path: []const u8, expect: ?usize) !Samples {
     }
 }
 
-/// One projection, not a model export. The tensor names and packing agree
-/// with qwen4_model's individual EXL3 projection contract.
-fn writeProjection(writer: *Writer, prefix: []const u8, matrix: quantize.Matrix) !void {
+/// One projection, not a model export. With fold_svh=false, emits qwen4_model's
+/// separate out_scales quartet; with fold_svh=true, folds out_scales into svh and
+/// emits standard ExLlamaV3 1.7.1 (trellis, suh, svh, mul1).
+fn writeProjection(a: Allocator, writer: *Writer, prefix: []const u8, matrix: quantize.Matrix, fold_svh: bool) !void {
     const t_end = matrix.trellis.len * 2;
     const u_end = t_end + matrix.suh.len * 2;
     const v_end = u_end + matrix.svh.len * 2;
-    const s_end = v_end + matrix.out_scales.len * 2;
-    // Four bounded ASCII prefixes and the decimal fields fit comfortably.
+    const s_end = v_end + (if (fold_svh) @as(usize, 4) else matrix.out_scales.len * 2);
     var header_bytes: [2048]u8 = undefined;
-    const header = try std.mem.print(header_bytes[8..],
+    const header = if (fold_svh) try std.mem.print(header_bytes[8..],
+        \\{{"{s}.trellis":{{"dtype":"I16","shape":[{d},{d},{d}],"data_offsets":[0,{d}]}},
+        \\"{s}.suh":{{"dtype":"F16","shape":[{d}],"data_offsets":[{d},{d}]}},
+        \\"{s}.svh":{{"dtype":"F16","shape":[{d}],"data_offsets":[{d},{d}]}},
+        \\"{s}.mul1":{{"dtype":"I32","shape":[],"data_offsets":[{d},{d}]}}}}
+    , .{
+        prefix,   matrix.k / 16, matrix.n / 16, try quantize.wordsPerTile(matrix.rate_x2), t_end,
+        prefix,   matrix.k,      t_end,         u_end,                                     prefix,
+        matrix.n, u_end,         v_end,         prefix,                                    v_end,
+        s_end,
+    }) else try std.mem.print(header_bytes[8..],
         \\{{"{s}.trellis":{{"dtype":"I16","shape":[{d},{d},{d}],"data_offsets":[0,{d}]}},
         \\"{s}.suh":{{"dtype":"F16","shape":[{d}],"data_offsets":[{d},{d}]}},
         \\"{s}.svh":{{"dtype":"F16","shape":[{d}],"data_offsets":[{d},{d}]}},
@@ -198,21 +218,32 @@ fn writeProjection(writer: *Writer, prefix: []const u8, matrix: quantize.Matrix)
     std.mem.writeInt(u64, header_bytes[0..8], padded, .little);
     @memset(header_bytes[8 + header.len ..][0 .. padded - header.len], ' ');
     const framed_header = header_bytes[0 .. 8 + padded];
+    var folded: ?[]f16 = null;
+    defer if (folded) |buf| a.free(buf);
+    var svh_slice: []const f16 = matrix.svh;
+    if (fold_svh) {
+        const buf = try a.alloc(f16, matrix.svh.len);
+        for (buf, matrix.svh, matrix.out_scales) |*dst, v, s| dst.* = @floatCast(@as(f32, v) * @as(f32, s));
+        folded = buf;
+        svh_slice = buf;
+    }
+    var mul1_le: [4]u8 = undefined;
+    std.mem.writeInt(u32, &mul1_le, 0x83dcd12d, .little);
     if (little_endian) {
         var parts = [_][]const u8{
             framed_header,
             std.mem.sliceAsBytes(matrix.trellis),
             std.mem.sliceAsBytes(matrix.suh),
-            std.mem.sliceAsBytes(matrix.svh),
-            std.mem.sliceAsBytes(matrix.out_scales),
+            std.mem.sliceAsBytes(svh_slice),
+            if (fold_svh) mul1_le[0..] else std.mem.sliceAsBytes(matrix.out_scales),
         };
         try writer.writeVecAll(&parts);
     } else {
         try writer.writeAll(framed_header);
         try writeSwappedHalfwords(writer, u16, matrix.trellis);
         try writeSwappedHalfwords(writer, f16, matrix.suh);
-        try writeSwappedHalfwords(writer, f16, matrix.svh);
-        try writeSwappedHalfwords(writer, f16, matrix.out_scales);
+        try writeSwappedHalfwords(writer, f16, svh_slice);
+        if (fold_svh) try writer.writeAll(&mul1_le) else try writeSwappedHalfwords(writer, f16, matrix.out_scales);
     }
 }
 
@@ -299,7 +330,7 @@ test "projection artifact round-trips through the native safetensors mmap loader
     {
         defer file.close(io);
         var writer = file.writerStreaming(io, &.{});
-        try writeProjection(&writer.interface, prefix, matrix);
+        try writeProjection(t.allocator, &writer.interface, prefix, matrix, false);
         try writer.interface.flush();
     }
     const path = try Dir.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "projection.safetensors" });

@@ -79,12 +79,14 @@ fn metalLibrary(b: *std.Build) std.Build.LazyPath {
     const exl3 = compileMetal(b, "src/shaders/exl3.metal", "exl3.air");
     const qsa = compileMetal(b, "src/shaders/qsa_online.metal", "qsa.air");
     const quant = compileMetal(b, "src/shaders/quantize_head.metal", "quant.air");
+    const exl3_quant = compileMetal(b, "src/shaders/exl3_quantize.metal", "exl3-quantize.air");
     const flash = compileMetal(b, "src/shaders/deepseek_v41_attention.metal", "flash-v41.air");
     const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib" });
     link.addFileArg(stages);
     link.addFileArg(exl3);
     link.addFileArg(qsa);
     link.addFileArg(quant);
+    link.addFileArg(exl3_quant);
     link.addFileArg(flash);
     link.addArg("-o");
     return link.addOutputFileArg("zord_qwen4.metallib");

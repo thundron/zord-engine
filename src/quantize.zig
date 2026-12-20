@@ -283,13 +283,11 @@ const CpuEncoder = struct {
     }
 };
 
-// Bound GPU trace scratch to 64 MiB (512 KiB per group), independent of
-// stripe width. Reuse it across dispatches when one stripe exceeds this cap.
-const metal_tile_batch: usize = 128;
+// Bound GPU trace scratch to 128 MiB (256 KiB/group with uchar rank traces -> 512 groups).
+const metal_tile_batch: usize = 512;
 const MetalEncoder = if (has_metal) struct {
     queue: metal.Queue,
     pipeline: metal.Pipeline,
-    table: metal.Buffer,
     input: metal.Buffer,
     output: metal.Buffer,
     trace: metal.Buffer,
@@ -301,30 +299,27 @@ const MetalEncoder = if (has_metal) struct {
         defer pool.deinit();
         const device = try metal.Device.init();
         defer device.deinit();
-        if (device.maxThreadgroupMemory() < 16 * 1024) return error.UnsupportedMetalDevice;
-        const library = try device.compileLibrary(@embedFile("shaders/exl3_quantize.metal"));
+        if (device.maxThreadgroupMemory() < 12 * 1024) return error.UnsupportedMetalDevice;
+        const library = try device.loadLibrary(@embedFile("zord_qwen4.metallib"));
         defer library.deinit();
         const pipeline = try library.pipeline(device, "exl3_quantize_tiles");
         errdefer pipeline.deinit();
         if (pipeline.maxThreads() < 256) return error.UnsupportedMetalDevice;
         const queue = try device.newQueue();
         errdefer queue.deinit();
-        const table = try device.copyBuffer(std.mem.asBytes(&codebook));
-        errdefer table.deinit();
         const input = try device.newBuffer(tile_count * tile_values * @sizeOf(f32));
         errdefer input.deinit();
         const output = try device.newBuffer(tile_count * 8 * 12 * @sizeOf(u16));
         errdefer output.deinit();
         const trace_tiles: usize = @min(tile_count, metal_tile_batch);
-        const trace = try device.newBuffer(trace_tiles * trace_entries * @sizeOf(u16));
-        return .{ .queue = queue, .pipeline = pipeline, .table = table, .input = input, .output = output, .trace = trace, .capacity = tile_count, .trace_tiles = trace_tiles };
+        const trace = try device.newBuffer(trace_tiles * trace_entries * @sizeOf(u8));
+        return .{ .queue = queue, .pipeline = pipeline, .input = input, .output = output, .trace = trace, .capacity = tile_count, .trace_tiles = trace_tiles };
     }
 
     fn deinit(self: MetalEncoder) void {
         self.trace.deinit();
         self.output.deinit();
         self.input.deinit();
-        self.table.deinit();
         self.pipeline.deinit();
         self.queue.deinit();
     }
@@ -345,15 +340,12 @@ const MetalEncoder = if (has_metal) struct {
             enc.setBuffer(0, self.input.binding());
             enc.setBuffer(1, self.output.binding());
             enc.setBuffer(2, self.trace.binding());
-            enc.setBuffer(3, self.table.binding());
-            enc.setBytes(4, std.mem.asBytes(&rate_x2));
+            enc.setBytes(3, std.mem.asBytes(&rate_x2));
             var first: usize = 0;
             while (first < chunk) {
-                // A stripe shares one submission/wait, even when dispatches
-                // must finish using the trace buffer before the next reuses it.
                 if (first != 0) enc.barrier();
                 const tile_offset: u32 = @intCast(first);
-                enc.setBytes(5, std.mem.asBytes(&tile_offset));
+                enc.setBytes(4, std.mem.asBytes(&tile_offset));
                 const groups: usize = @min(self.trace_tiles, chunk - first);
                 enc.dispatchGroups(.{ .width = groups }, .{ .width = 256 });
                 first += groups;
@@ -496,39 +488,84 @@ pub fn quantizeMatrix(a: Allocator, weights: []const f32, k: usize, n: usize, op
 
     const base = try a.alloc(f32, len);
     defer a.free(base);
-    const samples = try a.alloc(f32, stripe_tiles * tile_values);
+    const total_tiles = len / tile_values;
+    const non_ldlq_batch_tiles: usize = if (gram == null) @min(total_tiles, 16384) else stripe_tiles;
+    const samples = try a.alloc(f32, non_ldlq_batch_tiles * tile_values);
     defer a.free(samples);
-    var encoder = try Encoder.init(a, options.backend, stripe_tiles, workers.size());
+    var encoder = try Encoder.init(a, options.backend, non_ldlq_batch_tiles, workers.size());
     defer encoder.deinit(a);
     const feedback = if (gram != null) try a.alloc(f64, len) else null;
     defer if (feedback) |e| a.free(e);
 
-    var end = k;
-    while (end > 0) {
-        const start = end - tile_edge;
-        const stripe = start * n;
-        var invalid = std.atomic.Value(bool).init(false);
-        workers.run(stripe_tiles, Gather{
-            .transformed = transformed,
-            .n = n,
-            .start = start,
-            .feedback = feedback,
-            .lower = if (gram) |g| g.lower else null,
-            .samples = samples,
-            .invalid = &invalid,
-        }, Gather.run);
-        if (invalid.load(.monotonic)) return error.NonFiniteTransformedInput;
-        const stripe_words = trellis[(start / tile_edge) * stripe_tiles * words ..][0 .. stripe_tiles * words];
-        try encoder.encode(samples, options.rate_x2, stripe_words, &workers);
-        workers.run(stripe_tiles, Decode{
-            .trellis = stripe_words,
-            .rate = options.rate_x2,
-            .output = base[stripe..],
-            .n = n,
-            .transformed = transformed[stripe..],
-            .feedback = if (feedback) |e| e[stripe..] else null,
-        }, Decode.run);
-        end = start;
+    if (gram == null) {
+        // Without LDLQ feedback, all row stripes are independent: batch up to 16K tiles
+        // per GPU submission instead of submitting one synchronous command buffer per stripe!
+        const row_stripes = k / tile_edge;
+        const stripes_per_chunk = @max(@as(usize, 1), non_ldlq_batch_tiles / stripe_tiles);
+        var s0: usize = 0;
+        while (s0 < row_stripes) {
+            const s1 = @min(row_stripes, s0 + stripes_per_chunk);
+            const n_stripes = s1 - s0;
+            const n_tiles = n_stripes * stripe_tiles;
+            var invalid = std.atomic.Value(bool).init(false);
+            for (0..n_stripes) |ds| {
+                const start = (s0 + ds) * tile_edge;
+                workers.run(stripe_tiles, Gather{
+                    .transformed = transformed,
+                    .n = n,
+                    .start = start,
+                    .feedback = null,
+                    .lower = null,
+                    .samples = samples[ds * stripe_tiles * tile_values ..][0 .. stripe_tiles * tile_values],
+                    .invalid = &invalid,
+                }, Gather.run);
+            }
+            if (invalid.load(.monotonic)) return error.NonFiniteTransformedInput;
+            const chunk_words = trellis[s0 * stripe_tiles * words ..][0 .. n_tiles * words];
+            try encoder.encode(samples[0 .. n_tiles * tile_values], options.rate_x2, chunk_words, &workers);
+            for (0..n_stripes) |ds| {
+                const start = (s0 + ds) * tile_edge;
+                const stripe = start * n;
+                const stripe_words = chunk_words[ds * stripe_tiles * words ..][0 .. stripe_tiles * words];
+                workers.run(stripe_tiles, Decode{
+                    .trellis = stripe_words,
+                    .rate = options.rate_x2,
+                    .output = base[stripe..],
+                    .n = n,
+                    .transformed = transformed[stripe..],
+                    .feedback = null,
+                }, Decode.run);
+            }
+            s0 = s1;
+        }
+    } else {
+        var end = k;
+        while (end > 0) {
+            const start = end - tile_edge;
+            const stripe = start * n;
+            var invalid = std.atomic.Value(bool).init(false);
+            workers.run(stripe_tiles, Gather{
+                .transformed = transformed,
+                .n = n,
+                .start = start,
+                .feedback = feedback,
+                .lower = gram.?.lower,
+                .samples = samples,
+                .invalid = &invalid,
+            }, Gather.run);
+            if (invalid.load(.monotonic)) return error.NonFiniteTransformedInput;
+            const stripe_words = trellis[(start / tile_edge) * stripe_tiles * words ..][0 .. stripe_tiles * words];
+            try encoder.encode(samples, options.rate_x2, stripe_words, &workers);
+            workers.run(stripe_tiles, Decode{
+                .trellis = stripe_words,
+                .rate = options.rate_x2,
+                .output = base[stripe..],
+                .n = n,
+                .transformed = transformed[stripe..],
+                .feedback = feedback.?[stripe..],
+            }, Decode.run);
+            end = start;
+        }
     }
     signedBasis(base, n, suh, svh, true, &workers);
     if (options.apply_out_scales) {
