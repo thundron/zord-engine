@@ -1919,17 +1919,31 @@ fn lower(g: *const ir.Graph, n: ir.Node, producers: []const ?ir.NodeId, options:
                 return kernel;
             }
             if (q.dtype != .f32 or k.dtype != .f32 or v.dtype != .f32 or q.shape.rank != 3 or k.shape.rank != 3 or v.shape.rank != 3 or try dim(q, 1) != 1 or
-                (attr.sliding_window != 0 and attr.sliding_window < options.context) or attr.softcap != 0 or !sameShape(q, out)) return error.UnsupportedAttention;
+                attr.softcap != 0 or out.dtype != .f32 or out.shape.rank != 3) return error.UnsupportedAttention;
             const head_dim = try dim(q, 2);
+            const q_heads = try dim(q, 0);
             const kv = try dim(k, 0);
-            if (try dim(k, 2) != head_dim or try dim(v, 2) != head_dim or try dim(v, 0) != kv or (attr.kv_heads != 0 and attr.kv_heads != kv)) return error.ShapeMismatch;
+            const value_dim = try dim(v, 2);
+            if (try dim(k, 2) != head_dim or try dim(v, 0) != kv or !k.shape.dims[1].eql(v.shape.dims[1]) or
+                try dim(out, 0) != q_heads or try dim(out, 1) != 1 or try dim(out, 2) != value_dim or
+                (attr.kv_heads != 0 and attr.kv_heads != kv)) return error.ShapeMismatch;
             const kp = g.nodes.items[producers[k.id] orelse return error.UnsupportedAttention];
             const vp = g.nodes.items[producers[v.id] orelse return error.UnsupportedAttention];
             if (kp.op != .state_write or vp.op != .state_write or kp.input_count != 3 or vp.input_count != 3 or kp.inputs[2] != vp.inputs[2]) return error.UnsupportedAttention;
             kernel.bind(2, k.id);
             kernel.bind(3, v.id);
             kernel.bind(4, kp.inputs[2]);
-            kernel.codegen = .{ .sdpa_decode = .{ .head_dim = head_dim, .q_heads = try dim(q, 0), .kv_heads = kv, .scale = attr.scale, .tokens = options.context, .causal = true, .position_slot = true } };
+            kernel.codegen = .{ .sdpa_decode = .{
+                .head_dim = head_dim,
+                .value_dim = if (value_dim == head_dim) null else value_dim,
+                .q_heads = q_heads,
+                .kv_heads = kv,
+                .scale = attr.scale,
+                .tokens = options.context,
+                .causal = true,
+                .position_slot = true,
+                .sliding_window = if (attr.sliding_window < options.context) attr.sliding_window else 0,
+            } };
             return kernel;
         },
         else => return error.UnsupportedKernel,

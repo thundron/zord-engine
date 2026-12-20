@@ -1321,7 +1321,8 @@ pub const SplitDecode = struct {
 };
 
 pub fn splitDecodePlan(p: msl.Sdpa, c: caps.DeviceCaps) ?SplitDecode {
-    if (!p.position_slot or !p.causal or p.runtime_visible or p.tokens < 2048 or p.q_heads > 65535 or !c.supports_subgroups.value) return null;
+    if (!p.position_slot or !p.causal or p.runtime_visible or p.tokens < 2048 or p.q_heads > 65535 or
+        p.valueWidth() != p.head_dim or !c.supports_subgroups.value) return null;
     const splits: u32 = switch (c.fingerprint.backend) {
         .metal => if (p.tokens >= 8192) 64 else 32,
         .vulkan => if (p.tokens >= 8192) 32 else 16,
@@ -1391,7 +1392,7 @@ fn metalSdpaGroups(spec: msl.KernelSpec, device_caps: caps.DeviceCaps) !?u32 {
     _ = try spec.outputLen();
     const p = spec.sdpa_decode;
     if (device_caps.warp_size.value != metal_sdpa_lanes or
-        p.head_dim % metal_sdpa_lanes != 0 or p.head_dim > 256 or
+        p.head_dim % metal_sdpa_lanes != 0 or p.head_dim > 256 or p.valueWidth() != p.head_dim or
         p.keyCount() < metal_sdpa_min_keys) return null;
     const preferred: u32 = if (p.keyCount() >= 2048) 16 else 8;
     for ([_]u32{ 16, 8, 4, 2 }) |groups| {
@@ -1449,11 +1450,12 @@ fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32, splits: u32) ![]u8 {
         \\
     , .{ p.head_dim, p.kv_heads, p.q_heads / p.kv_heads, p.keyCount(), groups, metal_sdpa_lanes, metal_sdpa_keys_per_group, p.factor() });
     try s.appendSlice(a, if (p.position_slot)
-        "    const uint visible = min(position[0], KEYS - 1u) + 1u;\n"
+        "    const uint prefix = min(position[0], KEYS - 1u) + 1u;\n"
     else if (p.runtime_visible)
-        "    const uint visible = min(runtime_keys, KEYS);\n"
+        "    const uint prefix = min(runtime_keys, KEYS);\n"
     else
-        "    const uint visible = KEYS;\n");
+        "    const uint prefix = KEYS;\n");
+    if (p.sliding_window == 0) try s.appendSlice(a, "    const uint visible = prefix, first_key = 0u;\n") else try s.print(a, "    const uint visible = min(prefix, {d}u), first_key = prefix - visible;\n", .{p.sliding_window});
     if (splits > 1) {
         try s.print(a, "    constexpr uint SPLITS = {d}u;\n", .{splits});
         try s.appendSlice(a,
@@ -1485,7 +1487,7 @@ fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32, splits: u32) ![]u8 {
         \\    float top = -INFINITY, den = 0.0f;
         \\    if (sg < active) {
         \\        const uint base = keys / active, extra = keys % active;
-        \\        const uint first = slice_start + sg*base + min(sg, extra), end = first + base + uint(sg < extra);
+        \\        const uint first = first_key + slice_start + sg*base + min(sg, extra), end = first + base + uint(sg < extra);
         \\        const uint kb = (head / GQA) * D + lane;
         \\        #pragma unroll
         \\        for (uint c = 0u; c < CHUNKS; ++c) query[c] = q[qb + c * LANES];
@@ -1678,9 +1680,9 @@ fn codegenLayout(spec: msl.CodegenSpec) !Layout {
         },
         .sdpa_decode => |p| blk: {
             const keys = p.keyCount();
-            s[1] = Slot.floats(n);
+            s[1] = Slot.floats(@as(usize, p.q_heads) * p.head_dim);
             s[2] = Slot.floats(@as(usize, keys) * p.kv_heads * p.head_dim);
-            s[3] = s[2];
+            s[3] = Slot.floats(@as(usize, keys) * p.kv_heads * p.valueWidth());
             if (p.position_slot or p.runtime_visible) s[4] = Slot.words(1);
             break :blk 0;
         },
@@ -3144,7 +3146,7 @@ fn vulkanSdpaPlan(spec: msl.KernelSpec, c: caps.DeviceCaps) ?VulkanSdpaPlan {
     if (spec != .sdpa_decode or !c.supports_subgroups.value) return null;
     const p = spec.sdpa_decode;
     const width = c.warp_size.value;
-    if (p.keyCount() < 32 or p.q_heads > 65535 or (width != 32 and width != 64) or
+    if (p.keyCount() < 32 or p.q_heads > 65535 or p.valueWidth() != p.head_dim or (width != 32 and width != 64) or
         p.head_dim < width or p.head_dim > 256 or p.head_dim % width != 0) return null;
     for ([_]u32{ 256, 128 }) |threads| {
         if (threads > 128 and p.keyCount() < 512) continue;
@@ -3471,7 +3473,7 @@ const SdpaShader = struct {
         const chunks = dim / plan.width;
         const zero = try b.f(0);
         const neg_inf = try b.f(-std.math.inf(f32));
-        const aliased_tail = s.p.position_slot or s.p.runtime_visible or s.p.keyCount() % tile != 0;
+        const aliased_tail = s.p.position_slot or s.p.runtime_visible or s.p.sliding_window != 0 or s.p.keyCount() % tile != 0;
 
         var lane_dims: [8]SdpaSpv.Id = undefined;
         var query: [8]SdpaSpv.Id = undefined;
@@ -3662,13 +3664,17 @@ fn vulkanSdpaWordsSplit(a: Alloc, p: msl.Sdpa, plan: VulkanSdpaPlan, workgroups:
     const count = try b.result(.load, b.u32_t, &.{count_var});
     const subgroup = try b.result(.load, b.u32_t, &.{sg_var});
     const lane = try b.result(.load, b.u32_t, &.{lane_var});
-    const keys = if (p.position_slot) keys: {
+    const prefix = if (p.position_slot) keys: {
         const pos = try b.read(try b.buffer(b.u32_t, 4), try b.u(0));
         break :keys try b.imm(.iadd, try b.minU(pos, try b.u(p.tokens - 1)), 1);
     } else if (p.runtime_visible)
         try b.minU(try b.pushU32(), try b.u(p.keyCount()))
     else
         try b.u(p.keyCount());
+    const keys = if (p.sliding_window == 0) prefix else try b.minU(prefix, try b.u(p.sliding_window));
+    const first = try b.ui(.isub, prefix, keys);
+    const kv_head = try b.imm(.udiv, head, p.q_heads / p.kv_heads);
+    const first_row = try b.ui(.iadd, try b.imm(.imul, first, p.kv_heads), kv_head);
     const shader: SdpaShader = .{
         .p = p,
         .out = try b.buffer(b.f32_t, 0),
@@ -3677,7 +3683,7 @@ fn vulkanSdpaWordsSplit(a: Alloc, p: msl.Sdpa, plan: VulkanSdpaPlan, workgroups:
         .v = try b.buffer(b.f32_t, 3),
         .keys = keys,
         .qb = try b.imm(.imul, head, p.head_dim),
-        .kvb = try b.imm(.imul, try b.imm(.udiv, head, p.q_heads / p.kv_heads), p.head_dim),
+        .kvb = try b.imm(.imul, first_row, p.head_dim),
     };
     const full = try b.ifBegin(try b.cmp(.equal, count, try b.u(partitions)));
     const fast = if (workgroups > 1) try shader.partition(&b, head, try b.ui(.iadd, first_split, subgroup), splits) else shader;
@@ -4231,10 +4237,10 @@ fn factorizedScanWords(a: Alloc, p: FactorizedScan, local: u32) ![]u32 {
     return b.finish();
 }
 
-fn checkPositionSplit(dev: hal.Device) !void {
+fn checkPositionSplit(dev: hal.Device, window: u32) !void {
     const a = testing.allocator;
     const c = try dev.queryCaps();
-    const p: msl.Sdpa = .{ .tokens = 2053, .head_dim = 64, .q_heads = 4, .kv_heads = 2, .position_slot = true };
+    const p: msl.Sdpa = .{ .tokens = 2053, .head_dim = 64, .q_heads = 4, .kv_heads = 2, .position_slot = true, .sliding_window = window };
     const plan = splitDecodePlan(p, c) orelse return error.SkipZigTest;
     const item = try compileSplitDecode(a, dev, c, p, plan);
     defer dev.destroyKernel(item.partial);
@@ -4267,11 +4273,12 @@ fn checkPositionSplit(dev: hal.Device) !void {
     };
     const batch = (try dev.prepareBatch(&ds)) orelse return error.MissingPreparedBatch;
     defer dev.destroyPrepared(batch);
-    var expected: [p.head_dim * p.q_heads]f32 = undefined;
+    var expected: [64 * 4]f32 = undefined;
     var actual: @TypeOf(expected) = undefined;
     // Reuse the same batch across changing causal bounds, empty partitions,
-    // a non-multiple-of-four tail, and a reset to a short prefix.
-    for ([_]u32{ 0, 98, 1024, p.tokens - 1, 3 }) |position| {
+    // a non-multiple-of-four tail, and a reset to a short prefix. 98 is the
+    // last position before the 99-key window begins moving.
+    for ([_]u32{ 0, 98, 99, 1024, p.tokens - 1, 3 }) |position| {
         try dev.upload(pos, 0, std.mem.asBytes(&position));
         _ = try dev.submitPrepared(batch);
         try dev.download(out, 0, std.mem.asBytes(&actual));
@@ -4283,13 +4290,73 @@ fn checkPositionSplit(dev: hal.Device) !void {
 test "position-backed two-pass Metal attention replays with live causal bounds" {
     const dev = @import("hal/metal.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
     defer dev.deinit();
-    try checkPositionSplit(dev);
+    try checkPositionSplit(dev, 0);
+    try checkPositionSplit(dev, 99);
 }
 
 test "position-backed two-pass Vulkan attention replays with live causal bounds" {
     const dev = @import("hal/vulkan.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
     defer dev.deinit();
-    try checkPositionSplit(dev);
+    try checkPositionSplit(dev, 0);
+    try checkPositionSplit(dev, 99);
+}
+
+fn checkWindowedUnequalSdpa(dev: hal.Device) !void {
+    const a = testing.allocator;
+    const spec: msl.CodegenSpec = .{ .sdpa_decode = .{
+        .tokens = 4,
+        .head_dim = 2,
+        .value_dim = 3,
+        .q_heads = 2,
+        .kv_heads = 1,
+        .position_slot = true,
+        .sliding_window = 2,
+    } };
+    const compiled = try compileCodegen(a, dev, try dev.queryCaps(), spec);
+    defer dev.destroyKernel(compiled.id);
+    const sizes = try codegenBindingBytes(spec);
+    try testing.expectEqualSlices(usize, &.{ 24, 16, 32, 48, 4 }, sizes[0..5]);
+    const data: []const []const u8 = &.{
+        "",
+        std.mem.asBytes(&[_]f32{ 0, 1, 0, -1 }),
+        std.mem.asBytes(&[_]f32{ 1, 100, 2, -100, 3, 0, 4, 0 }),
+        std.mem.asBytes(&[_]f32{ 1, 10, 100, 3, 30, 300, 6, 60, 600, 8, 80, 800 }),
+        "",
+    };
+    var bufs: [5]hal.BufferId = undefined;
+    var allocated: usize = 0;
+    defer for (bufs[0..allocated]) |id| dev.freeBuffer(id);
+    for (&bufs, sizes[0..5], data) |*id, size, bytes| {
+        id.* = try allocCodegenTestBuffer(dev, size, if (bytes.len == 0) null else bytes);
+        allocated += 1;
+    }
+    for ([_]u32{ 0, 3, std.math.maxInt(u32) }) |pos| {
+        try dev.upload(bufs[4], 0, std.mem.asBytes(&pos));
+        _ = try dev.submitBatch(&.{codegenDispatch(dev, &compiled, &bufs)});
+        var actual: [6]f32 = undefined;
+        try dev.download(bufs[0], 0, std.mem.asBytes(&actual));
+        // The huge scores for the first two keys would dominate if included.
+        const want = if (pos == 0) [_]f32{ 1, 10, 100, 1, 10, 100 } else [_]f32{ 7, 70, 700, 7, 70, 700 };
+        for (want, actual) |x, y| try testing.expectApproxEqAbs(x, y, 1e-5);
+    }
+}
+
+test "generic CPU windowed SDPA separates key and value strides" {
+    const dev = try @import("hal/cpu.zig").init(testing.allocator, host.clock);
+    defer dev.deinit();
+    try checkWindowedUnequalSdpa(dev);
+}
+
+test "generic Metal windowed SDPA separates key and value strides" {
+    const dev = @import("hal/metal.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
+    defer dev.deinit();
+    try checkWindowedUnequalSdpa(dev);
+}
+
+test "generic Vulkan windowed SDPA separates key and value strides" {
+    const dev = @import("hal/vulkan.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
+    defer dev.deinit();
+    try checkWindowedUnequalSdpa(dev);
 }
 
 test "Vulkan tiled SDPA keeps short workloads and unsupported devices on the generic path" {
@@ -4387,10 +4454,11 @@ test "Vulkan tiled SDPA matches CPU for GQA, masked tails and runtime visibility
     defer a.free(actual);
     const reference = try a.alloc(f32, n);
     defer a.free(reference);
-    for (0..3) |mode| {
-        p.position_slot = mode == 0;
+    for (0..4) |mode| {
+        p.position_slot = mode == 0 or mode == 3;
         p.runtime_visible = mode == 1;
         p.visible = if (mode == 0) 7 else 4097;
+        p.sliding_window = if (mode == 3) 257 else 0;
         var device_caps = c;
         // Exercise the smaller workgroup and the second output iteration too.
         if (mode == 2) device_caps.max_workgroup_threads.value = 128;
@@ -4401,7 +4469,7 @@ test "Vulkan tiled SDPA matches CPU for GQA, masked tails and runtime visibility
         try testing.expectEqual(launch.groups, compiled.launch.grid);
         try testing.expectEqual(launch.local, compiled.launch.block);
         const requests: []const u32 = switch (mode) {
-            0 => &.{ 0, 3, 4, 4095, 8191, std.math.maxInt(u32) },
+            0, 3 => &.{ 0, 3, 4, 256, 257, 4095, 8191, std.math.maxInt(u32) },
             1 => &.{ 0, 1, 30, 31, 32, 33, std.math.maxInt(u32) },
             else => &.{0},
         };

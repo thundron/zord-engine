@@ -158,7 +158,10 @@ pub const Source = struct {
     }
 };
 
+pub const GgufDecodeOptions = gguf.DecodeOptions;
+
 pub const Options = struct {
+    gguf_decode: GgufDecodeOptions = .{},
     /// Explicit specialization for symbolic ONNX inputs. No dimensions are
     /// inferred from input names or silently pinned by the source loader.
     onnx_input_shapes: []const onnx.InputShape = &.{},
@@ -183,6 +186,8 @@ pub fn load(allocator: Allocator, io: std.Io, path: []const u8) !Source {
 pub fn loadWithOptions(allocator: Allocator, io: std.Io, path: []const u8, options: Options) !Source {
     const kind = (try std.Io.Dir.cwd().statFile(io, path, .{})).kind;
     const files = host_os.platform().io;
+    if (!std.meta.eql(options.gguf_decode, GgufDecodeOptions{}) and
+        (kind != .file or !std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".gguf"))) return error.ExpectedGgufDecode;
     if (kind == .directory) {
         if (options.onnx_input_shapes.len != 0) return error.UnexpectedOnnxInputShapes;
         return loadDirectory(allocator, io, files, path);
@@ -191,7 +196,7 @@ pub fn loadWithOptions(allocator: Allocator, io: std.Io, path: []const u8, optio
     const extension = std.fs.path.extension(path);
     if (std.ascii.eqlIgnoreCase(extension, ".onnx")) return loadOnnx(allocator, files, path, options);
     if (options.onnx_input_shapes.len != 0) return error.UnexpectedOnnxInputShapes;
-    if (std.ascii.eqlIgnoreCase(extension, ".gguf")) return loadGguf(allocator, files, path);
+    if (std.ascii.eqlIgnoreCase(extension, ".gguf")) return loadGguf(allocator, files, path, options.gguf_decode);
     if (std.ascii.eqlIgnoreCase(extension, ".zgraph")) return loadZgraph(allocator, io, files, path, null);
     if (std.ascii.eqlIgnoreCase(extension, ".safetensors")) {
         // A named standalone shard does not implicitly load siblings or the
@@ -311,10 +316,10 @@ fn serializeOnnxTyped(a: Allocator, tensor: onnx.Tensor) ![]const u8 {
     return bytes;
 }
 
-fn loadGguf(allocator: Allocator, files: pal.FileIo, path: []const u8) !Source {
+fn loadGguf(allocator: Allocator, files: pal.FileIo, path: []const u8, options: GgufDecodeOptions) !Source {
     var file = try gguf.parseFromFile(allocator, files, path);
     defer file.deinit();
-    var decoded = try gguf.buildDecodeGraph(allocator, &file);
+    var decoded = try gguf.buildDecodeGraphWithOptions(allocator, &file, options);
     defer decoded.deinit();
     const logits_shape = decoded.graph.values.items[decoded.logits].shape;
     if (logits_shape.rank != 1 or logits_shape.dims[0] != .static) return error.InvalidDecodeLogits;

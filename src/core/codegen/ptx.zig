@@ -180,7 +180,7 @@ const Plan = struct {
                 blocks = ceilDiv(p.rows, block / warp_size);
             },
             .sdpa_decode => |p| {
-                if (p.head_dim > 1024) return error.InvalidShape;
+                if (p.head_dim > 1024 or p.valueWidth() > 1024) return error.InvalidShape;
                 block = warp_size;
                 blocks = p.q_heads;
                 mask = if (p.runtime_visible or p.position_slot) 0b11111 else 0b01111;
@@ -2415,7 +2415,8 @@ fn emitPrivateRegisters(s: *Source, spec: CodegenSpec) !void {
         .sdpa => |p| p.head_dim,
         else => return,
     };
-    try s.print("    .reg .f32 %acc<{d}>;\n", .{ceilDiv(width, warp_size)});
+    const acc_width = if (spec == .sdpa_decode) spec.sdpa_decode.valueWidth() else width;
+    try s.print("    .reg .f32 %acc<{d}>;\n", .{ceilDiv(acc_width, warp_size)});
     if (spec == .sdpa_decode or (spec == .sdpa and spec.sdpa.pass != .combine))
         try s.print("    .reg .f32 %query<{d}>;\n", .{ceilDiv(width, warp_size)});
 }
@@ -2550,6 +2551,8 @@ fn emitScan(s: *Source, p: contract.ScanLinear) !void {
 
 const Attention = struct {
     dim: u32,
+    value_dim: u32,
+    window: u32 = 0,
     q_heads: u32,
     kv_heads: u32,
     tokens: u32,
@@ -2562,6 +2565,7 @@ const Attention = struct {
     fn init(p: contract.Attention) Attention {
         return .{
             .dim = p.head_dim,
+            .value_dim = p.head_dim,
             .q_heads = p.q_heads,
             .kv_heads = p.kv_heads,
             .tokens = p.tokens,
@@ -2575,6 +2579,8 @@ const Attention = struct {
     fn initDecode(p: contract.Sdpa) Attention {
         return .{
             .dim = p.head_dim,
+            .value_dim = p.valueWidth(),
+            .window = p.sliding_window,
             .q_heads = p.q_heads,
             .kv_heads = p.kv_heads,
             .tokens = p.keyCount(),
@@ -2641,7 +2647,7 @@ fn emitAttention(s: *Source, p: Attention) !void {
         \\    mov.u32 %r7, 0;
         \\    mov.u32 %r8, {d};
         \\
-    , .{ p.dim, p.tokens });
+    , .{ p.value_dim, p.tokens });
     if (p.causal_base) |base| try s.print(
         \\    div.u32 %r11, %r3, {d};
         \\    add.u32 %r11, %r11, {d};
@@ -2652,6 +2658,7 @@ fn emitAttention(s: *Source, p: Attention) !void {
         try s.load("u32", "%r11", 4, "0");
         if (p.runtime == .position) try s.print("    min.u32 %r11, %r11, {d};\n    add.u32 %r8, %r11, 1;\n", .{p.tokens - 1}) else try s.write("    min.u32 %r8, %r8, %r11;\n");
     }
+    if (p.window != 0) try s.print("    min.u32 %r7, %r8, {d};\n    sub.u32 %r7, %r8, %r7;\n", .{p.window});
     try s.print(
         \\    mul.lo.u32 %r4, %r3, {d};
         \\    rem.u32 %r6, %r3, {d};
@@ -2665,7 +2672,7 @@ fn emitAttention(s: *Source, p: Attention) !void {
         try s.print("    mov.f32 %query{d}, %f0;\n", .{c});
         try chunkEnd(s, p.dim, c, "ATTN_Q");
     }
-    try zeroAccum(s, p.dim);
+    try zeroAccum(s, p.value_dim);
     try s.literal("%f1", -std.math.inf(f32));
     try s.literal("%f2", 0);
     try s.print(
@@ -2685,18 +2692,23 @@ fn emitAttention(s: *Source, p: Attention) !void {
     try s.warpFold("%f0", "add.rn");
     try s.print("    mul.rn.f32 %f3, %f0, 0f{x:0>8};\n", .{bits(p.scale)});
     try attentionMerge(s, false);
-    for (0..chunks) |c| {
-        try chunkBegin(s, p.dim, c, "ATTN_V");
-        try s.weight("%f7", 3, "%r10", "%r9");
+    for (0..ceilDiv(p.value_dim, warp_size)) |c| {
+        try chunkBegin(s, p.value_dim, c, "ATTN_V");
+        if (p.value_dim == p.dim) {
+            try s.weight("%f7", 3, "%r10", "%r9");
+        } else {
+            try s.print("    mad.lo.u32 %r11, %r10, {d}, %r9;\n", .{p.value_dim});
+            try s.load("f32", "%f7", 3, "%r11");
+        }
         try s.print(
             \\    mul.rn.f32 %f0, %acc{d}, %f5;
             \\    fma.rn.f32 %acc{d}, %f7, %f6, %f0;
             \\
         , .{ c, c });
-        try chunkEnd(s, p.dim, c, "ATTN_V");
+        try chunkEnd(s, p.value_dim, c, "ATTN_V");
     }
     try s.write("    add.u32 %r7, %r7, 1;\n    bra ATTN_KEY;\nATTN_DONE:\n");
-    try attentionWrite(s, p.dim, p.partial);
+    try attentionWrite(s, p.value_dim, p.partial);
 }
 
 fn emitCombine(s: *Source, p: contract.Attention) !void {

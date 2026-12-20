@@ -38,7 +38,7 @@ const usage =
     \\  plan | compile MODEL      Print an in-memory compilation summary; no artifact file.
     \\  tune MODEL                Set up a session and report measured tuning statistics.
     \\  run-onnx MODEL            Execute a static ONNX graph and print first output's top 5.
-    \\  run-gguf MODEL            Greedy GGUF prefill and decode; prints generated IDs.
+    \\  run-gguf MODEL.gguf       Greedy GGUF prefill and decode; prints generated IDs.
     \\  run | bench MODEL         Select incremental decode or static graph execution.
     \\
     \\Options:
@@ -57,6 +57,11 @@ const usage =
     \\                                   order. Integer/bool inputs are zero. Same input each run.
     \\                                   For one symbolic rank-4 ONNX input, unset extents
     \\                                   default to NCHW [1,3,224,224].
+    \\  For GGUF, pass the .gguf file itself, not its parent directory.
+    \\  --gguf-embedding-norm rms        Add an unweighted embedding RMSNorm.
+    \\  --gguf-post-norm-epsilon FLOAT    Override epsilon for post-sublayer RMSNorm.
+    \\  --gguf-rope all|swa-only          Restrict RoPE to sliding-window layers (default all).
+    \\  --gguf-rope-layout adjacent|split-half (default adjacent).
     \\  --prompt-ids ID,ID,...           GGUF or structural Safetensors prompt (default 0).
     \\  --max-tokens N                    Greedy IDs (default 1; alias --decode-tokens).
     \\                                   No tokenizer or EOS handling. Incremental pp counts
@@ -107,6 +112,10 @@ const Options = struct {
         seed,
         @"prompt-ids",
         @"max-tokens",
+        @"gguf-embedding-norm",
+        @"gguf-post-norm-epsilon",
+        @"gguf-rope",
+        @"gguf-rope-layout",
     };
 
     model: ?[]const u8 = null,
@@ -123,6 +132,7 @@ const Options = struct {
     seed: ?u64 = null,
     prompt_ids: ?[]const u8 = null,
     max_tokens: ?u32 = null,
+    gguf_decode: v2.source.GgufDecodeOptions = .{},
 
     fn parse(cmd: Command, args: []const [:0]const u8) !Options {
         var opt: Options = .{
@@ -152,6 +162,7 @@ const Options = struct {
                 .seed => cmd.runs() and cmd != .@"run-gguf",
                 .@"prompt-ids", .@"max-tokens", .@"prefill-chunk", .attention => cmd.runs() and cmd != .@"run-onnx",
                 .@"decode-mode" => cmd == .run or cmd == .bench,
+                .@"gguf-embedding-norm", .@"gguf-post-norm-epsilon", .@"gguf-rope", .@"gguf-rope-layout" => cmd != .probe and cmd != .@"run-onnx",
             };
             if (!allowed or seen.contains(key)) return error.InvalidArguments;
             seen.insert(key);
@@ -181,6 +192,14 @@ const Options = struct {
                 .seed => opt.seed = try decimal(u64, val),
                 .@"prompt-ids" => opt.prompt_ids = val,
                 .@"max-tokens" => opt.max_tokens = try nonzero(u32, val),
+                .@"gguf-embedding-norm" => opt.gguf_decode.embedding_rms_norm = if (eql(val, "rms")) true else return error.InvalidArguments,
+                .@"gguf-post-norm-epsilon" => {
+                    const eps = std.fmt.parseFloat(f32, val) catch return error.InvalidArguments;
+                    if (!std.math.isFinite(eps) or eps <= 0) return error.InvalidArguments;
+                    opt.gguf_decode.post_norm_epsilon = eps;
+                },
+                .@"gguf-rope" => opt.gguf_decode.rope_swa_only = if (eql(val, "swa-only")) true else if (eql(val, "all")) false else return error.InvalidArguments,
+                .@"gguf-rope-layout" => opt.gguf_decode.rope_layout = if (eql(val, "split-half")) .split_half else if (eql(val, "adjacent")) .adjacent else return error.InvalidArguments,
             }
         }
         if (cmd != .probe and opt.model == null) return error.InvalidArguments;
@@ -224,6 +243,7 @@ fn cliMain(init: std.process.Init) u8 {
         var stderr = Io.File.stderr().writerStreaming(init.io, &err_buf);
         stderr.interface.print("zord-v2: {s}\n", .{@errorName(err)}) catch {};
         if (err == error.InvalidArguments) stderr.interface.writeAll(usage) catch {};
+        if (err == error.NoSafetensorsShards) stderr.interface.writeAll("For GGUF, pass the primary .gguf file directly, not its parent directory.\n") catch {};
         stderr.interface.flush() catch {};
         return if (err == error.InvalidArguments) 2 else 1;
     };
@@ -247,7 +267,10 @@ fn execute(init: std.process.Init, out: *Writer) !void {
         return printCaps(out, try dev.queryCaps());
     }
     const load_start = nowNs();
-    var src = try v2.source.loadWithOptions(a, init.io, opt.model.?, .{ .onnx_default_shape = &.{ 1, 3, 224, 224 } });
+    var src = try v2.source.loadWithOptions(a, init.io, opt.model.?, .{
+        .onnx_default_shape = &.{ 1, 3, 224, 224 },
+        .gguf_decode = opt.gguf_decode,
+    });
     defer src.deinit();
     if (cmd == .inspect) return inspect(a, out, &src, nowNs() -| load_start);
     if (src.topology) |topology| if (topology.kind != .text) return error.InspectionOnlyTopology;
@@ -827,6 +850,12 @@ test "strict options reject duplicates, invalid integers and command mismatches"
     try std.testing.expectError(error.InvalidArguments, Options.parse(.run, &.{ "m", "--runs", "0" }));
     try std.testing.expectError(error.InvalidArguments, Options.parse(.run, &.{ "m", "--seed", "0xff" }));
     try std.testing.expectError(error.InvalidArguments, Options.parse(.inspect, &.{ "m", "--backend", "cpu" }));
+    try std.testing.expectError(error.InvalidArguments, Options.parse(.inspect, &.{ "m.gguf", "--gguf-post-norm-epsilon", "inf" }));
+    try std.testing.expectError(error.InvalidArguments, Options.parse(.inspect, &.{ "m.gguf", "--gguf-rope-layout", "unsupported" }));
+    const gguf_opt = try Options.parse(.inspect, &.{ "m.gguf", "--gguf-embedding-norm", "rms", "--gguf-post-norm-epsilon", "1e-8", "--gguf-rope", "swa-only", "--gguf-rope-layout", "split-half" });
+    try std.testing.expect(gguf_opt.gguf_decode.embedding_rms_norm and gguf_opt.gguf_decode.rope_swa_only);
+    try std.testing.expectEqual(@as(?f32, 1e-8), gguf_opt.gguf_decode.post_norm_epsilon);
+    try std.testing.expectEqual(.split_half, gguf_opt.gguf_decode.rope_layout);
     const opt = try Options.parse(.bench, &.{ "--model", "m", "--backend", "cpu", "--warmup", "0" });
     try std.testing.expectEqual(Backend.cpu, opt.backend);
     try std.testing.expectEqual(3, opt.runs);

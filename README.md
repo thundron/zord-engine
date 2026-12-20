@@ -52,9 +52,19 @@ ZORD=/tmp/zord-out-v2-e2e/bin/zord-v2
   --context 130 --max-tokens 129 --cache /tmp/vulkan-verdicts.zvc --budget-s 0
 ```
 
-Set `ZORD_ONNX_FP32`, `ZORD_ONNX_FP16`, `ZORD_ONNX_INT8`, `ZORD_GGUF_SMALL`, and/or `ZORD_GGUF_LARGE` for the optional test fixtures. No model is downloaded. `--logits-out` writes the final flat little-endian `f32` logits, for comparing backends. GGUF prefill uses single-token steps; it produces the first generated ID, so 65 generated IDs measure 64 decode steps. `setup_ns` includes device allocation, weights and JIT; `cache_load_ns` times only snapshot loading. A zero tuning budget can still use cache hits. Tuning reports classes verified and timed, not just compiled.
+Set `ZORD_ONNX_FP32`, `ZORD_ONNX_FP16`, `ZORD_ONNX_INT8`, `ZORD_GGUF_SMALL`, and/or `ZORD_GGUF_LARGE` for the optional test fixtures. No model is downloaded. `--logits-out` writes the final flat little-endian `f32` logits, for comparing backends. GGUF prefill supports streaming and tiled execution; it produces the first generated ID, so 65 generated IDs measure 64 decode steps. `setup_ns` includes device allocation, weights and JIT; `cache_load_ns` times only snapshot loading. A zero tuning budget can still use cache hits. Tuning reports classes verified and timed, not just compiled.
 
 The executor handles a single-device, static-shape kernel subset with `f32` activations, packed linear weights, and explicit token-position KV state. Unsupported operations and representations are rejected during lowering rather than silently offloaded. A `.zgraph` directory can bind raw `shard-0.bin`, `shard-1.bin`, and so on to `model.zgraph`; a directory of just safetensors provides weight descriptors, not an executable topology. GGUF generation takes token IDs and does not apply tokenization, chat templates, or EOS stopping.
+
+### GGUF optional attention and output features
+
+Pass the primary `.gguf` file directly, especially in directories with projector or draft models. The separate-Q/K/V frontend uses projection shapes and validates explicit `attention.key_length` and `attention.value_length`. A nonzero `attention.sliding_window` includes the current token; absent a pattern it applies to every block. A boolean `attention.sliding_window_pattern` selects individual blocks (`true` = windowed), or a period marks the last block of each period as full attention. `rope.freq_base_swa` overrides the base on windowed blocks only.
+
+Optional Q/K RMSNorm runs separately on each head before RoPE, an elementwise sigmoid `attn_gate.weight` gates the context before the output projection, and `post_attention_norm.weight` / `post_ffw_norm.weight` normalize sublayer outputs before their residual adds. `logit_scale` multiplies the logits before `final_logit_softcapping`. These features are selected by metadata and tensors, not architecture labels. This is support for the documented tensor layout and math, not every architecture that reuses those names.
+
+Some exporters omit embedding normalization, the separate post-norm epsilon, or where/how RoPE is applied. Supply those explicitly when required: `--gguf-embedding-norm rms`, `--gguf-post-norm-epsilon 1e-8`, `--gguf-rope swa-only`, `--gguf-rope-layout split-half`. Defaults are no embedding norm, the model's RMS epsilon for post-norms, and adjacent-pair RoPE on all attention layers.
+
+See the [v2.3 live GGUF verification](docs/v2.3-gguf-verification.md) for greedy parity and M4 Max benchmarks.
 
 ## Quick Start
 

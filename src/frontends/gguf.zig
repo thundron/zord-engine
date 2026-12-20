@@ -626,6 +626,41 @@ fn boolean(file: *const GgufFile, key: []const u8, default: bool) !bool {
     };
 }
 
+/// Explicit overrides for graph semantics some exporters leave out of GGUF.
+/// None of these are inferred from the architecture name or tensor combinations.
+pub const DecodeOptions = struct {
+    embedding_rms_norm: bool = false,
+    post_norm_epsilon: ?f32 = null,
+    rope_swa_only: bool = false,
+    rope_layout: enum { adjacent, split_half } = .adjacent,
+};
+
+const WindowPattern = union(enum) {
+    all,
+    periodic: u32,
+    layers: []const Value,
+
+    fn parse(file: *const GgufFile, blocks: u32, window: u32) !WindowPattern {
+        const v = file.modelMetadata("attention.sliding_window_pattern") orelse return .all;
+        if (window == 0) return error.InvalidModelMetadata;
+        if (v == .array) {
+            if (v.array.elem_type != .bool or v.array.items.len != blocks) return error.InvalidModelMetadata;
+            return .{ .layers = v.array.items };
+        }
+        const period = std.math.cast(u32, v.asUnsigned() orelse return error.InvalidModelMetadata) orelse return error.InvalidModelMetadata;
+        return if (period == 0) .all else .{ .periodic = period };
+    }
+
+    fn windowFor(self: WindowPattern, layer: u32, window: u32) u32 {
+        const local = switch (self) {
+            .all => true,
+            .periodic => |n| layer % n != n - 1,
+            .layers => |items| items[layer].bool,
+        };
+        return if (local) window else 0;
+    }
+};
+
 const Params = struct {
     blocks: u32,
     embedding: u64,
@@ -640,13 +675,14 @@ const Params = struct {
     rms_epsilon: f32,
     scale: f32,
     sliding_window: u32,
+    window_pattern: WindowPattern,
     softcap: f32,
+    logit_scale: f32,
     final_softcap: f32,
 
     fn init(file: *const GgufFile, embedding: u64) !Params {
         if (file.modelMetadata("attention.layer_norm_epsilon") != null and
             file.modelMetadata("attention.layer_norm_rms_epsilon") == null) return error.UnsupportedNormalization;
-        if (file.modelMetadata("attention.sliding_window_pattern") != null) return error.UnsupportedAttention;
         var block_count: u64 = 0;
         for (file.tensors) |t| {
             if (!std.mem.startsWith(u8, t.name, "blk.")) continue;
@@ -658,6 +694,7 @@ const Params = struct {
         if (block_count == 0 or block_count > file.tensors.len or block_count > ir.invalid_id / 256) return error.InvalidBlockCount;
         if (try integer(file, "block_count")) |n| if (n != block_count) return error.InvalidBlockCount;
         if (try integer(file, "embedding_length")) |n| if (n != embedding) return error.TensorShapeMismatch;
+        const window = std.math.cast(u32, (try integer(file, "attention.sliding_window")) orelse 0) orelse return error.InvalidModelMetadata;
         const p: Params = .{
             .blocks = @intCast(block_count),
             .embedding = embedding,
@@ -671,8 +708,10 @@ const Params = struct {
             .expert_used = try integer(file, "expert_used_count"),
             .rms_epsilon = try number(file, "attention.layer_norm_rms_epsilon", 1e-5),
             .scale = try number(file, "attention.scale", 0),
-            .sliding_window = std.math.cast(u32, (try integer(file, "attention.sliding_window")) orelse 0) orelse return error.InvalidModelMetadata,
+            .sliding_window = window,
+            .window_pattern = try WindowPattern.parse(file, @intCast(block_count), window),
             .softcap = try number(file, "attn_logit_softcapping", 0),
+            .logit_scale = try number(file, "logit_scale", 1),
             .final_softcap = try number(file, "final_logit_softcapping", 0),
         };
         if (p.heads == 0 or p.rms_epsilon <= 0 or p.scale < 0 or p.softcap < 0 or p.final_softcap < 0) return error.InvalidModelMetadata;
@@ -766,15 +805,19 @@ const Builder = struct {
         };
     }
 
-    fn rmsNorm(self: *Builder, x: ir.ValueId, w: ir.ValueId, width: u64, inv_width: ir.ValueId, eps: ir.ValueId) !ir.ValueId {
-        const dims = &.{width};
+    fn rmsNorm(self: *Builder, x: ir.ValueId, w: ?ir.ValueId, dims: []const u64, inv_width: ir.ValueId, eps: ir.ValueId) !ir.ValueId {
+        var reduced: [ir.max_rank]u64 = undefined;
+        @memcpy(reduced[0..dims.len], dims);
+        reduced[dims.len - 1] = 1;
+        const keep_dims = dims.len > 1;
+        const stats = reduced[0..if (keep_dims) dims.len else 0];
         const square = try self.f32Op(.{ .binary = .mul }, &.{ x, x }, dims);
-        const sum = try self.f32Op(.{ .reduce_sum = .{ .keep_dims = false } }, &.{square}, &.{});
-        const mean = try self.f32Op(.{ .binary = .mul }, &.{ sum, inv_width }, &.{});
-        const adjusted = try self.f32Op(.{ .binary = .add }, &.{ mean, eps }, &.{});
-        const scale = try self.f32Op(.{ .unary = .rsqrt }, &.{adjusted}, &.{});
+        const sum = try self.f32Op(.{ .reduce_sum = .{ .axis = -1, .keep_dims = keep_dims } }, &.{square}, stats);
+        const mean = try self.f32Op(.{ .binary = .mul }, &.{ sum, inv_width }, stats);
+        const adjusted = try self.f32Op(.{ .binary = .add }, &.{ mean, eps }, stats);
+        const scale = try self.f32Op(.{ .unary = .rsqrt }, &.{adjusted}, stats);
         const norm = try self.f32Op(.{ .binary = .mul }, &.{ x, scale }, dims);
-        return self.f32Op(.{ .binary = .mul }, &.{ norm, try self.asFloat(w) }, dims);
+        return if (w) |weight_id| self.f32Op(.{ .binary = .mul }, &.{ norm, try self.asFloat(weight_id) }, dims) else norm;
     }
 
     fn project(self: *Builder, x: ir.ValueId, w: ir.ValueId, bias_name: []const u8, width: u64) !ir.ValueId {
@@ -802,6 +845,11 @@ const Layer = struct {
 
     fn weight(self: Layer, comptime suffix: []const u8, dims: []const u64) !ir.ValueId {
         return self.b.knownWeight(self.find(suffix) orelse return error.MissingTensor, dims);
+    }
+
+    fn optionalNorm(self: Layer, comptime suffix: []const u8, x: ir.ValueId, dims: []const u64, inv_width: ir.ValueId, eps: ir.ValueId) !ir.ValueId {
+        const idx = self.find(suffix) orelse return x;
+        return self.b.rmsNorm(x, try self.b.knownWeight(idx, &.{dims[dims.len - 1]}), dims, inv_width, eps);
     }
 
     fn project(self: Layer, x: ir.ValueId, comptime stem: []const u8, in: u64, out: u64) !ir.ValueId {
@@ -858,16 +906,21 @@ const Attention = struct {
         return b.emit(.{ .state_write = .{ .slot_id = slot } }, &.{ past, value, position }, .f32, shape, .state);
     }
 
-    fn emit(a: Attention, layer: Layer, p: Params, x: ir.ValueId, position: ir.ValueId, rope: ?Rope) !ir.ValueId {
+    fn emit(a: Attention, layer: Layer, p: Params, x: ir.ValueId, position: ir.ValueId, window: u32, rope: ?Rope, rms_inv_key: ir.ValueId, rms_eps: ir.ValueId) !ir.ValueId {
         const b = layer.b;
         const q0 = try layer.project(x, "attn_q", p.embedding, a.query_size);
         const k0 = try layer.project(x, "attn_k", p.embedding, a.key_size);
         const v0 = try layer.project(x, "attn_v", p.embedding, a.value_size);
-        const q1 = try b.f32Op(.{ .pad_slice_reshape = .{ .kind = .reshape } }, &.{q0}, &.{ a.heads, 1, a.key_width });
-        const k1 = try b.f32Op(.{ .pad_slice_reshape = .{ .kind = .reshape } }, &.{k0}, &.{ a.kv_heads, 1, a.key_width });
-        const v1 = try b.f32Op(.{ .pad_slice_reshape = .{ .kind = .reshape } }, &.{v0}, &.{ a.kv_heads, 1, a.value_width });
-        const q = if (rope) |r| try r.apply(b, q1, a.heads, a.key_width) else q1;
-        const k = if (rope) |r| try r.apply(b, k1, a.kv_heads, a.key_width) else k1;
+        const q_dims = &.{ a.heads, 1, a.key_width };
+        const k_dims = &.{ a.kv_heads, 1, a.key_width };
+        const reshape: ir.Op = .{ .pad_slice_reshape = .{ .kind = .reshape } };
+        const q1 = try b.f32Op(reshape, &.{q0}, q_dims);
+        const k1 = try b.f32Op(reshape, &.{k0}, k_dims);
+        const v1 = try b.f32Op(reshape, &.{v0}, &.{ a.kv_heads, 1, a.value_width });
+        const q2 = try layer.optionalNorm("attn_q_norm.weight", q1, q_dims, rms_inv_key, rms_eps);
+        const k2 = try layer.optionalNorm("attn_k_norm.weight", k1, k_dims, rms_inv_key, rms_eps);
+        const q = if (rope) |r| try r.apply(b, q2, a.heads, a.key_width) else q2;
+        const k = if (rope) |r| try r.apply(b, k2, a.kv_heads, a.key_width) else k2;
         const kc = try updateCache(b, k, position, layer.index * 2, a.kv_heads, a.key_width);
         const vc = try updateCache(b, v1, position, layer.index * 2 + 1, a.kv_heads, a.value_width);
         const context = try b.f32Op(.{
@@ -877,11 +930,16 @@ const Attention = struct {
                 .causal = false,
                 .kv_heads = @intCast(a.kv_heads),
                 .scale = p.scale,
-                .sliding_window = p.sliding_window,
+                .sliding_window = window,
                 .softcap = p.softcap,
             },
         }, &.{ q, kc, vc }, &.{ a.heads, 1, a.value_width });
-        const flat = try b.f32Op(.{ .pad_slice_reshape = .{ .kind = .reshape } }, &.{context}, &.{a.output_size});
+        var flat = try b.f32Op(reshape, &.{context}, &.{a.output_size});
+        if (layer.find("attn_gate.weight") != null) {
+            const gate = try layer.project(x, "attn_gate", p.embedding, a.output_size);
+            const sigmoid = try b.f32Op(.{ .unary = .sigmoid }, &.{gate}, &.{a.output_size});
+            flat = try b.f32Op(.{ .binary = .mul }, &.{ flat, sigmoid }, &.{a.output_size});
+        }
         return layer.project(flat, "attn_output", a.output_size, p.embedding);
     }
 };
@@ -894,13 +952,12 @@ const Rope = struct {
     cos: ir.ValueId,
     signed_sin: ir.ValueId,
 
-    fn init(b: *Builder, position: ir.ValueId, key_width: u64) !?Rope {
+    fn init(b: *Builder, position: ir.ValueId, key_width: u64, base: f32, layout: @FieldType(DecodeOptions, "rope_layout")) !?Rope {
         const file = b.file;
         const width = (try integer(file, "rope.dimension_count")) orelse key_width;
         if (width > key_width or width % 2 != 0 or key_width > std.math.maxInt(u32)) return error.InvalidRopeDimension;
         if (width == 0) return null;
         if (file.modelMetadata("rope.dimension_sections") != null) return error.UnsupportedRope;
-        const base = try number(file, "rope.freq_base", 10000);
         const factor: f32 = if (file.modelMetadata("rope.scaling.type")) |v| switch (v) {
             .string => |s| if (std.mem.eql(u8, s, "linear"))
                 try number(file, "rope.scaling.factor", 1)
@@ -932,11 +989,19 @@ const Rope = struct {
         const pair_idx = try b.arena.alloc(u32, @intCast(width));
         const swap_idx = try b.arena.alloc(u32, @intCast(width));
         const signs = try b.arena.alloc(f32, @intCast(width));
-        for (pair_idx, swap_idx, signs, 0..) |*pair, *swapped, *sign, i| {
-            pair.* = @intCast(i / 2);
-            swapped.* = @intCast(i ^ 1);
-            sign.* = if (i % 2 == 0) -1 else 1;
-        }
+        for (pair_idx, swap_idx, signs, 0..) |*pair, *swapped, *sign, i| switch (layout) {
+            .adjacent => {
+                pair.* = @intCast(i / 2);
+                swapped.* = @intCast(i ^ 1);
+                sign.* = if (i % 2 == 0) -1 else 1;
+            },
+            .split_half => {
+                const half = freqs.len;
+                pair.* = @intCast(i % half);
+                swapped.* = @intCast((i + half) % (2 * half));
+                sign.* = if (i < half) -1 else 1;
+            },
+        };
         const rot_shape = &.{width};
         const pairs = try b.literal(u32, pair_idx, rot_shape);
         const sign = try b.literal(f32, signs, rot_shape);
@@ -1034,12 +1099,16 @@ fn expertMlp(layer: Layer, p: Params, x: ir.ValueId) !ir.ValueId {
 }
 
 /// Build an architecture-name-agnostic, single-token decode graph for the
-/// supported tensor schema: separate Q/K/V with adjacent-pair RoPE, RMSNorm,
-/// and gated SiLU dense or routed-expert blocks. Reject unconsumed tensors
+/// supported tensor schema: separate Q/K/V with RoPE, RMSNorm, and gated
+/// SiLU dense or routed-expert blocks. Reject unconsumed tensors
 /// rather than silently dropping a model feature. The result owns all graph
 /// data and survives deinitializing file; external weights still bind to it by
 /// absolute byte range on storage shard 0.
 pub fn buildDecodeGraph(allocator: Allocator, file: *const GgufFile) !DecodeGraph {
+    return buildDecodeGraphWithOptions(allocator, file, .{});
+}
+
+pub fn buildDecodeGraphWithOptions(allocator: Allocator, file: *const GgufFile, options: DecodeOptions) !DecodeGraph {
     if (file.endian != .little) return error.UnsupportedWeightEndianness;
     const emb_index = file.tensor_indices.get("token_embd.weight") orelse return error.MissingTensor;
     const emb_info = file.tensors[emb_index];
@@ -1062,30 +1131,53 @@ pub fn buildDecodeGraph(allocator: Allocator, file: *const GgufFile) !DecodeGrap
     var x = try b.f32Op(.{ .gather = .{} }, &.{ embedding, token }, &.{p.embedding});
     const rms_inv_width = try b.scalar(1 / @as(f32, @floatFromInt(p.embedding)));
     const rms_eps = try b.scalar(p.rms_epsilon);
+    const post_eps = if (options.post_norm_epsilon) |eps| blk: {
+        if (!std.math.isFinite(eps) or eps <= 0) return error.InvalidModelMetadata;
+        break :blk try b.scalar(eps);
+    } else rms_eps;
+    if (options.embedding_rms_norm) x = try b.rmsNorm(x, null, &.{p.embedding}, rms_inv_width, rms_eps);
     const first = try Attention.fromLayer(.{ .b = &b, .index = 0 }, p);
-    const rope = try Rope.init(&b, position, first.key_width);
+    const rms_inv_key = try b.scalar(1 / @as(f32, @floatFromInt(first.key_width)));
+    const base = try number(file, "rope.freq_base", 10000);
+    const swa_base = try number(file, "rope.freq_base_swa", base);
+    // Build the two coefficient sets lazily and share each across the layers
+    // using it. In particular don't bind weights for an unused variant.
+    var ropes: [2]struct { initialized: bool = false, rope: ?Rope = null } = @splat(.{});
     var uses_experts = false;
 
     for (0..p.blocks) |i| {
         const layer: Layer = .{ .b = &b, .index = @intCast(i) };
         const a = if (i == 0) first else try Attention.fromLayer(layer, p);
         if (a.key_width != first.key_width) return error.UnsupportedAttention;
-        const attn_norm = try b.rmsNorm(x, try layer.weight("attn_norm.weight", &.{p.embedding}), p.embedding, rms_inv_width, rms_eps);
-        const attn = try a.emit(layer, p, attn_norm, position, rope);
-        x = try b.f32Op(.{ .binary = .add }, &.{ x, attn }, &.{p.embedding});
-        const ffn_norm = try b.rmsNorm(x, try layer.weight("ffn_norm.weight", &.{p.embedding}), p.embedding, rms_inv_width, rms_eps);
+        const window = p.window_pattern.windowFor(layer.index, p.sliding_window);
+        const rope = if (window != 0 or !options.rope_swa_only) blk: {
+            const use_swa_base = window != 0 and swa_base != base;
+            const item = &ropes[@intFromBool(use_swa_base)];
+            if (!item.initialized) {
+                item.rope = try Rope.init(&b, position, a.key_width, if (use_swa_base) swa_base else base, options.rope_layout);
+                item.initialized = true;
+            }
+            break :blk item.rope;
+        } else null;
+        const attn_norm = try b.rmsNorm(x, try layer.weight("attn_norm.weight", &.{p.embedding}), &.{p.embedding}, rms_inv_width, rms_eps);
+        const attn = try a.emit(layer, p, attn_norm, position, window, rope, rms_inv_key, rms_eps);
+        const attn_post = try layer.optionalNorm("post_attention_norm.weight", attn, &.{p.embedding}, rms_inv_width, post_eps);
+        x = try b.f32Op(.{ .binary = .add }, &.{ x, attn_post }, &.{p.embedding});
+        const ffn_norm = try b.rmsNorm(x, try layer.weight("ffn_norm.weight", &.{p.embedding}), &.{p.embedding}, rms_inv_width, rms_eps);
         const is_expert = layer.find("ffn_gate_inp.weight") != null or layer.find("ffn_up_exps.weight") != null;
         uses_experts = uses_experts or is_expert;
         const ffn = if (is_expert) try expertMlp(layer, p, ffn_norm) else try denseMlp(layer, p, ffn_norm);
-        x = try b.f32Op(.{ .binary = .add }, &.{ x, ffn }, &.{p.embedding});
+        const ffn_post = try layer.optionalNorm("post_ffw_norm.weight", ffn, &.{p.embedding}, rms_inv_width, post_eps);
+        x = try b.f32Op(.{ .binary = .add }, &.{ x, ffn_post }, &.{p.embedding});
     }
     if (!uses_experts and ((p.experts orelse 0) != 0 or (p.expert_used orelse 0) != 0)) return error.MissingExpertTensors;
-    const norm = try b.rmsNorm(x, try b.requiredWeight("output_norm.weight", &.{p.embedding}), p.embedding, rms_inv_width, rms_eps);
+    const norm = try b.rmsNorm(x, try b.requiredWeight("output_norm.weight", &.{p.embedding}), &.{p.embedding}, rms_inv_width, rms_eps);
     const output = if (file.tensor_indices.get("output.weight")) |idx|
         try b.knownWeight(idx, &.{ p.embedding, vocab })
     else
         embedding;
     var logits = try b.project(norm, output, "output.bias", vocab);
+    if (p.logit_scale != 1) logits = try b.f32Op(.{ .binary = .mul }, &.{ logits, try b.scalar(p.logit_scale) }, &.{vocab});
     if (p.final_softcap > 0) {
         const cap = try b.scalar(p.final_softcap);
         const scaled = try b.f32Op(.{ .binary = .div }, &.{ logits, cap }, &.{vocab});

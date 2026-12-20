@@ -1526,6 +1526,248 @@ fn testGguf(env: []const u8, expected: GgufExpected) !void {
     try t.expectEqual(expected.tensors, weights);
 }
 
+const OptionalGguf = struct {
+    const Tensor = struct { name: []const u8, dims: []const u64 };
+    const top = [_]Tensor{
+        .{ .name = "token_embd.weight", .dims = &.{ 6, 8 } },
+        .{ .name = "output_norm.weight", .dims = &.{6} },
+    };
+    const common = [_]Tensor{
+        .{ .name = "attn_norm.weight", .dims = &.{6} },
+        .{ .name = "attn_q.weight", .dims = &.{ 6, 8 } },
+        .{ .name = "attn_k.weight", .dims = &.{ 6, 4 } },
+        .{ .name = "attn_v.weight", .dims = &.{ 6, 2 } },
+        .{ .name = "attn_output.weight", .dims = &.{ 4, 6 } },
+        .{ .name = "ffn_norm.weight", .dims = &.{6} },
+        .{ .name = "ffn_gate.weight", .dims = &.{ 6, 12 } },
+        .{ .name = "ffn_up.weight", .dims = &.{ 6, 12 } },
+        .{ .name = "ffn_down.weight", .dims = &.{ 12, 6 } },
+    };
+    const optional = [_]Tensor{
+        .{ .name = "attn_gate.weight", .dims = &.{ 6, 4 } },
+        .{ .name = "attn_q_norm.weight", .dims = &.{4} },
+        .{ .name = "attn_k_norm.weight", .dims = &.{4} },
+        .{ .name = "post_attention_norm.weight", .dims = &.{6} },
+        .{ .name = "post_ffw_norm.weight", .dims = &.{6} },
+    };
+
+    fn write(buf: *std.Io.Writer.Allocating) !void {
+        const w = &buf.writer;
+        try w.writeAll("GGUF");
+        try w.writeInt(u32, 3, .little);
+        try w.writeInt(u64, top.len + 2 * common.len + optional.len, .little);
+        try w.writeInt(u64, 12, .little);
+        try key(w, "general.architecture", .string);
+        try string(w, "not_a_known_architecture");
+        inline for (.{
+            .{ "block_count", 2 },              .{ "embedding_length", 6 },
+            .{ "attention.head_count", 2 },     .{ "attention.head_count_kv", 1 },
+            .{ "attention.key_length", 4 },     .{ "attention.value_length", 2 },
+            .{ "attention.sliding_window", 2 },
+        }) |entry| {
+            try key(w, "not_a_known_architecture." ++ entry[0], .u32);
+            try w.writeInt(u32, entry[1], .little);
+        }
+        try key(w, "not_a_known_architecture.attention.sliding_window_pattern", .array);
+        try w.writeInt(u32, @backingInt(gguf.ValueType.bool), .little);
+        try w.writeInt(u64, 2, .little);
+        try w.writeAll(&.{ 1, 0 });
+        inline for (.{ .{ "rope.freq_base_swa", 100 }, .{ "logit_scale", 0.125 }, .{ "final_logit_softcapping", 20 } }) |entry| {
+            try key(w, "not_a_known_architecture." ++ entry[0], .f32);
+            try w.writeInt(u32, @bitCast(@as(f32, entry[1])), .little);
+        }
+        var offset: u64 = 0;
+        for (top) |tensor| try header(w, tensor.name, tensor.dims, &offset);
+        for (0..2) |layer| {
+            for (common) |tensor| {
+                var name: [80]u8 = undefined;
+                try header(w, try std.fmt.bufPrint(&name, "blk.{d}.{s}", .{ layer, tensor.name }), tensor.dims, &offset);
+            }
+        }
+        for (optional) |tensor| {
+            var name: [80]u8 = undefined;
+            try header(w, try std.fmt.bufPrint(&name, "blk.0.{s}", .{tensor.name}), tensor.dims, &offset);
+        }
+        try w.splatByteAll(0, std.mem.alignForward(usize, buf.written().len, 32) - buf.written().len + @as(usize, @intCast(offset)));
+    }
+
+    fn string(w: *std.Io.Writer, s: []const u8) !void {
+        try w.writeInt(u64, s.len, .little);
+        try w.writeAll(s);
+    }
+
+    fn key(w: *std.Io.Writer, s: []const u8, ty: gguf.ValueType) !void {
+        try string(w, s);
+        try w.writeInt(u32, @backingInt(ty), .little);
+    }
+
+    fn header(w: *std.Io.Writer, name: []const u8, dims: []const u64, offset: *u64) !void {
+        try string(w, name);
+        try w.writeInt(u32, @intCast(dims.len), .little);
+        var bytes: u64 = 4;
+        for (dims) |dim| {
+            try w.writeInt(u64, dim, .little);
+            bytes *= dim;
+        }
+        try w.writeInt(u32, @backingInt(gguf.QuantType.f32), .little);
+        try w.writeInt(u64, offset.*, .little);
+        offset.* = std.mem.alignForward(u64, offset.* + bytes, 32);
+    }
+
+    fn producer(g: *const ir.Graph, id: ir.ValueId) !ir.Node {
+        for (g.nodes.items) |node| if (node.output == id) return node;
+        return error.TestUnexpectedResult;
+    }
+
+    fn usingWeight(file: *const gguf.GgufFile, g: *const ir.Graph, name: []const u8) !ir.Node {
+        const offset = (file.tensor(name) orelse return error.TestUnexpectedResult).abs_offset;
+        for (g.nodes.items) |n| for (n.inputSlice()) |id| {
+            const desc = g.values.items[id];
+            if (desc.kind == .weight and desc.storage_offset == offset) return n;
+        };
+        return error.TestUnexpectedResult;
+    }
+
+    fn literal(d: *const gguf.DecodeGraph, id: ir.ValueId) ![]const f32 {
+        for (d.constants) |c| if (c.value == id and c.data == .f32) return c.data.f32;
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "GGUF generic optional tensors and metadata compose in a two-layer decode graph" {
+    var buf: std.Io.Writer.Allocating = .init(t.allocator);
+    defer buf.deinit();
+    try OptionalGguf.write(&buf);
+    var file = try gguf.parseFromSlice(t.allocator, buf.written());
+    defer file.deinit();
+    var decode = try gguf.buildDecodeGraph(t.allocator, &file);
+    defer decode.deinit();
+    const g = &decode.graph;
+    try g.validate();
+    var layers: usize = 0;
+    for (g.nodes.items) |n| if (n.op == .sdpa) {
+        try t.expectEqual(@as(u32, if (layers == 0) 2 else 0), n.op.sdpa.sliding_window);
+        try t.expectEqual(1, n.op.sdpa.kv_heads);
+        try t.expectEqualDeep(ir.Shape.fromStatic(&.{ 2, 1, 4 }), g.values.items[n.inputs[0]].shape);
+        try t.expectEqualDeep(ir.Shape.fromStatic(&.{ 2, 1, 2 }), g.values.items[n.output].shape);
+        // Trace the selected layer's RoPE from Q back to its inverse frequencies.
+        const q = try OptionalGguf.producer(g, n.inputs[0]);
+        const weighted = try OptionalGguf.producer(g, q.inputs[0]);
+        const cos = try OptionalGguf.producer(g, weighted.inputs[1]);
+        const cos_half = try OptionalGguf.producer(g, cos.inputs[0]);
+        const theta = try OptionalGguf.producer(g, cos_half.inputs[0]);
+        const freq = try OptionalGguf.literal(&decode, theta.inputs[1]);
+        try t.expectEqual(2, freq.len);
+        try t.expectEqual(@as(f32, 1), freq[0]);
+        try t.expectApproxEqAbs(@as(f32, if (layers == 0) 0.1 else 0.01), freq[1], 1e-6);
+        if (layers == 0) {
+            const q_norm = try OptionalGguf.usingWeight(&file, g, "blk.0.attn_q_norm.weight");
+            try t.expectEqual(q_norm.output, weighted.inputs[0]);
+            const q_scale = try OptionalGguf.producer(g, (try OptionalGguf.producer(g, q_norm.inputs[0])).inputs[1]);
+            try t.expectEqualDeep(ir.Shape.fromStatic(&.{ 2, 1, 1 }), g.values.items[q_scale.output].shape);
+            const k_norm = try OptionalGguf.usingWeight(&file, g, "blk.0.attn_k_norm.weight");
+            const k_cache = try OptionalGguf.producer(g, n.inputs[1]);
+            const k_rope = try OptionalGguf.producer(g, k_cache.inputs[1]);
+            try t.expectEqual(k_norm.output, (try OptionalGguf.producer(g, k_rope.inputs[0])).inputs[0]);
+
+            const gate = try OptionalGguf.usingWeight(&file, g, "blk.0.attn_gate.weight");
+            const query = try OptionalGguf.usingWeight(&file, g, "blk.0.attn_q.weight");
+            try t.expectEqual(query.inputs[0], gate.inputs[0]);
+            const project = try OptionalGguf.usingWeight(&file, g, "blk.0.attn_output.weight");
+            const gated = try OptionalGguf.producer(g, project.inputs[0]);
+            try t.expect(gated.op == .binary and gated.op.binary == .mul);
+            try t.expectEqual(n.output, (try OptionalGguf.producer(g, gated.inputs[0])).inputs[0]);
+            const sigmoid = try OptionalGguf.producer(g, gated.inputs[1]);
+            try t.expect(sigmoid.op == .unary and sigmoid.op.unary == .sigmoid);
+            try t.expectEqual(gate.output, sigmoid.inputs[0]);
+        }
+        layers += 1;
+    };
+    try t.expectEqual(2, layers);
+    for ([_][2][]const u8{
+        .{ "blk.0.post_attention_norm.weight", "blk.0.attn_output.weight" },
+        .{ "blk.0.post_ffw_norm.weight", "blk.0.ffn_down.weight" },
+    }) |names| {
+        const post = try OptionalGguf.usingWeight(&file, g, names[0]);
+        const projection = try OptionalGguf.usingWeight(&file, g, names[1]);
+        const normalized = try OptionalGguf.producer(g, post.inputs[0]);
+        try t.expectEqual(projection.output, normalized.inputs[0]);
+        const residual = g.nodes.items[post.id + 1];
+        try t.expect(residual.op == .binary and residual.op.binary == .add);
+        try t.expectEqual(post.output, residual.inputs[1]);
+    }
+    const cap = try OptionalGguf.producer(g, decode.logits);
+    const tanh = try OptionalGguf.producer(g, cap.inputs[0]);
+    const div = try OptionalGguf.producer(g, tanh.inputs[0]);
+    const scale = try OptionalGguf.producer(g, div.inputs[0]);
+    try t.expect(cap.op == .binary and cap.op.binary == .mul);
+    try t.expect(tanh.op == .unary and tanh.op.unary == .tanh);
+    try t.expect(div.op == .binary and div.op.binary == .div);
+    try t.expect(scale.op == .binary and scale.op.binary == .mul);
+    try t.expectEqual(cap.inputs[1], div.inputs[1]);
+    try t.expectEqualSlices(f32, &.{20}, try OptionalGguf.literal(&decode, cap.inputs[1]));
+    try t.expectEqualSlices(f32, &.{0.125}, try OptionalGguf.literal(&decode, scale.inputs[1]));
+
+    var overrides = try gguf.buildDecodeGraphWithOptions(t.allocator, &file, .{
+        .embedding_rms_norm = true,
+        .post_norm_epsilon = 1e-8,
+        .rope_swa_only = true,
+        .rope_layout = .split_half,
+    });
+    defer overrides.deinit();
+    const og = &overrides.graph;
+    try t.expect(og.nodes.items[0].op == .gather and og.nodes.items[1].op == .binary and og.nodes.items[1].op.binary == .mul);
+    try t.expectEqual(og.nodes.items[0].output, og.nodes.items[1].inputs[0]);
+    var seen: usize = 0;
+    for (og.nodes.items) |n| if (n.op == .sdpa) {
+        const q = try OptionalGguf.producer(og, n.inputs[0]);
+        if (seen == 0) {
+            const right = try OptionalGguf.producer(og, q.inputs[1]);
+            const gather = try OptionalGguf.producer(og, right.inputs[0]);
+            try t.expect(gather.op == .gather);
+            const indices = for (overrides.constants) |c| {
+                if (c.value == gather.inputs[1]) break c.data.u32;
+            } else return error.TestUnexpectedResult;
+            try t.expectEqualSlices(u32, &.{ 2, 3, 0, 1 }, indices);
+        } else {
+            try t.expect(q.op == .pad_slice_reshape and q.op.pad_slice_reshape.kind == .reshape);
+        }
+        seen += 1;
+    };
+    try t.expectEqual(2, seen);
+    const post = try OptionalGguf.usingWeight(&file, og, "blk.0.post_attention_norm.weight");
+    const norm = try OptionalGguf.producer(og, post.inputs[0]);
+    const rsqrt = try OptionalGguf.producer(og, norm.inputs[1]);
+    const eps_add = try OptionalGguf.producer(og, rsqrt.inputs[0]);
+    try t.expectEqualSlices(f32, &.{1e-8}, try OptionalGguf.literal(&overrides, eps_add.inputs[1]));
+
+    const a = file.arena.allocator();
+    const pattern = "not_a_known_architecture.attention.sliding_window_pattern";
+    const original = file.metadata.get(pattern).?;
+    try file.metadata.put(a, pattern, .{ .array = .{ .elem_type = .bool, .items = original.array.items[0..1] } });
+    try t.expectError(error.InvalidModelMetadata, gguf.buildDecodeGraph(t.allocator, &file));
+    try file.metadata.put(a, pattern, .{ .array = .{ .elem_type = .u8, .items = &.{ .{ .u8 = 1 }, .{ .u8 = 0 } } } });
+    try t.expectError(error.InvalidModelMetadata, gguf.buildDecodeGraph(t.allocator, &file));
+    try file.metadata.put(a, pattern, .{ .u32 = 2 });
+    var periodic = try gguf.buildDecodeGraph(t.allocator, &file);
+    defer periodic.deinit();
+    for (periodic.graph.nodes.items, g.nodes.items) |p_node, b_node| if (b_node.op == .sdpa) {
+        try t.expectEqual(b_node.op.sdpa.sliding_window, p_node.op.sdpa.sliding_window);
+    };
+    try t.expect(file.metadata.remove(pattern));
+    var default_window = try gguf.buildDecodeGraph(t.allocator, &file);
+    defer default_window.deinit();
+    for (default_window.graph.nodes.items) |n| if (n.op == .sdpa) {
+        try t.expectEqual(2, n.op.sdpa.sliding_window);
+    };
+    const key_len = "not_a_known_architecture.attention.key_length";
+    try file.metadata.put(a, key_len, .{ .u32 = 3 });
+    try t.expectError(error.TensorShapeMismatch, gguf.buildDecodeGraph(t.allocator, &file));
+    try file.metadata.put(a, key_len, .{ .u32 = 4 });
+    try file.metadata.put(a, "not_a_known_architecture.attention.value_length", .{ .u32 = 3 });
+    try t.expectError(error.TensorShapeMismatch, gguf.buildDecodeGraph(t.allocator, &file));
+}
+
 test "live GGUF Q4_0 stories15M" {
     try testGguf("ZORD_GGUF_SMALL", .{ .tensors = 57, .metadata = 20, .data_offset = 727136, .classes = 5, .embedding = 288, .vocab = 32000, .blocks = 6, .embedding_type = .q4_0 });
 }

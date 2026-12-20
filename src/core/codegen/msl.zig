@@ -432,9 +432,14 @@ pub const Reduce = struct {
     /// For max pooling, each row is an NCHW plane of in_h*in_w values.
     pool: ?Pool2d = null,
 };
-/// One query token, contiguous Q[head,dim] and K/V[token,head,dim].
+/// One query token. Q is head-major, K/V are token-major, and scores use
+/// head_dim even when values and output have a different width.
 pub const Sdpa = struct {
     head_dim: u32,
+    /// Value/output width, or head_dim if omitted.
+    value_dim: ?u32 = null,
+    /// Attend to the last N visible tokens (current token included). Zero is full.
+    sliding_window: u32 = 0,
     q_heads: u32,
     kv_heads: u32,
     causal: bool = true,
@@ -453,6 +458,9 @@ pub const Sdpa = struct {
 
     pub fn keyCount(self: Sdpa) u32 {
         return if (self.causal and !self.position_slot) self.visible orelse self.tokens else self.tokens;
+    }
+    pub fn valueWidth(self: Sdpa) u32 {
+        return self.value_dim orelse self.head_dim;
     }
     pub fn factor(self: Sdpa) f32 {
         return if (self.scale == 0) 1 / @sqrt(@as(f32, @floatFromInt(self.head_dim))) else self.scale;
@@ -712,9 +720,12 @@ pub const CodegenSpec = union(enum) {
             },
             .sdpa_decode => |p| blk: {
                 _ = try product(&.{ p.tokens, p.kv_heads, p.head_dim });
+                _ = try product(&.{ p.tokens, p.kv_heads, p.valueWidth() });
+                _ = try product(&.{ p.q_heads, p.head_dim });
                 if (p.q_heads % p.kv_heads != 0 or p.keyCount() == 0 or p.keyCount() > p.tokens or
+                    (p.sliding_window != 0 and !p.causal) or
                     (p.runtime_visible and (!p.causal or p.position_slot)) or !std.math.isFinite(p.scale)) return error.InvalidShape;
-                break :blk try product(&.{ p.q_heads, p.head_dim });
+                break :blk try product(&.{ p.q_heads, p.valueWidth() });
             },
             .grouped_matmul => |p| blk: {
                 _ = try product(&.{ p.tokens, p.k });
@@ -1125,7 +1136,7 @@ pub fn dispatchCodegen(spec: CodegenSpec, simd_width: u32) Error!Dispatch {
         },
         .reduce_norm => |p| if (p.kind != .max_pool2d) return .{ .groups = .{ p.rows, 1, 1 }, .local = .{ simd_width * @as(u32, if (p.kind == .argmax and p.width >= 4096) 4 else 1), 1, 1 } },
         .sdpa_decode => |p| {
-            if (p.head_dim > 1024) return error.InvalidShape;
+            if (p.head_dim > 1024 or p.valueWidth() > 1024) return error.InvalidShape;
             return .{ .groups = .{ p.q_heads, 1, 1 }, .local = .{ simd_width, 1, 1 } };
         },
         .grouped_matmul => |p| return .{ .groups = .{ if (core.quant_codec.exl3Rate(p.codec_id) != null) n / 16 else n, 1, 1 }, .local = .{ simd_width, 1, 1 } },
@@ -2940,7 +2951,9 @@ fn emitSdpa(s: *Source, p: Sdpa) !void {
     try s.constant("KV", p.kv_heads);
     try s.constant("GQA", p.q_heads / p.kv_heads);
     try s.constant("KEYS", p.keyCount());
+    try s.constant("DV", p.valueWidth());
     try s.constant("CHUNKS", ceilDiv(p.head_dim, 32));
+    try s.constant("VCHUNKS", ceilDiv(p.valueWidth(), 32));
     try s.print("constant float SCALE = {e}f;\n", .{p.factor()});
     try s.write(
         \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* q [[buffer(1)]],
@@ -2959,24 +2972,25 @@ fn emitSdpa(s: *Source, p: Sdpa) !void {
         "    uint keys = min(runtime_keys, KEYS);\n"
     else
         "    uint keys = KEYS;\n");
+    if (p.sliding_window == 0) try s.write("    uint first = 0u;\n") else try s.print("    uint first = keys - min(keys, {d}u);\n", .{p.sliding_window});
     try s.write(
         \\    uint h = head / GQA, qb = head*D;
-        \\    float acc[CHUNKS] = {};
+        \\    float acc[VCHUNKS] = {};
         \\    float query[CHUNKS] = {};
         \\    for (uint d = lane, c = 0u; d < D; d += lanes, ++c) query[c] = q[qb+d];
         \\    float top = -INFINITY, den = 0.0f;
-        \\    for (uint t = 0u; t < keys; ++t) {
-        \\        uint kb = (t*KV+h)*D;
+        \\    for (uint t = first; t < keys; ++t) {
+        \\        uint row = t*KV+h, kb = row*D, vb = row*DV;
         \\        float dot = 0.0f;
         \\        for (uint d = lane, c = 0u; d < D; d += lanes, ++c) dot = fma(query[c], k[kb+d], dot);
         \\        float a = simd_sum(dot)*SCALE;
-        \\        float next = max(top, a), old = t == 0u ? 0.0f : exp(top-next), w = exp(a-next);
+        \\        float next = max(top, a), old = t == first ? 0.0f : exp(top-next), w = exp(a-next);
         \\        den = fma(den, old, w);
-        \\        for (uint d = lane, c = 0u; d < D; d += lanes, ++c) acc[c] = fma(w, v[kb+d], acc[c]*old);
+        \\        for (uint d = lane, c = 0u; d < DV; d += lanes, ++c) acc[c] = fma(w, v[vb+d], acc[c]*old);
         \\        top = next;
         \\    }
         \\    if (keys == 0u) den = 1.0f;
-        \\    for (uint d = lane, c = 0u; d < D; d += lanes, ++c) out[qb+d] = acc[c]/den;
+        \\    for (uint d = lane, c = 0u; d < DV; d += lanes, ++c) out[head*DV+d] = acc[c]/den;
         \\}
         \\
     );

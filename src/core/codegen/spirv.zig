@@ -3087,9 +3087,11 @@ fn emitSdpa(b: *SpirvBuilder, h: Id, out: Buffer, q: Buffer, p: contract.Sdpa) !
     const h_kv = try b.imm(.udiv, h, p.q_heads / p.kv_heads);
     const qb = try b.imm(.imul, h, p.head_dim);
     const dim = try b.u(p.head_dim);
+    const dv = try b.u(p.valueWidth());
+    const ob = try b.imm(.imul, h, p.valueWidth());
     const zero = try b.f(0);
-    const clear = try b.loopBegin(dim, &.{});
-    try b.write(out, try b.ui(.iadd, qb, clear.index), zero);
+    const clear = try b.loopBegin(dv, &.{});
+    try b.write(out, try b.ui(.iadd, ob, clear.index), zero);
     try b.loopEnd(clear, &.{});
     const capacity = try b.u(p.keyCount());
     const keys = if (p.position_slot) blk: {
@@ -3102,11 +3104,19 @@ fn emitSdpa(b: *SpirvBuilder, h: Id, out: Buffer, q: Buffer, p: contract.Sdpa) !
         const requested = try b.pushU32();
         break :blk try b.choose(.uint, try b.cmp(.ult, requested, capacity), requested, capacity);
     } else capacity;
-    const tok = try b.loopBegin(keys, &.{
+    const count = if (p.sliding_window == 0) keys else blk: {
+        const window = try b.u(p.sliding_window);
+        break :blk try b.choose(.uint, try b.cmp(.ult, keys, window), keys, window);
+    };
+    const first = try b.ui(.isub, keys, count);
+    const tok = try b.loopBegin(count, &.{
         .{ .ty = b.ty_f32, .id = try b.f(-std.math.inf(f32)) },
         .{ .ty = b.ty_f32, .id = zero },
     });
-    const kb = try b.imm(.imul, try b.ui(.iadd, try b.imm(.imul, tok.index, p.kv_heads), h_kv), p.head_dim);
+    const t = try b.ui(.iadd, first, tok.index);
+    const row = try b.ui(.iadd, try b.imm(.imul, t, p.kv_heads), h_kv);
+    const kb = try b.imm(.imul, row, p.head_dim);
+    const vb = try b.imm(.imul, row, p.valueWidth());
     const dot = try b.loopBegin(dim, &.{.{ .ty = b.ty_f32, .id = zero }});
     const qi = try b.read(q, try b.ui(.iadd, qb, dot.index));
     const ki = try b.read(k, try b.ui(.iadd, kb, dot.index));
@@ -3115,10 +3125,10 @@ fn emitSdpa(b: *SpirvBuilder, h: Id, out: Buffer, q: Buffer, p: contract.Sdpa) !
     const top = try b.xf(.fmax, &.{ score, tok.get(0) });
     const old = try b.xf(.exp, &.{try b.fi(.fsub, tok.get(0), top)});
     const w = try b.xf(.exp, &.{try b.fi(.fsub, score, top)});
-    const acc = try b.loopBegin(dim, &.{});
-    const dst = try b.ui(.iadd, qb, acc.index);
+    const acc = try b.loopBegin(dv, &.{});
+    const dst = try b.ui(.iadd, ob, acc.index);
     const a = try b.fi(.fmul, try b.read(out, dst), old);
-    const vi = try b.read(v, try b.ui(.iadd, kb, acc.index));
+    const vi = try b.read(v, try b.ui(.iadd, vb, acc.index));
     try b.write(out, dst, try b.xf(.fma, &.{ w, vi, a }));
     try b.loopEnd(acc, &.{});
     try b.loopEnd(tok, &.{ top, try b.xf(.fma, &.{ tok.get(1), old, w }) });
@@ -3126,8 +3136,8 @@ fn emitSdpa(b: *SpirvBuilder, h: Id, out: Buffer, q: Buffer, p: contract.Sdpa) !
         try b.choose(.float, try b.cmp(.iequal, keys, try b.u(0)), try b.f(1), tok.get(1))
     else
         tok.get(1);
-    const normalize = try b.loopBegin(dim, &.{});
-    const dst_i = try b.ui(.iadd, qb, normalize.index);
+    const normalize = try b.loopBegin(dv, &.{});
+    const dst_i = try b.ui(.iadd, ob, normalize.index);
     try b.write(out, dst_i, try b.fi(.fdiv, try b.read(out, dst_i), denominator));
     try b.loopEnd(normalize, &.{});
 }

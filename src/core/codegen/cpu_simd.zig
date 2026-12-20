@@ -452,8 +452,9 @@ pub fn runCodegen(spec: CodegenSpec, b: Buffers) Error!void {
                 if (b.indices.len == 0) return error.InvalidBufferSize;
                 break :blk @min(b.indices[0], p.tokens - 1) + 1;
             } else if (p.runtime_visible) @min(p.keyCount(), b.visible orelse return error.InvalidShape) else p.keyCount();
-            const kv_len = @as(usize, keys) * p.kv_heads * p.head_dim;
-            if (b.input.len < n or b.rhs.len < kv_len or b.values.len < kv_len) return error.InvalidBufferSize;
+            const kv_rows = @as(usize, keys) * p.kv_heads;
+            if (b.input.len < @as(usize, p.q_heads) * p.head_dim or
+                b.rhs.len < kv_rows * p.head_dim or b.values.len < kv_rows * p.valueWidth()) return error.InvalidBufferSize;
             sdpa(p, b, keys);
         },
         .gather => |p| {
@@ -1671,34 +1672,36 @@ fn attentionCombine(p: contract.Attention, b: Buffers, heads: usize) void {
 
 fn sdpa(p: contract.Sdpa, b: Buffers, keys: u32) void {
     if (keys == 0) {
-        @memset(b.out[0 .. @as(usize, p.q_heads) * p.head_dim], 0);
+        @memset(b.out[0 .. @as(usize, p.q_heads) * p.valueWidth()], 0);
         return;
     }
     const scale = p.factor();
     const heads_per_kv = p.q_heads / p.kv_heads;
     const dim: usize = p.head_dim;
+    const dv: usize = p.valueWidth();
+    const first = if (p.sliding_window == 0) 0 else keys -| p.sliding_window;
     for (0..p.q_heads) |h| {
         const q = b.input[h * dim ..][0..dim];
-        const acc = b.out[h * dim ..][0..dim];
+        const acc = b.out[h * dv ..][0..dv];
         @memset(acc, 0);
         var den: f32 = 0;
         var top = -std.math.inf(f32);
-        for (0..keys) |t| {
-            const base = (t * p.kv_heads + h / heads_per_kv) * dim;
-            const k = b.rhs[base..][0..dim];
-            const v = b.values[base..][0..dim];
+        for (first..keys) |t| {
+            const row = t * p.kv_heads + h / heads_per_kv;
+            const k = b.rhs[row * dim ..][0..dim];
+            const v = b.values[row * dv ..][0..dv];
             const score = dot(q, k) * scale;
             const next = @max(top, score);
-            const old = if (t == 0) 0 else @exp(top - next);
+            const old = if (t == first) 0 else @exp(top - next);
             const w = @exp(score - next);
             den = @mulAdd(f32, den, old, w);
             var j: usize = 0;
-            while (dim - j >= lanes) : (j += lanes) store(acc, j, @mulAdd(Vec, broadcast(w), load(v, j), load(acc, j) * broadcast(old)));
-            while (j < dim) : (j += 1) acc[j] = @mulAdd(f32, w, v[j], acc[j] * old);
+            while (dv - j >= lanes) : (j += lanes) store(acc, j, @mulAdd(Vec, broadcast(w), load(v, j), load(acc, j) * broadcast(old)));
+            while (j < dv) : (j += 1) acc[j] = @mulAdd(f32, w, v[j], acc[j] * old);
             top = next;
         }
         var j: usize = 0;
-        while (dim - j >= lanes) : (j += lanes) store(acc, j, load(acc, j) / broadcast(den));
-        while (j < dim) : (j += 1) acc[j] /= den;
+        while (dv - j >= lanes) : (j += lanes) store(acc, j, load(acc, j) / broadcast(den));
+        while (j < dv) : (j += 1) acc[j] /= den;
     }
 }

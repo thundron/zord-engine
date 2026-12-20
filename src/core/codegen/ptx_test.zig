@@ -93,6 +93,7 @@ pub fn validationSuite(context: anytype, validate: fn (@TypeOf(context), ptx.Cod
     try c.add(.{ .sdpa_decode = .{ .head_dim = 33, .q_heads = 4, .kv_heads = 2, .tokens = 7, .visible = 5, .runtime_visible = true } });
     try c.add(.{ .sdpa_decode = .{ .head_dim = 1024, .q_heads = 4, .kv_heads = 1, .tokens = 7, .causal = false, .scale = 0.5 } });
     try c.add(.{ .sdpa_decode = .{ .head_dim = 33, .q_heads = 4, .kv_heads = 2, .tokens = 7, .position_slot = true } });
+    try c.add(.{ .sdpa_decode = .{ .head_dim = 16, .value_dim = 65, .q_heads = 4, .kv_heads = 2, .tokens = 17, .position_slot = true, .sliding_window = 7 } });
     for ([_]bool{ false, true }) |delta| for ([_]bool{ false, true }) |reverse| try c.add(.{ .scan_linear = .{
         .steps = 7,
         .channels = 9,
@@ -307,7 +308,7 @@ test "all PTX fixtures have balanced structure, matching signatures and bounded 
             try std.testing.expect(launch.dispatch.local[0] <= 1024);
         }
     }.check);
-    try std.testing.expectEqual(@as(usize, 297), n);
+    try std.testing.expectEqual(@as(usize, 298), n);
 }
 
 test "LBF11 pack emits the two-word-buffer ABI on every numeric target" {
