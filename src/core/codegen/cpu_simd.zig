@@ -1,0 +1,570 @@
+//! Freestanding host kernels for the lowered codegen ABI. No scratch allocator
+//! is required; outputs and inputs must not alias (see KernelSpec).
+const std = @import("std");
+const contract = @import("msl.zig");
+pub const KernelSpec = contract.KernelSpec;
+pub const CodecId = contract.CodecId;
+const ir = contract.ir;
+const Vec = @Vector(8, f32);
+const lanes = @typeInfo(Vec).vector.len;
+
+pub const Error = contract.Error || error{InvalidBufferSize};
+
+pub const Buffers = struct {
+    out: []f32 = &.{},
+    out_indices: []u32 = &.{},
+    input: []const f32,
+    rhs: []const f32 = &.{},
+    values: []const f32 = &.{},
+    weights: []const u8 = &.{},
+    indices: []const u32 = &.{},
+    /// Runtime key count for a kernel compiled with Sdpa.runtime_visible.
+    visible: ?u32 = null,
+    /// Packed by epilogueBindings (not by ValueId). See KernelSpec.
+    epilogue: []const []const f32 = &.{},
+};
+
+fn broadcast(x: f32) Vec {
+    return @splat(x);
+}
+fn load(x: []const f32, start: usize) Vec {
+    return x[start..][0..lanes].*;
+}
+fn store(x: []f32, start: usize, v: Vec) void {
+    x[start..][0..lanes].* = v;
+}
+fn float(x: usize) f32 {
+    return @floatFromInt(x);
+}
+fn half(bits: u16) f32 {
+    return @floatCast(@as(f16, @bitCast(bits)));
+}
+fn little16(x: []const u8, offset: usize) u16 {
+    return std.mem.readInt(u16, x[offset..][0..2], .little);
+}
+fn signed(x: u8) f32 {
+    return @floatFromInt(@as(i8, @bitCast(x)));
+}
+
+/// The ABI stores whole little-endian blocks without padding between blocks or rows.
+pub fn decodeRow(codec: CodecId, packed_bytes: []const u8, dst: []f32) Error!void {
+    const row_bytes = (try contract.geometry(codec)).rowBytes(dst.len) catch return error.InvalidShape;
+    if (packed_bytes.len < row_bytes) return error.InvalidBufferSize;
+    switch (codec) {
+        inline .f32, .f16, .bf16, .gguf_q4_0, .gguf_q8_0, .gguf_q4_k, .gguf_q6_k => |c| {
+            for (dst, 0..) |*x, j| x.* = weight(c, packed_bytes, j);
+        },
+        else => unreachable,
+    }
+}
+
+fn weight(comptime codec: CodecId, row: []const u8, j: usize) f32 {
+    switch (codec) {
+        .f32 => return @bitCast(std.mem.readInt(u32, row[(4 * j)..][0..4], .little)),
+        .f16 => return half(little16(row, 2 * j)),
+        .bf16 => return @bitCast(@as(u32, little16(row, 2 * j)) << 16),
+        .gguf_q4_0 => {
+            const b = row[(j / 32 * 18)..];
+            const i = j % 32;
+            const q = (b[2 + i % 16] >> @as(u3, @intCast(4 * (i / 16)))) & 15;
+            return half(little16(b, 0)) * (float(q) - 8);
+        },
+        .gguf_q8_0 => {
+            const b = row[(j / 32 * 34)..];
+            return half(little16(b, 0)) * signed(b[2 + j % 32]);
+        },
+        .gguf_q4_k => {
+            const b = row[(j / 256 * 144)..];
+            const i = j % 256;
+            const g = i / 32;
+            const lo = b[4 + g % 4];
+            const hi = b[8 + g % 4];
+            const mid = b[12 + g % 4];
+            const sc = if (g < 4) lo & 63 else (mid & 15) | ((lo >> 6) << 4);
+            const mn = if (g < 4) hi & 63 else (mid >> 4) | ((hi >> 6) << 4);
+            const q = (b[16 + (g / 2) * 32 + i % 32] >> @as(u3, @intCast(4 * (g % 2)))) & 15;
+            return (half(little16(b, 0)) * float(sc)) * float(q) - half(little16(b, 2)) * float(mn);
+        },
+        .gguf_q6_k => {
+            const b = row[(j / 256 * 210)..];
+            const i = j % 256;
+            const h = i / 128;
+            const g = (i % 128) / 32;
+            const l = i % 32;
+            const ql = (b[h * 64 + (g % 2) * 32 + l] >> @as(u3, @intCast(4 * (g / 2)))) & 15;
+            const qh = (b[128 + h * 32 + l] >> @as(u3, @intCast(2 * g))) & 3;
+            const sc = signed(b[192 + h * 8 + g * 2 + l / 16]);
+            return (half(little16(b, 208)) * sc) * (float(ql | (qh << 4)) - 32);
+        },
+        else => unreachable,
+    }
+}
+
+// Polynomial approximation with <1.5e-7 absolute error for finite arguments.
+fn erf(x: f32) f32 {
+    if (x == 0) return x;
+    const t = 1 / (1 + 0.3275911 * @abs(x));
+    const poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return std.math.copysign(1 - poly * @exp(-x * x), x);
+}
+
+pub fn unary(kind: ir.UnaryKind, x: f32) f32 {
+    return switch (kind) {
+        .neg => -x,
+        .abs => @abs(x),
+        .exp => @exp(x),
+        .log => @log(x),
+        .sqrt => @sqrt(x),
+        .rsqrt => 1 / @sqrt(x),
+        .sin => @sin(x),
+        .cos => @cos(x),
+        .tanh => std.math.tanh(x),
+        .sigmoid => 1 / (1 + @exp(-x)),
+        .silu => x / (1 + @exp(-x)),
+        .gelu => 0.5 * x * (1 + erf(x * 0.7071067812)),
+        .relu => @max(0, x),
+        .erf => erf(x),
+        .softplus => @max(x, 0) + std.math.log1p(@exp(-@abs(x))),
+        .cast => x,
+    };
+}
+
+fn unaryVec(kind: ir.UnaryKind, v: Vec) Vec {
+    return switch (kind) {
+        .neg => -v,
+        .abs => @abs(v),
+        .exp => @exp(v),
+        .log => @log(v),
+        .sqrt => @sqrt(v),
+        .rsqrt => broadcast(1) / @sqrt(v),
+        .sin => @sin(v),
+        .cos => @cos(v),
+        .sigmoid => broadcast(1) / (broadcast(1) + @exp(-v)),
+        .silu => v / (broadcast(1) + @exp(-v)),
+        .relu => @max(broadcast(0), v),
+        .cast => v,
+        .tanh, .gelu, .erf, .softplus => blk: {
+            var out: Vec = undefined;
+            inline for (0..lanes) |j| out[j] = unary(kind, v[j]);
+            break :blk out;
+        },
+    };
+}
+
+fn binary(kind: ir.BinaryKind, a: f32, b: f32) f32 {
+    return switch (kind) {
+        .add => a + b,
+        .sub => a - b,
+        .mul => a * b,
+        .div => a / b,
+        .max => @max(a, b),
+        .min => @min(a, b),
+        .pow => std.math.pow(f32, a, b),
+    };
+}
+
+fn binaryVec(kind: ir.BinaryKind, a: Vec, b: Vec) Vec {
+    return switch (kind) {
+        .add => a + b,
+        .sub => a - b,
+        .mul => a * b,
+        .div => a / b,
+        .max => @max(a, b),
+        .min => @min(a, b),
+        .pow => blk: {
+            var out: Vec = undefined;
+            inline for (0..lanes) |j| out[j] = binary(kind, a[j], b[j]);
+            break :blk out;
+        },
+    };
+}
+
+fn roundBf16(x: f32) f32 {
+    const bits: u32 = @bitCast(x);
+    const rounded = if (bits & 0x7fffffff > 0x7f800000)
+        bits | 0x00400000
+    else
+        bits +% (0x7fff + ((bits >> 16) & 1));
+    return @bitCast(rounded & 0xffff0000);
+}
+
+const Epilogue = struct {
+    chain: contract.EpilogueChain,
+    bindings: contract.Bindings,
+    buffers: []const []const f32,
+
+    fn init(spec: KernelSpec, buffers: Buffers, output_count: usize, channels: usize) Error!Epilogue {
+        const chain = spec.epilogue();
+        const bindings = try contract.epilogueBindings(chain);
+        if (buffers.epilogue.len < bindings.len) return error.InvalidBufferSize;
+        for (chain.slice()) |op| {
+            const id = contract.bindingValue(op) orelse continue;
+            const count = if (op == .add_residual) output_count else channels;
+            if (buffers.epilogue[bindings.index(id).?].len < count) return error.InvalidBufferSize;
+        }
+        return .{ .chain = chain, .bindings = bindings, .buffers = buffers.epilogue };
+    }
+
+    fn apply(ep: Epilogue, value: f32, i: usize, ch: usize) f32 {
+        var v = value;
+        for (ep.chain.slice()) |op| {
+            v = switch (op) {
+                .unary => |kind| unary(kind, v),
+                .add_bias => |id| v + ep.buffers[ep.bindings.index(id).?][ch],
+                .mul_scale => |id| v * ep.buffers[ep.bindings.index(id).?][ch],
+                .add_residual => |id| v + ep.buffers[ep.bindings.index(id).?][i],
+                .clamp => |p| @min(@max(v, p.lo), p.hi),
+                .softcap => |f| f * std.math.tanh(v / f),
+                .cast => |dtype| switch (dtype) {
+                    .f32 => v,
+                    .f16 => @floatCast(@as(f16, @floatCast(v))),
+                    .bf16 => roundBf16(v),
+                    else => unreachable,
+                },
+                .orth_transform => v,
+                .quant_pack => unreachable,
+            };
+        }
+        return v;
+    }
+};
+
+/// Execute one validated kernel into caller-owned slices. Short buffers or
+/// unsupported lowering operations are rejected before any output is written.
+pub fn run(spec: KernelSpec, b: Buffers) Error!void {
+    const n: usize = try spec.outputLen();
+    if (spec == .reduce_norm and spec.reduce_norm.kind == .argmax) {
+        if (b.out_indices.len < n) return error.InvalidBufferSize;
+    } else if (b.out.len < n) return error.InvalidBufferSize;
+    const ch: usize = switch (spec) {
+        .matvec_quant => |p| p.n,
+        .matmul_tiled => |p| p.n,
+        .conv2d_direct => |p| p.out_c,
+        .elementwise => |p| if (p.channels == 0) p.count else p.channels,
+        else => 0,
+    };
+    const ep = try Epilogue.init(spec, b, n, ch);
+    switch (spec) {
+        .matvec_quant => |p| {
+            const row_bytes: usize = @intCast((try contract.geometry(p.codec_id)).rowBytes(p.k) catch unreachable);
+            if (b.weights.len < row_bytes * p.n or b.input.len < p.k) return error.InvalidBufferSize;
+            switch (p.codec_id) {
+                inline .f32, .f16, .bf16, .gguf_q4_0, .gguf_q8_0, .gguf_q4_k, .gguf_q6_k => |c| matvec(c, p, row_bytes, b, ep),
+                else => unreachable,
+            }
+        },
+        .matmul_tiled => |p| {
+            const row_bytes: usize = @intCast((try contract.geometry(p.codec_id)).rowBytes(p.k) catch unreachable);
+            if (b.weights.len < row_bytes * p.n or b.input.len < @as(usize, p.m) * p.k) return error.InvalidBufferSize;
+            switch (p.codec_id) {
+                inline .f32, .f16, .bf16, .gguf_q4_0, .gguf_q8_0, .gguf_q4_k, .gguf_q6_k => |c| matmul(c, p, row_bytes, b, ep),
+                else => unreachable,
+            }
+        },
+        .conv2d_direct => |p| {
+            if (b.input.len < @as(usize, p.batch) * p.in_c * p.in_h * p.in_w or
+                b.rhs.len < @as(usize, p.out_c) * (p.in_c / p.groups) * p.kh * p.kw) return error.InvalidBufferSize;
+            conv(p, b, ep);
+        },
+        .elementwise => |p| {
+            const rhs_len = switch (p.op) {
+                .unary => 0,
+                .binary => if (p.rhs_period != 0) p.rhs_period else p.count,
+                .rope => |width| width,
+                .swiglu => p.count,
+            };
+            if (b.input.len < n or b.rhs.len < rhs_len) return error.InvalidBufferSize;
+            elementwise(p, b, ep, ch);
+        },
+        .reduce_norm => |p| {
+            if (b.input.len < @as(usize, p.rows) * p.width) return error.InvalidBufferSize;
+            reduce(p, b);
+        },
+        .sdpa_decode => |p| {
+            const keys = if (p.runtime_visible) @min(p.keyCount(), b.visible orelse return error.InvalidShape) else p.keyCount();
+            const kv_len = @as(usize, keys) * p.kv_heads * p.head_dim;
+            if (b.input.len < n or b.rhs.len < kv_len or b.values.len < kv_len) return error.InvalidBufferSize;
+            sdpa(p, b, keys);
+        },
+        .gather => |p| {
+            if (b.input.len < @as(usize, p.rows) * p.width or b.indices.len < p.count) return error.InvalidBufferSize;
+            for (b.indices[0..p.count], 0..) |index, i| {
+                const dst = b.out[i * p.width ..][0..p.width];
+                if (index >= p.rows) @memset(dst, 0) else @memcpy(dst, b.input[@as(usize, index) * p.width ..][0..p.width]);
+            }
+        },
+        .probe_bandwidth => {
+            if (b.input.len < n) return error.InvalidBufferSize;
+            @memcpy(b.out[0..n], b.input[0..n]);
+        },
+        .probe_fma => |p| {
+            if (b.input.len < n) return error.InvalidBufferSize;
+            var i: usize = 0;
+            while (n - i >= lanes) : (i += lanes) {
+                var v = load(b.input, i);
+                for (0..p.iterations) |_| v = @mulAdd(Vec, v, broadcast(0.99991), broadcast(0.00017));
+                store(b.out, i, v);
+            }
+            for (i..n) |j| {
+                var v = b.input[j];
+                for (0..p.iterations) |_| v = @mulAdd(f32, v, 0.99991, 0.00017);
+                b.out[j] = v;
+            }
+        },
+    }
+}
+
+fn weightDot(comptime c: CodecId, x: []const f32, w: []const u8, begin: usize, end: usize) f32 {
+    var accum = broadcast(0);
+    var j = begin;
+    while (end - j >= lanes) : (j += lanes) {
+        var q: Vec = undefined;
+        inline for (0..lanes) |l| q[l] = weight(c, w, j + l);
+        accum = @mulAdd(Vec, load(x, j), q, accum);
+    }
+    var sum = @reduce(.Add, accum);
+    while (j < end) : (j += 1) sum = @mulAdd(f32, x[j], weight(c, w, j), sum);
+    return sum;
+}
+
+fn matvec(comptime c: CodecId, p: contract.Matvec, row_bytes: usize, b: Buffers, ep: Epilogue) void {
+    for (0..p.n) |i| {
+        const row = b.weights[i * row_bytes ..][0..row_bytes];
+        // Split-K is a GPU schedule, not a change to the host contraction.
+        b.out[i] = ep.apply(weightDot(c, b.input, row, 0, p.k), i, i);
+    }
+}
+
+fn matmul(comptime c: CodecId, p: contract.Matmul, row_bytes: usize, b: Buffers, ep: Epilogue) void {
+    var mb: usize = 0;
+    while (mb < p.m) {
+        const me = mb + @min(p.tile_m, p.m - mb);
+        var nb: usize = 0;
+        while (nb < p.n) {
+            const ne = nb + @min(p.tile_n, p.n - nb);
+            for (mb..me) |m| @memset(b.out[m * p.n + nb .. m * p.n + ne], 0);
+            var kb: usize = 0;
+            while (kb < p.k) {
+                const ke = kb + @min(p.tile_k, p.k - kb);
+                for (nb..ne) |n| {
+                    const w = b.weights[n * row_bytes ..][0..row_bytes];
+                    for (mb..me) |m| b.out[m * p.n + n] += weightDot(c, b.input[m * p.k ..][0..p.k], w, kb, ke);
+                }
+                kb = ke;
+            }
+            for (mb..me) |m| for (nb..ne) |n| {
+                const i = m * p.n + n;
+                b.out[i] = ep.apply(b.out[i], i, n);
+            };
+            nb = ne;
+        }
+        mb = me;
+    }
+}
+
+fn conv(p: contract.Conv2d, b: Buffers, ep: Epilogue) void {
+    const oh, const ow = p.outShape() catch unreachable;
+    const icg = p.in_c / p.groups;
+    const ocg = p.out_c / p.groups;
+    for (0..p.batch) |batch| for (0..p.out_c) |oc| for (0..oh) |oy| for (0..ow) |ox| {
+        var acc = broadcast(0);
+        var tail: f32 = 0;
+        const x0 = ox * p.stride[1];
+        const z0 = p.pad[1] -| x0;
+        const z1 = @min(p.kw, (@as(usize, p.in_w) + p.pad[1]) -| x0);
+        for (0..icg) |c| for (0..p.kh) |y| {
+            const py = oy * p.stride[0] + y;
+            if (py < p.pad[0] or py - p.pad[0] >= p.in_h or z0 >= z1) continue;
+            const xi = ((batch * p.in_c + oc / ocg * icg + c) * p.in_h + (py - p.pad[0])) * p.in_w + (x0 + z0 - p.pad[1]);
+            const wi = ((oc * icg + c) * p.kh + y) * p.kw + z0;
+            const span = z1 - z0;
+            var j: usize = 0;
+            while (span - j >= lanes) : (j += lanes) acc = @mulAdd(Vec, load(b.input, xi + j), load(b.rhs, wi + j), acc);
+            while (j < span) : (j += 1) tail = @mulAdd(f32, b.input[xi + j], b.rhs[wi + j], tail);
+        };
+        const i = ((batch * p.out_c + oc) * oh + oy) * ow + ox;
+        b.out[i] = ep.apply(@reduce(.Add, acc) + tail, i, oc);
+    };
+}
+
+fn elementwise(p: contract.Elementwise, b: Buffers, ep: Epilogue, channels: usize) void {
+    const period = if (p.rhs_period == 0) p.count else p.rhs_period;
+    var i: usize = 0;
+    while (p.count - i >= lanes) : (i += lanes) {
+        const x = load(b.input, i);
+        const value = switch (p.op) {
+            .unary => |op| unaryVec(op, x),
+            .binary => |op| blk: {
+                var rhs: Vec = undefined;
+                if (p.rhs_period == 0) rhs = load(b.rhs, i) else {
+                    inline for (0..lanes) |l| rhs[l] = b.rhs[(i + l) % period];
+                }
+                break :blk binaryVec(op, x, rhs);
+            },
+            .swiglu => unaryVec(.silu, x) * load(b.rhs, i),
+            .rope => |width| blk: {
+                var cos: Vec = undefined;
+                var sine: Vec = undefined;
+                var other: Vec = undefined;
+                inline for (0..lanes) |l| {
+                    const r = (i + l) % width & ~@as(usize, 1);
+                    cos[l] = b.rhs[r];
+                    sine[l] = b.rhs[r + 1];
+                    other[l] = if (l % 2 == 0) -x[l + 1] else x[l - 1];
+                }
+                break :blk x * cos + other * sine;
+            },
+        };
+        if (ep.chain.len == 0) store(b.out, i, value) else {
+            inline for (0..lanes) |l| b.out[i + l] = ep.apply(value[l], i + l, (i + l) % channels);
+        }
+    }
+    while (i < p.count) : (i += 1) {
+        const x = b.input[i];
+        const value = switch (p.op) {
+            .unary => |op| unary(op, x),
+            .binary => |op| binary(op, x, b.rhs[i % period]),
+            .swiglu => unary(.silu, x) * b.rhs[i],
+            .rope => |width| blk: {
+                const r = i % width & ~@as(usize, 1);
+                const other = if (i % 2 == 0) -b.input[i + 1] else b.input[i - 1];
+                break :blk x * b.rhs[r] + other * b.rhs[r + 1];
+            },
+        };
+        b.out[i] = ep.apply(value, i, i % channels);
+    }
+}
+
+fn total(x: []const f32, comptime squared: bool, center: f32) f32 {
+    var acc = broadcast(0);
+    var i: usize = 0;
+    while (x.len - i >= lanes) : (i += lanes) {
+        const v = load(x, i) - broadcast(center);
+        acc = if (squared) @mulAdd(Vec, v, v, acc) else acc + v;
+    }
+    var sum = @reduce(.Add, acc);
+    for (x[i..]) |a| {
+        const v = a - center;
+        sum = if (squared) @mulAdd(f32, v, v, sum) else sum + v;
+    }
+    return sum;
+}
+
+fn peak(x: []const f32) f32 {
+    var acc = broadcast(-std.math.inf(f32));
+    var i: usize = 0;
+    while (x.len - i >= lanes) : (i += lanes) acc = @max(acc, load(x, i));
+    var top = @reduce(.Max, acc);
+    for (x[i..]) |v| top = @max(top, v);
+    return top;
+}
+
+fn reduce(p: contract.Reduce, b: Buffers) void {
+    if (p.kind == .max_pool2d) {
+        maxPool(p, b);
+        return;
+    }
+    for (0..p.rows) |row| {
+        const x = b.input[row * p.width ..][0..p.width];
+        switch (p.kind) {
+            .rmsnorm, .layernorm => {
+                const y = b.out[row * p.width ..][0..p.width];
+                const mean = if (p.kind == .layernorm) total(x, false, 0) / float(x.len) else 0;
+                const f = 1 / @sqrt(total(x, true, mean) / float(x.len) + p.eps);
+                var i: usize = 0;
+                while (x.len - i >= lanes) : (i += lanes) store(y, i, (load(x, i) - broadcast(mean)) * broadcast(f));
+                while (i < x.len) : (i += 1) y[i] = (x[i] - mean) * f;
+            },
+            .softmax => {
+                const y = b.out[row * p.width ..][0..p.width];
+                const top = peak(x);
+                var acc = broadcast(0);
+                var i: usize = 0;
+                while (x.len - i >= lanes) : (i += lanes) {
+                    const v = @exp(load(x, i) - broadcast(top));
+                    store(y, i, v);
+                    acc += v;
+                }
+                var sum = @reduce(.Add, acc);
+                for (i..x.len) |j| {
+                    y[j] = @exp(x[j] - top);
+                    sum += y[j];
+                }
+                i = 0;
+                while (x.len - i >= lanes) : (i += lanes) store(y, i, load(y, i) / broadcast(sum));
+                while (i < x.len) : (i += 1) y[i] /= sum;
+            },
+            .global_avg_pool => b.out[row] = total(x, false, 0) / float(x.len),
+            .argmax => {
+                const top = peak(x);
+                b.out_indices[row] = 0;
+                for (x, 0..) |v, i| if (v == top) {
+                    b.out_indices[row] = @intCast(i);
+                    break;
+                };
+            },
+            .max_pool2d => unreachable,
+        }
+    }
+}
+
+fn maxPool(p: contract.Reduce, b: Buffers) void {
+    const s = p.pool.?;
+    const oh, const ow = s.outShape() catch unreachable;
+    for (0..p.rows) |row| for (0..oh) |oy| for (0..ow) |ox| {
+        const x0 = ox * s.stride[1];
+        const z0 = s.pad[1] -| x0;
+        const z1 = @min(s.kw, (@as(usize, s.in_w) + s.pad[1]) -| x0);
+        var best = -std.math.inf(f32);
+        if (z0 < z1) for (0..s.kh) |y| {
+            const py = oy * s.stride[0] + y;
+            if (py < s.pad[0] or py - s.pad[0] >= s.in_h) continue;
+            const start = row * p.width + (py - s.pad[0]) * s.in_w + (x0 + z0 - s.pad[1]);
+            best = @max(best, peak(b.input[start..][0 .. z1 - z0]));
+        };
+        b.out[(row * oh + oy) * ow + ox] = best;
+    };
+}
+
+fn dot(x: []const f32, y: []const f32) f32 {
+    var acc = broadcast(0);
+    var i: usize = 0;
+    while (x.len - i >= lanes) : (i += lanes) acc = @mulAdd(Vec, load(x, i), load(y, i), acc);
+    var sum = @reduce(.Add, acc);
+    while (i < x.len) : (i += 1) sum = @mulAdd(f32, x[i], y[i], sum);
+    return sum;
+}
+
+fn sdpa(p: contract.Sdpa, b: Buffers, keys: u32) void {
+    if (keys == 0) {
+        @memset(b.out[0 .. @as(usize, p.q_heads) * p.head_dim], 0);
+        return;
+    }
+    const scale = p.factor();
+    const heads_per_kv = p.q_heads / p.kv_heads;
+    const dim: usize = p.head_dim;
+    for (0..p.q_heads) |h| {
+        const q = b.input[h * dim ..][0..dim];
+        const acc = b.out[h * dim ..][0..dim];
+        @memset(acc, 0);
+        var den: f32 = 0;
+        var top = -std.math.inf(f32);
+        for (0..keys) |t| {
+            const base = (t * p.kv_heads + h / heads_per_kv) * dim;
+            const k = b.rhs[base..][0..dim];
+            const v = b.values[base..][0..dim];
+            const score = dot(q, k) * scale;
+            const next = @max(top, score);
+            const old = if (t == 0) 0 else @exp(top - next);
+            const w = @exp(score - next);
+            den = @mulAdd(f32, den, old, w);
+            var j: usize = 0;
+            while (dim - j >= lanes) : (j += lanes) store(acc, j, @mulAdd(Vec, broadcast(w), load(v, j), load(acc, j) * broadcast(old)));
+            while (j < dim) : (j += 1) acc[j] = @mulAdd(f32, w, v[j], acc[j] * old);
+            top = next;
+        }
+        var j: usize = 0;
+        while (dim - j >= lanes) : (j += lanes) store(acc, j, load(acc, j) / broadcast(den));
+        while (j < dim) : (j += 1) acc[j] /= den;
+    }
+}
