@@ -5,6 +5,7 @@ const Value = std.json.Value;
 const chat_prompt = @import("chat_prompt.zig");
 const Message = chat_prompt.Message;
 const Media = chat_prompt.Media;
+const Part = chat_prompt.Part;
 const ReasoningEffort = chat_prompt.ReasoningEffort;
 const release = @import("version.zig");
 const inference = @import("service.zig");
@@ -28,6 +29,8 @@ pub const Observation = struct {
     prompt_tokens: usize = 0,
     prefix_matched_tokens: usize = 0,
     prefix_cache_skipped: ?inference.PrefixBudgetSkip = null,
+    visual_cache_hits: usize = 0,
+    visual_cache_misses: usize = 0,
     prefill_elapsed: f64 = 0,
     prefill_tok_per_s: f64 = 0,
     requested_max_tokens: ?usize = null,
@@ -180,12 +183,22 @@ fn serviceFailure(err: anyerror, usage: inference.ContextUsage, detail: []u8) Fa
             }
             break :blk f;
         },
-        error.InvalidRequest, error.EmptyPrompt, error.EmptyInput, error.InvalidMaxTokens, error.InvalidStopSequence, error.TooManyStopSequences, error.InvalidSamplingParameters, error.ExplicitChatControlToken, error.InvalidUtf8, error.InvalidToolJson, error.InvalidToolName, error.InvalidToolCalls, error.InvalidToolArguments, error.InvalidToolResult => .{
+        error.InvalidRequest, error.EmptyPrompt, error.EmptyInput, error.InvalidMaxTokens, error.InvalidStopSequence, error.TooManyStopSequences, error.InvalidSamplingParameters, error.ExplicitChatControlToken, error.InvalidUtf8, error.InvalidToolJson, error.InvalidToolName, error.InvalidToolCalls, error.InvalidToolArguments, error.InvalidToolResult, error.InvalidMediaRole, error.TooManyMediaAttachments, error.EmptyMediaPath, error.EmptyVideoFrames => .{
             .status = .bad_request,
             .code = "invalid_request",
             .message = "The model could not accept this request.",
         },
-        error.Unsupported, error.UnsupportedMedia, error.UnsupportedMediaSource, error.UnsupportedVisionOption, error.UnsupportedImageFormat, error.InvalidImage, error.ImageLimitExceeded, error.InvalidMediaData, error.InvalidVideoFrameCount, error.MultipleMediaAttachments, error.InvalidVisionPlaceholder, error.DeepSeekVideoUnsupported, error.EmbeddingsUnsupported, error.UnsupportedEmbeddings => .{
+        error.MultipleMediaAttachments => .{
+            .status = .bad_request,
+            .code = "unsupported_feature",
+            .message = "This model supports at most one media attachment per request.",
+        },
+        error.DeepSeekVideoUnsupported => .{
+            .status = .bad_request,
+            .code = "unsupported_feature",
+            .message = "DeepSeek supports still images, not video.",
+        },
+        error.Unsupported, error.UnsupportedMedia, error.UnsupportedMediaSource, error.UnsupportedVisionOption, error.UnsupportedImageFormat, error.InvalidImage, error.ImageLimitExceeded, error.InvalidMediaData, error.InvalidVideoFrameCount, error.InvalidVisionPlaceholder, error.EmbeddingsUnsupported, error.UnsupportedEmbeddings => .{
             .status = .bad_request,
             .code = "unsupported_feature",
             .message = "The model does not support this request.",
@@ -270,6 +283,7 @@ const GenerationOptions = struct {
 const Validator = struct {
     a: Allocator,
     issue: Failure = .invalid_json,
+    media_count: usize = 0,
 
     fn fail(v: *Validator, param: []const u8, message: []const u8) error{InvalidRequest} {
         v.issue = .{ .status = .bad_request, .code = "invalid_request", .message = message, .param = param };
@@ -354,41 +368,72 @@ const Validator = struct {
         try v.appendText(list, text);
     }
 
-    fn textContent(v: *Validator, content: Value, route: Route, param: []const u8) ![]const u8 {
-        return v.contentParts(content, route, param, null, null);
-    }
+    const Content = struct { text: []const u8 = "", parts: []const Part = &.{} };
 
-    fn contentParts(v: *Validator, content: Value, route: Route, param: []const u8, media_out: ?*?Media, reasoning_out: ?*std.ArrayList(u8)) ![]const u8 {
-        if (string(content)) |text| return text;
+    fn contentParts(v: *Validator, content: Value, route: Route, param: []const u8, allow_media: bool, reasoning_out: ?*std.ArrayList(u8)) !Content {
+        if (string(content)) |text| return .{ .text = text };
         if (content != .array or content.array.items.len == 0 or content.array.items.len > max_messages) return v.fail(param, "Expected text or a non-empty array of content blocks.");
         var text: std.ArrayList(u8) = .empty;
+        var parts: std.ArrayList(Part) = .empty;
         for (content.array.items) |part| {
             const kind = field(part, "type");
             if (is(kind, "text") or (route == .responses and (is(kind, "input_text") or is(kind, "output_text")))) {
-                try v.appendText(&text, string(field(part, "text")) orelse return v.fail(param, "Expected text in each text block."));
-                continue;
-            }
-            if (route == .responses and is(kind, "reasoning_text")) {
+                const bytes = string(field(part, "text")) orelse return v.fail(param, "Expected text in each text block.");
+                if (allow_media) try parts.append(v.a, .{ .text = bytes }) else try v.appendText(&text, bytes);
+            } else if (route == .responses and is(kind, "reasoning_text")) {
                 const dst = reasoning_out orelse return v.fail(param, "Unsupported content block for this role.");
                 if (try v.optionalReasoning(field(part, "text"), param)) |thought| try v.appendReasoning(dst, thought);
-                continue;
+            } else {
+                if (!allow_media) return v.fail(param, "Unsupported content block for this role.");
+                const media = try v.mediaPart(part, route, param);
+                try parts.append(v.a, .{ .media = media });
             }
-            const dst = media_out orelse return v.fail(param, "Unsupported content block for this role.");
-            if (dst.* != null) return v.fail(param, "Only one media attachment is supported per request.");
-            if (is(kind, "image_url") or (route == .responses and is(kind, "input_image"))) {
-                const val = field(part, "image_url");
-                dst.* = .{ .image = try v.inlineImage(if (val == .object) field(val, "url") else val, param) };
-            } else if (is(kind, "video_url")) {
-                const val = field(part, "video_url");
-                const frames = if (val == .array) val else field(val, "frames");
-                if (frames != .array or frames.array.items.len == 0 or frames.array.items.len > 64)
-                    return v.fail(param, "Video needs one to 64 inline image frames, not a URL or container.");
-                const result = try v.a.alloc([]const u8, frames.array.items.len);
-                for (frames.array.items, result) |frame, *item| item.* = try v.inlineImage(frame, param);
-                dst.* = .{ .video = result };
-            } else return v.fail(param, "Unsupported content block type.");
         }
-        return text.items;
+        return if (allow_media) v.orderedContent(parts.items) else .{ .text = text.items };
+    }
+
+    fn orderedContent(v: *Validator, parts: []const Part) !Content {
+        for (parts) |part| if (part == .media) return .{ .parts = parts };
+        // Keep plain-text requests in the legacy representation.
+        if (parts.len == 1) return .{ .text = parts[0].text };
+        var text: std.ArrayList(u8) = .empty;
+        for (parts) |part| try v.appendText(&text, part.text);
+        return .{ .text = text.items };
+    }
+
+    fn addMedia(v: *Validator, param: []const u8) !void {
+        if (v.media_count == chat_prompt.max_media_attachments) return v.fail(param, std.fmt.comptimePrint("Too many media attachments (maximum {d} per request).", .{chat_prompt.max_media_attachments}));
+        v.media_count += 1;
+    }
+
+    fn mediaPart(v: *Validator, part: Value, route: Route, param: []const u8) !Media {
+        const kind = field(part, "type");
+        if (route == .messages and is(kind, "image")) {
+            try v.addMedia(param);
+            const source = field(part, "source");
+            if (!is(field(source, "type"), "base64")) return v.fail(param, "Expected an inline base64 image source.");
+            const mime = string(field(source, "media_type")) orelse return v.fail(param, "Expected media_type.");
+            const bytes = string(field(source, "data")) orelse return v.fail(param, "Expected base64 image data.");
+            if (!eql(u8, mime, "image/png") and !eql(u8, mime, "image/jpeg") and !eql(u8, mime, "image/x-portable-pixmap")) return v.fail(param, "Unsupported image media type.");
+            const uri = try std.fmt.allocPrint(v.a, "data:{s};base64,{s}", .{ mime, bytes });
+            return .{ .image = try v.inlineImage(.{ .string = uri }, param) };
+        }
+        if ((route == .chat or route == .responses) and (is(kind, "image_url") or (route == .responses and is(kind, "input_image")))) {
+            try v.addMedia(param);
+            const val = field(part, "image_url");
+            return .{ .image = try v.inlineImage(if (val == .object) field(val, "url") else val, param) };
+        }
+        if ((route == .chat or route == .responses) and is(kind, "video_url")) {
+            try v.addMedia(param);
+            const val = field(part, "video_url");
+            const frames = if (val == .array) val else field(val, "frames");
+            if (frames != .array or frames.array.items.len == 0 or frames.array.items.len > 64)
+                return v.fail(param, "Video needs one to 64 inline image frames, not a URL or container.");
+            const result = try v.a.alloc([]const u8, frames.array.items.len);
+            for (frames.array.items, result) |frame, *item| item.* = try v.inlineImage(frame, param);
+            return .{ .video = result };
+        }
+        return v.fail(param, "Unsupported content block type.");
     }
 
     fn inlineImage(v: *Validator, value: Value, param: []const u8) ![]const u8 {
@@ -423,15 +468,37 @@ const Validator = struct {
         reasoning.* = .empty;
     }
 
+    // Replay historical calls so their output items have the native tool context.
+    // This does not enable generating tool calls on the Responses route.
+    fn responsesCalls(v: *Validator, msgs: *std.ArrayList(Message), entries: []const Value, reasoning: *std.ArrayList(u8)) !void {
+        if (entries.len > max_tools) return v.fail("input", "Too many function calls in one turn.");
+        const calls = try v.a.alloc(ChatTool, entries.len);
+        for (entries, calls) |entry, *call| {
+            const id = string(field(entry, "call_id")) orelse "";
+            const name = string(field(entry, "name")) orelse "";
+            const args = string(field(entry, "arguments")) orelse return v.fail("input", "Expected a function arguments string.");
+            if (id.len == 0 or name.len == 0) return v.fail("input", "Expected a call_id and name in function_call.");
+            call.* = .{ .id = id, .function = .{ .name = name, .arguments = args } };
+        }
+        try v.appendMessage(msgs, .{
+            .role = .assistant,
+            .content = "",
+            .reasoning_content = if (reasoning.items.len != 0) reasoning.items else null,
+            .tool_calls = try std.json.Stringify.valueAlloc(v.a, calls, .{}),
+        });
+        reasoning.* = .empty;
+    }
+
     fn messageList(v: *Validator, data: Value, route: Route) ![]const Message {
         const key: []const u8 = if (route == .responses) "input" else "messages";
+        v.media_count = 0;
         var msgs: std.ArrayList(Message) = .empty;
         switch (route) {
             .messages, .responses => {
                 const instructions_key: []const u8 = if (route == .messages) "system" else "instructions";
                 const system = field(data, instructions_key);
                 if (system != .null) {
-                    const text = if (route == .messages) try v.textContent(system, route, instructions_key) else string(system) orelse return v.fail(instructions_key, "Expected an instruction string.");
+                    const text = if (route == .messages) (try v.contentParts(system, route, instructions_key, false, null)).text else string(system) orelse return v.fail(instructions_key, "Expected an instruction string.");
                     try v.appendMessage(&msgs, .{ .role = .system, .content = text });
                 }
             },
@@ -446,11 +513,29 @@ const Validator = struct {
         if (input != .array or input.array.items.len == 0 or input.array.items.len > max_messages)
             return v.fail(key, "Expected a non-empty bounded message array.");
         var response_reasoning: std.ArrayList(u8) = .empty;
-        for (input.array.items) |entry| {
+        const entries = input.array.items;
+        var i: usize = 0;
+        while (i < entries.len) {
+            const entry = entries[i];
+            i += 1;
             const kind = field(entry, "type");
             if (route == .responses) {
                 if (is(kind, "reasoning")) {
                     try v.responsesReasoning(entry, &response_reasoning);
+                    continue;
+                }
+                if (is(kind, "function_call")) {
+                    const start = i - 1;
+                    while (i < entries.len and is(field(entries[i], "type"), "function_call")) : (i += 1) {}
+                    try v.responsesCalls(&msgs, entries[start..i], &response_reasoning);
+                    continue;
+                }
+                if (is(kind, "function_call_output")) {
+                    const id = string(field(entry, "call_id")) orelse "";
+                    if (id.len == 0) return v.fail(key, "Expected a call_id in function_call_output.");
+                    const output = try v.contentParts(field(entry, "output"), route, key, true, null);
+                    try v.flushResponsesReasoning(&msgs, &response_reasoning);
+                    try v.appendMessage(&msgs, .{ .role = .tool, .tool_call_id = id, .content = output.text, .parts = output.parts });
                     continue;
                 }
                 if (kind != .null and !is(kind, "message")) return v.unsupported(key);
@@ -493,19 +578,24 @@ const Validator = struct {
             // Pair preceding Responses reasoning items with their assistant message.
             // Don't carry them through a user or system boundary into a later turn.
             if (route == .responses and !response_assistant) try v.flushResponsesReasoning(&msgs, &response_reasoning);
-            var media: ?Media = null;
-            const text = if (content == .null and (calls != null or reasoning != null or (response_assistant and response_reasoning.items.len != 0)))
-                ""
+            const parsed: Content = if (content == .null and (calls != null or reasoning != null or (response_assistant and response_reasoning.items.len != 0)))
+                .{}
             else
-                try v.contentParts(content, route, key, if (role == .user) &media else null, if (response_assistant) &response_reasoning else null);
+                try v.contentParts(content, route, key, role == .user or role == .tool, if (response_assistant) &response_reasoning else null);
             if (response_assistant and response_reasoning.items.len != 0) {
                 reasoning = response_reasoning.items;
                 response_reasoning = .empty;
             }
-            try v.appendMessage(&msgs, .{ .role = role, .content = text, .reasoning_content = reasoning, .media = media, .tool_calls = calls, .tool_call_id = call_id });
+            try v.appendMessage(&msgs, .{ .role = role, .content = parsed.text, .reasoning_content = reasoning, .parts = parsed.parts, .tool_calls = calls, .tool_call_id = call_id });
         }
         try v.flushResponsesReasoning(&msgs, &response_reasoning);
         return msgs.items;
+    }
+
+    fn appendAnthropicUser(v: *Validator, msgs: *std.ArrayList(Message), ordered: []const Part) !void {
+        const parsed = try v.orderedContent(ordered);
+        if (parsed.text.len != 0 or parsed.parts.len != 0)
+            try v.appendMessage(msgs, .{ .role = .user, .content = parsed.text, .parts = parsed.parts });
     }
 
     fn anthropicMessage(v: *Validator, msgs: *std.ArrayList(Message), role: @FieldType(Message, "role"), parts: []const Value) !void {
@@ -513,19 +603,15 @@ const Validator = struct {
         var text: std.ArrayList(u8) = .empty;
         var reasoning: std.ArrayList(u8) = .empty;
         var calls: std.ArrayList(ChatTool) = .empty;
-        var media: ?Media = null;
+        var ordered: std.ArrayList(Part) = .empty;
         for (parts) |part| {
             const kind = field(part, "type");
             if (is(kind, "text")) {
-                try v.appendText(&text, string(field(part, "text")) orelse return v.fail("messages", "Expected text in each text block."));
+                const bytes = string(field(part, "text")) orelse return v.fail("messages", "Expected text in each text block.");
+                if (role == .user) try ordered.append(v.a, .{ .text = bytes }) else try v.appendText(&text, bytes);
             } else if (role == .user and is(kind, "image")) {
-                const source = field(part, "source");
-                if (media != null or !is(field(source, "type"), "base64")) return v.fail("messages", "Expected a single inline base64 image source.");
-                const mime = string(field(source, "media_type")) orelse return v.fail("messages", "Expected media_type.");
-                const bytes = string(field(source, "data")) orelse return v.fail("messages", "Expected base64 image data.");
-                if (!eql(u8, mime, "image/png") and !eql(u8, mime, "image/jpeg") and !eql(u8, mime, "image/x-portable-pixmap")) return v.fail("messages", "Unsupported image media type.");
-                const uri = try std.fmt.allocPrint(v.a, "data:{s};base64,{s}", .{ mime, bytes });
-                media = .{ .image = try v.inlineImage(.{ .string = uri }, "messages") };
+                const media = try v.mediaPart(part, .messages, "messages");
+                try ordered.append(v.a, .{ .media = media });
             } else if (role == .assistant and is(kind, "thinking")) {
                 try v.appendReasoning(&reasoning, string(field(part, "thinking")) orelse return v.fail("messages", "Expected text in each thinking block."));
             } else if (role == .assistant and is(kind, "tool_use")) {
@@ -538,25 +624,22 @@ const Validator = struct {
             } else if (role == .user and is(kind, "tool_result")) {
                 const id = string(field(part, "tool_use_id")) orelse "";
                 if (id.len == 0) return v.fail("messages", "Expected a tool_use_id in tool_result.");
-                if (text.items.len > 0 or media != null) {
-                    try v.appendMessage(msgs, .{ .role = .user, .content = text.items, .media = media });
-                    text = .empty;
-                    media = null;
-                }
+                try v.appendAnthropicUser(msgs, ordered.items);
+                ordered = .empty;
                 const result = field(part, "content");
-                try v.appendMessage(msgs, .{ .role = .tool, .tool_call_id = id, .content = if (result == .null) "" else try v.textContent(result, .messages, "messages") });
+                const parsed: Content = if (result == .null) .{} else try v.contentParts(result, .messages, "messages", true, null);
+                try v.appendMessage(msgs, .{ .role = .tool, .tool_call_id = id, .content = parsed.text, .parts = parsed.parts });
             } else {
                 return v.fail("messages", "Unsupported content block for this role.");
             }
         }
-        if (role == .assistant or text.items.len > 0 or media != null)
-            try v.appendMessage(msgs, .{
-                .role = role,
-                .content = text.items,
-                .reasoning_content = if (reasoning.items.len == 0) null else reasoning.items,
-                .media = media,
-                .tool_calls = if (calls.items.len == 0) null else try std.json.Stringify.valueAlloc(v.a, calls.items, .{}),
-            });
+        if (role == .user) return v.appendAnthropicUser(msgs, ordered.items);
+        try v.appendMessage(msgs, .{
+            .role = role,
+            .content = text.items,
+            .reasoning_content = if (reasoning.items.len == 0) null else reasoning.items,
+            .tool_calls = if (calls.items.len == 0) null else try std.json.Stringify.valueAlloc(v.a, calls.items, .{}),
+        });
     }
 
     fn toolSpec(v: *Validator, data: Value, route: Route) !ToolSpec {
@@ -1846,6 +1929,8 @@ fn observeGeneration(obs: *Observation, prompt: usize, generated: usize, stats: 
     obs.prompt_tokens = prompt;
     obs.prefix_matched_tokens = stats.prefix_matched_tokens;
     obs.prefix_cache_skipped = stats.prefix_cache_skipped;
+    obs.visual_cache_hits = stats.visual_cache_hits;
+    obs.visual_cache_misses = stats.visual_cache_misses;
     obs.prefill_elapsed = stats.prefill_elapsed;
     obs.prefill_tok_per_s = if (stats.prefill_elapsed > 0) @as(f64, @floatFromInt(stats.prefilled_tokens)) / stats.prefill_elapsed else 0;
     obs.finish_reason = if (finish) |f| @tagName(f) else null;
@@ -2290,6 +2375,162 @@ test "server HTTP Responses input rejects malformed reasoning content" {
         try t.expectError(error.InvalidRequest, v.generation(try parseJson(a, body), .responses));
         try t.expectEqual(.bad_request, v.issue.status);
         try t.expectEqualStrings("input", v.issue.param.?);
+    }
+}
+
+const test_media_prefix = "data:image/png;base64,";
+
+fn writeTestMediaPart(w: *Writer, route: Route, bytes: []const u8, video: bool) !void {
+    switch (route) {
+        .chat => if (video)
+            try w.print("{{\"type\":\"video_url\",\"video_url\":{{\"frames\":[\"" ++ test_media_prefix ++ "{s}\",\"" ++ test_media_prefix ++ "Ag==\"]}}}}", .{bytes})
+        else
+            try w.print("{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"" ++ test_media_prefix ++ "{s}\"}}}}", .{bytes}),
+        .responses => try w.print("{{\"type\":\"input_image\",\"image_url\":\"" ++ test_media_prefix ++ "{s}\"}}", .{bytes}),
+        .messages => try w.print("{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{s}\"}}}}", .{bytes}),
+        else => unreachable,
+    }
+}
+
+fn writeTestMixedContent(w: *Writer, route: Route, first: []const u8, data: []const u8, video: bool, user: bool) !void {
+    const kind = if (route == .responses) "input_text" else "text";
+    try w.print("[{{\"type\":\"{s}\",\"text\":\"{s}\"}},", .{ kind, first });
+    try writeTestMediaPart(w, route, data, video);
+    if (user) {
+        try w.print(",{{\"type\":\"{s}\",\"text\":\"between\"}},", .{kind});
+        try writeTestMediaPart(w, route, "AQ==", route == .chat);
+    }
+    try w.print(",{{\"type\":\"{s}\",\"text\":\"after\"}}]", .{kind});
+}
+
+fn writeTestMediaRequest(w: *Writer, route: Route, outputs: usize) !void {
+    try w.writeAll(switch (route) {
+        .chat => "{\"messages\":[",
+        .responses => "{\"input\":[",
+        .messages => "{\"max_tokens\":32,\"messages\":[",
+        else => unreachable,
+    });
+    try w.writeAll("{\"role\":\"user\",\"content\":");
+    try writeTestMixedContent(w, route, "before", "AA==", false, true);
+    try w.writeAll("},");
+    if (route == .chat) try w.writeAll("{\"role\":\"assistant\",\"tool_calls\":[");
+    if (route == .messages) try w.writeAll("{\"role\":\"assistant\",\"content\":[");
+    for (0..outputs) |i| {
+        if (i != 0) try w.writeByte(',');
+        // Request order is authoritative for media even when call IDs are reversed.
+        const id = outputs - 1 - i;
+        switch (route) {
+            .chat => try w.print("{{\"id\":\"t{d}\",\"type\":\"function\",\"function\":{{\"name\":\"lookup\",\"arguments\":\"{{}}\"}}}}", .{id}),
+            .responses => try w.print("{{\"type\":\"function_call\",\"call_id\":\"t{d}\",\"name\":\"lookup\",\"arguments\":\"{{}}\"}}", .{id}),
+            .messages => try w.print("{{\"type\":\"tool_use\",\"id\":\"t{d}\",\"name\":\"lookup\",\"input\":{{}}}}", .{id}),
+            else => unreachable,
+        }
+    }
+    if (route != .responses) try w.writeAll("]}");
+    try w.writeByte(',');
+    if (route == .messages) try w.writeAll("{\"role\":\"user\",\"content\":[");
+    for (0..outputs) |i| {
+        if (i != 0) try w.writeByte(',');
+        switch (route) {
+            .chat => try w.print("{{\"role\":\"tool\",\"tool_call_id\":\"t{d}\",\"content\":", .{i}),
+            .responses => try w.print("{{\"type\":\"function_call_output\",\"call_id\":\"t{d}\",\"output\":", .{i}),
+            .messages => try w.print("{{\"type\":\"tool_result\",\"tool_use_id\":\"t{d}\",\"content\":", .{i}),
+            else => unreachable,
+        }
+        var label: [16]u8 = undefined;
+        const first = try std.fmt.bufPrint(&label, "result{d}", .{i});
+        var encoded: [4]u8 = undefined;
+        const data = std.base64.standard.Encoder.encode(&encoded, &.{@intCast(i + 10)});
+        try writeTestMixedContent(w, route, first, data, route == .chat and i % 2 != 0, false);
+        try w.writeByte('}');
+    }
+    if (route == .messages) try w.writeAll("]}");
+    try w.writeAll("]}");
+}
+
+test "server HTTP preserves ordered user media and six tool outputs in each protocol" {
+    const t = std.testing;
+    for ([_]Route{ .chat, .responses, .messages }) |route| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var json: Writer.Allocating = .init(a);
+        try writeTestMediaRequest(&json.writer, route, 6);
+        var v: Validator = .{ .a = a };
+        const opts = try v.generation(try parseJson(a, json.written()), route);
+        const messages = opts.request.messages;
+        try t.expectEqual(@as(usize, 8), messages.len);
+        try t.expectEqual(chat_prompt.Role.user, messages[0].role);
+        try t.expectEqual(chat_prompt.Role.assistant, messages[1].role);
+        try t.expectEqual(@as(usize, 5), messages[0].parts.len);
+        const media = try chat_prompt.collectMedia(a, messages);
+        try t.expectEqual(@as(usize, 8), media.len);
+        try t.expectEqualStrings(test_media_prefix ++ "AA==", media[0].image);
+        const second = if (route == .chat) media[1].video[0] else media[1].image;
+        try t.expectEqualStrings(test_media_prefix ++ "AQ==", second);
+        if (route == .chat) try t.expectEqualStrings(test_media_prefix ++ "Ag==", media[1].video[1]);
+        const prompt = try chat_prompt.format(a, .qwen4, messages, false, null, false);
+        const second_marker = if (route == .chat) chat_prompt.qwen_video else chat_prompt.qwen_image;
+        var want: Writer.Allocating = .init(a);
+        try want.writer.print("<|im_start|>user\nbefore{s}between{s}after<|im_end|>\n", .{ chat_prompt.qwen_image, second_marker });
+        try t.expect(std.mem.indexOf(u8, prompt, want.written()) != null);
+        want.clearRetainingCapacity();
+        for (messages[2..], media[2..], 0..) |msg, attachment, i| {
+            try t.expectEqual(chat_prompt.Role.tool, msg.role);
+            var id: [8]u8 = undefined;
+            try t.expectEqualStrings(try std.fmt.bufPrint(&id, "t{d}", .{i}), msg.tool_call_id.?);
+            try t.expectEqual(@as(usize, 3), msg.parts.len);
+            const video = route == .chat and i % 2 != 0;
+            var encoded: [4]u8 = undefined;
+            const data = std.base64.standard.Encoder.encode(&encoded, &.{@intCast(i + 10)});
+            const uri = if (video) attachment.video[0] else attachment.image;
+            try t.expectEqualStrings(data, uri[test_media_prefix.len..]);
+            const marker = if (video) chat_prompt.qwen_video else chat_prompt.qwen_image;
+            try want.writer.print("<|im_start|>tool\nresult{d}{s}after\n<|im_end|>\n", .{ i, marker });
+        }
+        try want.writer.writeAll("<|im_start|>assistant\n<think></think>");
+        try t.expect(std.mem.endsWith(u8, prompt, want.written()));
+        try t.expect(std.mem.indexOf(u8, prompt, test_media_prefix) == null);
+    }
+}
+
+test "server HTTP enforces a request-wide media count in all three protocols" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var json: Writer.Allocating = .init(a);
+    for ([_]Route{ .chat, .responses, .messages }) |route| {
+        var v: Validator = .{ .a = a };
+        json.clearRetainingCapacity();
+        try writeTestMediaRequest(&json.writer, route, 30);
+        const messages = try v.messageList(try parseJson(a, json.written()), route);
+        try t.expectEqual(@as(usize, 32), (try chat_prompt.collectMedia(a, messages)).len);
+        json.clearRetainingCapacity();
+        try writeTestMediaRequest(&json.writer, route, 31);
+        try t.expectError(error.InvalidRequest, v.messageList(try parseJson(a, json.written()), route));
+        try t.expectEqualStrings(if (route == .responses) "input" else "messages", v.issue.param.?);
+        try t.expectEqualStrings("Too many media attachments (maximum 32 per request).", v.issue.message);
+    }
+}
+
+test "server HTTP rejects ineligible media roles and malformed tool output content" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { route: Route, json: []const u8 }{
+        .{ .route = .chat, .json = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"image_url\",\"image_url\":\"data:image/png;base64,AA==\"}]}]}" },
+        .{ .route = .chat, .json = "{\"messages\":[{\"role\":\"tool\",\"content\":[{\"type\":\"image_url\",\"image_url\":\"data:image/png;base64,AA==\"}]}]}" },
+        .{ .route = .responses, .json = "{\"input\":[{\"role\":\"developer\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AA==\"}]}]}" },
+        .{ .route = .responses, .json = "{\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"t0\",\"output\":[{\"type\":\"input_image\",\"image_url\":\"https://example.com/image.png\"}]}]}" },
+        .{ .route = .responses, .json = "{\"input\":[{\"type\":\"function_call_output\",\"output\":\"missing ID\"}]}" },
+        .{ .route = .messages, .json = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AA==\"}}]}]}" },
+        .{ .route = .messages, .json = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t0\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\"}]}]}]}" },
+    };
+    for (cases) |case| {
+        var v: Validator = .{ .a = a };
+        try t.expectError(error.InvalidRequest, v.messageList(try parseJson(a, case.json), case.route));
     }
 }
 

@@ -166,6 +166,8 @@ const Lifecycle = struct {
             .prefix_cache_hit = obs.prefix_matched_tokens != 0,
             .prefix_matched_tokens = obs.prefix_matched_tokens,
             .prefix_cache_skipped = obs.prefix_cache_skipped,
+            .visual_cache_hits = obs.visual_cache_hits,
+            .visual_cache_misses = obs.visual_cache_misses,
             .prefill_ms = obs.prefill_elapsed * 1000,
             .prefill_tok_per_s = obs.prefill_tok_per_s,
             .requested_max_tokens = obs.requested_max_tokens,

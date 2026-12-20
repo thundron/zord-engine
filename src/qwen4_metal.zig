@@ -334,6 +334,7 @@ const State = struct {
     kv_capacity: usize = 0,
     position: usize = 0,
     valid: bool = true,
+    // Logical next M-RoPE position minus the physical token count.
     rope_delta: i32 = 0,
     output: Output = .none,
     winner: u32 = 0,
@@ -344,6 +345,26 @@ const State = struct {
 const MediaBuffers = struct { mask: B, features: B, positions: B };
 
 pub const VisionPrompt = shape.VisionPrompt;
+
+// Unlike VisionPrompt.validate (a standalone visual prompt), a suffix may
+// contain no visual rows, and its maximum position may be in the prefix.
+fn visionSuffixDelta(input: VisionPrompt, count: usize, state: *const State) !i32 {
+    const end = state.position + count;
+    if (end > shape.context_limit or input.positions.len != count or input.rows.len > count or
+        input.features.len != try std.math.mul(usize, input.rows.len, hidden)) return error.InvalidVisionPrompt;
+    var last: usize = 0;
+    for (input.rows, 0..) |row, i| {
+        if (row >= count or (i != 0 and row <= last)) return error.InvalidVisionPrompt;
+        last = row;
+    }
+    var next = @as(i32, @intCast(state.position)) + state.rope_delta;
+    for (input.positions) |axes| for (axes) |p| {
+        if (p < 0 or p >= shape.context_limit) return error.InvalidVisionPosition;
+        next = @max(next, @as(i32, @intCast(p)) + 1);
+    };
+    for (input.features) |value| if (!std.math.isFinite(value)) return error.InvalidVisionFeature;
+    return next - @as(i32, @intCast(end));
+}
 
 const spec_ple_bytes = hc_width * (ple_taps - 1) * ple_dilation * @sizeOf(u16);
 const spec_conv_bytes = gdn_qkv * (conv_taps - 1) * @sizeOf(u16);
@@ -817,15 +838,18 @@ pub const Engine = struct {
         return self.prefillVisionLane(hple, 0, ids, input, output);
     }
 
-    /// Begin a fresh lane with precomputed vision features and M-RoPE axes.
-    /// GDN, PLE and KV continue to use physical token order.
+    /// Append a nonempty suffix to a fresh or restored lane. IDs, features
+    /// and row indices describe only the suffix (empty rows/features are OK);
+    /// M-RoPE coordinates are absolute values from the full expanded prompt.
+    /// The caller must match the prefix's tokens, media and coordinates.
+    /// GDN, PLE, HPLE and KV continue to use physical token order.
     pub fn prefillVisionLane(self: *Engine, hple: *Hple, lane: usize, ids: []const u32, input: VisionPrompt, output: Output) !f64 {
         if (lane >= self.lane_count) return error.InvalidLane;
         if (ids.len == 0) return error.EmptyPrompt;
-        const state = &self.state[lane];
-        if (state.position != 0) return error.VisionRequiresFreshState;
         try self.checkTokens(lane, ids);
-        const delta = try input.validate(ids.len, hidden);
+        const state = &self.state[lane];
+        const base = state.position;
+        const delta = try visionSuffixDelta(input, ids.len, state);
         try self.prepareOutput(lane, output);
         if (self.media == null) {
             const storage = try self.alloc(u32, max_prefill_chunk * (4 + hidden));
@@ -844,13 +868,14 @@ pub const Engine = struct {
         var visual: usize = 0;
         var gpu: f64 = 0;
         errdefer state.valid = false;
-        while (state.position < ids.len) {
-            const start = state.position;
+        var start: usize = 0;
+        while (start < ids.len) {
             const end = @min(start + chunk, ids.len);
-            try self.ensureKv(lane, end);
+            const physical_start = base + start;
+            try self.ensureKv(lane, base + end);
             @memset(mask[0 .. end - start], 0);
             for (ids[start..end], input.positions[start..end], 0..) |id, axes, row| {
-                try prepareRow(state, hple, id, start + row, sub(self.rows.tokens, u32, row), sub(self.rows.ple_in, f32, row * ple_width), null);
+                try prepareRow(state, hple, id, physical_start + row, sub(self.rows.tokens, u32, row), sub(self.rows.ple_in, f32, row * ple_width), null);
                 for (coords[3 * row ..][0..3], axes) |*p, v| p.* = @floatFromInt(v);
                 if (visual < input.rows.len and start + row == input.rows[visual]) {
                     mask[row] = 1;
@@ -860,11 +885,13 @@ pub const Engine = struct {
             }
             const pool = metal.Pool.init();
             defer pool.deinit();
-            const plan: RowPlan = .{ .count = end - start, .stream = lane, .start = start, .media = media };
+            const plan: RowPlan = .{ .count = end - start, .stream = lane, .start = physical_start, .media = media };
             const cmd = try self.encodeBuffer(plan, if (end == ids.len) output else .none);
             gpu += try cmd.submitAndWait();
-            state.position = end;
+            state.position = base + end;
+            start = end;
         }
+        std.debug.assert(visual == input.rows.len);
         state.rope_delta = delta;
         self.publish(lane, output, self.scratch.x, 0);
         self.last_lane = lane;
@@ -2316,6 +2343,136 @@ fn expectSpeculativeState(want: *const Engine, got: *const Engine) !void {
 
 fn alternate(token: u32) u32 {
     return (token + 1) % vocab;
+}
+
+test "Metal vision prefix resume validates suffixes and retains the highest absolute position" {
+    const t = std.testing;
+    var state: State = .{ .position = 12, .rope_delta = -2 };
+    var suffix: VisionPrompt = .{ .rows = &.{}, .features = &.{}, .positions = &.{ .{ 10, 10, 10 }, .{ 11, 11, 11 } } };
+    try t.expectEqual(@as(i32, -2), try visionSuffixDelta(suffix, 2, &state));
+    // For an intermediate cut within a visual grid, the prefix may already
+    // have visited a higher coordinate on an earlier row of this grid.
+    var features: [2 * hidden]f32 = @splat(0);
+    suffix = .{ .rows = &.{ 0, 1 }, .features = &features, .positions = &.{ .{ 6, 8, 6 }, .{ 6, 8, 7 } } };
+    try t.expectEqual(@as(i32, -4), try visionSuffixDelta(suffix, 2, &state));
+    try t.expectError(error.InvalidVisionPrompt, visionSuffixDelta(suffix, 1, &state));
+    suffix.rows = &.{ 0, 0 };
+    try t.expectError(error.InvalidVisionPrompt, visionSuffixDelta(suffix, 2, &state));
+    suffix.rows = &.{ 0, 12 };
+    try t.expectError(error.InvalidVisionPrompt, visionSuffixDelta(suffix, 2, &state));
+    suffix.rows = &.{ 0, 1 };
+    features[0] = std.math.inf(f32);
+    try t.expectError(error.InvalidVisionFeature, visionSuffixDelta(suffix, 2, &state));
+    suffix.positions = &.{ .{ 0, 0, 0 }, .{ 0, shape.context_limit, 0 } };
+    try t.expectError(error.InvalidVisionPosition, visionSuffixDelta(suffix, 2, &state));
+    state.position = shape.context_limit - 1;
+    try t.expectError(error.InvalidVisionPrompt, visionSuffixDelta(suffix, 2, &state));
+}
+
+fn expectVisionLanesEqual(engine: *const Engine) !void {
+    var a = try engine.snapshotLane(0, std.math.maxInt(usize));
+    defer a.deinit();
+    var b = try engine.snapshotLane(1, a.byteSize());
+    defer b.deinit();
+    try std.testing.expectEqual(a.tokenCount(), b.tokenCount());
+    try std.testing.expectEqual(a.rope_delta, b.rope_delta);
+    try std.testing.expectEqual(a.output, b.output);
+    try std.testing.expectEqual(a.winner, b.winner);
+    try std.testing.expectEqualSlices(u8, a.data, b.data);
+}
+
+test "live Nano Metal vision prefix resume across visual and text suffixes" {
+    const root = std.mem.span(std.c.getenv("ZORD_QWEN4_CHECKPOINT") orelse return error.SkipZigTest);
+    const hple_path = std.mem.span(std.c.getenv("ZORD_NANO_HPLE") orelse return error.SkipZigTest);
+    const a = std.testing.allocator;
+    const pool = metal.Pool.init();
+    defer pool.deinit();
+    const device = try metal.Device.init();
+    defer device.deinit();
+    var model = try Model.open(a, device, root);
+    defer model.deinit();
+    var hple = try Hple.openWithIo(a, std.testing.io, hple_path);
+    defer hple.deinit();
+
+    const mrope = @import("vision_mrope.zig");
+    const media_ids: mrope.TokenIds = .{};
+    const cutoff = initial_kv_capacity;
+    const second_rows = 6 * 11; // The second image straddles two suffix chunks.
+    const visual_end = cutoff + second_rows + 2;
+    var ids: [visual_end + 3]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = (&[_]u32{ 3812, 5444, 411, 12654, 709, 310, 884, 248044 })[i % 8];
+    ids[1] = media_ids.start;
+    @memset(ids[2..6], media_ids.image);
+    ids[cutoff - 1] = media_ids.start;
+    @memset(ids[cutoff..][0..second_rows], media_ids.image);
+    var rows: [4 + second_rows]usize = undefined;
+    var relative: [second_rows]usize = undefined;
+    rows[0..4].* = .{ 2, 3, 4, 5 };
+    for (rows[4..], &relative, 0..) |*absolute_row, *relative_row, i| {
+        absolute_row.* = cutoff + i;
+        relative_row.* = i;
+    }
+    const features = try a.alloc(f32, rows.len * hidden);
+    defer a.free(features);
+    for (features, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i % 17)) / 32.0 - 0.25;
+    var positions = try mrope.positionIds(a, &ids, &.{ .{ .t = 1, .h = 4, .w = 4 }, .{ .t = 1, .h = 12, .w = 22 } }, &.{}, 2, media_ids);
+    defer positions.deinit(a);
+    const decode_count = 64;
+    var engine = try Engine.initBatch(a, device, &model, ids.len + decode_count, 16, 2);
+    defer engine.deinit();
+    // The full reference and restored suffix use the same chunk boundaries
+    // to compare every state byte, not just the decoded tokens.
+    engine.prefill_chunk = default_prefill_chunk;
+    _ = try engine.prefillVisionLane(&hple, 0, ids[0..visual_end], .{
+        .rows = &rows,
+        .features = features,
+        .positions = positions.values[0..visual_end],
+    }, .greedy);
+    _ = try engine.prefillVisionLane(&hple, 1, ids[0..cutoff], .{
+        .rows = rows[0..4],
+        .features = features[0 .. 4 * hidden],
+        .positions = positions.values[0..cutoff],
+    }, .none);
+    var prefix = try engine.snapshotLane(1, std.math.maxInt(usize));
+    defer prefix.deinit();
+    try std.testing.expectEqual(@as(i32, -2), prefix.rope_delta);
+    try engine.resetLane(1);
+    try engine.restoreLane(1, &prefix);
+    try std.testing.expectEqual(cutoff, engine.state[1].kv_capacity);
+    const suffix: VisionPrompt = .{
+        .rows = &relative,
+        .features = features[4 * hidden ..],
+        .positions = positions.values[cutoff..visual_end],
+    };
+    var absolute_rows = suffix;
+    absolute_rows.rows = rows[4..];
+    try std.testing.expectError(error.InvalidVisionPrompt, engine.prefillVisionLane(&hple, 1, ids[cutoff..visual_end], absolute_rows, .greedy));
+    try std.testing.expectEqual(cutoff, engine.state[1].position);
+    _ = try engine.prefillVisionLane(&hple, 1, ids[cutoff..visual_end], suffix, .greedy);
+    try std.testing.expect(engine.state[1].kv_capacity > cutoff);
+    try std.testing.expectEqual(positions.delta, engine.state[1].rope_delta);
+    try expectVisionLanesEqual(&engine);
+
+    var complete = try engine.snapshotLane(0, std.math.maxInt(usize));
+    defer complete.deinit();
+    try engine.resetLane(1);
+    try engine.restoreLane(1, &complete);
+    try expectVisionLanesEqual(&engine);
+    _ = try engine.prefillLane(&hple, 0, ids[visual_end..], .greedy);
+    _ = try engine.prefillVisionLane(&hple, 1, ids[visual_end..], .{
+        .rows = &.{},
+        .features = &.{},
+        .positions = positions.values[visual_end..],
+    }, .greedy);
+    try expectVisionLanesEqual(&engine);
+
+    for (0..decode_count) |i| {
+        const token = engine.winnerLane(0).?;
+        try std.testing.expectEqual(token, engine.winnerLane(1).?);
+        if (i + 1 < decode_count)
+            _ = try engine.stepActive(&hple, &.{ .{ .lane = 0, .token = token }, .{ .lane = 1, .token = token } });
+    }
+    try expectVisionLanesEqual(&engine);
 }
 
 test "live Nano service active lanes, hidden output, and exact prefix restore" {

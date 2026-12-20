@@ -8,6 +8,7 @@ const sampling = @import("sampling.zig");
 const stream = @import("text_stream.zig");
 const speculative = @import("speculative.zig");
 const vision = @import("vision_cli.zig");
+const Qwen4Encoder = @import("vision.zig").Qwen4Encoder;
 const builtin = @import("builtin");
 const has_metal = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 const Allocator = std.mem.Allocator;
@@ -91,6 +92,8 @@ pub const Stats = struct {
     prefix_matched_tokens: usize = 0,
     prefix_cache_skipped: ?PrefixBudgetSkip = null,
     prefilled_tokens: usize = 0,
+    visual_cache_hits: usize = 0,
+    visual_cache_misses: usize = 0,
     // Seconds spent processing uncached prefill slices, excluding cache I/O.
     prefill_elapsed: f64 = 0,
 };
@@ -267,6 +270,9 @@ pub const Service = struct {
     thread: ?std.Thread = null,
     running: [scheduler_mod.max_slots]?*Job = @splat(null),
     candidates: []sampling.Candidate,
+    visual_lock: std.Io.Mutex = .init,
+    visual_cache: vision.VisualCache = .{},
+    visual_encoder: ?Qwen4Encoder = null,
     // Set during CLI setup, before publishing the service to request workers.
     prefill_chunk: usize = default_prefill_chunk,
 
@@ -306,6 +312,8 @@ pub const Service = struct {
 
     pub fn close(self: *Service) void {
         self.shutdown();
+        self.visual_cache.deinit(self.a);
+        if (self.visual_encoder) |*encoder| encoder.deinit();
         self.a.free(self.candidates);
         self.model.deinit();
         self.a.destroy(self);
@@ -328,6 +336,10 @@ pub const Service = struct {
         if (request.max_tokens == 0) return error.InvalidMaxTokens;
         if (request.stop.len > 16) return error.TooManyStopSequences;
         for (request.stop) |s| if (s.len == 0 or s.len > 256 or !std.unicode.utf8ValidateSlice(s)) return error.InvalidStopSequence;
+        const media = try chat.collectMedia(a, request.messages);
+        defer a.free(media);
+        if (media.len != 0 and !self.model.options.vision_enabled) return error.UnsupportedVisionOption;
+        if (media.len > 1 and self.model.model_family == .deepseek_v4) return error.MultipleMediaAttachments;
         const prompt_family: chat.Family = switch (self.model.model_family) {
             .qwen4_moe => .qwen4,
             .deepseek_v4 => .deepseek_v4,
@@ -337,12 +349,7 @@ pub const Service = struct {
         const text_ids = try self.model.encode(a, prompt);
         defer a.free(text_ids);
         if (control.isCancelled()) return error.Canceled;
-        var media: ?chat.Media = null;
-        for (request.messages) |message| if (message.media) |attachment| {
-            if (media != null) return error.MultipleMediaAttachments;
-            media = attachment;
-        };
-        var prepared: ?Visual = if (media) |attachment| self.prepareVisual(a, text_ids, attachment) catch |err| {
+        var prepared: ?Visual = if (media.len != 0) self.prepareVisual(text_ids, media, control) catch |err| {
             switch (@as(anyerror, err)) {
                 error.FileNotFound, error.AccessDenied, error.NotDir, error.NotRegularFile => {
                     if (self.model.options.root) |root| checkVisionPath(self.queue.io, a, root) catch {};
@@ -351,7 +358,7 @@ pub const Service = struct {
             }
             return err;
         } else null;
-        defer if (prepared) |*p| p.deinit(a);
+        defer if (prepared) |*p| p.deinit(self.a);
         if (control.isCancelled()) return error.Canceled;
         const ids = if (prepared) |p| p.tokens() else text_ids;
         try self.validateIds(ids, request.max_tokens, request.context_usage);
@@ -364,6 +371,10 @@ pub const Service = struct {
             .kind = .{ .generation = .{ .sampling = opts, .limit = limit, .stops = request.stop, .media = if (prepared) |*p| p else null, .streaming = sink != null, .on_start = request.on_start } },
         };
         defer job.arena.deinit();
+        if (prepared) |p| if (p == .qwen) {
+            job.kind.generation.stats.visual_cache_hits = p.qwen.cache_hits;
+            job.kind.generation.stats.visual_cache_misses = p.qwen.cache_misses;
+        };
         if (sink) |s| if (s.start) |start| start(s.context) catch |err| {
             if (err == error.WriteFailed or err == error.Canceled) control.cancelled.store(true, .release);
             return err;
@@ -598,8 +609,9 @@ pub const Service = struct {
                 .generation => |gen| gen.output(),
             };
             const media = if (job.kind == .generation) job.kind.generation.media else null;
+            const spans = if (media) |p| p.spans() else &.{};
             if (job.cursor == 0) {
-                if (media == null) job.cursor = try self.model.restorePrefix(lane, job.ids, out);
+                job.cursor = try self.model.restorePrefix(lane, job.ids, spans, out);
                 if (job.cursor != 0) self.queue.recordPrefixHit();
                 if (job.kind == .generation) {
                     const gen = &job.kind.generation;
@@ -614,12 +626,7 @@ pub const Service = struct {
             if (job.cursor < job.ids.len) try self.prefillSlice(job, lane, media, out);
             if (self.cancelled(job)) return error.Canceled;
             if (job.cursor < job.ids.len) return false;
-            if (media == null) {
-                // Best-effort cache write, but report a budget rejection on the request.
-                const outcome = self.model.rememberPrefix(lane, job.ids, out) catch .disabled;
-                if (outcome == .skipped_budget and job.kind == .generation)
-                    job.kind.generation.stats.prefix_cache_skipped = outcome.skipped_budget;
-            }
+            if (media == null) self.savePrefix(job, lane, &.{}, out);
             switch (job.kind) {
                 .embedding => {
                     const h = try self.model.hidden(a, lane);
@@ -665,6 +672,13 @@ pub const Service = struct {
         return false;
     }
 
+    fn savePrefix(self: *Service, job: *Job, lane: usize, spans: []const vision.MediaSpan, out: Backend.Output) void {
+        // Best effort, but report a budget rejection on the request.
+        const outcome = self.model.rememberPrefix(lane, job.ids[0..job.cursor], spans, out) catch .disabled;
+        if (outcome == .skipped_budget and job.kind == .generation)
+            job.kind.generation.stats.prefix_cache_skipped = outcome.skipped_budget;
+    }
+
     fn prefillSlice(self: *Service, job: *Job, lane: usize, media: ?*const Visual, out: Backend.Output) !void {
         const initial = job.cursor;
         const stats = if (job.kind == .generation) &job.kind.generation.stats else null;
@@ -694,19 +708,38 @@ pub const Service = struct {
     // Expand media before sizing the context: one text placeholder can become
     // many tokens. The encoder has its own image/grid limits; this limit must
     // not hide the actual expanded count from the context error.
-    fn prepareVisual(self: *const Service, a: Allocator, ids: []const u32, media: chat.Media) !Visual {
+    fn prepareVisual(self: *Service, ids: []const u32, media: []const chat.Media, control: *Control) !Visual {
         if (!self.model.options.vision_enabled) return error.UnsupportedVisionOption;
         const root = self.model.options.root.?;
-        const attachment: vision.Sources = switch (media) {
+        var sources: [chat.max_media_attachments]vision.Sources = undefined;
+        for (media, sources[0..media.len]) |m, *source| source.* = switch (m) {
             .image => |path| .{ .image = path },
             .video => |frames| .{ .video = frames },
         };
         return switch (self.model.data) {
-            .flash_cpu => |engine| .{ .flash = try vision.prepareFlash(a, root, engine.graph.config, attachment, ids, std.math.maxInt(usize)) },
-            .metal => |resources| if (comptime has_metal)
-                .{ .qwen = try vision.prepareSources(a, root, &resources.cfg, attachment, ids, std.math.maxInt(usize)) }
-            else
-                unreachable,
+            .flash_cpu => |engine| blk: {
+                if (media.len != 1) return error.MultipleMediaAttachments;
+                break :blk .{ .flash = try vision.prepareFlash(self.a, root, engine.graph.config, sources[0], ids, std.math.maxInt(usize)) };
+            },
+            .metal => |resources| if (comptime has_metal) blk: {
+                // Concurrent HTTP workers share one LRU. Serialize lookup and
+                // miss encoding so the same attachment is never encoded twice
+                // concurrently. Prepared rows are owned by the request.
+                self.visual_lock.lockUncancelable(self.queue.io);
+                defer self.visual_lock.unlock(self.queue.io);
+                if (control.isCancelled()) return error.Canceled;
+                if (self.visual_encoder == null) self.visual_encoder = try Qwen4Encoder.load(self.a, root);
+                const hits = self.visual_cache.hits;
+                const misses = self.visual_cache.misses;
+                // The cache can take ownership of encoded feature buffers,
+                // so prepare with the service allocator, not a request arena.
+                const p = try vision.prepareManyWithEncoder(self.a, &self.visual_encoder.?, root, &resources.cfg, ids, sources[0..media.len], std.math.maxInt(usize), &self.visual_cache);
+                break :blk .{ .qwen = .{
+                    .prepared = p,
+                    .cache_hits = self.visual_cache.hits - hits,
+                    .cache_misses = self.visual_cache.misses - misses,
+                } };
+            } else unreachable,
             else => error.UnsupportedVisionOption,
         };
     }
@@ -726,14 +759,24 @@ pub const Service = struct {
                 } else try self.model.prefill(lane, job.ids[job.cursor..end], output);
                 return end;
             },
-            .qwen => |p| {
-                if (comptime !has_metal) unreachable;
-                // The current Metal vision API takes a full fresh lane with
-                // M-RoPE coordinates. Check before and after that backend call.
-                const resources = self.model.data.metal;
-                const engine = &resources.engines[lane / resources.width];
-                _ = try engine.prefillVisionLane(&resources.hple, lane % resources.width, job.ids, p.prompt(), out);
-                return job.ids.len;
+            .qwen => |*q| {
+                const p = &q.prepared;
+                // End a serving slice at each visual boundary, even when the
+                // cache is disabled. Resuming at such a boundary then runs the
+                // same Metal slabs/kernels as an uncached full prefill.
+                const boundary = for (p.media) |span| {
+                    if (span.end > job.cursor) break span.end;
+                } else job.ids.len;
+                const stop = @min(end, boundary);
+                const output = if (stop == job.ids.len) out else .none;
+                try self.model.prefillVisionSlice(job.arena.allocator(), lane, p, job.cursor, stop, output);
+                // The assistant cue is not stable when a client appends a
+                // turn. Capture before it, at the end of the last visual span.
+                if (stop == p.media[p.media.len - 1].end and self.model.prefixCacheEnabled() and !self.cancelled(job)) {
+                    job.cursor = stop;
+                    self.savePrefix(job, lane, p.media, output);
+                }
+                return stop;
             },
         }
     }
@@ -773,17 +816,26 @@ pub const Service = struct {
 
 const Visual = union(enum) {
     flash: vision.FlashPrepared,
-    qwen: vision.Prepared,
+    qwen: struct { prepared: vision.Prepared, cache_hits: usize, cache_misses: usize },
+
+    fn spans(self: *const Visual) []const vision.MediaSpan {
+        return switch (self.*) {
+            .flash => &.{}, // DeepSeek has no prefix snapshot backend.
+            .qwen => |*p| p.prepared.media,
+        };
+    }
 
     fn tokens(self: Visual) []const u32 {
         return switch (self) {
-            inline else => |p| p.tokens,
+            .flash => |p| p.tokens,
+            .qwen => |p| p.prepared.tokens,
         };
     }
 
     fn deinit(self: *Visual, a: Allocator) void {
         switch (self.*) {
-            inline else => |*p| p.deinit(a),
+            .flash => |*p| p.deinit(a),
+            .qwen => |*p| p.prepared.deinit(a),
         }
     }
 };
