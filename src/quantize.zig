@@ -482,11 +482,15 @@ pub fn quantizeMatrix(a: Allocator, weights: []const f32, k: usize, n: usize, op
     var workers: Workers = undefined;
     try workers.init(a, options.threads, stripe_tiles);
     defer workers.deinit(a);
+    if (options.apply_out_scales) applyRowScales(weights, k, n, suh);
     const gram = if (options.hessian) |input| try Gram.init(a, input, suh, &workers) else null;
     defer if (gram) |g| g.deinit(a);
     const transformed = try a.dupe(f32, weights);
     defer a.free(transformed);
-    if (options.apply_out_scales) workers.run(stripe_tiles, Normalize{ .weights = transformed, .n = n }, Normalize.run);
+    if (options.apply_out_scales) {
+        divideRowMagnitudes(transformed, k, n, suh);
+        workers.run(stripe_tiles, Normalize{ .weights = transformed, .n = n }, Normalize.run);
+    }
     signedBasis(transformed, n, suh, svh, false, &workers);
     for (transformed) |value| if (!std.math.isFinite(value)) return error.NonFiniteTransformedInput;
 
@@ -648,6 +652,41 @@ const Decode = struct {
     }
 };
 
+fn applyRowScales(weights: []const f32, k: usize, n: usize, suh: []f16) void {
+    var total_sq: f64 = 0;
+    var min_rms: f64 = std.math.inf(f64);
+    var max_rms: f64 = 0;
+    for (0..k) |r| {
+        var row_sq: f64 = 0;
+        for (weights[r * n ..][0..n]) |v| row_sq += @as(f64, v) * @as(f64, v);
+        total_sq += row_sq;
+        const rms = @sqrt(row_sq / @as(f64, @floatFromInt(n)));
+        if (rms > 0) {
+            min_rms = @min(min_rms, rms);
+            max_rms = @max(max_rms, rms);
+        }
+    }
+    const global_rms = @sqrt(total_sq / @as(f64, @floatFromInt(k * n)));
+    if (global_rms == 0 or max_rms <= min_rms * 1.25) return;
+    for (0..k) |r| {
+        var row_sq: f64 = 0;
+        for (weights[r * n ..][0..n]) |v| row_sq += @as(f64, v) * @as(f64, v);
+        const rms = @sqrt(row_sq / @as(f64, @floatFromInt(n)));
+        const rel = std.math.clamp(rms / global_rms, 0.125, 8.0);
+        const sign: f32 = if (@as(f32, suh[r]) < 0) -1.0 else 1.0;
+        suh[r] = @floatCast(sign * @as(f32, @floatCast(rel)));
+    }
+}
+
+fn divideRowMagnitudes(values: []f32, k: usize, n: usize, suh: []const f16) void {
+    for (0..k) |r| {
+        const mag = @abs(@as(f32, suh[r]));
+        if (mag == 1.0 or mag == 0.0) continue;
+        const inv: f32 = 1.0 / mag;
+        for (values[r * n ..][0..n]) |*v| v.* *= inv;
+    }
+}
+
 const Normalize = struct {
     weights: []f32,
     n: usize,
@@ -748,9 +787,10 @@ const Basis = struct {
                     for (block.row(i), signs_c) |*x, sign_c| x.* *= @as(f32, sign_r) * @as(f32, sign_c);
                 }
             } else {
-                for (signs_r, 0..) |sign_r, i| for (block.row(i)) |*x| {
-                    x.* *= sign_r;
-                };
+                for (signs_r, 0..) |sign_r, i| {
+                    const s: f32 = if (@as(f32, sign_r) < 0) -1.0 else 1.0;
+                    for (block.row(i)) |*x| x.* *= s;
+                }
                 block.columns();
                 for (0..basis_edge) |i| {
                     for (block.row(i), signs_c) |*x, sign| x.* *= sign;
