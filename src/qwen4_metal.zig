@@ -1026,6 +1026,22 @@ pub const Engine = struct {
         }
     }
 
+    /// Switch output modes immediately after restoreLane, which repopulates
+    /// scratch.x with the cached LM-head input. No KV or history is replayed.
+    pub fn projectRestoredHead(self: *Engine, lane: usize, output: Output) !void {
+        std.debug.assert(self.last_lane == lane);
+        std.debug.assert(self.state[lane].output == .greedy or self.state[lane].output == .logits);
+        try self.prepareOutput(lane, output);
+        const pool = metal.Pool.init();
+        defer pool.deinit();
+        const cmd = try self.queue.commandBuffer();
+        const enc = try cmd.encoder();
+        self.encodeHeadFrom(enc, self.scratch.x, self.headOutput(lane, 0, output));
+        enc.end();
+        _ = try cmd.submitAndWait();
+        self.publish(lane, output, self.scratch.x, 0);
+    }
+
     fn prefixBytes(self: *const Engine, position: usize, output: Output) usize {
         var size = position * @sizeOf(u32) + spec_ple_bytes;
         if (output != .none) size += hidden * @sizeOf(f32);

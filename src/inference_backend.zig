@@ -70,6 +70,7 @@ pub const Backend = struct {
     eos_allocated: bool = false,
     vocab: usize,
     tok: ?tokenizer.Tokenizer = null,
+    close_think_token: ?u32 = null,
     data: union(enum) {
         synthetic: Synthetic,
         flash_cpu: *flash.Engine,
@@ -108,6 +109,7 @@ pub const Backend = struct {
             const n = opt.slots orelse 1;
             var tok = try openTokenizer(io, a, opt.tokenizer orelse root);
             errdefer tok.deinit();
+            const close_think = try closeThinkToken(&tok, a);
             const instance = try flash.Engine.open(io, a, root, opt.hple, n, opt.context, opt.speculation == .cascade);
             errdefer instance.deinit(a);
             const vocab = instance.graph.config.vocab_size;
@@ -124,6 +126,7 @@ pub const Backend = struct {
                 .eos_allocated = eos != null,
                 .vocab = vocab,
                 .tok = tok,
+                .close_think_token = if (close_think != null and close_think.? < vocab) close_think else null,
                 .data = .{ .flash_cpu = instance },
             };
         }
@@ -131,6 +134,7 @@ pub const Backend = struct {
         var self: Backend = .{ .a = a, .options = opt, .model_id = std.fs.path.basename(root), .model_family = info.family, .name = undefined, .slots = n, .vocab = undefined, .eos = undefined, .data = undefined };
         self.tok = try openTokenizer(io, a, opt.tokenizer orelse root);
         errdefer self.tok.?.deinit();
+        const close_think = try closeThinkToken(&self.tok.?, a);
         const use_metal = opt.backend == .metal or (opt.backend == .auto and has_metal);
         if (use_metal) {
             if (comptime !has_metal) return error.MetalBackendUnavailable;
@@ -162,7 +166,17 @@ pub const Backend = struct {
                 self.eos_allocated = true;
             } else self.eos = resources.cfg.eos_token_ids;
         }
+        if (close_think) |id| if (id < self.vocab) {
+            self.close_think_token = id;
+        };
         return self;
+    }
+
+    fn closeThinkToken(tok: *const tokenizer.Tokenizer, a: Allocator) !?u32 {
+        const close = "</think>";
+        const ids = try tok.encode(a, close);
+        defer a.free(ids);
+        return if (ids.len == 1 and std.mem.eql(u8, tok.piece(ids[0]), close)) ids[0] else null;
     }
 
     pub fn deinit(self: *Backend) void {
@@ -329,6 +343,29 @@ pub const Backend = struct {
                 break :blk if (opt.temperature == 0 or opt.top_k == 1) target.winner() else sampling.pick(target.logits(), work, opt, rng);
             } else unreachable,
         };
+    }
+
+    /// Requires a .logits output, even for greedy sampling. Keep the backend's
+    /// raw logits intact for other consumers (including prefix snapshots).
+    pub fn selectMasked(self: *Backend, lane: usize, work: []sampling.Candidate, opt: sampling.Options, rng: std.Random) !u32 {
+        var synthetic_logits: [256]f32 = undefined;
+        const raw: []const f32 = switch (self.data) {
+            .synthetic => |*s| blk: {
+                s.fillLogits(lane, &synthetic_logits);
+                break :blk &synthetic_logits;
+            },
+            .flash_cpu => |r| r.lanes[lane].logits,
+            .metal => |r| if (comptime has_metal) blk: {
+                const target = r.lane(lane);
+                break :blk target.engine.logitsLane(target.index) orelse return error.InvalidLogits;
+            } else unreachable,
+            .vulkan => |r| if (comptime vulkan.enabled) (try r.engine.sequence(lane)).logits() else unreachable,
+        };
+        const logits = try self.a.dupe(f32, raw);
+        defer self.a.free(logits);
+        logits[self.close_think_token.?] = -std.math.inf(f32);
+        for (self.eos) |id| logits[id] = -std.math.inf(f32);
+        return sampling.pick(logits, work, opt, rng);
     }
 
     pub fn hidden(self: *Backend, a: Allocator, lane: usize) ![]f32 {
@@ -521,12 +558,16 @@ fn PrefixCacheFor(comptime Snapshot: type) type {
         fn restore(self: *Self, engine: anytype, lane: usize, ids: []const u32, output: Backend.Output) !usize {
             return self.restoreWithMedia(engine, lane, ids, &.{}, output);
         }
+        fn compatibleOutput(saved: Backend.Output, requested: Backend.Output) bool {
+            // Greedy and logits snapshots both retain the same LM-head input.
+            return saved == requested or ((saved == .greedy or saved == .logits) and (requested == .greedy or requested == .logits));
+        }
         fn restoreWithMedia(self: *Self, engine: anytype, lane: usize, ids: []const u32, media: []const vision.MediaSpan, output: Backend.Output) !usize {
             var best: ?*Entry = null;
             var len: usize = 0;
             for (self.entries) |*slot| if (slot.*) |*entry| {
                 const n = entry.ids.len;
-                if (n <= len or n > ids.len or (n == ids.len and entry.output != output)) continue;
+                if (n <= len or n > ids.len or (n == ids.len and !compatibleOutput(entry.output, output))) continue;
                 if (std.mem.eql(u32, entry.ids, ids[0..n]) and sameMedia(entry.media, media, n)) {
                     best = entry;
                     len = n;
@@ -534,6 +575,7 @@ fn PrefixCacheFor(comptime Snapshot: type) type {
             };
             if (best) |entry| {
                 try engine.restoreLane(lane, &entry.snapshot);
+                if (len == ids.len and entry.output != output) try engine.projectRestoredHead(lane, output);
                 entry.touched = self.nextTouch();
             }
             return len;
@@ -558,7 +600,7 @@ fn PrefixCacheFor(comptime Snapshot: type) type {
             // Callers capture at complete span boundaries, never mid-image.
             std.debug.assert(media.len == 0 or media[media.len - 1].end <= ids.len);
             for (self.entries) |*slot| if (slot.*) |*entry| {
-                if (entry.output == output and std.mem.eql(u32, entry.ids, ids) and sameMedia(entry.media, media, ids.len)) {
+                if (compatibleOutput(entry.output, output) and std.mem.eql(u32, entry.ids, ids) and sameMedia(entry.media, media, ids.len)) {
                     entry.touched = self.nextTouch();
                     return .reused;
                 }
@@ -736,6 +778,9 @@ test "multimodal prefix cache compares covered spans, not just expanded IDs" {
             return .{};
         }
         fn restoreLane(_: @This(), _: usize, _: *const Snapshot) !void {}
+        fn projectRestoredHead(_: @This(), _: usize, _: Backend.Output) !void {
+            return error.UnexpectedHeadProjection;
+        }
     };
     const a = std.testing.allocator;
     var cache = try PrefixCacheFor(Snapshot).init(a, 4, 1024);
@@ -779,6 +824,7 @@ test "prefix cache byte budget evicts LRU and accepts snapshots above 256 MiB" {
         captures: usize = 0,
         releases: usize = 0,
         restored_bytes: usize = 0,
+        projected: ?Backend.Output = null,
 
         fn snapshotBytes(self: *const @This(), _: usize) !usize {
             return self.bytes;
@@ -790,6 +836,9 @@ test "prefix cache byte budget evicts LRU and accepts snapshots above 256 MiB" {
         }
         fn restoreLane(self: *@This(), _: usize, snap: *const MockSnapshot) !void {
             self.restored_bytes = snap.byteSize();
+        }
+        fn projectRestoredHead(self: *@This(), _: usize, output: Backend.Output) !void {
+            self.projected = output;
         }
     };
     const t = std.testing;
@@ -806,7 +855,13 @@ test "prefix cache byte budget evicts LRU and accepts snapshots above 256 MiB" {
     // A longer prompt can use a cached prefix even with a different final output mode.
     try t.expectEqual(1, try cache.restore(&engine, 0, &.{ 1, 5 }, .logits));
     try t.expectEqual(engine.bytes, engine.restored_bytes);
-    try t.expectEqual(0, try cache.restore(&engine, 0, &.{1}, .logits));
+    try t.expectEqual(null, engine.projected);
+    // Exact hits switch output by projecting the restored hidden state, not
+    // by replaying the prompt or taking a second cache slot.
+    try t.expectEqual(1, try cache.restore(&engine, 0, &.{1}, .logits));
+    try t.expectEqual(.logits, engine.projected.?);
+    try t.expectEqual(.reused, try cache.remember(a, &engine, 0, &.{1}, .logits));
+    try t.expectEqual(0, try cache.restore(&engine, 0, &.{1}, .hidden));
 
     // The key tips a snapshot over budget. Skip without capturing or evicting.
     engine.bytes = budget;
@@ -836,6 +891,7 @@ test "prefix cache byte budget evicts LRU and accepts snapshots above 256 MiB" {
 /// checkpoint, GPU, reference Flash tensor, or production performance claims.
 const Synthetic = struct {
     rows: [16][16]f32 = @splat(@splat(0)),
+    test_logits: if (builtin.is_test) ?*const [256]f32 else void = if (builtin.is_test) null else {},
 
     fn weight(i: usize, j: usize) f32 {
         const seed = std.hash.int(@as(u32, @intCast(i * 257 + j)));
@@ -849,13 +905,21 @@ const Synthetic = struct {
             x.* = std.math.tanh(v);
         }
     }
-    fn select(self: *Synthetic, lane: usize, work: []sampling.Candidate, opt: sampling.Options, rng: std.Random) !u32 {
-        var logits: [256]f32 = @splat(-std.math.inf(f32));
+    fn fillLogits(self: *const Synthetic, lane: usize, logits: *[256]f32) void {
+        if (builtin.is_test) if (self.test_logits) |fixed| {
+            logits.* = fixed.*;
+            return;
+        };
+        logits.* = @splat(-std.math.inf(f32));
         for (32..127) |id| {
             var v: f32 = 0;
             for (self.rows[lane], 0..) |x, j| v += x * weight(id + 256, j);
             logits[id] = v;
         }
+    }
+    fn select(self: *const Synthetic, lane: usize, work: []sampling.Candidate, opt: sampling.Options, rng: std.Random) !u32 {
+        var logits: [256]f32 = undefined;
+        self.fillLogits(lane, &logits);
         return sampling.pick(&logits, work, opt, rng);
     }
 };
