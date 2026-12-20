@@ -59,6 +59,99 @@ fn checkForward(backend: v2.runtime.Backend) !void {
     try t.expectEqualSlices(f32, &.{ 14, 0 }, &out);
 }
 
+fn checkSpecializedSequence(backend: v2.runtime.Backend) !void {
+    const a = t.allocator;
+    const dev = v2.runtime.openDevice(a, backend) catch |err| switch (err) {
+        error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.deinit();
+    var s = testSource(.safetensors);
+    defer s.deinit();
+    const g = &s.graph;
+    const codec = @import("core/codegen/msl.zig").CodecId;
+    const x = try tensor(g, .input, .f32, &.{ 1, 128 });
+    const ternary = try g.addValue(.{ .id = undefined, .kind = .weight, .dtype = .packed_quant, .codec_id = @backingInt(codec.ternary_i2_s), .shape = .fromStatic(&.{ 8, 128 }), .storage_bytes = 256 });
+    const scale = try tensor(g, .weight, .f32, &.{1});
+    const dots = try tensor(g, .activation, .f32, &.{ 1, 8 });
+    const nv_input = try tensor(g, .input, .f32, &.{ 1, 16 });
+    const nv = try g.addValue(.{ .id = undefined, .kind = .weight, .dtype = .packed_quant, .codec_id = @backingInt(codec.nvfp4_e2m1), .shape = .fromStatic(&.{ 1, 16 }), .storage_bytes = 8 });
+    const fp8 = try g.addValue(.{ .id = undefined, .kind = .weight, .dtype = .packed_quant, .codec_id = @backingInt(codec.fp8_e4m3), .shape = .fromStatic(&.{ 1, 1 }), .storage_bytes = 1 });
+    const nv_out = try tensor(g, .activation, .f32, &.{ 1, 1 });
+    const input = try tensor(g, .input, .f32, &.{ 1, 2, 1 });
+    const filter = try tensor(g, .weight, .f32, &.{ 2, 1, 2 });
+    const convolved = try tensor(g, .activation, .f32, &.{ 1, 2, 1 });
+    const seq = try tensor(g, .activation, .f32, &.{ 1, 2, 1 });
+    const decay = try tensor(g, .constant, .f32, &.{ 1, 2 });
+    const dt = try tensor(g, .constant, .f32, &.{ 1, 2 });
+    const b = try tensor(g, .constant, .f32, &.{ 1, 1, 1 });
+    const c = try tensor(g, .constant, .f32, &.{ 1, 1, 1 });
+    const d = try tensor(g, .constant, .f32, &.{2});
+    const scan = try tensor(g, .activation, .f32, &.{ 1, 2, 1 });
+    for ([_]ir.ValueId{ input, convolved }) |id| g.values.items[id].shape.dims[2] = .{ .symbolic = 0 };
+    for ([_]ir.ValueId{ seq, decay, dt, b, c, scan }) |id| g.values.items[id].shape.dims[0] = .{ .symbolic = 0 };
+    try g.graph_inputs.appendSlice(a, &.{ x, nv_input, input });
+    try g.graph_outputs.appendSlice(a, &.{ dots, nv_out, scan });
+    _ = try g.addNode(.{ .matmul = .{} }, &.{ x, ternary, scale }, dots);
+    _ = try g.addNode(.{ .matmul = .{} }, &.{ nv_input, nv, fp8, scale }, nv_out);
+    _ = try g.addNode(.{ .conv_nd = .{ .spatial_rank = 1, .groups = 2, .pads = .{ 1, 0, 0, 0, 0, 0 } } }, &.{ input, filter }, convolved);
+    _ = try g.addNode(.{ .pad_slice_reshape = .{ .kind = .transpose, .perm = .{ 2, 1, 0, 3, 4, 5 } } }, &.{convolved}, seq);
+    _ = try g.addNode(.{ .scan_linear = .{ .axis = 0 } }, &.{ seq, decay, dt, b, c, d }, scan);
+    const bindings = try s.arena.allocator().alloc(v2.source.Binding, g.values.items.len);
+    @memset(bindings, .none);
+    // Two physical rows, two input planes per block are exercised by the
+    // nonzero input indices 1 and 33. Output planes are least-significant first.
+    var wire: [256]u8 = @splat(0x55);
+    wire[1] = 0x92;
+    wire[33] = 0x50;
+    wire[128 + 1] = 0x49;
+    bindings[ternary] = .{ .inline_bytes = &wire };
+    bindings[scale] = .{ .inline_bytes = std.mem.asBytes(&@as(f32, 2)) };
+    bindings[nv] = .{ .inline_bytes = &(@as([8]u8, @splat(0x22))) }; // E2M1 +1 in both nibbles.
+    bindings[fp8] = .{ .inline_bytes = &.{0x30} }; // E4M3 0.5.
+    bindings[filter] = .{ .inline_bytes = std.mem.sliceAsBytes(&[_]f32{ 2, 1, 3, 1 }) };
+    bindings[decay] = .{ .inline_bytes = std.mem.sliceAsBytes(&[_]f32{ 1, 1, 0.5, 0.5 }) };
+    bindings[dt] = .{ .inline_bytes = std.mem.sliceAsBytes(&[_]f32{ 1, 1, 2, 2 }) };
+    bindings[b] = .{ .inline_bytes = std.mem.sliceAsBytes(&[_]f32{ 1, 2 }) };
+    bindings[c] = .{ .inline_bytes = std.mem.sliceAsBytes(&[_]f32{ 1, 0.5 }) };
+    bindings[d] = .{ .inline_bytes = std.mem.sliceAsBytes(&[_]f32{ 1, 1 }) };
+    s.bindings = bindings;
+    const caps = try dev.queryCaps();
+    try t.expectError(error.InvalidSequence, v2.compiler.compile(a, g, caps, .{ .context = 1, .sequence = 2 }));
+    var prog = try v2.compiler.compile(a, g, caps, .{ .context = 2, .sequence = 2 });
+    defer prog.deinit();
+    var session = try v2.runtime.Session.init(a, dev, &prog, &s, .{});
+    defer session.deinit();
+    var inputs: [128]f32 = @splat(0);
+    inputs[1] = 1;
+    inputs[33] = -1;
+    try session.upload(x, std.mem.asBytes(&inputs));
+    try session.upload(nv_input, std.mem.sliceAsBytes(&(@as([16]f32, @splat(1)))));
+    try session.upload(input, std.mem.sliceAsBytes(&[_]f32{ 3, 5, 7, 11 }));
+    _ = try session.step();
+    var q: [8]f32 = undefined;
+    var nv_result: [1]f32 = undefined;
+    var y: [4]f32 = undefined;
+    try session.download(dots, std.mem.asBytes(&q));
+    try session.download(nv_out, std.mem.asBytes(&nv_result));
+    try session.download(scan, std.mem.asBytes(&y));
+    try t.expectEqualSlices(f32, &.{ 1, 0, 0, 0.5, 0, -0.5, 0.5, 0 }, &q);
+    try t.expectEqualSlices(f32, &.{16}, &nv_result);
+    try t.expectEqualSlices(f32, &.{ 6, 14, 33.75, 97.75 }, &y);
+}
+
+test "structural sequence executes wire-format quantization, convolution and grouped scan on CPU" {
+    try checkSpecializedSequence(.cpu);
+}
+
+test "structural sequence executes wire-format quantization, convolution and grouped scan on Metal" {
+    try checkSpecializedSequence(.metal);
+}
+
+test "structural sequence executes wire-format quantization, convolution and grouped scan on Vulkan" {
+    try checkSpecializedSequence(.vulkan);
+}
+
 test "fused fork/join forward runs through CPU HAL" {
     try checkForward(.cpu);
 }

@@ -2,11 +2,14 @@
 //! but not SDK headers, generated bindings, shader tools, or link-time Vulkan.
 //!
 //! Shader ABI: set 0, up to eight storage buffers in binding order, and up to
-//! 128 bytes of push constants. The supplied entry's SPIR-V fixes workgroup
-//! dimensions and workgroup storage. `launch.grid` counts workgroups;
-//! `launch.block` is advisory and dynamic `shared_mem_bytes` is unsupported.
-//! Callers supply valid Vulkan SPIR-V for the enabled feature set and bind
-//! every storage-buffer slot statically used by the selected entry.
+//! 128 bytes of push constants (zero-padded). Buffer offsets are byte offsets
+//! aligned to `minStorageBufferOffsetAlignment`; ranges extend to buffer end.
+//! The supplied entry's SPIR-V fixes workgroup dimensions and storage.
+//! `launch.grid` counts workgroups; `launch.block` is advisory and dynamic
+//! `shared_mem_bytes` is unsupported. Callers supply valid Vulkan SPIR-V for
+//! the enabled features and bind every slot statically used by the entry.
+//! Set `barrier_before` on consumers of earlier dispatches' writes, including
+//! the combine pass of split-K attention.
 const std = @import("std");
 const builtin = @import("builtin");
 const caps = @import("../core/caps.zig");
@@ -208,8 +211,13 @@ const BoundDescriptors = struct {
     mapped: bool = false,
 };
 
+const Pipeline = struct {
+    handle: vk.Handle,
+    uses_push_constants: bool,
+};
+
 const ResolvedDispatch = struct {
-    pipeline: vk.Handle,
+    pipeline: Pipeline,
     set: vk.Handle,
 };
 
@@ -265,7 +273,7 @@ const State = struct {
     // null means a referenced resource was destroyed before the graph.
     graphs: std.AutoHashMapUnmanaged(hal.GraphId, ?PreparedBatch) = .empty,
     buffers: std.AutoHashMapUnmanaged(hal.BufferId, Buffer) = .empty,
-    pipelines: std.AutoHashMapUnmanaged(hal.KernelId, vk.Handle) = .empty,
+    pipelines: std.AutoHashMapUnmanaged(hal.KernelId, Pipeline) = .empty,
     staging: ?Buffer = null,
     next_id: u64 = 1,
     pending: bool = false,
@@ -496,7 +504,7 @@ const State = struct {
             if (self.timestamps != vk.nil) api.vkDestroyQueryPool(logical, self.timestamps, null);
             self.destroyDescriptorPools(&self.transient_descriptors.pools);
             var pipelines = self.pipelines.valueIterator();
-            while (pipelines.next()) |pipeline| api.vkDestroyPipeline(logical, pipeline.*, null);
+            while (pipelines.next()) |pipeline| api.vkDestroyPipeline(logical, pipeline.handle, null);
             if (self.pipeline_layout != vk.nil) api.vkDestroyPipelineLayout(logical, self.pipeline_layout, null);
             if (self.set_layout != vk.nil) api.vkDestroyDescriptorSetLayout(logical, self.set_layout, null);
             var buffers = self.buffers.valueIterator();
@@ -922,11 +930,14 @@ fn spirvNameMatches(encoded: []const u32, name: []const u8) bool {
     return false;
 }
 
-fn validateSpirv(words: []const u32, entry: []const u8, max_version: u32, local_size_id: bool) !void {
+/// Validate the module header and selected entry. Returns whether the module
+/// declares a push-constant variable (conservative for multi-entry modules).
+fn spirvUsesPushConstants(words: []const u32, entry: []const u8, max_version: u32, local_size_id: bool) !bool {
     if (words.len < 5 or words[0] != 0x07230203 or words[3] == 0 or words[4] != 0) return error.InvalidSpirv;
     if (words[1] < 0x00010000 or words[1] & 0xff0000ff != 0) return error.InvalidSpirv;
     if (words[1] > max_version) return error.UnsupportedSpirvVersion;
     var has_entry = false;
+    var uses_push_constants = false;
     var i: usize = 5;
     while (i < words.len) {
         const n = words[i] >> 16;
@@ -935,6 +946,10 @@ fn validateSpirv(words: []const u32, entry: []const u8, max_version: u32, local_
             15 => { // OpEntryPoint: require the named GLCompute (5) entry.
                 if (n < 4) return error.InvalidSpirv;
                 if (words[i + 1] == 5 and spirvNameMatches(words[i + 3 .. i + n], entry)) has_entry = true;
+            },
+            59 => { // OpVariable: result type, result id, storage class.
+                if (n < 4) return error.InvalidSpirv;
+                if (words[i + 3] == 9) uses_push_constants = true; // PushConstant
             },
             331 => { // OpExecutionModeId: LocalSizeId (38) requires maintenance4.
                 if (n < 3) return error.InvalidSpirv;
@@ -945,6 +960,7 @@ fn validateSpirv(words: []const u32, entry: []const u8, max_version: u32, local_
         i += n;
     }
     if (!has_entry) return error.InvalidKernelEntry;
+    return uses_push_constants;
 }
 
 fn compileKernel(ctx: *anyopaque, source: hal.KernelSource) !hal.KernelId {
@@ -955,7 +971,7 @@ fn compileKernel(ctx: *anyopaque, source: hal.KernelSource) !hal.KernelId {
         else => return error.UnsupportedKernelSource,
     };
     if (src.entry.len == 0 or std.mem.indexOfScalar(u8, src.entry, 0) != null) return error.InvalidKernelEntry;
-    try validateSpirv(src.words, src.entry, self.spirv_version, self.supports_local_size_id);
+    const uses_push_constants = try spirvUsesPushConstants(src.words, src.entry, self.spirv_version, self.supports_local_size_id);
     const entry = try self.allocator.dupeSentinel(u8, src.entry, 0);
     defer self.allocator.free(entry);
     try self.pipelines.ensureUnusedCapacity(self.allocator, 1);
@@ -971,7 +987,7 @@ fn compileKernel(ctx: *anyopaque, source: hal.KernelSource) !hal.KernelId {
     var pipeline: vk.Handle = vk.nil;
     errdefer if (pipeline != vk.nil) self.api.vkDestroyPipeline(self.logical, pipeline, null);
     try self.checkRun(self.api.vkCreateComputePipelines(self.logical, vk.nil, 1, &create, null, &pipeline));
-    self.pipelines.putAssumeCapacityNoClobber(id, pipeline);
+    self.pipelines.putAssumeCapacityNoClobber(id, .{ .handle = pipeline, .uses_push_constants = uses_push_constants });
     return id;
 }
 
@@ -980,7 +996,7 @@ fn destroyKernel(ctx: *anyopaque, id: hal.KernelId) void {
     if (self.pending) return;
     const pipeline = self.pipelines.fetchRemove(id) orelse return;
     self.invalidateGraphs(id);
-    self.api.vkDestroyPipeline(self.logical, pipeline.value, null);
+    self.api.vkDestroyPipeline(self.logical, pipeline.value.handle, null);
 }
 
 fn submitBatch(ctx: *anyopaque, dispatches: []const hal.DispatchDesc) !hal.SubmitTiming {
@@ -1069,23 +1085,33 @@ fn recordBatch(self: *State, command: vk.Dispatch, dispatches: []const hal.Dispa
     }
     var last_pipeline = vk.nil;
     var last_set = vk.nil;
+    var last_push: ?[]const u8 = null;
     for (dispatches, self.resolved.items, 0..) |dispatch, resolved, i| {
         // A replay can consume preceding submissions' shader writes even
         // when there are no intra-batch dependencies before its first node.
         if (dispatch.barrier_before or (reusable and i == 0)) {
             self.barrier(command, vk.compute_stage, vk.compute_stage, vk.shader_write, vk.shader_read | vk.shader_write);
         }
-        if (resolved.pipeline != last_pipeline) {
-            api.vkCmdBindPipeline(command, vk.compute_bind_point, resolved.pipeline);
-            last_pipeline = resolved.pipeline;
+        if (resolved.pipeline.handle != last_pipeline) {
+            api.vkCmdBindPipeline(command, vk.compute_bind_point, resolved.pipeline.handle);
+            last_pipeline = resolved.pipeline.handle;
         }
         if (resolved.set != vk.nil and resolved.set != last_set) {
             api.vkCmdBindDescriptorSets(command, vk.compute_bind_point, self.pipeline_layout, 0, 1, &resolved.set, 0, null);
             last_set = resolved.set;
         }
-        var push: [push_bytes]u8 = @splat(0);
-        @memcpy(push[0..dispatch.push_constants.len], dispatch.push_constants);
-        api.vkCmdPushConstants(command, self.pipeline_layout, vk.compute_shader, 0, push_bytes, &push);
+        // Static shapes (including generated GEMV and split-K passes) need
+        // no push command. All pipelines share one layout, so a recorded
+        // value also survives pipeline switches. Preserve zero padding,
+        // including when a later dispatch omits constants altogether.
+        if (resolved.pipeline.uses_push_constants and (last_push == null or
+            !std.mem.eql(u8, last_push.?, dispatch.push_constants)))
+        {
+            var push: [push_bytes]u8 = @splat(0);
+            @memcpy(push[0..dispatch.push_constants.len], dispatch.push_constants);
+            api.vkCmdPushConstants(command, self.pipeline_layout, vk.compute_shader, 0, push_bytes, &push);
+            last_push = dispatch.push_constants;
+        }
         const grid = dispatch.launch.grid;
         api.vkCmdDispatch(command, grid[0], grid[1], grid[2]);
     }
@@ -1803,12 +1829,125 @@ test "Vulkan prepared batches capture inputs and survive interleaved submits" {
         _ = try dev.submitPrepared(second);
         try dev.download(dst, 0, std.mem.asBytes(&result));
         try t.expectEqual(value + 9, result);
+
+        // Omitted constants must reset a preceding dispatch's nonzero value
+        // even when it used the same pipeline and compatible layout.
+        const produce: hal.DispatchDesc = .{
+            .kernel = kernel,
+            .buffers = &.{ src, intermediate },
+            .offsets = &.{ offset, 0 },
+            .push_constants = std.mem.asBytes(&delta),
+            .launch = .{},
+        };
+        var consume = output;
+        consume.push_constants = &.{};
+        _ = try dev.submitBatch(&.{ produce, consume });
+        try dev.download(dst, 0, std.mem.asBytes(&result));
+        try t.expectEqual(value + delta, result);
     }
     dev.freeBuffer(intermediate);
     try t.expectError(error.InvalidGraph, dev.submitPrepared(first));
     _ = try dev.submitPrepared(second);
     dev.destroyPrepared(second);
     try t.expectError(error.InvalidGraph, dev.submitPrepared(second));
+}
+
+test "Vulkan generated split-K attention stages share aligned scratch in immediate and prepared batches" {
+    const t = std.testing;
+    const codegen = @import("../core/codegen/spirv.zig");
+    const dev = init(t.allocator, @import("../pal/host_os.zig").platform().clock) catch |err| switch (err) {
+        error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.deinit();
+    const state = stateOf(dev.ctx);
+    const dim = 4;
+    const heads = 8; // Exercise more than one partial workgroup.
+    const tokens = 5;
+    const queries = 4;
+    const splits = 3;
+    var q_data: [queries * heads * dim]f32 = @splat(0);
+    var k_data: [tokens * dim]f32 = @splat(0);
+    for (0..queries * heads) |qh| q_data[qh * dim] = @as(f32, @floatFromInt(qh % heads)) / 4;
+    for (0..tokens) |token| k_data[token * dim] = @floatFromInt(token);
+    var v_data: [tokens * dim]f32 = undefined;
+    var got: @TypeOf(q_data) = undefined;
+    const q = try dev.allocBuffer(@sizeOf(@TypeOf(q_data)), .host_shared);
+    defer dev.freeBuffer(q);
+    const k = try dev.allocBuffer(@sizeOf(@TypeOf(k_data)), .host_shared);
+    defer dev.freeBuffer(k);
+    const v = try dev.allocBuffer(@sizeOf(@TypeOf(v_data)), .host_shared);
+    defer dev.freeBuffer(v);
+    try dev.upload(q, 0, std.mem.asBytes(&q_data));
+    try dev.upload(k, 0, std.mem.asBytes(&k_data));
+
+    var spec: codegen.CodegenSpec = .{ .sdpa = .{
+        .head_dim = dim,
+        .q_heads = heads,
+        .kv_heads = 1,
+        .queries = queries,
+        .tokens = tokens,
+        .query_base = 1,
+        .kv_codec = .f32,
+        .splits = splits,
+        .pass = .partial,
+    } };
+    const alignment = @max(@sizeOf(f32), state.limits.storage_offset_alignment);
+    const parts_offset = alignment;
+    const parts_bytes = @as(u64, try spec.outputLen()) * @sizeOf(f32);
+    const out_offset = std.mem.alignForward(u64, parts_offset + parts_bytes, alignment);
+    const arena = try dev.allocBuffer(out_offset + @sizeOf(@TypeOf(got)), .host_shared);
+    defer dev.freeBuffer(arena);
+    const sentinel: u32 = 0xdeadbeef;
+    try dev.upload(arena, 0, std.mem.asBytes(&sentinel));
+
+    var batch: [2]hal.DispatchDesc = undefined;
+    var kernels: [2]hal.KernelId = @splat(0);
+    defer for (kernels) |id| dev.destroyKernel(id);
+    const partial_ids = [_]hal.BufferId{ arena, q, k, v };
+    const partial_offsets = [_]u64{ parts_offset, 0, 0, 0 };
+    const combine_ids = [_]hal.BufferId{ arena, arena };
+    const combine_offsets = [_]u64{ out_offset, parts_offset };
+    for (0..batch.len) |i| {
+        spec.sdpa.pass = if (i == 0) .partial else .combine;
+        const words = try codegen.emitCodegen(t.allocator, spec);
+        defer t.allocator.free(words);
+        const launch = try codegen.dispatchCodegen(spec);
+        kernels[i] = try dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = codegen.entry_point } });
+        try t.expect(!state.pipelines.get(kernels[i]).?.uses_push_constants);
+        batch[i] = .{
+            .kernel = kernels[i],
+            .buffers = if (i == 0) &partial_ids else &combine_ids,
+            .offsets = if (i == 0) &partial_offsets else &combine_offsets,
+            .launch = .{ .grid = launch.groups, .block = launch.local },
+            .barrier_before = i == 1,
+        };
+    }
+    const graph = (try dev.prepareBatch(&batch)) orelse return error.ExpectedPreparedBatch;
+    defer dev.destroyPrepared(graph);
+    for (0..3) |run| {
+        const shift: f32 = @floatFromInt(run * 10);
+        for (&v_data, 0..) |*x, i| x.* = shift + @as(f32, @floatFromInt(i));
+        try dev.upload(v, 0, std.mem.asBytes(&v_data));
+        _ = if (run == 0) try dev.submitBatch(&batch) else try dev.submitPrepared(graph);
+        try dev.download(arena, out_offset, std.mem.asBytes(&got));
+        // Early queries contain empty splits; the final one spans all keys.
+        for (got, 0..) |x, i| {
+            const query = i / (heads * dim);
+            const q_first = q_data[(i / dim) * dim];
+            var sum: f32 = 0;
+            var weighted: f32 = 0;
+            for (0..query + 2) |token| {
+                const w = @exp(q_first * k_data[token * dim] * spec.sdpa.factor());
+                sum += w;
+                weighted += w * v_data[token * dim + i % dim];
+            }
+            try t.expectApproxEqAbs(weighted / sum, x, 1e-5);
+        }
+        var guard: u32 = undefined;
+        try dev.download(arena, 0, std.mem.asBytes(&guard));
+        try t.expectEqual(sentinel, guard);
+    }
 }
 
 // glslangValidator --stdin -S comp -V --target-env vulkan1.1 -g0 -Os

@@ -834,6 +834,12 @@ const Lower = struct {
         return b.emit(.{ .unary = op }, &.{x}, .f32, b.shape(x));
     }
 
+    fn roundBf16(b: *Lower, x: Id) !Id {
+        const out = try b.u(.cast, x);
+        try b.g.nodes.items[b.g.nodes.items.len - 1].epilogue.append(.{ .cast = .bf16 });
+        return out;
+    }
+
     fn bin(b: *Lower, op: ir.BinaryKind, x: Id, y: Id) !Id {
         const lhs = b.shape(x);
         const rhs = b.shape(y);
@@ -1051,6 +1057,12 @@ const Projection = struct {
     fn addPartners(p: Projection, args: *Operands) void {
         for (p.sidecars[0..p.n_sidecars]) |id| args.add(id);
     }
+
+    fn bf16Ternary(p: Projection, b: *const Lower) bool {
+        const w = b.g.values.items[p.weight];
+        return w.dtype == .packed_quant and w.codec_id == @backingInt(CodecId.ternary_i2_s) and
+            p.n_sidecars == 1 and b.g.values.items[p.sidecars[0]].dtype == .bf16;
+    }
 };
 
 /// Names are structural roles relative to the discovered embedding/layer
@@ -1241,9 +1253,13 @@ const Scope = struct {
 
     fn attention(s: Scope, x: Id, layer_index: usize) !Id {
         const b = s.b;
-        const q0 = try s.project(x, "q_proj");
-        const k0 = try s.project(x, "k_proj");
-        const v0 = try s.project(x, "v_proj");
+        const qp = try s.projection("q_proj");
+        const kp = try s.projection("k_proj");
+        const vp = try s.projection("v_proj");
+        const q0 = try b.matrix(x, qp);
+        const k0 = try b.matrix(x, kp);
+        const v0 = try b.matrix(x, vp);
+        const bf16 = qp.bf16Ternary(b) and kp.bf16Ternary(b) and vp.bf16Ternary(b);
         const qnorm = s.get("q_norm.weight");
         const knorm = s.get("k_norm.weight");
         const qn_width = if (qnorm) |w| sizeAt(b.shape(w), 0) else 0;
@@ -1272,11 +1288,18 @@ const Scope = struct {
             q = try r.apply(b, q, hd);
             k = try r.apply(b, k, kv);
         }
+        if (bf16) {
+            // Offline BF16 ternary projections use BF16 attention operands
+            // and output, even though softmax and scratch buffers are f32.
+            q = try b.roundBf16(q);
+            k = try b.roundBf16(k);
+        }
         const window = if (eql(typ, "sliding_attention")) try requiredInteger(b.cfg, "sliding_window") else 0;
-        const ctx = try b.fop(.{ .sdpa = .{
+        var ctx = try b.fop(.{ .sdpa = .{
             .kv_heads = std.math.cast(u32, kv) orelse return error.InvalidAttentionShape,
             .sliding_window = std.math.cast(u32, window) orelse return error.InvalidAttentionShape,
         } }, &.{ try b.transpose(q, &.{ 1, 0, 2 }), try b.transpose(k, &.{ 1, 0, 2 }), try b.transpose(v, &.{ 1, 0, 2 }) }, &.{ hd, seq, value_dim });
+        if (bf16) ctx = try b.roundBf16(ctx);
         var y = try b.transpose(ctx, &.{ 1, 0, 2 });
         if (doubled) {
             if (dim != value_dim) return error.InvalidAttentionShape;

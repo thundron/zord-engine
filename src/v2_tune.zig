@@ -23,6 +23,236 @@ pub const Stats = struct {
 };
 
 pub const Compiled = struct { id: hal.KernelId, launch: hal.LaunchConfig, spec: msl.KernelSpec };
+pub const CodegenCompiled = struct { id: hal.KernelId, launch: hal.LaunchConfig, spec: msl.CodegenSpec };
+
+fn portableRsqrt(p: msl.CodegenSpec) bool {
+    if (p != .elementwise) return false;
+    const e = p.elementwise;
+    const lhs = e.lhsBroadcast();
+    return e.epilogue.len == 0 and lhs.period == e.count and lhs.repeat == 1 and e.op == .unary and e.op.unary == .rsqrt;
+}
+
+// RMS inputs are positive normals. Use the same f32 Newton steps on all
+// backends: a one-ULP rsqrt difference can cross a later BF16 midpoint and
+// then an int8 activation threshold. Keep the native IEEE special cases.
+const rsqrt_seed = 0x5f375a86;
+const rsqrt_iterations = 4;
+fn stableRsqrt(x: f32) f32 {
+    const bits: u32 = @bitCast(x);
+    if (bits < 0x00800000 or bits >= 0x7f800000) return 1 / @sqrt(x);
+    var y: f32 = @bitCast(@as(u32, rsqrt_seed) - (bits >> 1));
+    inline for (0..rsqrt_iterations) |_| {
+        const err = @mulAdd(f32, -x * y, y, 1);
+        y = @mulAdd(f32, 0.5 * y, err, y);
+    }
+    return y;
+}
+
+fn compileRsqrt(a: Alloc, dev: hal.Device, count: u32, launch: hal.LaunchConfig) !hal.KernelId {
+    return if (dev.kind() == .metal) blk: {
+        const source = try std.fmt.allocPrint(a,
+            \\#include <metal_stdlib>
+            \\using namespace metal;
+            \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* in [[buffer(1)]], uint i [[thread_position_in_grid]]) {{
+            \\    #pragma clang fp contract(off)
+            \\    if (i >= {d}u) return;
+            \\    float x = in[i];
+            \\    uint bits = as_type<uint>(x);
+            \\    if (bits < 0x00800000u || bits >= 0x7f800000u) {{ out[i] = rsqrt(x); return; }}
+            \\    float y = as_type<float>({d}u - (bits >> 1u));
+            \\    #pragma unroll
+            \\    for (uint j = 0u; j < {d}u; ++j) {{
+            \\        float err = fma(-x * y, y, 1.0f);
+            \\        y = fma(0.5f * y, err, y);
+            \\    }}
+            \\    out[i] = y;
+            \\}}
+        , .{ count, rsqrt_seed, rsqrt_iterations });
+        defer a.free(source);
+        break :blk try dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } });
+    } else blk: {
+        const words = try vulkanRsqrtWords(a, count, launch);
+        defer a.free(words);
+        break :blk try dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } });
+    };
+}
+
+/// Factorized diagonal scan: [time, head, lane] X, [time, head]
+/// decay/dt, [time, group, state] B/C, and [head] skip D.
+pub const FactorizedScan = struct {
+    steps: u32,
+    heads: u32,
+    head_dim: u32,
+    groups: u32,
+    state: u32,
+    reverse: bool,
+
+    pub fn bindingBytes(p: FactorizedScan) ![8]usize {
+        if (p.steps == 0 or p.heads == 0 or p.head_dim == 0 or p.groups == 0 or p.heads % p.groups != 0 or
+            p.state == 0 or p.state > msl.ScanLinear.max_state_width) return error.InvalidShape;
+        const th = try std.math.mul(u32, p.steps, p.heads);
+        const cells = try std.math.mul(u32, th, p.head_dim);
+        const coeffs = try std.math.mul(u32, try std.math.mul(u32, p.steps, p.groups), p.state);
+        return .{ @as(usize, cells) * 4, @as(usize, cells) * 4, @as(usize, th) * 4, @as(usize, th) * 4, @as(usize, coeffs) * 4, @as(usize, coeffs) * 4, @as(usize, p.heads) * 4, 0 };
+    }
+};
+
+pub fn compileFactorizedScan(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, p: FactorizedScan) !struct { id: hal.KernelId, launch: hal.LaunchConfig } {
+    _ = try p.bindingBytes();
+    if (dev.kind() == .cpu) return .{ .id = try dev.compileKernel(.{ .cpu_fn = factorizedScanCpu }), .launch = .{ .block = .{ 1, 1, 1 } } };
+    const channels = p.heads * p.head_dim;
+    const local = @min(64, device_caps.max_workgroup_threads.value);
+    if (local == 0) return error.InvalidLaunch;
+    const groups = 1 + (channels - 1) / local;
+    if (groups > 65535) return error.InvalidLaunch;
+    const id = switch (dev.kind()) {
+        .metal => blk: {
+            const source = try std.fmt.allocPrint(a,
+                \\#include <metal_stdlib>
+                \\using namespace metal;
+                \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
+                \\    device const float* decay [[buffer(2)]], device const float* dt [[buffer(3)]],
+                \\    device const float* b [[buffer(4)]], device const float* c [[buffer(5)]],
+                \\    device const float* d [[buffer(6)]], uint ch [[thread_position_in_grid]]) {{
+                \\    constexpr uint T={d}u, H={d}u, HD={d}u, G={d}u, S={d}u;
+                \\    if (ch >= H*HD) return;
+                \\    uint h = ch/HD, g = h/(H/G);
+                \\    float state[S] = {{}};
+                \\    for (uint i = 0; i < T; ++i) {{
+                \\        uint t = {s}, th = t*H + h, cell = t*H*HD + ch, base = (t*G + g)*S;
+                \\        float xv = x[cell], drive = dt[th] * xv, sum = d[h] * xv;
+                \\        for (uint j = 0; j < S; ++j) {{
+                \\            state[j] = fma(decay[th], state[j], drive * b[base+j]);
+                \\            sum = fma(state[j], c[base+j], sum);
+                \\        }}
+                \\        out[cell] = sum;
+                \\    }}
+                \\}}
+            , .{ p.steps, p.heads, p.head_dim, p.groups, p.state, if (p.reverse) "T - 1u - i" else "i" });
+            defer a.free(source);
+            break :blk try dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } });
+        },
+        .vulkan => blk: {
+            const words = try factorizedScanWords(a, p, local);
+            defer a.free(words);
+            break :blk try dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } });
+        },
+        else => return error.UnsupportedBackend,
+    };
+    return .{ .id = id, .launch = .{ .grid = .{ groups, 1, 1 }, .block = .{ local, 1, 1 } } };
+}
+
+fn factorizedScanCpu(ptrs: []const [*]u8, push: []const u8, _: [3]u32) void {
+    if (ptrs.len < 7 or push.len != @sizeOf(FactorizedScan)) return;
+    var p: FactorizedScan = undefined;
+    @memcpy(std.mem.asBytes(&p), push);
+    const sizes = p.bindingBytes() catch return;
+    var f: [7][]f32 = undefined;
+    for (&f, ptrs[0..7], sizes[0..7]) |*buf, ptr, len| buf.* = typed(f32, ptr, len / 4);
+    const channels = @as(usize, p.heads) * p.head_dim;
+    for (0..channels) |ch| {
+        const h = ch / p.head_dim;
+        const g = h / (p.heads / p.groups);
+        var scratch: [msl.ScanLinear.max_state_width]f32 = undefined;
+        const state = scratch[0..p.state];
+        @memset(state, 0);
+        for (0..p.steps) |i| {
+            const t = if (p.reverse) p.steps - 1 - i else i;
+            const th = t * p.heads + h;
+            const cell = t * channels + ch;
+            const base = (t * p.groups + g) * p.state;
+            const xv = f[1][cell];
+            const drive = f[3][th] * xv;
+            var sum = f[6][h] * xv;
+            for (state, f[4][base..][0..p.state], f[5][base..][0..p.state]) |*s, b, c| {
+                s.* = @mulAdd(f32, f[2][th], s.*, drive * b);
+                sum = @mulAdd(f32, s.*, c, sum);
+            }
+            f[0][cell] = sum;
+        }
+    }
+}
+
+/// Compile one Wave 1 codegen pass. Position-backed attention can use the
+/// backend's tiled Split-K implementation without changing bindings.
+/// The caller owns the kernel ID. CPU dispatches pass the native bytes of
+/// `compiled.spec`; GPU dispatches leave push_constants empty.
+pub fn compileCodegen(a: Alloc, dev: hal.Device, device_caps: caps.DeviceCaps, spec: msl.CodegenSpec) !CodegenCompiled {
+    _ = try codegenBindingLayout(spec);
+    const backend = dev.kind();
+    if (backend == .cpu) return .{
+        .id = try dev.compileKernel(.{ .cpu_fn = codegenCpuAdapter }),
+        .launch = .{ .block = .{ 1, 1, 1 } },
+        .spec = spec,
+    };
+    if (backend != .metal and backend != .vulkan) return error.UnsupportedBackend;
+    // The legacy runtime-visible ABI uses inline constants on the GPU. Use
+    // position_slot for a buffer-backed key count or the legacy compiler path.
+    if (spec == .sdpa_decode) {
+        if (spec.sdpa_decode.runtime_visible) return error.UnsupportedKernel;
+        const tuned = try compileKernel(a, dev, device_caps, .{ .sdpa_decode = spec.sdpa_decode });
+        return .{ .id = tuned.id, .launch = tuned.launch, .spec = spec };
+    }
+    const launch = try codegenGpuLaunch(backend, device_caps, spec);
+    if (portableRsqrt(spec)) return .{ .id = try compileRsqrt(a, dev, spec.elementwise.count, launch), .launch = launch, .spec = spec };
+    const id = if (backend == .metal) blk: {
+        const source = try msl.emitCodegen(a, spec);
+        defer a.free(source);
+        break :blk try dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } });
+    } else blk: {
+        const words = try spirv.emitCodegen(a, spec);
+        defer a.free(words);
+        break :blk try dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } });
+    };
+    return .{ .id = id, .launch = launch, .spec = spec };
+}
+
+fn codegenGpuLaunch(backend: caps.BackendKind, device_caps: caps.DeviceCaps, spec: msl.CodegenSpec) !hal.LaunchConfig {
+    const metal = backend == .metal;
+    const d = if (metal) try msl.dispatchCodegen(spec, device_caps.warp_size.value) else try spirv.dispatchCodegen(spec);
+    if (@as(u64, d.local[0]) * d.local[1] * d.local[2] > device_caps.max_workgroup_threads.value)
+        return error.InvalidLaunch;
+    if (metal) {
+        // Match the Metal HAL's group-times-block representability check.
+        for (d.groups, d.local) |g, l| _ = std.math.mul(u32, g, l) catch return error.InvalidLaunch;
+        const needs_subgroups = switch (spec) {
+            .matvec_quant, .sdpa_decode, .sdpa, .scan_linear, .grouped_matmul => true,
+            .reduce_norm => |p| p.kind != .max_pool2d,
+            .matmul_tiled => |p| metalMatrixTile(p),
+            else => false,
+        };
+        if (needs_subgroups and !device_caps.supports_subgroups.value) return error.InvalidLaunch;
+    }
+    const scratch_words: u32 = switch (spec) {
+        .orth_transform => |p| p.width() * (if (metal) @as(u32, 1) else 2),
+        .matvec_quant => |p| if (metal)
+            (if (p.split_k > 1) p.rows_per_wg * p.split_k else 0)
+        else if (p.rows_per_wg == 1 and p.split_k == 1 and p.k <= 16) 0 else d.local[0],
+        .matmul_tiled => |p| if (metal)
+            (if (metalMatrixTile(p)) 2 * 8 * 9 else p.tile_k * (p.tile_m + p.tile_n))
+        else
+            vulkanCodegenMatmulScratch(p),
+        else => 0,
+    };
+    if (scratch_words * @sizeOf(f32) > device_caps.shared_mem_bytes.value) return error.InvalidLaunch;
+    // Wave 1 declares scratch in the shader, not as a dynamic HAL allocation.
+    return .{ .grid = d.groups, .block = d.local };
+}
+
+// These are the static scratch selections in the matching Wave 1 emitters.
+fn metalMatrixTile(p: msl.Matmul) bool {
+    return p.tile_n == 8 and ((p.tile_m == 8 and p.tile_k == 8) or
+        (p.m >= 4 and p.tile_m == 4 and p.tile_k == 32));
+}
+
+fn vulkanCodegenMatmulScratch(p: msl.Matmul) u32 {
+    if (p.tile_m == 4 and p.tile_n == 8 and p.tile_k == 32 and
+        (p.m < 8 or @as(u64, p.m) * p.n * p.k < 1 << 20)) return 0;
+    const n: u32 = @min(p.n, p.tile_n, 64);
+    const m: u32 = @min(p.m, p.tile_m, 128 / n);
+    const k: u32 = @min(p.k, p.tile_k, 32);
+    return if (m >= 2 and n >= 2 and k >= 8) (m + n) * k else 0;
+}
 
 /// The returned kernel ID belongs to the caller. Compilers consume source
 /// synchronously. CPU dispatches pass std.mem.asBytes(&compiled.spec).
@@ -449,6 +679,82 @@ fn emitMetalKGemm(a: Alloc, p: msl.Matmul) ![]u8 {
 // Fixed D/32 register chunks keep the inner loops unrolled and each lane's
 // memory access adjacent to its peers. Merge scratch is O(groups * D), not
 // O(context), with at most 16,512 bytes for sixteen groups at D=256.
+/// Two-pass, position-backed FlashDecoding for a long KV cache. The
+/// legacy single-workgroup kernel is kept for prefill and for short caches.
+/// The second pass is the Wave 1 CodegenSpec.sdpa combine ABI.
+pub const SplitDecode = struct {
+    merge: msl.CodegenSpec,
+    grid_y: u32,
+    vk_plan: ?VulkanSdpaPlan = null,
+
+    pub fn scratchBytes(self: SplitDecode) !usize {
+        return (try codegenBindingBytes(self.merge))[1];
+    }
+};
+
+pub fn splitDecodePlan(p: msl.Sdpa, c: caps.DeviceCaps) ?SplitDecode {
+    if (!p.position_slot or !p.causal or p.runtime_visible or p.tokens < 2048 or p.q_heads > 65535 or !c.supports_subgroups.value) return null;
+    const splits: u32 = switch (c.fingerprint.backend) {
+        .metal => if (p.tokens >= 8192) 64 else 32,
+        .vulkan => if (p.tokens >= 8192) 32 else 16,
+        else => return null,
+    };
+    const merge: msl.CodegenSpec = .{
+        .sdpa = .{
+            .tokens = p.tokens,
+            .head_dim = p.head_dim,
+            .q_heads = p.q_heads,
+            .kv_heads = p.kv_heads,
+            .causal = false, // Visibility is already applied in the partial pass.
+            .splits = splits,
+            .pass = .combine,
+        },
+    };
+    switch (c.fingerprint.backend) {
+        .metal => {
+            if (c.warp_size.value != 32 or c.max_workgroup_threads.value < 32 or p.head_dim == 0 or p.head_dim > 256 or p.head_dim % 32 != 0) return null;
+            return .{ .merge = merge, .grid_y = splits };
+        },
+        .vulkan => {
+            var vk = vulkanSdpaPlan(.{ .sdpa_decode = p }, c) orelse return null;
+            vk.threads = 128;
+            return .{ .merge = merge, .grid_y = splits / vk.partitions(), .vk_plan = vk };
+        },
+        else => return null,
+    }
+}
+
+pub const SplitCompiled = struct { partial: hal.KernelId, partial_launch: hal.LaunchConfig, combine: CodegenCompiled };
+
+pub fn compileSplitDecode(a: Alloc, dev: hal.Device, c: caps.DeviceCaps, p: msl.Sdpa, plan: SplitDecode) !SplitCompiled {
+    _ = try codegenBindingBytes(.{ .sdpa_decode = p });
+    var launch: hal.LaunchConfig = .{ .grid = .{ p.q_heads, plan.grid_y, 1 }, .block = .{ 32, 1, 1 } };
+    const partial = if (plan.vk_plan) |vk| blk: {
+        const words = try vulkanSdpaWordsSplit(a, p, vk, plan.grid_y);
+        defer a.free(words);
+        launch.block = vk.dispatch(p).local;
+        break :blk try dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } });
+    } else blk: {
+        const source = try emitMetalSdpa(a, p, 1, plan.grid_y);
+        defer a.free(source);
+        break :blk try dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } });
+    };
+    errdefer dev.destroyKernel(partial);
+    const combine = if (plan.vk_plan) |_| blk: {
+        // Unlike the portable scalar combine, keep the metadata and the
+        // accumulation on chip and distribute output lanes across the group.
+        const local = plan.merge.sdpa.splits;
+        const words = try vulkanAttentionCombineWords(a, plan.merge.sdpa, local);
+        defer a.free(words);
+        break :blk CodegenCompiled{
+            .id = try dev.compileKernel(.{ .spirv_words = .{ .words = words, .entry = spirv.entry_point } }),
+            .launch = .{ .grid = .{ p.q_heads, 1, 1 }, .block = .{ local, 1, 1 } },
+            .spec = plan.merge,
+        };
+    } else try compileCodegen(a, dev, c, plan.merge);
+    return .{ .partial = partial, .partial_launch = launch, .combine = combine };
+}
+
 const metal_sdpa_min_keys = 128;
 const metal_sdpa_lanes = 32;
 const metal_sdpa_keys_per_group = 16;
@@ -473,7 +779,7 @@ fn metalSdpaGroups(spec: msl.KernelSpec, device_caps: caps.DeviceCaps) !?u32 {
 
 fn compileMetalSdpa(a: Alloc, dev: hal.Device, spec: msl.KernelSpec, groups: u32) !Compiled {
     const p = spec.sdpa_decode;
-    const source = try emitMetalSdpa(a, p, groups);
+    const source = try emitMetalSdpa(a, p, groups, 1);
     defer a.free(source);
     return .{
         .id = try dev.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } }),
@@ -482,7 +788,7 @@ fn compileMetalSdpa(a: Alloc, dev: hal.Device, spec: msl.KernelSpec, groups: u32
     };
 }
 
-fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32) ![]u8 {
+fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32, splits: u32) ![]u8 {
     var s: std.ArrayList(u8) = .empty;
     defer s.deinit(a);
     try s.appendSlice(a,
@@ -497,7 +803,12 @@ fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32) ![]u8 {
     );
     if (p.position_slot) try s.appendSlice(a, "    device const uint* position [[buffer(4)]],\n");
     if (p.runtime_visible) try s.appendSlice(a, "    constant uint& runtime_keys [[buffer(4)]],\n");
-    try s.appendSlice(a,
+    try s.appendSlice(a, if (splits > 1)
+        \\    uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+        \\    uint lane [[thread_index_in_simdgroup]]) {
+        \\    const uint head = group.x;
+        \\
+    else
         \\    uint head [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
         \\    uint lane [[thread_index_in_simdgroup]]) {
         \\
@@ -510,26 +821,43 @@ fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32) ![]u8 {
         \\
     , .{ p.head_dim, p.kv_heads, p.q_heads / p.kv_heads, p.keyCount(), groups, metal_sdpa_lanes, metal_sdpa_keys_per_group, p.factor() });
     try s.appendSlice(a, if (p.position_slot)
-        "    const uint keys = min(position[0], KEYS - 1u) + 1u;\n"
+        "    const uint visible = min(position[0], KEYS - 1u) + 1u;\n"
     else if (p.runtime_visible)
-        "    const uint keys = min(runtime_keys, KEYS);\n"
+        "    const uint visible = min(runtime_keys, KEYS);\n"
     else
-        "    const uint keys = KEYS;\n");
-    try s.appendSlice(a,
-        \\    const uint qb = head * D + lane;
+        "    const uint visible = KEYS;\n");
+    if (splits > 1) {
+        try s.print(a, "    constexpr uint SPLITS = {d}u;\n", .{splits});
+        try s.appendSlice(a,
+            \\    const uint span = max(32u, ((visible + SPLITS*4u - 1u)/(SPLITS*4u))*4u);
+            \\    const uint slice_start = min(visible, group.y*span);
+            \\    const uint keys = min(span, visible - slice_start);
+            \\    const uint dst = (head*SPLITS + group.y)*(D+2u);
+            \\    if (keys == 0u) {
+            \\        if (lane == 0u) { out[dst + D] = -INFINITY; out[dst + D + 1u] = 0.0f; }
+            \\        return;
+            \\    }
+            \\
+        );
+    } else try s.appendSlice(a,
+        \\    const uint keys = visible, slice_start = 0u;
         \\    if (keys == 0u) {
         \\        if (sg == 0u) {
         \\            #pragma unroll
-        \\            for (uint c = 0u; c < CHUNKS; ++c) out[qb + c * LANES] = 0.0f;
+        \\            for (uint c = 0u; c < CHUNKS; ++c) out[head*D + lane + c*LANES] = 0.0f;
         \\        }
         \\        return;
         \\    }
+        \\
+    );
+    try s.appendSlice(a,
+        \\    const uint qb = head * D + lane;
         \\    const uint active = min(GROUPS, (keys - 1u) / MIN_SPAN + 1u);
         \\    float query[CHUNKS], acc[CHUNKS] = {};
         \\    float top = -INFINITY, den = 0.0f;
         \\    if (sg < active) {
         \\        const uint base = keys / active, extra = keys % active;
-        \\        const uint first = sg * base + min(sg, extra), end = first + base + uint(sg < extra);
+        \\        const uint first = slice_start + sg*base + min(sg, extra), end = first + base + uint(sg < extra);
         \\        const uint kb = (head / GQA) * D + lane;
         \\        #pragma unroll
         \\        for (uint c = 0u; c < CHUNKS; ++c) query[c] = q[qb + c * LANES];
@@ -570,6 +898,19 @@ fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32) ![]u8 {
         \\            top = next;
         \\        }
         \\    }
+        \\
+    );
+    if (splits > 1) {
+        try s.appendSlice(a,
+            \\    #pragma unroll
+            \\    for (uint c = 0u; c < CHUNKS; ++c) out[dst + lane + c*LANES] = acc[c];
+            \\    if (lane == 0u) { out[dst + D] = top; out[dst + D + 1u] = den; }
+            \\}
+            \\
+        );
+        return s.toOwnedSlice(a);
+    }
+    try s.appendSlice(a,
         \\    if (active == 1u) {
         \\        if (sg == 0u) {
         \\            #pragma unroll
@@ -606,6 +947,7 @@ fn emitMetalSdpa(a: Alloc, p: msl.Sdpa, groups: u32) ![]u8 {
 }
 
 const slot_count = 4 + ir.max_epilogue_ops;
+const codegen_slot_count = 8;
 const Slot = struct {
     kind: enum { f32, u32, packed_bytes } = .f32,
     count: usize = 0,
@@ -623,8 +965,7 @@ const Slot = struct {
     }
 
     fn packedBytes(codec: msl.CodecId, rows: u32, width: u32) !Slot {
-        const row = (try msl.geometry(codec)).rowBytes(width) catch return error.InvalidShape;
-        return .{ .kind = .packed_bytes, .count = @intCast(row * rows) };
+        return .{ .kind = .packed_bytes, .count = try msl.matrixBytes(codec, width, rows) };
     }
 };
 
@@ -651,7 +992,27 @@ pub fn cpuBindingBytes(spec: msl.KernelSpec) ![slot_count]usize {
     return result;
 }
 
+/// Logical minimum bytes per slot, excluding Vulkan's required trailing word
+/// pad on each packed binding. Keep zero-size interior slots as dummy bindings;
+/// respect the backend's buffer-offset alignment and do not alias the output.
+pub fn codegenBindingBytes(spec: msl.CodegenSpec) ![8]usize {
+    const layout = try codegenBindingLayout(spec);
+    var result: [codegen_slot_count]usize = undefined;
+    for (layout.slots[0..codegen_slot_count], &result) |slot, *bytes| bytes.* = slot.bytes();
+    return result;
+}
+
+fn codegenBindingLayout(spec: msl.CodegenSpec) !Layout {
+    const layout = try codegenLayout(spec);
+    if (layout.bindingLen() > codegen_slot_count) return error.TooManyBindings;
+    return layout;
+}
+
 fn cpuLayout(spec: msl.KernelSpec) !Layout {
+    return codegenLayout(spec.codegen());
+}
+
+fn codegenLayout(spec: msl.CodegenSpec) !Layout {
     const n = try spec.outputLen();
     var result: Layout = .{};
     const s = &result.slots;
@@ -693,6 +1054,42 @@ fn cpuLayout(spec: msl.KernelSpec) !Layout {
             s[2] = Slot.floats(@as(usize, keys) * p.kv_heads * p.head_dim);
             s[3] = s[2];
             if (p.position_slot or p.runtime_visible) s[4] = Slot.words(1);
+            break :blk 0;
+        },
+        .grouped_matmul => |p| blk: {
+            const routes = @as(usize, p.tokens) * p.top_k;
+            s[1] = Slot.floats(@as(usize, p.tokens) * p.k);
+            s[2] = try Slot.packedBytes(p.codec_id, p.n, p.k);
+            s[2].count *= p.experts; // Concatenate whole matrices, including EXL3 tiles.
+            s[3] = Slot.words(routes);
+            if (p.weighted_reduce) s[4] = Slot.floats(routes);
+            break :blk 0;
+        },
+        .scan_linear => |p| blk: {
+            if (p.delta_rule) {
+                s[1] = Slot.floats(@as(usize, p.steps) * p.state_width);
+                s[2] = Slot.floats(n);
+                s[3] = Slot.floats(p.steps);
+            } else {
+                s[1] = Slot.floats(n);
+                s[2] = Slot.floats(n * p.state_width * 3);
+                s[3] = Slot.floats(p.channels);
+            }
+            break :blk 0;
+        },
+        .orth_transform => blk: {
+            s[1] = Slot.floats(n);
+            break :blk 0;
+        },
+        .sdpa => |p| blk: {
+            const heads = @as(usize, p.queries) * p.q_heads;
+            if (p.pass == .combine) {
+                s[1] = Slot.floats(heads * p.splits * (p.head_dim + 2));
+            } else {
+                s[1] = Slot.floats(heads * p.head_dim);
+                s[2] = try Slot.packedBytes(p.kv_codec, p.tokens * p.kv_heads, p.head_dim);
+                s[3] = s[2];
+            }
             break :blk 0;
         },
         .gather => |p| blk: {
@@ -756,11 +1153,16 @@ fn typed(comptime T: type, ptr: [*]u8, count: usize) []T {
 }
 
 fn runCpu(spec: msl.KernelSpec, layout: Layout, ptrs: []const [*]u8) !void {
-    if (ptrs.len < layout.bindingLen()) return error.InvalidBufferSize;
+    return runCodegenCpu(spec.codegen(), layout, ptrs);
+}
+
+fn runCodegenCpu(spec: msl.CodegenSpec, layout: Layout, ptrs: []const [*]u8) !void {
+    const len = layout.bindingLen();
+    if (ptrs.len < len) return error.InvalidBufferSize;
     var f: [slot_count][]f32 = @splat(&.{});
     var u: [slot_count][]u32 = @splat(&.{});
     var b: [slot_count][]u8 = @splat(&.{});
-    for (layout.slots[0..layout.bindingLen()], 0..) |slot, i| {
+    for (layout.slots[0..len], 0..) |slot, i| {
         if (slot.count == 0) continue;
         if (slot.kind != .packed_bytes and @intFromPtr(ptrs[i]) % @alignOf(u32) != 0) return error.InvalidBufferAlignment;
         switch (slot.kind) {
@@ -769,6 +1171,21 @@ fn runCpu(spec: msl.KernelSpec, layout: Layout, ptrs: []const [*]u8) !void {
             .packed_bytes => b[i] = ptrs[i][0..slot.count],
         }
     }
+    if (portableRsqrt(spec)) {
+        for (f[0], f[1]) |*out, x| out.* = stableRsqrt(x);
+        return;
+    }
+    if (spec == .tensor and spec.tensor == .reduce_sum and spec.tensor.reduce_sum.inner == 1) {
+        // Match the GPU's left-to-right f32 reduction. Reassociating even
+        // RMS sums can shift a downstream ternary activation across a 0.5 tie.
+        const p = spec.tensor.reduce_sum;
+        for (f[0], 0..) |*out, row| {
+            var sum: f32 = 0;
+            for (f[1][row * p.width ..][0..p.width]) |value| sum += value;
+            out.* = sum;
+        }
+        return;
+    }
     var args: cpu.Buffers = .{ .out = f[0], .out_indices = u[0], .input = f[1], .rhs = f[2], .values = f[3], .weights = b[2], .indices = u[3] };
     if (spec == .sdpa_decode and spec.sdpa_decode.runtime_visible) args.visible = u[4][0];
     if (spec == .tensor) {
@@ -776,11 +1193,16 @@ fn runCpu(spec: msl.KernelSpec, layout: Layout, ptrs: []const [*]u8) !void {
         args.weights = b[1];
     }
     if (spec == .sdpa_decode and spec.sdpa_decode.position_slot) args.indices = u[4];
+    if (spec == .sdpa) {
+        args.packed_k = b[2];
+        args.packed_v = b[3];
+    }
     const bindings = try msl.epilogueBindings(spec.epilogue());
     var ep: [ir.max_epilogue_ops][]const f32 = undefined;
     for (ep[0..bindings.len], f[4 .. 4 + bindings.len]) |*dst, src| dst.* = src;
+    if (spec == .grouped_matmul and spec.grouped_matmul.weighted_reduce) args.rhs = f[4];
     args.epilogue = ep[0..bindings.len];
-    try cpu.run(spec, args);
+    try cpu.runCodegen(spec, args);
 }
 
 fn cpuAdapter(ptrs: []const [*]u8, push: []const u8, _: [3]u32) void {
@@ -794,7 +1216,26 @@ fn cpuAdapter(ptrs: []const [*]u8, push: []const u8, _: [3]u32) void {
     runCpu(spec, layout, ptrs) catch return;
 }
 
+fn codegenCpuAdapter(ptrs: []const [*]u8, push: []const u8, _: [3]u32) void {
+    if (push.len != @sizeOf(msl.CodegenSpec)) return;
+    var spec: msl.CodegenSpec = undefined;
+    @memcpy(std.mem.asBytes(&spec), push);
+    // The native spec and accessible binding lengths are trusted, as above.
+    const layout = codegenBindingLayout(spec) catch return;
+    runCodegenCpu(spec, layout, ptrs) catch return;
+}
+
 pub const Tuner = struct {
+    /// Keep the vectorized K-quant implementations and measured schedules
+    /// for the matvec family; the resulting ABI is still a CodegenSpec.
+    pub fn compileWave(self: *Tuner, spec: msl.CodegenSpec, key: schedule.ShapeKey) !CodegenCompiled {
+        if (self.dev.kind() != .cpu and spec == .matvec_quant and (spec.matvec_quant.codec_id == .gguf_q4_k or spec.matvec_quant.codec_id == .gguf_q6_k)) {
+            const tuned = try self.compile(.{ .matvec_quant = spec.matvec_quant }, key);
+            return .{ .id = tuned.id, .launch = tuned.launch, .spec = tuned.spec.codegen() };
+        }
+        return compileCodegen(self.a, self.dev, self.device_caps, spec);
+    }
+
     a: Alloc,
     dev: hal.Device,
     device_caps: caps.DeviceCaps,
@@ -1319,6 +1760,152 @@ test "Wave 2 CPU HAL primitive binding ABI" {
     }, asBytes(f32, &.{ 1, 3 }), null);
 }
 
+fn codegenDispatch(dev: hal.Device, object: *const CodegenCompiled, ids: []const hal.BufferId) hal.DispatchDesc {
+    return .{
+        .kernel = object.id,
+        .launch = object.launch,
+        .buffers = ids,
+        .push_constants = if (dev.kind() == .cpu) std.mem.asBytes(&object.spec) else &.{},
+    };
+}
+
+fn allocCodegenTestBuffer(dev: hal.Device, size: usize, input: ?[]const u8) !hal.BufferId {
+    const id = try dev.allocBuffer(@max(4, std.mem.alignForward(usize, size, 4)), .host_shared);
+    errdefer dev.freeBuffer(id);
+    if (input) |data| {
+        try testing.expectEqual(size, data.len);
+        if (size != 0) try dev.upload(id, 0, data);
+        if (size % 4 != 0) try dev.upload(id, size, (&[_]u8{ 0, 0, 0 })[0 .. 4 - size % 4]);
+    }
+    return id;
+}
+
+fn checkCodegenPass(dev: hal.Device, device_caps: caps.DeviceCaps, spec: msl.CodegenSpec, inputs: []const []const u8, expected: []const u8) !void {
+    const sizes = try codegenBindingBytes(spec);
+    try testing.expectEqual(sizes[0], expected.len);
+    const object = try compileCodegen(testing.allocator, dev, device_caps, spec);
+    defer dev.destroyKernel(object.id);
+    var ids: [codegen_slot_count]hal.BufferId = undefined;
+    var count: usize = 0;
+    defer for (ids[0..count]) |id| dev.freeBuffer(id);
+    for (sizes[0 .. inputs.len + 1], 0..) |size, i| {
+        ids[i] = try allocCodegenTestBuffer(dev, size, if (i == 0) null else inputs[i - 1]);
+        count += 1;
+    }
+    _ = try dev.submitBatch(&.{codegenDispatch(dev, &object, ids[0..count])});
+    const result = try testing.allocator.alloc(u8, sizes[0]);
+    defer testing.allocator.free(result);
+    try dev.download(ids[0], 0, result);
+    try testing.expectEqualSlices(u8, expected, result);
+}
+
+fn checkCodegenSuite(dev: hal.Device) !void {
+    const device_caps = try dev.queryCaps();
+    const inputs = [_]f32{ std.math.floatMin(f32), 0.03736892, 0.7096221, 1, 2, 17.4, std.math.floatMax(f32) };
+    var inverse: [inputs.len]f32 = undefined;
+    for (inputs, &inverse) |x, *y| {
+        y.* = stableRsqrt(x);
+        try testing.expectApproxEqRel(@as(f32, 1) / @sqrt(x), y.*, 2e-7);
+    }
+    try checkCodegenPass(dev, device_caps, .{ .elementwise = .{ .op = .{ .unary = .rsqrt }, .count = inputs.len } }, &.{asBytes(f32, &inputs)}, asBytes(f32, &inverse));
+    var grouped: msl.CodegenSpec = .{ .grouped_matmul = .{ .n = 2, .k = 1, .tokens = 2, .experts = 2, .top_k = 2, .codec_id = .f16 } };
+    const routed = [_][]const u8{
+        asBytes(f32, &.{ 2, -1 }),      asBytes(f16, &.{ 1, 2, 3, 4 }),
+        asBytes(u32, &.{ 1, 0, 9, 1 }), asBytes(f32, &.{ 0.5, -1, 7, 2 }),
+    };
+    try checkCodegenPass(dev, device_caps, grouped, &routed, asBytes(f32, &.{ 1, 0, -6, -8 }));
+    grouped.grouped_matmul.weighted_reduce = false;
+    try checkCodegenPass(dev, device_caps, grouped, routed[0..3], asBytes(f32, &.{ 6, 8, 2, 4, 0, 0, -3, -4 }));
+    try checkCodegenPass(dev, device_caps, .{ .scan_linear = .{ .steps = 2, .channels = 1, .state_width = 1, .reverse = true } }, &.{
+        asBytes(f32, &.{ 2, 4 }), asBytes(f32, &.{ 0.5, 1, 2, 0.5, 1, 2 }), asBytes(f32, &.{1}),
+    }, asBytes(f32, &.{ 10, 12 }));
+    try checkCodegenPass(dev, device_caps, .{ .scan_linear = .{ .steps = 2, .channels = 2, .state_width = 1, .delta_rule = true } }, &.{
+        asBytes(f32, &.{ 1, 2 }), asBytes(f32, &.{ 3, -2, 7, 10 }), asBytes(f32, &.{ 0.5, 0.5 }),
+    }, asBytes(f32, &.{ 3, -2, 7, 54 }));
+    var impulse: [64]f32 = @splat(0);
+    impulse[0] = 8;
+    try checkCodegenPass(dev, device_caps, .{ .orth_transform = .{ .kind = .fwht64, .rows = 1 } }, &.{asBytes(f32, &impulse)}, asBytes(f32, &@as([64]f32, @splat(1))));
+    try checkCodegenPass(dev, device_caps, .{ .matvec_quant = .{ .n = 1, .k = 3, .codec_id = .f16 } }, &.{
+        asBytes(f32, &.{ 1, 2, 3 }), asBytes(f16, &.{ 5, 2, -2 }),
+    }, asBytes(f32, &.{3}));
+    try checkCodegenPass(dev, device_caps, .{ .tensor = .{ .gather_rows = .{ .codec_id = .f16, .width = 1, .rows = 3, .count = 2 } } }, &.{
+        asBytes(f16, &.{ 1, -3, 7 }), &.{}, asBytes(u32, &.{ 2, 0 }),
+    }, asBytes(f32, &.{ 7, 1 }));
+
+    var spec: msl.CodegenSpec = .{ .sdpa = .{ .head_dim = 1, .q_heads = 1, .kv_heads = 1, .tokens = 3, .query_base = 1 } };
+    const qkv = [_][]const u8{ asBytes(f32, &.{0}), asBytes(u16, &.{ 0x3f80, 0x4000, 0x4080 }), asBytes(u16, &.{ 0x4000, 0x4080, 0x4200 }) };
+    try checkCodegenPass(dev, device_caps, spec, &qkv, asBytes(f32, &.{3}));
+
+    // Exercise both split passes in one submission, including a causal-empty
+    // split and independently word-padded K and V bindings.
+    spec.sdpa.splits = 3;
+    spec.sdpa.pass = .partial;
+    const partial = try compileCodegen(testing.allocator, dev, device_caps, spec);
+    defer dev.destroyKernel(partial.id);
+    const p_sizes = try codegenBindingBytes(spec);
+    try testing.expectEqual([8]usize{ 36, 4, 6, 6, 0, 0, 0, 0 }, p_sizes);
+    spec.sdpa.pass = .combine;
+    const combine = try compileCodegen(testing.allocator, dev, device_caps, spec);
+    defer dev.destroyKernel(combine.id);
+    try testing.expectEqual([8]usize{ 4, 36, 0, 0, 0, 0, 0, 0 }, try codegenBindingBytes(spec));
+    const out = try allocCodegenTestBuffer(dev, 4, null);
+    defer dev.freeBuffer(out);
+    const scratch = try allocCodegenTestBuffer(dev, p_sizes[0], null);
+    defer dev.freeBuffer(scratch);
+    var ids = [4]hal.BufferId{ scratch, 0, 0, 0 };
+    var count: usize = 1;
+    defer for (ids[1..count]) |id| dev.freeBuffer(id);
+    for (qkv, 1..) |data, i| {
+        ids[i] = try allocCodegenTestBuffer(dev, p_sizes[i], data);
+        count += 1;
+    }
+    _ = try dev.submitBatch(&.{ codegenDispatch(dev, &partial, &ids), codegenDispatch(dev, &combine, &.{ out, scratch }) });
+    var result: f32 = undefined;
+    try dev.download(out, 0, std.mem.asBytes(&result));
+    try testing.expectEqual(@as(f32, 3), result);
+}
+
+test "Wave 2 CodegenSpec dispatches Wave 1 kernels through CPU HAL" {
+    const dev = try @import("hal/cpu.zig").init(testing.allocator, host.clock);
+    defer dev.deinit();
+    try checkCodegenSuite(dev);
+    try testing.expectError(error.InvalidShape, compileCodegen(testing.allocator, dev, try dev.queryCaps(), .{ .scan_linear = .{ .steps = 1, .channels = 1, .state_width = 257 } }));
+}
+
+test "Wave 2 CodegenSpec dispatches Wave 1 kernels through Metal HAL" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const dev = @import("hal/metal.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
+    defer dev.deinit();
+    try checkCodegenSuite(dev);
+}
+
+test "Wave 2 CodegenSpec dispatches Wave 1 kernels through Vulkan HAL" {
+    const dev = @import("hal/vulkan.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
+    defer dev.deinit();
+    try checkCodegenSuite(dev);
+}
+
+test "Wave 2 CodegenSpec validates binding budget, tiled codec bytes, and GPU launch caps" {
+    var mv: msl.CodegenSpec = .{ .matvec_quant = .{ .codec_id = .exl3_mul1_r8, .k = 16, .n = 32 } };
+    try testing.expectEqual([8]usize{ 128, 64, 256, 0, 0, 0, 0, 0 }, try codegenBindingBytes(mv));
+    try testing.expectEqual([8]usize{ 2048, 256, 0, 0, 0, 0, 0, 0 }, try codegenBindingBytes(.{ .tensor = .{ .decode = .{ .codec_id = .exl3_mul1_r8, .width = 16, .rows = 32 } } }));
+    for (0..5) |i| try mv.matvec_quant.epilogue.append(.{ .add_bias = @intCast(i) });
+    try testing.expectError(error.TooManyBindings, codegenBindingBytes(mv));
+    try testing.expectError(error.InvalidShape, codegenBindingBytes(.{ .sdpa = .{ .head_dim = 1, .q_heads = 1, .kv_heads = 1, .tokens = 3, .splits = 4, .pass = .partial } }));
+
+    const ortho: msl.CodegenSpec = .{ .orth_transform = .{ .kind = .had128, .rows = 2 } };
+    for ([_]caps.BackendKind{ .metal, .vulkan }, [_]u32{ 512, 1024 }) |backend, shared| {
+        var limited = testCaps(backend);
+        limited.max_workgroup_threads.value = 127;
+        try testing.expectError(error.InvalidLaunch, codegenGpuLaunch(backend, limited, ortho));
+        limited.max_workgroup_threads.value = 128;
+        limited.shared_mem_bytes.value = shared - 1;
+        try testing.expectError(error.InvalidLaunch, codegenGpuLaunch(backend, limited, ortho));
+        limited.shared_mem_bytes.value = shared;
+        try testing.expectEqual([3]u32{ 128, 1, 1 }, (try codegenGpuLaunch(backend, limited, ortho)).block);
+    }
+}
+
 // A deterministic timing seam around the real HAL allocation/callback ABI.
 // This also injects both a GPU output that never writes and deadline expiry in
 // an optional dispatch. A real Metal run exercises the actual emitted shaders.
@@ -1754,8 +2341,10 @@ const SdpaSpv = struct {
         extract = 81,
         copy = 83,
         convert_u_to_f = 112,
+        bitcast = 124,
         iadd = 128,
         fadd = 129,
+        isub = 130,
         fsub = 131,
         imul = 132,
         fmul = 133,
@@ -1768,6 +2357,7 @@ const SdpaSpv = struct {
         equal = 170,
         not_equal = 171,
         ult = 176,
+        ford_greater = 186,
         shr = 194,
         shl = 196,
         bit_or = 197,
@@ -1784,9 +2374,9 @@ const SdpaSpv = struct {
         ret = 253,
         subgroup_fadd = 350,
     };
-    const Ext = enum(u32) { exp = 27, max = 40, fma = 50, unpack_half2 = 62 };
+    const Ext = enum(u32) { exp = 27, inverse_sqrt = 32, max = 40, fma = 50, unpack_half2 = 62 };
     const Section = enum { preamble, annotations, types, code };
-    const Storage = enum(u32) { input = 1, workgroup = 4, push = 9, buffer = 12 };
+    const Storage = enum(u32) { input = 1, workgroup = 4, function = 7, push = 9, buffer = 12 };
     const Array = struct { id: Id, scalar: Id, ptr: Id, storage: Storage };
     const Loop = struct { header: Id, step: Id, end: Id, i: Id, next: Id };
     const Carry = struct { value: Id, next: Id };
@@ -1995,6 +2585,20 @@ const SdpaShader = struct {
     qb: SdpaSpv.Id,
     kvb: SdpaSpv.Id,
     p: msl.Sdpa,
+    spill: ?struct { begin: SdpaSpv.Id, dst: SdpaSpv.Id } = null,
+
+    fn partition(s: SdpaShader, b: *SdpaSpv, head: SdpaSpv.Id, split: SdpaSpv.Id, splits: u32) !SdpaShader {
+        const tile = VulkanSdpaPlan.tile;
+        const balanced = try b.imm(.imul, try b.imm(.udiv, try b.imm(.iadd, s.keys, splits * tile - 1), splits * tile), tile);
+        const min_span = try b.u(32);
+        const span = try b.select(b.u32_t, try b.cmp(.ult, balanced, min_span), min_span, balanced);
+        const begin = try b.ui(.imul, split, span);
+        var result = s;
+        result.keys = try b.minU(s.keys, try b.ui(.iadd, begin, span));
+        const pair = try b.ui(.iadd, try b.imm(.imul, head, splits), split);
+        result.spill = .{ .begin = begin, .dst = try b.imm(.imul, pair, s.p.head_dim + 2) };
+        return result;
+    }
 
     fn tokenBase(s: SdpaShader, b: *SdpaSpv, token: SdpaSpv.Id) !SdpaSpv.Id {
         return b.ui(.iadd, s.kvb, try b.imm(.imul, token, s.p.kv_heads * s.p.head_dim));
@@ -2023,7 +2627,8 @@ const SdpaShader = struct {
         var initial: [state.len]SdpaSpv.Id = @splat(zero);
         initial[0] = neg_inf;
         const active = state[0 .. 2 + chunks];
-        const tiles = try b.loopBegin(try b.imm(.imul, subgroup, tile), s.keys, initial[0..active.len], active);
+        const start = if (s.spill) |part| part.begin else try b.imm(.imul, subgroup, tile);
+        const tiles = try b.loopBegin(start, s.keys, initial[0..active.len], active);
         var bases: [tile]SdpaSpv.Id = undefined;
         var scores: [tile]SdpaSpv.Id = undefined;
         var top = state[0].value;
@@ -2064,7 +2669,16 @@ const SdpaShader = struct {
             }
             dst.* = sum;
         }
-        try b.loopEnd(tiles, partitions * tile, active, next[0..active.len]);
+        try b.loopEnd(tiles, if (s.spill == null) partitions * tile else tile, active, next[0..active.len]);
+        if (s.spill) |part| {
+            for (lane_dims[0..chunks], active[2..]) |d, acc|
+                try b.write(s.out, try b.ui(.iadd, part.dst, d), acc.value);
+            const leader = try b.ifBegin(try b.cmp(.equal, lane, try b.u(0)));
+            try b.write(s.out, try b.imm(.iadd, part.dst, dim), state[0].value);
+            try b.write(s.out, try b.imm(.iadd, part.dst, dim + 1), state[1].value);
+            try b.ifEnd(leader);
+            return;
+        }
 
         // Publish the independent states, then merge with a second max shift.
         // Only one workgroup barrier, irrespective of context length.
@@ -2112,11 +2726,13 @@ const SdpaShader = struct {
         const first = try b.u(0);
         const f0 = try b.f(0);
         const dim = try b.u(s.p.head_dim);
+        const dst_base = if (s.spill) |part| part.dst else s.qb;
         const clear = try b.loopBegin(first, dim, &.{}, &.{});
-        try b.write(s.out, try b.ui(.iadd, s.qb, clear.i), f0);
+        try b.write(s.out, try b.ui(.iadd, dst_base, clear.i), f0);
         try b.loopEnd(clear, 1, &.{}, &.{});
         var state: [2]SdpaSpv.Carry = undefined;
-        const keys = try b.loopBegin(first, s.keys, &.{ try b.f(-std.math.inf(f32)), f0 }, &state);
+        const begin = if (s.spill) |part| part.begin else first;
+        const keys = try b.loopBegin(begin, s.keys, &.{ try b.f(-std.math.inf(f32)), f0 }, &state);
         const base = try s.tokenBase(b, keys.i);
         var dot: [1]SdpaSpv.Carry = undefined;
         const d = try b.loopBegin(first, dim, &.{f0}, &dot);
@@ -2128,12 +2744,17 @@ const SdpaShader = struct {
         const old = try b.xf(.exp, &.{try b.fp(.fsub, state[0].value, top)});
         const w = try b.xf(.exp, &.{try b.fp(.fsub, score, top)});
         const accum = try b.loopBegin(first, dim, &.{}, &.{});
-        const dst = try b.ui(.iadd, s.qb, accum.i);
+        const dst = try b.ui(.iadd, dst_base, accum.i);
         const a = try b.fp(.fmul, old, try b.read(s.out, dst));
         const v = try b.read(s.v, try b.ui(.iadd, base, accum.i));
         try b.write(s.out, dst, try b.xf(.fma, &.{ w, v, a }));
         try b.loopEnd(accum, 1, &.{}, &.{});
         try b.loopEnd(keys, 1, &state, &.{ top, try b.xf(.fma, &.{ state[1].value, old, w }) });
+        if (s.spill) |part| {
+            try b.write(s.out, try b.imm(.iadd, part.dst, s.p.head_dim), state[0].value);
+            try b.write(s.out, try b.imm(.iadd, part.dst, s.p.head_dim + 1), state[1].value);
+            return;
+        }
         const normalize = try b.loopBegin(first, dim, &.{}, &.{});
         const elem = try b.ui(.iadd, s.qb, normalize.i);
         const den = if (s.p.runtime_visible)
@@ -2146,6 +2767,12 @@ const SdpaShader = struct {
 };
 
 fn vulkanSdpaWords(a: Alloc, p: msl.Sdpa, plan: VulkanSdpaPlan) ![]u32 {
+    return vulkanSdpaWordsSplit(a, p, plan, 1);
+}
+
+fn vulkanSdpaWordsSplit(a: Alloc, p: msl.Sdpa, plan: VulkanSdpaPlan, workgroups: u32) ![]u32 {
+    const partitions = plan.partitions();
+    const splits = workgroups * partitions;
     var b: SdpaSpv = .{ .a = a };
     defer b.deinit();
     for ([_]u32{ 1, 61, 63 }) |cap| try b.ins(.preamble, .capability, &.{cap}, &.{}); // Shader, GroupNonUniform, GroupNonUniformArithmetic
@@ -2170,6 +2797,7 @@ fn vulkanSdpaWords(a: Alloc, p: msl.Sdpa, plan: VulkanSdpaPlan) ![]u32 {
     try b.label(b.id());
     const workgroup = try b.result(.load, vec3_t, &.{group_var});
     const head = try b.result(.extract, b.u32_t, &.{ workgroup, 0 });
+    const first_split = if (workgroups > 1) try b.imm(.imul, try b.result(.extract, b.u32_t, &.{ workgroup, 1 }), partitions) else undefined;
     const local = try b.result(.load, b.u32_t, &.{local_var});
     const count = try b.result(.load, b.u32_t, &.{count_var});
     const subgroup = try b.result(.load, b.u32_t, &.{sg_var});
@@ -2191,17 +2819,241 @@ fn vulkanSdpaWords(a: Alloc, p: msl.Sdpa, plan: VulkanSdpaPlan) ![]u32 {
         .qb = try b.imm(.imul, head, p.head_dim),
         .kvb = try b.imm(.imul, try b.imm(.udiv, head, p.q_heads / p.kv_heads), p.head_dim),
     };
-    const full = try b.ifBegin(try b.cmp(.equal, count, try b.u(plan.partitions())));
-    try shader.fast(&b, plan, lane, subgroup, local);
+    const full = try b.ifBegin(try b.cmp(.equal, count, try b.u(partitions)));
+    const fast = if (workgroups > 1) try shader.partition(&b, head, try b.ui(.iadd, first_split, subgroup), splits) else shader;
+    try fast.fast(&b, plan, lane, subgroup, local);
     try b.ifEnd(full);
     const partial = try b.ifBegin(try b.cmp(
         .logical_and,
         try b.cmp(.equal, local, try b.u(0)),
-        try b.cmp(.not_equal, count, try b.u(plan.partitions())),
+        try b.cmp(.not_equal, count, try b.u(partitions)),
     ));
-    try shader.scalar(&b);
+    if (workgroups > 1) {
+        const loop = try b.loopBegin(try b.u(0), try b.u(partitions), &.{}, &.{});
+        const slow = try shader.partition(&b, head, try b.ui(.iadd, first_split, loop.i), splits);
+        try slow.scalar(&b);
+        try b.loopEnd(loop, 1, &.{}, &.{});
+    } else try shader.scalar(&b);
     try b.ifEnd(partial);
     return b.finish();
+}
+
+fn vulkanAttentionCombineWords(a: Alloc, p: msl.Attention, local: u32) ![]u32 {
+    var b: SdpaSpv = .{ .a = a };
+    defer b.deinit();
+    try b.ins(.preamble, .capability, &.{1}, &.{});
+    b.ext = b.id();
+    try b.ins(.preamble, .ext_import, &.{b.ext}, &SdpaSpv.stringWords("GLSL.std.450"));
+    try b.ins(.preamble, .memory_model, &.{ 0, 1 }, &.{});
+    const void_t = try b.typ(.type_void, &.{});
+    b.bool_t = try b.typ(.type_bool, &.{});
+    b.u32_t = try b.typ(.type_int, &.{ 32, 0 });
+    b.f32_t = try b.typ(.type_float, &.{32});
+    const vec3_t = try b.typ(.type_vector, &.{ b.u32_t, 3 });
+    const fn_t = try b.typ(.type_function, &.{void_t});
+    const group_var = try b.builtinVar(vec3_t, 26);
+    const local_var = try b.builtinVar(b.u32_t, 29);
+    const main = b.id();
+    try b.ins(.preamble, .entry_point, &(.{ 5, main } ++ SdpaSpv.stringWords(spirv.entry_point)), &.{ group_var, local_var });
+    try b.ins(.preamble, .execution_mode, &.{ main, 17, local, 1, 1 }, &.{});
+    try b.code(.function, &.{ void_t, main, 0, fn_t });
+    try b.label(b.id());
+    const qh = try b.result(.extract, b.u32_t, &.{ try b.result(.load, vec3_t, &.{group_var}), 0 });
+    const lane = try b.result(.load, b.u32_t, &.{local_var});
+    const out = try b.buffer(b.f32_t, 0);
+    const parts = try b.buffer(b.f32_t, 1);
+    const tile = try b.shared(p.splits * 2 + 1);
+    const zero = try b.f(0);
+    const neg_inf = try b.f(-std.math.inf(f32));
+    const stride = p.head_dim + 2;
+    const base = try b.imm(.imul, qh, p.splits * stride);
+    const part = try b.ui(.iadd, base, try b.imm(.imul, lane, stride));
+    const local_den = try b.read(parts, try b.imm(.iadd, part, p.head_dim + 1));
+    const valid = try b.cmp(.ford_greater, local_den, zero);
+    const top = try b.select(b.f32_t, valid, try b.read(parts, try b.imm(.iadd, part, p.head_dim)), neg_inf);
+    try b.write(tile, lane, top);
+    const wg = try b.u(2);
+    const barrier = .{ wg, wg, try b.u(0x108) }; // AcquireRelease | WorkgroupMemory
+    try b.code(.barrier, &barrier);
+    const leader = try b.ifBegin(try b.cmp(.equal, lane, try b.u(0)));
+    var max: [1]SdpaSpv.Carry = undefined;
+    const tops = try b.loopBegin(try b.u(0), try b.u(p.splits), &.{neg_inf}, &max);
+    try b.loopEnd(tops, 1, &max, &.{try b.xf(.max, &.{ max[0].value, try b.read(tile, tops.i) })});
+    try b.write(tile, try b.u(2 * p.splits), max[0].value);
+    try b.ifEnd(leader);
+    try b.code(.barrier, &barrier);
+    const delta = try b.fp(.fsub, top, try b.read(tile, try b.u(2 * p.splits)));
+    const alpha = try b.select(b.f32_t, valid, try b.xf(.exp, &.{delta}), zero);
+    try b.write(tile, lane, alpha);
+    try b.write(tile, try b.imm(.iadd, lane, p.splits), try b.fp(.fmul, alpha, local_den));
+    try b.code(.barrier, &barrier);
+    const columns = try b.loopBegin(lane, try b.u(p.head_dim), &.{}, &.{});
+    var sums: [2]SdpaSpv.Carry = undefined;
+    const merge = try b.loopBegin(try b.u(0), try b.u(p.splits), &.{ zero, zero }, &sums);
+    const src = try b.ui(.iadd, try b.ui(.iadd, base, try b.imm(.imul, merge.i, stride)), columns.i);
+    const scaled = try b.xf(.fma, &.{ try b.read(parts, src), try b.read(tile, merge.i), sums[0].value });
+    const total = try b.fp(.fadd, sums[1].value, try b.read(tile, try b.imm(.iadd, merge.i, p.splits)));
+    try b.loopEnd(merge, 1, &sums, &.{ scaled, total });
+    const out_i = try b.ui(.iadd, try b.imm(.imul, qh, p.head_dim), columns.i);
+    const live = try b.cmp(.ford_greater, sums[1].value, zero);
+    const den = try b.select(b.f32_t, live, sums[1].value, try b.f(1));
+    try b.write(out, out_i, try b.fp(.fdiv, sums[0].value, den));
+    try b.loopEnd(columns, local, &.{}, &.{});
+    return b.finish();
+}
+
+fn vulkanRsqrtWords(a: Alloc, count: u32, launch: hal.LaunchConfig) ![]u32 {
+    var b: SdpaSpv = .{ .a = a };
+    defer b.deinit();
+    try b.ins(.preamble, .capability, &.{1}, &.{});
+    b.ext = b.id();
+    try b.ins(.preamble, .ext_import, &.{b.ext}, &SdpaSpv.stringWords("GLSL.std.450"));
+    try b.ins(.preamble, .memory_model, &.{ 0, 1 }, &.{});
+    const void_t = try b.typ(.type_void, &.{});
+    b.bool_t = try b.typ(.type_bool, &.{});
+    b.u32_t = try b.typ(.type_int, &.{ 32, 0 });
+    b.f32_t = try b.typ(.type_float, &.{32});
+    const vec3_t = try b.typ(.type_vector, &.{ b.u32_t, 3 });
+    const fn_t = try b.typ(.type_function, &.{void_t});
+    const global = try b.builtinVar(vec3_t, 28); // GlobalInvocationId
+    const main = b.id();
+    try b.ins(.preamble, .entry_point, &(.{ 5, main } ++ SdpaSpv.stringWords(spirv.entry_point)), &.{global});
+    try b.ins(.preamble, .execution_mode, &.{ main, 17 }, &launch.block);
+    try b.code(.function, &.{ void_t, main, 0, fn_t });
+    try b.label(b.id());
+    const gid = try b.result(.load, vec3_t, &.{global});
+    const column = try b.result(.extract, b.u32_t, &.{ gid, 0 });
+    const i = if (launch.grid[1] == 1) column else try b.ui(.iadd, column, try b.imm(.imul, try b.result(.extract, b.u32_t, &.{ gid, 1 }), launch.grid[0] * launch.block[0]));
+    const live = try b.ifBegin(try b.cmp(.ult, i, try b.u(count)));
+    const out = try b.buffer(b.f32_t, 0);
+    const x = try b.read(try b.buffer(b.f32_t, 1), i);
+    const bits = try b.result(.bitcast, b.u32_t, &.{x});
+    const normal = try b.cmp(.logical_and, try b.cmp(.ult, try b.u(0x007fffff), bits), try b.cmp(.ult, bits, try b.u(0x7f800000)));
+    const negative_x = try b.result(.bitcast, b.f32_t, &.{try b.imm(.bit_xor, bits, 0x80000000)});
+    var y = try b.result(.bitcast, b.f32_t, &.{try b.ui(.isub, try b.u(rsqrt_seed), try b.imm(.shr, bits, 1))});
+    for (0..rsqrt_iterations) |_| {
+        const err = try b.xf(.fma, &.{ try b.fp(.fmul, negative_x, y), y, try b.f(1) });
+        y = try b.xf(.fma, &.{ try b.fp(.fmul, try b.f(0.5), y), err, y });
+    }
+    try b.write(out, i, try b.select(b.f32_t, normal, y, try b.xf(.inverse_sqrt, &.{x})));
+    try b.ifEnd(live);
+    return b.finish();
+}
+
+fn factorizedScanWords(a: Alloc, p: FactorizedScan, local: u32) ![]u32 {
+    var b: SdpaSpv = .{ .a = a };
+    defer b.deinit();
+    try b.ins(.preamble, .capability, &.{1}, &.{});
+    b.ext = b.id();
+    try b.ins(.preamble, .ext_import, &.{b.ext}, &SdpaSpv.stringWords("GLSL.std.450"));
+    try b.ins(.preamble, .memory_model, &.{ 0, 1 }, &.{});
+    const void_t = try b.typ(.type_void, &.{});
+    b.bool_t = try b.typ(.type_bool, &.{});
+    b.u32_t = try b.typ(.type_int, &.{ 32, 0 });
+    b.f32_t = try b.typ(.type_float, &.{32});
+    const vec3_t = try b.typ(.type_vector, &.{ b.u32_t, 3 });
+    const fn_t = try b.typ(.type_function, &.{void_t});
+    const global = try b.builtinVar(vec3_t, 28); // GlobalInvocationId
+    const main = b.id();
+    try b.ins(.preamble, .entry_point, &(.{ 5, main } ++ SdpaSpv.stringWords(spirv.entry_point)), &.{global});
+    try b.ins(.preamble, .execution_mode, &.{ main, 17, local, 1, 1 }, &.{});
+    try b.code(.function, &.{ void_t, main, 0, fn_t });
+    try b.label(b.id());
+    const state_ty = try b.typ(.type_array, &.{ b.f32_t, try b.u(p.state) });
+    const state_id = b.id();
+    try b.code(.variable, &.{ try b.pointer(.function, state_ty), state_id, @backingInt(SdpaSpv.Storage.function) });
+    const state: SdpaSpv.Array = .{ .id = state_id, .scalar = b.f32_t, .ptr = try b.pointer(.function, b.f32_t), .storage = .function };
+    var f: [7]SdpaSpv.Array = undefined;
+    for (&f, 0..) |*buf, i| buf.* = try b.buffer(b.f32_t, @intCast(i));
+    const ch = try b.result(.extract, b.u32_t, &.{ try b.result(.load, vec3_t, &.{global}), 0 });
+    const channels = p.heads * p.head_dim;
+    const live = try b.ifBegin(try b.cmp(.ult, ch, try b.u(channels)));
+    const h = try b.imm(.udiv, ch, p.head_dim);
+    const g = try b.imm(.udiv, h, p.heads / p.groups);
+    const zero = try b.u(0);
+    const end = try b.u(p.state);
+    const init = try b.loopBegin(zero, end, &.{}, &.{});
+    try b.write(state, init.i, try b.f(0));
+    try b.loopEnd(init, 1, &.{}, &.{});
+    const time = try b.loopBegin(zero, try b.u(p.steps), &.{}, &.{});
+    const t = if (p.reverse) try b.ui(.isub, try b.u(p.steps - 1), time.i) else time.i;
+    const th = try b.ui(.iadd, try b.imm(.imul, t, p.heads), h);
+    const cell = try b.ui(.iadd, try b.imm(.imul, t, channels), ch);
+    const base = try b.imm(.imul, try b.ui(.iadd, try b.imm(.imul, t, p.groups), g), p.state);
+    const x = try b.read(f[1], cell);
+    const decay = try b.read(f[2], th);
+    const drive = try b.fp(.fmul, try b.read(f[3], th), x);
+    var acc: [1]SdpaSpv.Carry = undefined;
+    const width = try b.loopBegin(zero, end, &.{try b.fp(.fmul, try b.read(f[6], h), x)}, &acc);
+    const j = try b.ui(.iadd, base, width.i);
+    const s = try b.xf(.fma, &.{ decay, try b.read(state, width.i), try b.fp(.fmul, drive, try b.read(f[4], j)) });
+    try b.write(state, width.i, s);
+    try b.loopEnd(width, 1, &acc, &.{try b.xf(.fma, &.{ s, try b.read(f[5], j), acc[0].value })});
+    try b.write(f[0], cell, acc[0].value);
+    try b.loopEnd(time, 1, &.{}, &.{});
+    try b.ifEnd(live);
+    return b.finish();
+}
+
+fn checkPositionSplit(dev: hal.Device) !void {
+    const a = testing.allocator;
+    const c = try dev.queryCaps();
+    const p: msl.Sdpa = .{ .tokens = 2053, .head_dim = 64, .q_heads = 4, .kv_heads = 2, .position_slot = true };
+    const plan = splitDecodePlan(p, c) orelse return error.SkipZigTest;
+    const item = try compileSplitDecode(a, dev, c, p, plan);
+    defer dev.destroyKernel(item.partial);
+    defer dev.destroyKernel(item.combine.id);
+    const sizes = try codegenBindingBytes(.{ .sdpa_decode = p });
+    const query = try a.alloc(f32, sizes[1] / 4);
+    defer a.free(query);
+    const k = try a.alloc(f32, sizes[2] / 4);
+    defer a.free(k);
+    const v = try a.alloc(f32, sizes[3] / 4);
+    defer a.free(v);
+    for (query, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 23)) / 16 - 0.5;
+    for (k, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 37)) / 64 - 0.25;
+    for (v, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 71)) / 32 - 1;
+    const qbuf = try allocCodegenTestBuffer(dev, sizes[1], std.mem.sliceAsBytes(query));
+    defer dev.freeBuffer(qbuf);
+    const kbuf = try allocCodegenTestBuffer(dev, sizes[2], std.mem.sliceAsBytes(k));
+    defer dev.freeBuffer(kbuf);
+    const vbuf = try allocCodegenTestBuffer(dev, sizes[3], std.mem.sliceAsBytes(v));
+    defer dev.freeBuffer(vbuf);
+    const pos = try allocCodegenTestBuffer(dev, 4, null);
+    defer dev.freeBuffer(pos);
+    const part = try allocCodegenTestBuffer(dev, try plan.scratchBytes(), null);
+    defer dev.freeBuffer(part);
+    const out = try allocCodegenTestBuffer(dev, sizes[0], null);
+    defer dev.freeBuffer(out);
+    const ds = [_]hal.DispatchDesc{
+        .{ .kernel = item.partial, .launch = item.partial_launch, .buffers = &.{ part, qbuf, kbuf, vbuf, pos } },
+        codegenDispatch(dev, &item.combine, &.{ out, part }),
+    };
+    const batch = (try dev.prepareBatch(&ds)) orelse return error.MissingPreparedBatch;
+    defer dev.destroyPrepared(batch);
+    var expected: [p.head_dim * p.q_heads]f32 = undefined;
+    var actual: @TypeOf(expected) = undefined;
+    // Reuse the same batch across changing causal bounds, empty partitions,
+    // a non-multiple-of-four tail, and a reset to a short prefix.
+    for ([_]u32{ 0, 98, 1024, p.tokens - 1, 3 }) |position| {
+        try dev.upload(pos, 0, std.mem.asBytes(&position));
+        _ = try dev.submitPrepared(batch);
+        try dev.download(out, 0, std.mem.asBytes(&actual));
+        try cpu.run(.{ .sdpa_decode = p }, .{ .out = &expected, .input = query, .rhs = k, .values = v, .indices = &.{position} });
+        for (expected, actual) |x, y| try testing.expectApproxEqAbs(x, y, 3e-5);
+    }
+}
+
+test "position-backed two-pass Metal attention replays with live causal bounds" {
+    const dev = @import("hal/metal.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
+    defer dev.deinit();
+    try checkPositionSplit(dev);
+}
+
+test "position-backed two-pass Vulkan attention replays with live causal bounds" {
+    const dev = @import("hal/vulkan.zig").init(testing.allocator, host.clock) catch return error.SkipZigTest;
+    defer dev.deinit();
+    try checkPositionSplit(dev);
 }
 
 test "Vulkan tiled SDPA keeps short workloads and unsupported devices on the generic path" {

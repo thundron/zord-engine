@@ -12,12 +12,13 @@ const usage =
     \\  plan | compile MODEL      Print an in-memory compilation summary; no artifact file.
     \\  tune MODEL                Set up a session and report measured tuning statistics.
     \\  run-onnx MODEL            Execute a static ONNX graph and print first output's top 5.
-    \\  run-gguf MODEL            Greedy, single-token GGUF decode; prints generated IDs.
-    \\  run | bench MODEL         Select the decode or static-graph runner from the source.
+    \\  run-gguf MODEL            Greedy GGUF prefill and decode; prints generated IDs.
+    \\  run | bench MODEL         Select GGUF decode, Safetensors prefix replay, or static graph.
     \\
     \\Options:
     \\  --backend auto|metal|vulkan|cpu  Default auto (not used by inspect).
     \\  --context N                     Compile-time context capacity (except probe/inspect).
+    \\  --attention auto|single          GGUF: allow two-pass Split-K, or use one workgroup per head.
     \\  --budget-s N                     Tuning budget (0..120, tune: 60, run/bench: 0).
     \\  --cache FILE                     Load and atomically replace a verdict snapshot.
     \\  --runs N --warmup N              Runs: 1/0 warmups; bench: 3/1. Warmups excluded.
@@ -28,14 +29,25 @@ const usage =
     \\                                   order. Integer/bool inputs are zero. Same input each run.
     \\                                   For one symbolic rank-4 ONNX input, unset extents
     \\                                   default to NCHW [1,3,224,224].
-    \\  --prompt-ids ID,ID,...           GGUF prompt (default 0); no tokenizer or EOS handling.
-    \\  --max-tokens N                    GGUF generated IDs (default 1; alias --decode-tokens).
-    \\                                   pp counts prompt steps; tg counts subsequent decode
-    \\                                   steps, excluding the first ID produced by prefill.
+    \\  --prompt-ids ID,ID,...           GGUF or structural Safetensors prompt (default 0).
+    \\  --max-tokens N                    Greedy IDs (default 1; alias --decode-tokens).
+    \\                                   No tokenizer or EOS handling. GGUF pp counts prompt
+    \\                                   rows; tg counts steps after the first generated ID.
+    \\                                   GGUF timing includes reading the on-device greedy ID,
+    \\                                   not the optional final full-logit dump.
+    \\                                   Safetensors replays the causal full-prefix graph once
+    \\                                   per ID, processing all prompt size + N - 1 rows each
+    \\                                   time (subject to --context), including unused padding.
+    \\                                   pp is first replay latency; tg is later replay throughput.
+    \\                                   Wall time includes token upload, execution, full logits
+    \\                                   download and greedy selection. Position IDs, if required,
+    \\                                   are uploaded once before timing. --logits-out writes only
+    \\                                   the final vocabulary row.
     \\
 ;
 
 const Backend = enum { auto, metal, vulkan, cpu };
+const Attention = enum { auto, single };
 const Command = enum {
     probe,
     inspect,
@@ -60,6 +72,7 @@ const Options = struct {
         model,
         backend,
         context,
+        attention,
         @"budget-s",
         cache,
         runs,
@@ -73,6 +86,7 @@ const Options = struct {
     model: ?[]const u8 = null,
     backend: Backend = .auto,
     context: ?u32 = null,
+    attention: ?Attention = null,
     budget_s: u32,
     cache: ?[]const u8 = null,
     runs: u32,
@@ -108,7 +122,7 @@ const Options = struct {
                 .@"budget-s", .cache => cmd == .tune or cmd.runs(),
                 .runs, .warmup, .@"logits-out" => cmd.runs(),
                 .seed => cmd.runs() and cmd != .@"run-gguf",
-                .@"prompt-ids", .@"max-tokens" => cmd.runs() and cmd != .@"run-onnx",
+                .@"prompt-ids", .@"max-tokens", .attention => cmd.runs() and cmd != .@"run-onnx",
             };
             if (!allowed or seen.contains(key)) return error.InvalidArguments;
             seen.insert(key);
@@ -120,6 +134,7 @@ const Options = struct {
                 .model => opt.model = val,
                 .backend => opt.backend = std.meta.stringToEnum(Backend, val) orelse return error.InvalidArguments,
                 .context => opt.context = try nonzero(u32, val),
+                .attention => opt.attention = std.meta.stringToEnum(Attention, val) orelse return error.InvalidArguments,
                 .@"budget-s" => {
                     opt.budget_s = try decimal(u32, val);
                     if (opt.budget_s > 120) return error.InvalidArguments;
@@ -197,15 +212,15 @@ fn execute(init: std.process.Init, out: *Writer) !void {
     if (opt.logits_out) |path| try protectSource(a, init.io, opt.model.?, src.paths, path);
     if (cmd == .@"run-onnx" and src.format != .onnx) return error.ExpectedOnnx;
     if (cmd == .@"run-gguf" and (src.format != .gguf or src.decode == null)) return error.ExpectedGgufDecode;
+    const prefix = if (cmd.runs() and src.format == .safetensors) try PrefixGraph.fromSource(&src) else null;
+    const vocab: ?u32 = if (prefix) |graph| graph.vocab else if (cmd.runs() and src.decode != null) src.decode.?.vocab else null;
     if (cmd.runs()) {
-        if (src.decode != null and opt.seed != null) return error.InvalidArguments;
-        if (src.decode == null and (opt.prompt_ids != null or opt.max_tokens != null)) return error.InvalidArguments;
+        if (vocab != null and opt.seed != null) return error.InvalidArguments;
+        if (vocab == null and (opt.prompt_ids != null or opt.max_tokens != null)) return error.InvalidArguments;
+        if (opt.attention != null and src.decode == null) return error.InvalidArguments;
     }
 
-    const prompt = if (cmd.runs() and src.decode != null)
-        try parsePrompt(a, opt.prompt_ids orelse "0", src.decode.?.vocab)
-    else
-        &.{};
+    const prompt = if (vocab) |n| try parsePrompt(a, opt.prompt_ids orelse "0", n) else &.{};
     defer if (prompt.len != 0) a.free(prompt);
     const tokens = opt.max_tokens orelse 1;
     var capacity = opt.context orelse 256;
@@ -219,11 +234,15 @@ fn execute(init: std.process.Init, out: *Writer) !void {
         if (capacity == 0 or capacity > limit or capacity < required) return error.ContextExceeded;
     }
 
+    const sequence = if (prefix != null) try prefixLength(prompt.len, tokens, opt.context) else null;
+    if (sequence) |n| capacity = opt.context orelse n;
+    const compile_options: v2.compiler.Options = .{ .context = capacity, .sequence = sequence };
+
     const dev = try openDevice(a, opt.backend);
     defer dev.deinit();
     const caps = try dev.queryCaps();
     const compile_start = nowNs();
-    var program = try v2.compiler.compile(a, &src.graph, caps, .{ .context = capacity });
+    var program = try v2.compiler.compile(a, &src.graph, caps, compile_options);
     defer program.deinit();
     const compile_ns = nowNs() -| compile_start;
     if (cmd == .plan or cmd == .compile) {
@@ -257,7 +276,11 @@ fn execute(init: std.process.Init, out: *Writer) !void {
         var session = try v2.runtime.Session.init(a, dev, &program, &src, .{ .cache = &cache, .budget_s = opt.budget_s });
         defer session.deinit();
         try reportSetup(out, &session, nowNs() -| setup_start);
-        if (cmd.runs()) try runStatic(a, init.io, out, &session, &src.graph, opt);
+        if (prefix) |graph| {
+            try runPrefix(a, init.io, out, &session, graph, opt, prompt, tokens, sequence.?);
+        } else if (cmd.runs()) {
+            try runStatic(a, init.io, out, &session, &src.graph, opt);
+        }
     }
     if (opt.cache) |path| {
         const bytes = try cache.toBytes(a);
@@ -377,6 +400,47 @@ fn parsePrompt(a: Allocator, text: []const u8, vocab: u64) ![]u32 {
     return ids.toOwnedSlice(a);
 }
 
+const PrefixGraph = struct {
+    token: ValueId,
+    position: ?ValueId,
+    logits: ValueId,
+    vocab: u32,
+
+    fn fromSource(src: *const v2.source.Source) !PrefixGraph {
+        if (src.format != .safetensors or src.decode != null) return error.ExpectedStructuralSafetensors;
+        // The frontend supplies a causal graph with symbolic sequence axis 0;
+        // input order is token IDs followed by position IDs, when required.
+        const inputs = src.graph.graph_inputs.items;
+        const outputs = src.graph.graph_outputs.items;
+        if (inputs.len < 1 or inputs.len > 2 or outputs.len != 1) return error.ExpectedStructuralSafetensors;
+        const seq: v2.ir.Dim = .{ .symbolic = 0 };
+        const values = src.graph.values.items;
+        if (inputs.len == 2 and inputs[0] == inputs[1]) return error.InvalidPrefixInput;
+        for (inputs) |id| {
+            if (id >= values.len) return error.InvalidPrefixInput;
+            const desc = values[id];
+            if (desc.kind != .input or desc.dtype != .u32 or desc.shape.rank != 1 or !desc.shape.dims[0].eql(seq)) return error.InvalidPrefixInput;
+        }
+        if (outputs[0] >= values.len) return error.InvalidLogitsShape;
+        const desc = values[outputs[0]];
+        if (desc.dtype != .f32 or desc.shape.rank != 2 or !desc.shape.dims[0].eql(seq)) return error.InvalidLogitsShape;
+        const vocab = switch (desc.shape.dims[1]) {
+            .static => |n| std.math.cast(u32, n) orelse return error.InvalidLogitsShape,
+            .symbolic => return error.InvalidLogitsShape,
+        };
+        if (vocab == 0) return error.InvalidLogitsShape;
+        return .{ .token = inputs[0], .position = if (inputs.len == 2) inputs[1] else null, .logits = outputs[0], .vocab = vocab };
+    }
+};
+
+fn prefixLength(prompt_len: usize, tokens: u32, context: ?u32) !u32 {
+    if (prompt_len == 0 or tokens == 0) return error.InvalidArguments;
+    const len = std.math.cast(u32, prompt_len) orelse return error.ContextExceeded;
+    const required = std.math.add(u32, len, tokens - 1) catch return error.ContextExceeded;
+    if (context) |cap| if (required > cap) return error.ContextExceeded;
+    return required;
+}
+
 const Timing = struct {
     steps: u64 = 0,
     wall_ns: u128 = 0,
@@ -385,7 +449,11 @@ const Timing = struct {
     gpu_ns: u128 = 0,
 
     fn add(t: *Timing, measured: v2.device.SubmitTiming, wall_ns: u64) void {
-        t.steps += 1;
+        t.addRows(measured, wall_ns, 1);
+    }
+
+    fn addRows(t: *Timing, measured: v2.device.SubmitTiming, wall_ns: u64, rows: usize) void {
+        t.steps += rows;
         t.wall_ns += wall_ns;
         t.submit_host_ns += measured.host_ns;
         if (measured.gpu_ns != 0) {
@@ -538,6 +606,63 @@ fn argmax(values: []const f32) !u32 {
     return std.math.cast(u32, best orelse return error.AllLogitsNaN) orelse error.TokenOutsideVocabulary;
 }
 
+fn runPrefix(
+    a: Allocator,
+    io: Io,
+    out: *Writer,
+    session: *v2.runtime.Session,
+    graph: PrefixGraph,
+    opt: Options,
+    prompt: []const u32,
+    tokens: u32,
+    sequence: u32,
+) !void {
+    // Native targets are little-endian, matching the runtime buffer ABI.
+    const prefix = try a.alloc(u32, sequence);
+    defer a.free(prefix);
+    const generated = try a.alloc(u32, tokens);
+    defer a.free(generated);
+    const vocab: usize = graph.vocab;
+    const logits = try a.alloc(f32, try std.math.mul(usize, sequence, vocab));
+    defer a.free(logits);
+    if (graph.position) |id| {
+        const positions = try a.alloc(u32, sequence);
+        defer a.free(positions);
+        for (positions, 0..) |*pos, i| pos.* = @intCast(i);
+        try session.upload(id, std.mem.sliceAsBytes(positions));
+    }
+
+    var pp: Timing = .{};
+    var tg: Timing = .{};
+    const iterations = @as(u64, opt.warmup) + opt.runs;
+    var run: u64 = 0;
+    while (run < iterations) : (run += 1) {
+        @memcpy(prefix[0..prompt.len], prompt);
+        // Token 0 fills unused rows. Causality keeps them from affecting the
+        // current row; successive replays replace padding with generated IDs.
+        @memset(prefix[prompt.len..], 0);
+        const measured = run >= opt.warmup;
+        for (generated, prompt.len - 1..) |*next, row| {
+            const start = if (measured) nowNs() else 0;
+            try session.upload(graph.token, std.mem.sliceAsBytes(prefix));
+            const sample = try session.step();
+            try session.download(graph.logits, std.mem.sliceAsBytes(logits));
+            next.* = try argmax(logits[row * vocab ..][0..vocab]);
+            if (row + 1 < prefix.len) prefix[row + 1] = next.*;
+            if (measured) {
+                const phase = if (row == prompt.len - 1) &pp else &tg;
+                phase.add(sample, nowNs() -| start);
+            }
+        }
+    }
+    if (opt.logits_out) |path| try writeAtomic(io, path, std.mem.sliceAsBytes(logits[logits.len - vocab ..]));
+    try out.print("mode=full-prefix-replay sequence={d} prompt_tokens={d} runs={d} warmup={d}\nids:", .{ sequence, prompt.len, opt.runs, opt.warmup });
+    for (generated) |id| try out.print(" {d}", .{id});
+    try out.writeByte('\n');
+    try pp.print(out, "pp", false);
+    try tg.print(out, "tg", true);
+}
+
 fn runDecode(
     a: Allocator,
     io: Io,
@@ -551,16 +676,20 @@ fn runDecode(
     tokens: u32,
 ) !void {
     const decode = src.decode.?;
-    const logits = try Logits.init(a, src.graph.values.items[decode.logits]);
-    defer logits.deinit(a);
-    if (logits.values.len != decode.vocab) return error.InvalidLogitsShape;
     const generated = try a.alloc(u32, tokens);
     defer a.free(generated);
     var pp: Timing = .{};
     var tg: Timing = .{};
     // Reset only logical KV state between runs, not weights or kernel objects.
     const setup_start = nowNs();
-    var session = try v2.runtime.Session.init(a, dev, program, src, .{ .cache = cache, .budget_s = opt.budget_s });
+    const prefill_chunk: u8 = if (dev.kind() != .cpu and prompt.len > 8) 8 else 0;
+    var session = try v2.runtime.Session.init(a, dev, program, src, .{
+        .cache = cache,
+        .budget_s = opt.budget_s,
+        .prefill_chunk = prefill_chunk,
+        .greedy = true,
+        .split_decode = opt.attention != .single,
+    });
     defer session.deinit();
     try reportSetup(out, &session, nowNs() -| setup_start);
     const iterations = @as(u64, opt.warmup) + opt.runs;
@@ -570,31 +699,32 @@ fn runDecode(
         var ignored_pp: Timing = .{};
         var ignored_tg: Timing = .{};
         const measured = i >= opt.warmup;
-        try decodeOnce(&session, decode.token, decode.position, prompt, logits, generated, if (measured) &pp else &ignored_pp, if (measured) &tg else &ignored_tg);
+        try decodeOnce(&session, decode.token, decode.position, prompt, generated, if (measured) &pp else &ignored_pp, if (measured) &tg else &ignored_tg);
     }
-    if (opt.logits_out) |path| try logits.dump(io, path);
-    try out.print("runs={d} warmup={d}\nids:", .{ opt.runs, opt.warmup });
+    if (opt.logits_out) |path| {
+        const logits = try Logits.init(a, src.graph.values.items[decode.logits]);
+        defer logits.deinit(a);
+        try logits.download(&session);
+        try logits.dump(io, path);
+    }
+    try out.print("prompt_tokens={d} prefill_chunk={d} attention={s} runs={d} warmup={d}\nids:", .{
+        prompt.len, prefill_chunk, if (session.split_kernels.items.len == 0) "single" else "split-k", opt.runs, opt.warmup,
+    });
     for (generated) |id| try out.print(" {d}", .{id});
     try out.writeByte('\n');
     try pp.print(out, "pp", true);
     try tg.print(out, "tg", true);
 }
 
-fn decodeOnce(session: *v2.runtime.Session, token_id: ValueId, position_id: ValueId, prompt: []const u32, logits: Logits, generated: []u32, pp: *Timing, tg: *Timing) !void {
-    for (prompt, 0..) |token, position| {
-        const start = nowNs();
-        const sample = try decodeStep(session, token_id, position_id, token, @intCast(position));
-        if (position == prompt.len - 1) {
-            try logits.download(session);
-            generated[0] = try argmax(logits.values);
-        }
-        pp.add(sample, nowNs() -| start);
-    }
+fn decodeOnce(session: *v2.runtime.Session, token_id: ValueId, position_id: ValueId, prompt: []const u32, generated: []u32, pp: *Timing, tg: *Timing) !void {
+    const pp_start = nowNs();
+    const pp_sample = try session.prefill(prompt);
+    generated[0] = try session.greedyToken();
+    pp.addRows(pp_sample, nowNs() -| pp_start, prompt.len);
     for (generated[1..], 1..) |*next, i| {
         const start = nowNs();
         const sample = try decodeStep(session, token_id, position_id, generated[i - 1], @intCast(prompt.len + i - 1));
-        try logits.download(session);
-        next.* = try argmax(logits.values);
+        next.* = try session.greedyToken();
         tg.add(sample, nowNs() -| start);
     }
 }
@@ -639,4 +769,75 @@ test "prompt parsing enforces bounds and argmax breaks ties toward the lowest id
     try std.testing.expectEqualSlices(u32, &.{ 0, 2, 1 }, prompt);
     try std.testing.expectEqual(1, try argmax(&.{ std.math.nan(f32), 3, 3, 2 }));
     try std.testing.expectError(error.AllLogitsNaN, argmax(&.{std.math.nan(f32)}));
+}
+
+test "prefix length is exact even with a larger context" {
+    const t = std.testing;
+    try t.expectEqual(1, try prefixLength(1, 1, null));
+    try t.expectEqual(4, try prefixLength(2, 3, 32));
+    try t.expectError(error.ContextExceeded, prefixLength(2, 3, 3));
+    try t.expectError(error.ContextExceeded, prefixLength(std.math.maxInt(u32), 2, null));
+}
+
+test "prefix replay consumes prior IDs and writes only the final valid row" {
+    const t = std.testing;
+    const a = t.allocator;
+    var src: v2.source.Source = .{ .arena = .init(a), .graph = .init(a), .format = .safetensors };
+    defer src.deinit();
+    const g = &src.graph;
+    try t.expectError(error.ExpectedStructuralSafetensors, PrefixGraph.fromSource(&src));
+    var vector: v2.ir.Shape = .fromStatic(&.{1});
+    vector.dims[0] = .{ .symbolic = 0 };
+    var matrix: v2.ir.Shape = .fromStatic(&.{ 1, 3 });
+    matrix.dims[0] = vector.dims[0];
+    const token = try g.addValue(.{ .id = undefined, .kind = .input, .dtype = .u32, .shape = vector });
+    const position = try g.addValue(.{ .id = undefined, .kind = .input, .dtype = .u32, .shape = vector });
+    const embedding = try g.addValue(.{ .id = undefined, .kind = .constant, .dtype = .f32, .shape = .fromStatic(&.{ 3, 3 }) });
+    const bias = try g.addValue(.{ .id = undefined, .kind = .constant, .dtype = .f32, .shape = .fromStatic(&.{ 4, 3 }) });
+    const x = try g.addValue(.{ .id = undefined, .dtype = .f32, .shape = matrix });
+    const y = try g.addValue(.{ .id = undefined, .dtype = .f32, .shape = matrix });
+    const output = try g.addValue(.{ .id = undefined, .dtype = .f32, .shape = matrix });
+    _ = try g.addNode(.{ .gather = .{} }, &.{ embedding, token }, x);
+    _ = try g.addNode(.{ .gather = .{} }, &.{ bias, position }, y);
+    _ = try g.addNode(.{ .binary = .add }, &.{ x, y }, output);
+    try g.graph_inputs.append(a, token);
+    try g.graph_outputs.append(a, output);
+    try t.expectEqual(null, (try PrefixGraph.fromSource(&src)).position);
+    try g.graph_inputs.append(a, position);
+    g.values.items[position].dtype = .i32;
+    try t.expectError(error.InvalidPrefixInput, PrefixGraph.fromSource(&src));
+    g.values.items[position].dtype = .u32;
+    g.values.items[output].shape.dims[1] = .{ .static = 0 };
+    try t.expectError(error.InvalidLogitsShape, PrefixGraph.fromSource(&src));
+    g.values.items[output].shape = matrix;
+    const graph = try PrefixGraph.fromSource(&src);
+    src.bindings = &.{
+        .none,
+        .none,
+        .{ .inline_bytes = std.mem.sliceAsBytes(&[_]f32{ 3, 0, 0, 0, 0, 3, 0, 3, 0 }) },
+        .{ .inline_bytes = std.mem.sliceAsBytes(&[_]f32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0 }) },
+        .none,
+        .none,
+        .none,
+    };
+
+    const dev = try openDevice(a, .cpu);
+    defer dev.deinit();
+    var program = try v2.compiler.compile(a, g, try dev.queryCaps(), .{ .context = 32, .sequence = 4 });
+    defer program.deinit();
+    var session = try v2.runtime.Session.init(a, dev, &program, &src, .{});
+    defer session.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "logits.bin", .data = "" });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPathFile(t.io, "logits.bin", &buf)];
+    var out: Writer.Allocating = .init(a);
+    defer out.deinit();
+    try runPrefix(a, t.io, &out.writer, &session, graph, .{ .budget_s = 0, .runs = 2, .warmup = 1, .logits_out = path }, &.{ 0, 1 }, 3, 4);
+    try t.expect(std.mem.find(u8, out.written(), "\nids: 2 1 0\npp: steps=2 ") != null);
+    try t.expect(std.mem.find(u8, out.written(), "\ntg: steps=4 ") != null);
+    const dumped = try tmp.dir.readFileAlloc(t.io, "logits.bin", a, .limited(13));
+    defer a.free(dumped);
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&[_]f32{ 5, 0, 3 }), dumped);
 }

@@ -37,6 +37,8 @@ pub const Options = struct {
     /// Optional layer-major prefix tile. Zero leaves single-token sessions
     /// unchanged. The final prompt token always produces the normal outputs.
     prefill_chunk: u8 = 0,
+    /// Allow a separate workgroup-parallel attention plan for decode replay.
+    split_decode: bool = true,
 };
 
 const Address = struct {
@@ -110,13 +112,42 @@ const KeyContext = struct {
     }
 };
 
+const Compiled = struct {
+    id: hal.KernelId,
+    launch: hal.LaunchConfig,
+    spec: union(enum) { legacy: msl.KernelSpec, codegen: msl.CodegenSpec, factorized_scan: tune.FactorizedScan },
+
+    fn legacy(item: tune.Compiled) Compiled {
+        return .{ .id = item.id, .launch = item.launch, .spec = .{ .legacy = item.spec } };
+    }
+
+    fn codegen(item: tune.CodegenCompiled) Compiled {
+        return .{ .id = item.id, .launch = item.launch, .spec = .{ .codegen = item.spec } };
+    }
+
+    fn cpuPush(self: *const Compiled) []const u8 {
+        return switch (self.spec) {
+            inline else => |*spec| std.mem.asBytes(spec),
+        };
+    }
+
+    fn bindingBytes(self: *const Compiled) ![compiler.max_bindings]usize {
+        return switch (self.spec) {
+            .legacy => |spec| (try tune.cpuBindingBytes(spec))[0..compiler.max_bindings].*,
+            .codegen => |spec| try tune.codegenBindingBytes(spec),
+            .factorized_scan => |spec| try spec.bindingBytes(),
+        };
+    }
+};
+
 pub const Session = struct {
     const A = std.mem.Allocator;
     allocator: A,
     dev: hal.Device,
     program: *const compiler.Program,
     owned_buffers: std.ArrayList(hal.BufferId) = .empty,
-    kernels: std.ArrayList(tune.Compiled) = .empty,
+    kernels: std.ArrayList(Compiled) = .empty,
+    split_kernels: std.ArrayList(hal.KernelId) = .empty,
     addresses: []Address,
     args: []Args,
     dispatches: []hal.DispatchDesc,
@@ -139,7 +170,7 @@ pub const Session = struct {
     pub fn init(a: A, dev: hal.Device, program: *const compiler.Program, source: *const model.Source, options: Options) !Session {
         if (options.prefill_chunk == 1 or options.prefill_chunk > 16) return error.InvalidPrefillChunk;
         if (!std.meta.eql((try dev.queryCaps()).fingerprint, program.fingerprint)) return error.DeviceMismatch;
-        if (source.graph.values.items.len != program.rewritten.value_map.len or source.bindings.len != program.rewritten.value_map.len) return error.BindingTableMismatch;
+        if (source.graph.values.items.len != program.source_value_count or source.bindings.len != program.source_value_count) return error.BindingTableMismatch;
         const g = &program.rewritten.graph;
         const addresses = try a.alloc(Address, g.values.items.len);
         errdefer a.free(addresses);
@@ -178,8 +209,11 @@ pub const Session = struct {
             const decode = source.decode orelse return error.NotDecodeGraph;
             try self.appendGreedy(try self.translate(decode.logits), decode.vocab);
         }
-        if (self.dispatch_count != 0) self.prepared = try dev.prepareBatch(self.dispatches[0..self.dispatch_count]);
         if (self.prefill_chunk != 0) self.prefill_plan = try self.makePrefill();
+        if (self.dispatch_count != 0) {
+            if (self.token != null and options.split_decode) self.prepared = try self.prepareSplitDecode();
+            if (self.prepared == null) self.prepared = try dev.prepareBatch(self.dispatches[0..self.dispatch_count]);
+        }
         self.tuning = tuner.stats;
         return self;
     }
@@ -198,8 +232,10 @@ pub const Session = struct {
         if (self.prefill_plan) |*plan| plan.deinit(self.allocator, self.dev);
         if (self.prepared) |id| self.dev.destroyPrepared(id);
         for (self.kernels.items) |k| self.dev.destroyKernel(k.id);
+        for (self.split_kernels.items) |id| self.dev.destroyKernel(id);
         for (self.owned_buffers.items) |id| self.dev.freeBuffer(id);
         self.kernels.deinit(self.allocator);
+        self.split_kernels.deinit(self.allocator);
         self.owned_buffers.deinit(self.allocator);
     }
 
@@ -252,9 +288,38 @@ pub const Session = struct {
         defer for (files) |file| if (file) |f| platform.io.close(f);
         const chunk = try a.alloc(u8, 8 * 1024 * 1024);
         defer a.free(chunk);
-        for (source.bindings, p.rewritten.value_map) |binding, id| {
+        for (p.literals) |literal| {
+            const id = p.rewritten.value_map[literal.id];
+            if (id == ir.invalid_id) continue;
+            const data = std.mem.sliceAsBytes(literal.values);
+            if (data.len != p.bytes[id]) return error.BindingSizeMismatch;
+            try self.uploadBinding(id, data);
+        }
+        // Invert the frontend portion of the map so split payloads can find
+        // their companion binding without requiring adjacent tensor IDs.
+        const source_ids = try a.alloc(ir.ValueId, g.values.items.len);
+        defer a.free(source_ids);
+        @memset(source_ids, ir.invalid_id);
+        const map = p.rewritten.value_map[0..p.source_value_count];
+        for (map, 0..) |id, from| if (id != ir.invalid_id) {
+            source_ids[id] = @intCast(from);
+        };
+        for (source.bindings, map) |binding, id| {
             if (id == ir.invalid_id) continue;
             const desc = g.values.items[id];
+            switch (p.weight_layouts[id]) {
+                .native => {},
+                .nvfp4_scale => |scale| {
+                    const from = source_ids[scale];
+                    if (from == ir.invalid_id) return error.MissingWeightBinding;
+                    try self.uploadNvfp4(id, binding, source.bindings[from], source.paths, files, chunk);
+                    continue;
+                },
+                .ternary_output_planes => {
+                    try self.uploadTernary(id, binding, source.paths, files, chunk);
+                    continue;
+                },
+            }
             switch (binding) {
                 .none => {
                     if (desc.kind == .weight or desc.kind == .constant) return error.MissingWeightBinding;
@@ -265,10 +330,7 @@ pub const Session = struct {
                 },
                 .file_range => |r| {
                     if ((desc.kind != .weight and desc.kind != .constant) or r.shard >= files.len or r.bytes != p.bytes[id]) return error.BindingSizeMismatch;
-                    if (files[r.shard] == null) files[r.shard] = try platform.io.openRead(source.paths[r.shard]);
-                    const file = files[r.shard].?;
-                    const length = try platform.io.fileSize(file);
-                    if (r.offset > length or r.bytes > length - r.offset) return error.TruncatedWeight;
+                    const file = try openRange(r, source.paths, files);
                     var read: u64 = 0;
                     const address = self.addresses[id];
                     while (read < r.bytes) {
@@ -281,6 +343,89 @@ pub const Session = struct {
                 },
             }
         }
+    }
+
+    fn openRange(r: model.FileRange, paths: []const []const u8, files: []?pal.FileHandle) !pal.FileHandle {
+        if (r.shard >= files.len) return error.BindingSizeMismatch;
+        const io = host.platform().io;
+        if (files[r.shard] == null) files[r.shard] = try io.openRead(paths[r.shard]);
+        const file = files[r.shard].?;
+        const length = try io.fileSize(file);
+        if (r.offset > length or r.bytes > length - r.offset) return error.TruncatedWeight;
+        return file;
+    }
+
+    const BindingReader = union(enum) {
+        bytes: []const u8,
+        file: struct { handle: pal.FileHandle, offset: u64 },
+
+        fn init(binding: model.Binding, expected: u64, paths: []const []const u8, files: []?pal.FileHandle) !BindingReader {
+            return switch (binding) {
+                .none => error.MissingWeightBinding,
+                .inline_bytes => |data| if (data.len != expected) error.BindingSizeMismatch else .{ .bytes = data },
+                .file_range => |r| if (r.bytes != expected) error.BindingSizeMismatch else .{ .file = .{ .handle = try openRange(r, paths, files), .offset = r.offset } },
+            };
+        }
+
+        fn read(self: BindingReader, offset: u64, dst: []u8) !void {
+            switch (self) {
+                .bytes => |data| @memcpy(dst, data[@intCast(offset)..][0..dst.len]),
+                .file => |f| try host.platform().io.preadAll(f.handle, f.offset + offset, dst),
+            }
+        }
+    };
+
+    fn uploadNvfp4(self: *Session, id: ir.ValueId, payload: model.Binding, scales: model.Binding, paths: []const []const u8, files: []?pal.FileHandle, chunk: []u8) !void {
+        // Portable kernel codec: [E4M3 scale, eight E2M1 bytes] per 16 weights.
+        const blocks = self.program.bytes[id] / 9;
+        const q = try BindingReader.init(payload, blocks * 8, paths, files);
+        const s = try BindingReader.init(scales, blocks, paths, files);
+        const tile = chunk.len / 18;
+        const qbuf = chunk[0 .. tile * 8];
+        const sbuf = chunk[tile * 8 ..][0..tile];
+        const dst = chunk[tile * 9 ..][0 .. tile * 9];
+        const address = self.addresses[id];
+        var block: u64 = 0;
+        while (block < blocks) {
+            const count: usize = @intCast(@min(blocks - block, tile));
+            try q.read(block * 8, qbuf[0 .. count * 8]);
+            try s.read(block, sbuf[0..count]);
+            for (sbuf[0..count], 0..) |scale, i| {
+                dst[i * 9] = scale;
+                @memcpy(dst[i * 9 + 1 ..][0..8], qbuf[i * 8 ..][0..8]);
+            }
+            try self.dev.upload(address.id, address.offset + block * 9, dst[0 .. count * 9]);
+            block += count;
+        }
+        try self.padWeight(id);
+    }
+
+    fn uploadTernary(self: *Session, id: ir.ValueId, payload: model.Binding, paths: []const []const u8, files: []?pal.FileHandle, chunk: []u8) !void {
+        const desc = self.program.rewritten.graph.values.items[id];
+        const rows: usize = @intCast(desc.shape.dims[0].static / 4);
+        const width: usize = @intCast(desc.shape.dims[1].static);
+        const row_bytes = width / 4;
+        const reader = try BindingReader.init(payload, self.program.bytes[id], paths, files);
+        const tile = chunk.len / (width + row_bytes);
+        const address = self.addresses[id];
+        if (tile == 0) return error.BindingTooWide;
+        const src = chunk[0 .. tile * width];
+        const dst = chunk[tile * width ..][0 .. tile * row_bytes];
+        var first: usize = 0;
+        while (first < rows) {
+            const count = @min(rows - first, tile);
+            try reader.read(first * width, src[0 .. count * width]);
+            for (0..4) |plane| {
+                const shift: u3 = @intCast(2 * plane);
+                for (0..count) |r| {
+                    repackTernaryRow(src[r * width ..][0..width], dst[r * row_bytes ..][0..row_bytes], shift);
+                }
+                const offset = (plane * rows + first) * row_bytes;
+                try self.dev.upload(address.id, address.offset + offset, dst[0 .. count * row_bytes]);
+            }
+            first += count;
+        }
+        try self.padWeight(id);
     }
 
     fn uploadBinding(self: *Session, id: ir.ValueId, data: []const u8) !void {
@@ -328,7 +473,7 @@ pub const Session = struct {
             }
             const entry = try compiled.getOrPut(a, kernel.key);
             if (!entry.found_existing) {
-                const item = (if (kernel.expression) |kind| self.compileExpression(kernel.spec, kind) else tuner.compile(kernel.spec, kernel.key)) catch |err| {
+                const item = self.compileNode(tuner, kernel) catch |err| {
                     std.log.err("cannot compile kernel for IR node {d} ({s}): {s}", .{ n.id, @tagName(n.op), @errorName(err) });
                     return err;
                 };
@@ -339,7 +484,7 @@ pub const Session = struct {
             const i = self.dispatch_count;
             const arg = &self.args[i];
             if (kernel.expression == null) {
-                const required = try tune.cpuBindingBytes(object.spec);
+                const required = try object.bindingBytes();
                 for (required, 0..) |bytes, slot| {
                     if (bytes == 0) continue;
                     if (slot >= kernel.count) return error.MissingBufferBinding;
@@ -364,10 +509,83 @@ pub const Session = struct {
                 .offsets = arg.offsets[0..kernel.count],
                 .launch = object.launch,
                 .barrier_before = barrier,
-                .push_constants = if (self.dev.kind() == .cpu) std.mem.asBytes(&object.spec) else &.{},
+                .push_constants = if (self.dev.kind() == .cpu) object.cpuPush() else &.{},
             };
             self.dispatch_count += 1;
         }
+    }
+
+    fn compileNode(self: *Session, tuner: *tune.Tuner, kernel: compiler.Kernel) !Compiled {
+        if (kernel.factorized_scan) |p| {
+            const item = try tune.compileFactorizedScan(self.allocator, self.dev, self.program.device_caps, p);
+            return .{ .id = item.id, .launch = item.launch, .spec = .{ .factorized_scan = p } };
+        }
+        if (kernel.codegen) |spec| return .codegen(try tuner.compileWave(spec, kernel.key));
+        if (kernel.expression) |kind| return .legacy(try self.compileExpression(kernel.spec, kind));
+        return .legacy(try tuner.compile(kernel.spec, kernel.key));
+    }
+
+    fn prepareSplitDecode(self: *Session) !?hal.GraphId {
+        if (self.dev.vtable.prepare_batch == null) return null;
+        const a = self.allocator;
+        const p = self.program;
+        const device_caps = p.device_caps;
+        var scratch_bytes: usize = 0;
+        var count: usize = 0;
+        for (p.scratch.steps) |step_desc| {
+            const kernel = p.kernels[step_desc.node] orelse continue;
+            const spec = kernel.effectiveSpec();
+            if (spec != .sdpa_decode) continue;
+            const plan = tune.splitDecodePlan(spec.sdpa_decode, device_caps) orelse continue;
+            scratch_bytes = @max(scratch_bytes, try plan.scratchBytes());
+            count += 1;
+        }
+        if (count == 0) return null;
+        const scratch = try self.allocBuffer(scratch_bytes, .device_local);
+        const args = try a.alloc(Args, try std.math.mul(usize, count, 2));
+        defer a.free(args);
+        const ds = try a.alloc(hal.DispatchDesc, try std.math.add(usize, self.dispatch_count, count));
+        defer a.free(ds);
+        var compiled: std.HashMapUnmanaged(schedule.ShapeKey, tune.SplitCompiled, KeyContext, 80) = .empty;
+        defer compiled.deinit(a);
+        var base_index: usize = 0;
+        var used: usize = 0;
+        var arg_index: usize = 0;
+        for (p.scratch.steps) |step_desc| {
+            const kernel = p.kernels[step_desc.node] orelse continue;
+            const base = self.dispatches[base_index];
+            base_index += 1;
+            const spec = kernel.effectiveSpec();
+            const plan = if (spec == .sdpa_decode) tune.splitDecodePlan(spec.sdpa_decode, device_caps) else null;
+            if (plan) |split| {
+                const entry = try compiled.getOrPut(a, kernel.key);
+                if (!entry.found_existing) {
+                    try self.split_kernels.ensureUnusedCapacity(a, 2);
+                    entry.value_ptr.* = try tune.compileSplitDecode(a, self.dev, device_caps, spec.sdpa_decode, split);
+                    self.split_kernels.appendAssumeCapacity(entry.value_ptr.partial);
+                    self.split_kernels.appendAssumeCapacity(entry.value_ptr.combine.id);
+                }
+                const object = entry.value_ptr.*;
+                const part, const merge = .{ &args[arg_index], &args[arg_index + 1] };
+                arg_index += 2;
+                @memcpy(part.ids[0..base.buffers.len], base.buffers);
+                @memcpy(part.offsets[0..base.offsets.len], base.offsets);
+                part.ids[0] = scratch;
+                part.offsets[0] = 0;
+                merge.ids[0..2].* = .{ base.buffers[0], scratch };
+                merge.offsets[0..2].* = .{ base.offsets[0], 0 };
+                // The scratch is shared across heads/layers only by the two
+                // consecutive passes. Both sides are explicit barrier points.
+                ds[used] = .{ .kernel = object.partial, .launch = object.partial_launch, .buffers = part.ids[0..base.buffers.len], .offsets = part.offsets[0..base.offsets.len] };
+                ds[used + 1] = .{ .kernel = object.combine.id, .launch = object.combine.launch, .buffers = merge.ids[0..2], .offsets = merge.offsets[0..2] };
+                used += 2;
+            } else {
+                ds[used] = base;
+                used += 1;
+            }
+        }
+        @memcpy(ds[used..], self.dispatches[base_index..self.dispatch_count]); // optional GPU greedy
+        return self.dev.prepareBatch(ds);
     }
 
     fn compileExpression(self: *Session, spec: msl.KernelSpec, kind: compiler.Kernel.Expression) !tune.Compiled {
@@ -432,7 +650,7 @@ pub const Session = struct {
         for (p.rewritten.graph.nodes.items) |node| {
             if (node.op == .state_write and node.inputs[2] != self.position.?) return error.UnsupportedPrefillGraph;
             const kernel = p.kernels[node.id] orelse continue;
-            if (kernel.spec != .sdpa_decode and node.op != .state_write) {
+            if (kernel.effectiveSpec() != .sdpa_decode and node.op != .state_write) {
                 for (kernel.slots[0..kernel.count]) |id| {
                     if (id != ir.invalid_id and p.state_slots[id] != null) return error.UnsupportedPrefillGraph;
                 }
@@ -517,7 +735,7 @@ pub const Session = struct {
             .spec = spec,
             .launch = .{ .block = .{ 128, 1, 1 } },
         } else try tune.compileKernel(self.allocator, self.dev, self.program.device_caps, spec);
-        self.kernels.appendAssumeCapacity(object_kernel);
+        self.kernels.appendAssumeCapacity(.legacy(object_kernel));
         const object = &self.kernels.items[self.kernels.items.len - 1];
         const i = self.dispatch_count;
         const input = self.addresses[logits];
@@ -528,7 +746,7 @@ pub const Session = struct {
             .buffers = self.args[i].ids[0..2],
             .offsets = self.args[i].offsets[0..2],
             .launch = object.launch,
-            .push_constants = if (self.dev.kind() == .cpu) std.mem.asBytes(&object.spec) else &.{},
+            .push_constants = if (self.dev.kind() == .cpu) object.cpuPush() else &.{},
         };
         self.dispatch_count += 1;
         self.greedy_output = output;
@@ -546,7 +764,7 @@ pub const Session = struct {
 
     fn translate(self: *const Session, original: ir.ValueId) !ir.ValueId {
         const map = self.program.rewritten.value_map;
-        if (original >= map.len or map[original] == ir.invalid_id) return error.InvalidValue;
+        if (original >= self.program.source_value_count or map[original] == ir.invalid_id) return error.InvalidValue;
         return map[original];
     }
 
@@ -638,6 +856,20 @@ pub const Session = struct {
         @memset(self.present, false);
     }
 };
+
+// The wire byte at (r, k) holds rows r + plane * packed_rows, LSB
+// first. The kernel byte holds four input lanes 32 apart, MSB first.
+fn repackTernaryRow(src: []const u8, dst: []u8, shift: u3) void {
+    for (0..src.len / 128) |block| {
+        const lanes = src[block * 128 ..][0..128];
+        for (dst[block * 32 ..][0..32], 0..) |*byte, i| {
+            byte.* = (((lanes[i] >> shift) & 3) << 6) |
+                (((lanes[i + 32] >> shift) & 3) << 4) |
+                (((lanes[i + 64] >> shift) & 3) << 2) |
+                ((lanes[i + 96] >> shift) & 3);
+        }
+    }
+}
 
 // Vulkan 1.1 templates generated with glslangValidator -V --target-env vulkan1.1 -Os -g0
 // then spirv-opt --strip-debug --compact-ids. The specialized constants

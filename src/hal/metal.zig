@@ -146,6 +146,7 @@ const Mac = struct {
     const PreparedBatch = struct {
         dispatches: []const NativeDispatch,
         push_bytes: []const u8,
+        concurrent: bool,
 
         fn deinit(self: PreparedBatch, allocator: std.mem.Allocator) void {
             for (self.dispatches) |desc| {
@@ -549,9 +550,11 @@ const Mac = struct {
         const ctx = context(ptr);
         const allocator = ctx.allocator;
         var push_size: usize = 0;
-        for (dispatches) |desc| {
+        var concurrent = false;
+        for (dispatches, 0..) |desc, i| {
             try validateDispatch(ctx, desc);
             push_size = try std.math.add(usize, push_size, desc.push_constants.len);
+            concurrent = concurrent or (i != 0 and !desc.barrier_before);
         }
         const native = try allocator.alloc(NativeDispatch, dispatches.len);
         errdefer allocator.free(native);
@@ -566,7 +569,7 @@ const Mac = struct {
             offset += bytes.len;
         }
         const id = try resourceId();
-        try ctx.prepared.put(allocator, id, .{ .dispatches = native, .push_bytes = push });
+        try ctx.prepared.put(allocator, id, .{ .dispatches = native, .push_bytes = push, .concurrent = concurrent });
         // Retain native resources so stored pointers cannot dangle, even if a
         // HAL handle is removed before its graph. Buffer contents remain live.
         for (native) |*desc| {
@@ -586,20 +589,33 @@ const Mac = struct {
 
     const Encoder = struct {
         raw: *anyopaque,
+        concurrent: bool,
+        pipeline: Obj = null,
         bound_buffers: usize = 0,
         has_push: bool = false,
         has_scratch: bool = false,
 
-        fn init(command: Obj) !Encoder {
-            // MTLDispatchTypeConcurrent: preserve explicit barriers while
-            // allowing independent dispatches to overlap.
-            return .{ .raw = send(Obj, command, "computeCommandEncoderWithDispatchType:", .{@as(usize, 1)}) orelse return error.MetalEncoderUnavailable };
+        fn init(command: Obj, concurrent: bool) !Encoder {
+            // A serial encoder already orders all dispatches and makes writes
+            // visible to the next dispatch. Only pay for explicit barriers
+            // when the batch actually requests concurrency.
+            const raw = if (concurrent)
+                send(Obj, command, "computeCommandEncoderWithDispatchType:", .{@as(usize, 1)}) // MTLDispatchTypeConcurrent
+            else
+                send(Obj, command, "computeCommandEncoder", .{});
+            return .{ .raw = raw orelse return error.MetalEncoderUnavailable, .concurrent = concurrent };
         }
 
         fn encode(self: *Encoder, desc: *const NativeDispatch) void {
             const raw = self.raw;
-            if (desc.barrier_before) send(void, raw, "memoryBarrierWithScope:", .{@as(usize, 1)}); // MTLBarrierScopeBuffers
-            send(void, raw, "setComputePipelineState:", .{desc.pipeline});
+            // The first dispatch has no predecessor in this encoder, and all
+            // prior submissions are already complete (this HAL is synchronous).
+            if (self.concurrent and self.pipeline != null and desc.barrier_before)
+                send(void, raw, "memoryBarrierWithScope:", .{@as(usize, 1)}); // MTLBarrierScopeBuffers
+            if (self.pipeline != desc.pipeline) {
+                send(void, raw, "setComputePipelineState:", .{desc.pipeline});
+                self.pipeline = desc.pipeline;
+            }
             // Bind the new range and clear any stale tail in one call.
             const Range = extern struct { location: usize, length: usize };
             const count = @max(desc.binding_count, self.bound_buffers);
@@ -624,11 +640,15 @@ const Mac = struct {
         const ctx = context(ptr);
         const start_ns = ctx.clock.nowNs();
         // Reject the whole batch before constructing any GPU work.
-        for (dispatches) |desc| try validateDispatch(ctx, desc);
+        var concurrent = false;
+        for (dispatches, 0..) |desc, i| {
+            try validateDispatch(ctx, desc);
+            concurrent = concurrent or (i != 0 and !desc.barrier_before);
+        }
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         const command = send(Obj, ctx.queue, "commandBuffer", .{}) orelse return error.MetalCommandBufferUnavailable;
-        var encoder = try Encoder.init(command);
+        var encoder = try Encoder.init(command, concurrent);
         for (dispatches) |desc| encoder.encode(&nativeDispatch(ctx, desc));
         return finishBatch(ctx, command, encoder, start_ns);
     }
@@ -644,7 +664,7 @@ const Mac = struct {
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         const command = send(Obj, ctx.queue, "commandBuffer", .{}) orelse return error.MetalCommandBufferUnavailable;
-        var encoder = try Encoder.init(command);
+        var encoder = try Encoder.init(command, graph.concurrent);
         for (graph.dispatches) |*desc| encoder.encode(desc);
         return finishBatch(ctx, command, encoder, start_ns);
     }
@@ -701,6 +721,106 @@ const Mac = struct {
         .deinit = deinit,
     };
 };
+
+test "Metal generated Split-K attention binds arena offsets and merges causal splits" {
+    if (builtin.os.tag != .macos) return;
+    const msl = @import("../core/codegen/msl.zig");
+    const t = std.testing;
+    const device = try init(t.allocator, @import("../pal/host_os.zig").platform().clock);
+    defer device.deinit();
+
+    const dim = 4;
+    const queries = 2;
+    const tokens = 5;
+    const splits = 3;
+    const Layout = extern struct {
+        prefix: u32,
+        q: [queries * dim]f32,
+        k: [tokens * dim]f32,
+        v: [tokens * dim]f32,
+        scratch: [queries * splits * (dim + 2)]f32,
+        other: [queries * splits * (dim + 2)]f32,
+        out: [queries * dim]f32,
+        suffix: u32,
+    };
+    const arena = try device.allocBuffer(@sizeOf(Layout), .host_shared);
+    defer device.freeBuffer(arena);
+    var data: Layout = .{
+        .prefix = 0x1234,
+        .q = @splat(1e30), // finite inputs, but both nonempty splits have +inf maxima
+        .k = @splat(1e30),
+        .v = .{ 1, 2, 3, 4, 2, 3, 4, 5, 6, 7, 8, 9, 17, 18, 19, 20, 33, 34, 35, 36 },
+        .scratch = @splat(std.math.nan(f32)),
+        .other = @splat(std.math.nan(f32)),
+        .out = @splat(std.math.nan(f32)),
+        .suffix = 0x5678,
+    };
+    try device.upload(arena, 0, std.mem.asBytes(&data));
+    var descs: [2]hal.DispatchDesc = .{
+        .{
+            .kernel = undefined,
+            .buffers = &.{ arena, arena, arena, arena },
+            .offsets = &.{ @offsetOf(Layout, "scratch"), @offsetOf(Layout, "q"), @offsetOf(Layout, "k"), @offsetOf(Layout, "v") },
+            .launch = undefined,
+            .barrier_before = false,
+        },
+        .{
+            .kernel = undefined,
+            .buffers = &.{ arena, arena },
+            .offsets = &.{ @offsetOf(Layout, "out"), @offsetOf(Layout, "scratch") },
+            .launch = undefined,
+            .barrier_before = true,
+        },
+    };
+    var compiled: usize = 0;
+    defer for (descs[0..compiled]) |desc| device.destroyKernel(desc.kernel);
+    for (&descs, [_]@FieldType(msl.Attention, "pass"){ .partial, .combine }) |*desc, pass| {
+        const spec: msl.CodegenSpec = .{ .sdpa = .{
+            .head_dim = dim,
+            .q_heads = 1,
+            .kv_heads = 1,
+            .queries = queries,
+            .tokens = tokens,
+            .query_base = 1,
+            .splits = splits,
+            .pass = pass,
+            .kv_codec = .f32,
+        } };
+        const source = try msl.emitCodegen(t.allocator, spec);
+        defer t.allocator.free(source);
+        desc.kernel = try device.compileKernel(.{ .msl_source = .{ .source = source, .entry = msl.entry_point } });
+        compiled += 1;
+        const pipeline = Mac.context(device.ctx).kernels.get(desc.kernel).?.pipeline;
+        const width: u32 = @intCast(Mac.send(usize, pipeline, "threadExecutionWidth", .{}));
+        const launch = try msl.dispatchCodegen(spec, width);
+        desc.launch = .{ .grid = launch.groups, .block = launch.local };
+    }
+
+    var other = descs[0];
+    other.offsets = &.{ @offsetOf(Layout, "other"), @offsetOf(Layout, "q"), @offsetOf(Layout, "k"), @offsetOf(Layout, "v") };
+    // The two partial dispatches write disjoint regions, so replay uses a
+    // concurrent encoder and must explicitly fence before the combine.
+    const graph = (try device.prepareBatch(&.{ descs[0], other, descs[1] })) orelse return error.MissingPreparedBatchSupport;
+    defer device.destroyPrepared(graph);
+    // With only one producer, immediate submission can use a serial encoder.
+    _ = try device.submitBatch(&descs);
+    try device.download(arena, 0, std.mem.asBytes(&data));
+    try t.expectEqual(@as(u32, 0x1234), data.prefix);
+    try t.expectEqual(@as(u32, 0x5678), data.suffix);
+    try t.expectEqual([dim + 2]f32{ 3, 5, 7, 9, std.math.inf(f32), 2 }, data.scratch[0..][0 .. dim + 2].*);
+    try t.expectEqual([dim + 2]f32{ 0, 0, 0, 0, -std.math.inf(f32), 0 }, data.scratch[dim + 2 ..][0 .. dim + 2].*);
+    try t.expectEqual([queries * dim]f32{ 1.5, 2.5, 3.5, 4.5, 3, 4, 5, 6 }, data.out);
+
+    // Replay sees live buffers rather than a snapshot of the previous result.
+    data.out = @splat(std.math.nan(f32));
+    data.scratch = @splat(std.math.nan(f32));
+    for (&data.v) |*v| v.* += 1;
+    try device.upload(arena, 0, std.mem.asBytes(&data));
+    _ = try device.submitPrepared(graph);
+    try device.download(arena, 0, std.mem.asBytes(&data));
+    try t.expectEqual([queries * dim]f32{ 2.5, 3.5, 4.5, 5.5, 4, 5, 6, 7 }, data.out);
+    try t.expectEqual(data.scratch, data.other);
+}
 
 test "Metal prepared batches own descriptors and replay dependent dispatches" {
     if (builtin.os.tag != .macos) return;
