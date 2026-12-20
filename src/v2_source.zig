@@ -4,6 +4,13 @@ const std = @import("std");
 const v2 = @import("v2");
 const ir = v2.ir;
 const pal = v2.pal;
+
+test {
+    _ = @import("app/c_abi_test.zig");
+    _ = @import("pal/linux_uring.zig");
+    _ = @import("hal/hcq_linux.zig");
+    _ = @import("hal/pci_mmio.zig");
+}
 const host_os = @import("pal/host_os.zig");
 const onnx = @import("frontends/onnx.zig");
 const gguf = @import("frontends/gguf.zig");
@@ -51,11 +58,32 @@ pub const TensorTable = struct {
             .none => null,
             .packed_ranges => error.NonContiguousBinding,
             .inline_bytes => |bytes| bytes,
-            .file_range => |range| blk: {
-                if (range.shard >= self.regions.len) return error.InvalidSourceShard;
-                break :blk try range.slice(self.regions[range.shard]);
+            .file_range => |range| try self.view(range),
+        };
+    }
+
+    /// Validate every mapped span (including scatter/gather bank pieces)
+    /// without touching payload pages; return the number of bound values.
+    pub fn verifyBindings(self: *const TensorTable) !usize {
+        var count: usize = 0;
+        for (self.bindings) |binding| switch (binding) {
+            .none => {},
+            .inline_bytes => count += 1,
+            .file_range => |range| {
+                _ = try self.view(range);
+                count += 1;
+            },
+            .packed_ranges => |ranges| {
+                for (ranges) |range| _ = try self.view(range);
+                count += 1;
             },
         };
+        return count;
+    }
+
+    pub fn view(self: *const TensorTable, range: FileRange) ![]const u8 {
+        if (range.shard >= self.regions.len) return error.InvalidSourceShard;
+        return range.slice(self.regions[range.shard]);
     }
 
     pub fn deinit(self: *TensorTable) void {
@@ -85,7 +113,7 @@ pub const Source = struct {
     bindings: []const Binding = &.{},
     paths: []const []const u8 = &.{},
     decode: ?Decode = null,
-    topology: ?struct { layers: usize } = null,
+    topology: ?struct { layers: usize, kind: safetensors.GraphKind = .text } = null,
 
     /// Optional PAL mapping, independent of Source's lifetime. Map a shard
     /// once and use FileRange.slice for its tensors; loading itself does not
@@ -148,7 +176,7 @@ pub fn load(allocator: Allocator, io: std.Io, path: []const u8) !Source {
 ///   etc. Shard IDs used by the graph must be dense from zero.
 /// * Otherwise, `model.safetensors.index.json` is authoritative when present.
 ///   Without an index, prefer `model.safetensors`, or scan *.safetensors.
-///   Shard IDs follow bytewise filename order, with an optional .hple last.
+///   Shard IDs follow bytewise filename order, followed by any .hple sidecars.
 ///   The checkpoint may provide topology in addition to weight descriptors.
 /// A standalone .zgraph is topology-only: the Wave 1 interchange format does
 /// not embed weights. With externally backed values, use the directory form.
@@ -173,7 +201,7 @@ pub fn loadWithOptions(allocator: Allocator, io: std.Io, path: []const u8, optio
         var scratch: std.heap.ArenaAllocator = .init(allocator);
         defer scratch.deinit();
         const config = try SafetensorsConfig.read(scratch.allocator(), dir, io);
-        return loadSafetensors(allocator, io, files, config, &.{path}, null, null);
+        return loadSafetensors(allocator, io, files, config, &.{path}, &.{}, null);
     }
     return error.UnsupportedSourceFormat;
 }
@@ -405,7 +433,9 @@ fn loadDirectory(allocator: Allocator, io: std.Io, files: pal.FileIo, path: []co
 
     const config = try SafetensorsConfig.read(a, dir, io);
     const declared_hple = try config.hpleFilename();
-    var hple: ?[]const u8 = if (declared_hple) |name| try std.fs.path.join(a, &.{ path, name }) else null;
+    var hple: std.ArrayList([]const u8) = .empty;
+    if (declared_hple) |name| try hple.append(a, try std.fs.path.join(a, &.{ path, name }));
+    const indexed_engram = config.hasEngramLayers();
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         const ext = std.fs.path.extension(entry.name);
@@ -415,15 +445,16 @@ fn loadDirectory(allocator: Allocator, io: std.Io, files: pal.FileIo, path: []co
         if ((try dir.statFile(io, entry.name, .{})).kind != .file) continue;
         const full_path = try std.fs.path.join(a, &.{ path, entry.name });
         if (sidecar) {
-            if (hple != null) return error.AmbiguousHple;
-            hple = full_path;
+            if (!indexed_engram and hple.items.len != 0) return error.AmbiguousHple;
+            try hple.append(a, full_path);
         } else {
             try paths.append(a, full_path);
         }
     }
     if (paths.items.len == 0) return error.NoSafetensorsShards;
     std.mem.sortUnstable([]const u8, paths.items, {}, pathLessThan);
-    return loadSafetensors(allocator, io, files, config, paths.items, hple, index);
+    std.mem.sortUnstable([]const u8, hple.items, {}, pathLessThan);
+    return loadSafetensors(allocator, io, files, config, paths.items, hple.items, index);
 }
 
 fn optionalStat(dir: std.Io.Dir, io: std.Io, name: []const u8, options: std.Io.Dir.StatFileOptions) !?std.Io.File.Stat {
@@ -492,6 +523,14 @@ const SafetensorsConfig = struct {
         };
     }
 
+    fn hasEngramLayers(c: SafetensorsConfig) bool {
+        const model = c.model orelse return false;
+        const text = model.object.get("text_config") orelse model;
+        if (text != .object) return false;
+        const layers = text.object.get("engram_layer_ids") orelse return false;
+        return layers == .array and layers.array.items.len > 0;
+    }
+
     fn hpleFilename(c: SafetensorsConfig) !?[]const u8 {
         const embedded = if (c.model) |model| model.object.get("quantization_config") else null;
         const name = (if (c.quant) |quant| quant.object.get("ple_hple") else null) orelse
@@ -532,13 +571,13 @@ fn loadSafetensors(
     files: pal.FileIo,
     config: SafetensorsConfig,
     paths: []const []const u8,
-    hple: ?[]const u8,
+    hple: []const []const u8,
     index: ?std.json.ObjectMap,
 ) !Source {
     var source = Source.init(allocator, .safetensors);
     errdefer source.deinit();
     const a = source.arena.allocator();
-    const owned_paths = try a.alloc([]const u8, paths.len + @as(usize, @intFromBool(hple != null)));
+    const owned_paths = try a.alloc([]const u8, try std.math.add(usize, paths.len, hple.len));
     source.paths = owned_paths;
 
     var scratch: std.heap.ArenaAllocator = .init(allocator);
@@ -566,8 +605,8 @@ fn loadSafetensors(
         try checkpoint.addShard(&weights);
     }
     if (index) |map| if (indexed_count != map.count()) return error.IndexedTensorNotFound;
-    if (hple) |path| {
-        const shard = std.math.cast(u32, paths.len) orelse return error.InvalidSourceShard;
+    for (hple, paths.len..) |path, i| {
+        const shard = std.math.cast(u32, i) orelse return error.InvalidSourceShard;
         owned_paths[shard] = try a.dupe(u8, path);
         sizes[shard] = try shardSize(io, files, path);
         try checkpoint.setHple(files, path, shard);
@@ -576,7 +615,7 @@ fn loadSafetensors(
     const topology = try checkpoint.build(&source.graph, config.model, config.quant);
     const bindings = try source.allocBindings();
     if (topology) |graph_info| {
-        source.topology = .{ .layers = graph_info.layers };
+        source.topology = .{ .layers = graph_info.layers, .kind = graph_info.kind };
         for (graph_info.literals) |literal| {
             bindings[literal.id] = .{ .inline_bytes = try a.dupe(u8, literal.bytes) };
         }

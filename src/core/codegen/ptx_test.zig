@@ -288,7 +288,7 @@ test "all PTX fixtures have balanced structure, matching signatures and bounded 
             try std.testing.expect(launch.dispatch.local[0] <= 1024);
         }
     }.check);
-    try std.testing.expectEqual(@as(usize, 292), n);
+    try std.testing.expectEqual(@as(usize, 297), n);
 }
 
 test "LBF11 pack emits the two-word-buffer ABI on every numeric target" {

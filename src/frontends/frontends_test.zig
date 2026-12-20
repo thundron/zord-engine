@@ -327,6 +327,18 @@ const FixtureHeader = struct {
         return safetensors.parseHeader(t.allocator, json, 8 + @as(u64, json.len) + self.offset, .{ .storage_shard = shard });
     }
 
+    fn writeFile(self: *FixtureHeader, dir: std.Io.Dir, name: []const u8) !void {
+        try self.json.writer.writeByte('}');
+        const bytes = self.json.written();
+        const file = try dir.createFile(t.io, name, .{});
+        defer file.close(t.io);
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, bytes.len, .little);
+        try file.writePositionalAll(t.io, &len, 0);
+        try file.writePositionalAll(t.io, bytes, len.len);
+        try file.setLength(t.io, len.len + bytes.len + self.offset);
+    }
+
     fn nvfp4(self: *FixtureHeader, stem: []const u8, n: u64, k: u64) !void {
         try self.add(stem, &.{
             .{ ".weight", .U8, &.{ n, k / 2 } },
@@ -711,6 +723,194 @@ test "safetensors rejects an HPLE row span extending past its logical file" {
     try t.expectError(error.InvalidHpleLayout, checkpoint.setHple(hple.fileIo(), FixtureHple.name, FixtureHple.shard));
     try t.expect(hple.read_header);
     try t.expect(!hple.opened);
+}
+
+fn writeEngram(dir: std.Io.Dir, name: []const u8, layer: usize) !void {
+    var header: [256]u8 = @splat(0);
+    @memcpy(header[0..8], "HPLE0001");
+    const data = try std.fmt.bufPrint(header[12..], "{{\"layer_idx\":{d},\"num_rows\":8,\"dim\":128,\"n_blocks\":1,\"block_size\":128,\"bpw\":3,\"seed\":777," ++
+        "\"code_bytes_per_row\":48,\"scale_bytes_per_row\":2,\"row_bytes\":50,\"data_offset\":256}}", .{layer});
+    std.mem.writeInt(u32, header[8..12], @intCast(data.len), .little);
+    const file = try dir.createFile(t.io, name, .{});
+    defer file.close(t.io);
+    try file.writePositionalAll(t.io, &header, 0);
+    try file.setLength(t.io, 256 + 8 * 50);
+    try file.writePositionalAll(t.io, &.{0x5a}, 256);
+}
+
+// The exact native role layout is deliberately used here: shared latent KV,
+// split output LoRA groups, threaded mHC, separate w1/w2/w3 trellises, and
+// independently addressed HPLE row tables. No payloads need to be decoded.
+test "safetensors windowed MLA and 384-expert EXL3 route through indexed HPLE mappings" {
+    const t0 = v2.host.clock.nowNs();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    var inventory = try FixtureHeader.init("{}");
+    defer inventory.deinit();
+    try inventory.add("", &.{ .{ "embed.weight", .BF16, &.{ 32, 32 } }, .{ "norm.weight", .BF16, &.{32} } });
+    try inventory.exl3("head", 32, 32, 24);
+    for (0..2) |layer| {
+        var buf: [128]u8 = undefined;
+        const stem = try std.fmt.bufPrint(&buf, "layers.{d}.", .{layer});
+        try inventory.add(stem, &.{
+            .{ "attn.q_norm.weight", .BF16, &.{16} },   .{ "attn.kv_norm.weight", .BF16, &.{16} },
+            .{ "attn.attn_sink", .F32, &.{2} },         .{ "attn_norm.weight", .BF16, &.{32} },
+            .{ "ffn_norm.weight", .BF16, &.{32} },      .{ "hc_attn_fn", .F32, &.{ 24, 128 } },
+            .{ "hc_attn_scale", .F32, &.{3} },          .{ "hc_attn_base", .F32, &.{24} },
+            .{ "hc_ffn_fn", .F32, &.{ 24, 128 } },      .{ "hc_ffn_scale", .F32, &.{3} },
+            .{ "hc_ffn_base", .F32, &.{24} },           .{ "ffn.gate.weight", .BF16, &.{ 384, 32 } },
+            .{ "ffn.gate.bias", .F32, &.{384} },        .{ "engram.q_weight", .BF16, &.{ 4, 32 } },
+            .{ "engram.k_weight", .BF16, &.{ 4, 32 } },
+        });
+        var role: [192]u8 = undefined;
+        for ([_]struct { []const u8, u64, u64 }{
+            .{ "attn.wq_a", 16, 32 },             .{ "attn.wq_b", 32, 16 },             .{ "attn.wkv", 16, 32 },
+            .{ "attn.wo_a.slice.0", 16, 16 },     .{ "attn.wo_a.slice.1", 16, 16 },     .{ "attn.wo_b", 32, 32 },
+            .{ "ffn.shared_experts.w1", 16, 32 }, .{ "ffn.shared_experts.w2", 32, 16 }, .{ "ffn.shared_experts.w3", 16, 32 },
+            .{ "engram.wkv", 160, 256 },
+        }) |p| try inventory.exl3(try std.fmt.bufPrint(&role, "{s}{s}", .{ stem, p[0] }), p[1], p[2], 24);
+        for (0..384) |expert| for ([_]struct { []const u8, u64, u64 }{
+            .{ "w1", 16, 32 }, .{ "w2", 32, 16 }, .{ "w3", 16, 32 },
+        }) |p| try inventory.exl3(try std.fmt.bufPrint(&role, "{s}ffn.experts.{d}.{s}", .{ stem, expert, p[0] }), p[1], p[2], if (expert % 2 == 0) 16 else 24);
+    }
+    try inventory.writeFile(dir, "model.safetensors");
+    // Filenames deliberately sort backwards relative to semantic layer order.
+    try writeEngram(dir, "a.hple", 1);
+    try writeEngram(dir, "z.hple", 0);
+    const config =
+        \\{"text_config":{"num_hidden_layers":2,"hidden_size":32,"vocab_size":32,"q_lora_rank":16,
+        \\"head_dim":16,"num_attention_heads":2,"qk_rope_head_dim":8,"o_groups":2,"o_lora_rank":16,"sliding_window":8,
+        \\"compress_ratios":[0,0],"hc_mult":4,"hc_sinkhorn_iters":2,"n_routed_experts":384,"num_experts_per_tok":6,
+        \\"moe_intermediate_size":16,"scoring_func":"sqrtsoftplus","swiglu_limit":8,
+        \\"engram_layer_ids":[0,1],"engram_num_embeddings":[8,8],"engram_n_heads":2,"engram_head_dim":128}}
+    ;
+    try dir.writeFile(t.io, .{ .sub_path = "config.json", .data = config });
+    const path = try dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    const start = v2.host.clock.nowNs();
+    var src = try v2.source.load(t.allocator, t.io, path);
+    defer src.deinit();
+    const ns = v2.host.clock.nowNs() -| start;
+    const g = &src.graph;
+    try t.expectEqual(.latent_moe, src.topology.?.kind);
+    try t.expectEqual(@as(usize, 2), src.topology.?.layers);
+    const live = try structuralLogits(g, 32);
+    defer t.allocator.free(live);
+    var mapped: usize = 0;
+    var routes: usize = 0;
+    var hple: usize = 0;
+    var contractions: usize = 0;
+    var table = try src.mapWeights(t.allocator);
+    defer table.deinit();
+    for (src.bindings, 0..) |binding, i| if (binding == .file_range) {
+        const bytes = (try table.get(@intCast(i))).?;
+        try t.expectEqual(bytes.ptr, table.regions[binding.file_range.shard].ptr + binding.file_range.offset);
+        mapped += 1;
+    };
+    for (g.nodes.items) |node| if (live[node.output]) switch (node.op) {
+        .grouped_matmul => routes += 1,
+        .matmul => if (g.values.items[node.output].shape.rank == 3) {
+            contractions += 1;
+        },
+        .gather => if (g.values.items[node.inputs[0]].codec_id == @backingInt(quant_codec.CodecId.hple_3b)) {
+            const desc = g.values.items[node.inputs[0]];
+            try t.expectEqual(@as(u32, if (hple == 0) 2 else 1), desc.storage_shard);
+            try t.expectEqual(@as(u8, 0x5a), (try table.get(desc.id)).?[0]);
+            hple += 1;
+        },
+        else => {},
+    };
+    try t.expectEqual(@as(usize, 2 * 3 * 384), routes);
+    try t.expectEqual(@as(usize, 2), hple);
+    try t.expectEqual(@as(usize, 8), contractions);
+    const bound = try table.verifyBindings();
+    try t.expectEqual(@as(usize, 11_659), mapped);
+    // Opt-in timings include actual header parse and SSA verification, not
+    // synthetic file generation. No benchmark time threshold is asserted.
+    if (std.c.getenv("ZORD_V2_REPORT_FIXTURE") != null) std.debug.print(
+        "latent_moe layers=2 nodes={d} bound_tensors={d} mapped_tensors={d} load_verify_ns={d} fixture_total_ns={d}\n",
+        .{ g.nodes.items.len, bound, mapped, ns, v2.host.clock.nowNs() -| t0 },
+    );
+    try writeEngram(dir, "bad.hple", 0);
+    try t.expectError(error.AmbiguousHple, v2.source.load(t.allocator, t.io, path));
+}
+
+fn liveMedia(path: []const u8, kind: safetensors.GraphKind, layers: usize, spatial_rank: u8) !void {
+    var src = try v2.source.load(t.allocator, t.io, path);
+    defer src.deinit();
+    const g = &src.graph;
+    try t.expectEqual(kind, src.topology.?.kind);
+    try t.expectEqual(layers, src.topology.?.layers);
+    try expectSsa(g);
+    var table = try src.mapWeights(t.allocator);
+    defer table.deinit();
+    try t.expect(try table.verifyBindings() != 0);
+    const live = try t.allocator.alloc(bool, g.values.items.len);
+    defer t.allocator.free(live);
+    @memset(live, false);
+    for (g.graph_outputs.items) |id| {
+        const ancestors = try structuralAncestors(g, id);
+        defer t.allocator.free(ancestors);
+        for (live, ancestors) |*dst, flag_| dst.* = dst.* or flag_;
+    }
+    var conv_count: usize = 0;
+    var cross: usize = 0;
+    var bidir: usize = 0;
+    var resize: usize = 0;
+    var causal: usize = 0;
+    for (g.nodes.items) |node| if (live[node.output]) switch (node.op) {
+        .conv_nd => |attr| if (attr.spatial_rank == spatial_rank) {
+            conv_count += 1;
+            if (attr.pads[0] > attr.pads[3]) causal += 1;
+        },
+        .sdpa => |attr| if (!attr.causal) {
+            bidir += 1;
+            const query = g.values.items[node.inputs[0]];
+            const keys = g.values.items[node.inputs[1]];
+            if (!query.shape.dims[1].eql(keys.shape.dims[1])) cross += 1;
+        },
+        .pad_slice_reshape => |attr| if (attr.kind == .upsample_nearest) {
+            resize += 1;
+        },
+        else => {},
+    };
+    try t.expect(conv_count != 0 and bidir != 0);
+    switch (kind) {
+        .audio_encoder_decoder, .video_denoiser => try t.expect(cross != 0),
+        .video_generation => try t.expect(cross != 0 and resize != 0 and causal != 0),
+        .image_autoencoder => try t.expect(resize != 0),
+        .video_encoder_predictor => try t.expectEqual(layers, bidir),
+        else => unreachable,
+    }
+}
+
+fn suiteMedia(name: []const u8, kind: safetensors.GraphKind, layers: usize, spatial_rank: u8) !void {
+    const suite = std.c.getenv("ZORD_V2_MEDIA_SUITE") orelse return error.SkipZigTest;
+    const path = try std.fs.path.join(t.allocator, &.{ std.mem.span(suite), name });
+    defer t.allocator.free(path);
+    try liveMedia(path, kind, layers, spatial_rank);
+}
+
+test "live media audio convolution and cross attention" {
+    try suiteMedia("audio_asr_whisper_v3_turbo", .audio_encoder_decoder, 36, 1);
+}
+
+test "live media image VAE residual and upsample" {
+    try suiteMedia("vae2d_sdxl", .image_autoencoder, 32, 2);
+}
+
+test "live media video tubelets and bidirectional encoder/predictor" {
+    try suiteMedia("world_vjepa2_vitl", .video_encoder_predictor, 36, 3);
+}
+
+test "live media video DiT patchification and text conditioning" {
+    try suiteMedia("video_gen_wan21_1.3b", .video_denoiser, 30, 3);
+}
+
+test "live media video DiT plus causal VAE after safetensors export" {
+    const path = std.c.getenv("ZORD_V2_VIDEO_COMBINED") orelse return error.SkipZigTest;
+    try liveMedia(std.mem.span(path), .video_generation, 62, 3);
 }
 
 fn addHyperConnection(header: *FixtureHeader, stem: []const u8, inject: bool) !void {

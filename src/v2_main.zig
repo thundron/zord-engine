@@ -5,6 +5,32 @@ const Io = std.Io;
 const Writer = Io.Writer;
 const ValueId = v2.ir.ValueId;
 
+// libzord uses this src/-rooted entry adapter so the exported functions and
+// all relative imports share the same v2 and IR module identity.
+const engine = @import("v2_root.zig");
+pub const ir = engine.ir;
+pub const quant_codec = engine.quant_codec;
+pub const caps = engine.caps;
+pub const pal = engine.pal;
+pub const device = engine.device;
+pub const host = engine.host;
+pub const source = engine.source;
+pub const compiler = engine.compiler;
+pub const runtime = engine.runtime;
+pub const verdict_cache = engine.verdict_cache;
+
+comptime {
+    if (@import("builtin").output_mode == .Lib) _ = @import("app/c_abi.zig");
+}
+
+test {
+    if (@import("v2_entry_options").test_ptx) {
+        _ = @import("core/codegen/ptx_test.zig");
+    } else {
+        _ = engine;
+    }
+}
+
 const usage =
     \\Usage: zord-v2 COMMAND [MODEL | --model MODEL] [OPTIONS]
     \\  probe                     Query the selected device and capability provenance.
@@ -175,7 +201,13 @@ fn nonzero(comptime T: type, text: []const u8) !T {
     return n;
 }
 
-pub fn main(init: std.process.Init) u8 {
+// Zig's startup code also synthesizes a C `main` for non-C `root.main`
+// in a static library. The unexported C-convention stub suppresses that
+// synthesis, so a C consumer supplies the sole entry point.
+pub const main = if (@import("builtin").output_mode == .Lib) libraryEntryStub else cliMain;
+fn libraryEntryStub() callconv(.c) void {}
+
+fn cliMain(init: std.process.Init) u8 {
     var buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(init.io, &buf);
     execute(init, &stdout.interface) catch |err| {
@@ -206,9 +238,11 @@ fn execute(init: std.process.Init, out: *Writer) !void {
         defer dev.deinit();
         return printCaps(out, try dev.queryCaps());
     }
+    const load_start = nowNs();
     var src = try v2.source.loadWithOptions(a, init.io, opt.model.?, .{ .onnx_default_shape = &.{ 1, 3, 224, 224 } });
     defer src.deinit();
-    if (cmd == .inspect) return inspect(out, &src);
+    if (cmd == .inspect) return inspect(a, out, &src, nowNs() -| load_start);
+    if (src.topology) |topology| if (topology.kind != .text) return error.InspectionOnlyTopology;
     if (opt.cache) |path| try protectSource(a, init.io, opt.model.?, src.paths, path);
     if (opt.logits_out) |path| try protectSource(a, init.io, opt.model.?, src.paths, path);
     if (cmd == .@"run-onnx" and src.format != .onnx) return error.ExpectedOnnx;
@@ -244,9 +278,9 @@ fn execute(init: std.process.Init, out: *Writer) !void {
 
     const dev = try openDevice(a, opt.backend);
     defer dev.deinit();
-    const caps = try dev.queryCaps();
+    const device_caps = try dev.queryCaps();
     const compile_start = nowNs();
-    var program = try v2.compiler.compile(a, &src.graph, caps, compile_options);
+    var program = try v2.compiler.compile(a, &src.graph, device_caps, compile_options);
     defer program.deinit();
     const compile_ns = nowNs() -| compile_start;
     if (cmd == .plan or cmd == .compile) {
@@ -255,7 +289,7 @@ fn execute(init: std.process.Init, out: *Writer) !void {
             if (kernel != null) kernels += 1;
         }
         try out.print("{s}: format={s} backend={s} nodes={d}->{d} values={d}->{d} kernels={d}\n", .{
-            @tagName(cmd),                            @tagName(src.format),                    @tagName(caps.fingerprint.backend),
+            @tagName(cmd),                            @tagName(src.format),                    @tagName(device_caps.fingerprint.backend),
             src.graph.nodes.items.len,                program.rewritten.graph.nodes.items.len, src.graph.values.items.len,
             program.rewritten.graph.values.items.len, kernels,
         });
@@ -272,7 +306,7 @@ fn execute(init: std.process.Init, out: *Writer) !void {
         try loadCache(a, init.io, &cache, path);
         try out.print("cache_load_ns={d} loaded_entries={d}\n", .{ nowNs() -| start, cache.count() });
     }
-    try out.print("format={s} backend={s} compile_ns={d}\n", .{ @tagName(src.format), @tagName(caps.fingerprint.backend), compile_ns });
+    try out.print("format={s} backend={s} compile_ns={d}\n", .{ @tagName(src.format), @tagName(device_caps.fingerprint.backend), compile_ns });
     if (cmd.runs() and (src.decode != null or incremental)) {
         const inputs: v2.runtime.SequenceInputs = if (prefix) |graph|
             .{ .token = graph.token, .position = graph.position, .logits = graph.logits, .vocab = graph.vocab }
@@ -318,22 +352,37 @@ fn nowNs() u64 {
     return v2.host.clock.nowNs();
 }
 
-fn printCaps(out: *Writer, caps: v2.caps.DeviceCaps) !void {
+fn printCaps(out: *Writer, device_caps: v2.caps.DeviceCaps) !void {
+    const fingerprint = device_caps.fingerprint;
     try out.print("backend={s} device_index={d} arch_hash={x} driver_hash={x} compiler_hash={x}\n", .{
-        @tagName(caps.fingerprint.backend), caps.fingerprint.device_index,  caps.fingerprint.arch_hash,
-        caps.fingerprint.driver_hash,       caps.fingerprint.compiler_hash,
+        @tagName(fingerprint.backend), fingerprint.device_index,  fingerprint.arch_hash,
+        fingerprint.driver_hash,       fingerprint.compiler_hash,
     });
     inline for (.{ "compute_units", "warp_size", "max_workgroup_threads", "shared_mem_bytes", "vram_bytes", "unified_memory", "supports_fp16", "supports_bf16", "supports_int_dot4", "supports_hw_fp8", "supports_hw_fp4", "supports_subgroups", "supports_external_mem_p2p", "dram_bw_gbs", "l2_bw_gbs", "shared_bw_gbs", "launch_overhead_us", "graph_launch_overhead_us", "fp16_tflops" }) |field| {
-        const cap = @field(caps, field);
+        const cap = @field(device_caps, field);
         try out.print("{s}={any} ({s})\n", .{ field, cap.value, @tagName(cap.provenance) });
     }
 }
 
-fn inspect(out: *Writer, src: *const v2.source.Source) !void {
+fn inspect(a: Allocator, out: *Writer, src: *const v2.source.Source, load_ns: u64) !void {
     const graph = &src.graph;
     try out.print("format={s} nodes={d} values={d} inputs={d} outputs={d}\n", .{
         @tagName(src.format), graph.nodes.items.len, graph.values.items.len, graph.graph_inputs.items.len, graph.graph_outputs.items.len,
     });
+    if (src.topology) |topology| {
+        const map_start = nowNs();
+        var table = try src.mapWeights(a);
+        defer table.deinit();
+        const bound = try table.verifyBindings();
+        const mmap_ns = nowNs() -| map_start;
+        var mapped_tensors: usize = 0;
+        for (src.bindings) |binding| if (binding == .file_range) {
+            mapped_tensors += 1;
+        };
+        try out.print("topology={s} layers={d} bound_tensors={d} mapped_tensors={d} ssa=verified load_verify_ns={d} mmap_validate_ns={d}\n", .{
+            @tagName(topology.kind), topology.layers, bound, mapped_tensors, load_ns, mmap_ns,
+        });
+    }
     for (graph.graph_inputs.items) |id| try printTensor(out, "input", graph.values.items[id]);
     for (graph.graph_outputs.items) |id| try printTensor(out, "output", graph.values.items[id]);
     if (src.decode) |decode| {

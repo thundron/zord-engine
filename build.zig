@@ -7,6 +7,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const os = target.result.os.tag;
+    addUefi(b, if (os == .uefi) target else b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .uefi }), optimize);
+    if (os == .uefi) return;
     if (os != .macos and os != .linux and os != .windows)
         @panic("the native engine supports macOS, Linux and Windows targets");
     if (target.result.cpu.arch.endian() != .little)
@@ -68,19 +70,41 @@ fn addV2(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.
     const v2 = b.createModule(.{ .root_source_file = b.path("src/v2_root.zig"), .target = target, .optimize = optimize, .link_libc = true });
     v2.addImport("v2", v2);
     v2.addImport("zord_core", v2);
-    if (target.result.os.tag == .macos) {
-        v2.linkFramework("Metal", .{});
-        v2.linkFramework("Foundation", .{});
-        v2.linkFramework("IOKit", .{});
-        v2.linkSystemLibrary("objc", .{});
+    linkV2Frameworks(v2, target);
+
+    const main = v2EntryModule(b, target, optimize, false);
+    const lib = b.step("libzord", "Build and install the static and shared C ABI libraries");
+    for ([_]std.builtin.LinkMode{ .static, .dynamic }) |linkage| {
+        const artifact = b.addLibrary(.{ .name = "zord", .root_module = main, .linkage = linkage });
+        // A C link driver won't inject Zig's f128/i128 compiler helpers.
+        if (linkage == .static) artifact.bundle_compiler_rt = true;
+        if (linkage == .static and target.result.os.tag == .windows and target.result.abi == .gnu) {
+            // GNU consumers use the archive spelling also used on ELF/Mach-O.
+            lib.dependOn(&b.addInstallLibFile(artifact.getEmittedBin(), "libzord.a").step);
+        } else {
+            lib.dependOn(&b.addInstallArtifact(artifact, .{}).step);
+        }
     }
-    const main = b.createModule(.{ .root_source_file = b.path("src/v2_main.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "v2", .module = v2 }} });
+    lib.dependOn(&b.addInstallHeaderFile(b.path("abi/zord_abi.h"), "zord_abi.h").step);
     const exe = b.addExecutable(.{ .name = "zord-v2", .root_module = main });
     b.step("v2", "Build and install the ZordIR v2 engine").dependOn(&b.addInstallArtifact(exe, .{}).step);
 
     const test_v2 = b.step("test-v2", "Run the ZordIR core, codegen, frontend, HAL and integration tests");
-    test_v2.dependOn(runTests(b, b.addTest(.{ .root_module = v2 })));
     test_v2.dependOn(runTests(b, b.addTest(.{ .root_module = main })));
+    b.step("test-cabi", "Run the C ABI contract and execution tests").dependOn(runTests(b, b.addTest(.{
+        .root_module = v2,
+        .filters = &.{"C ABI"},
+    })));
+    b.step("test-ptx", "Run the PTX code generator and fixture inventory tests").dependOn(runTests(b, b.addTest(.{
+        .root_module = v2EntryModule(b, target, optimize, true),
+        .filters = &.{"core.codegen.ptx_test.test."},
+    })));
+    if (target.result.os.tag == .linux) {
+        b.step("linux-hcq-compile", "Compile the direct-ring Linux PAL and HCQ HAL tests without running them").dependOn(&b.addTest(.{
+            .root_module = v2,
+            .filters = &.{ "Linux PAL", "Linux HCQ" },
+        }).step);
+    }
 
     const gate = b.addExecutable(.{ .name = "zord-invariants", .root_module = b.createModule(.{
         .root_source_file = b.path("src/invariants.zig"),
@@ -90,6 +114,37 @@ fn addV2(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.
     run.setCwd(b.path("."));
     run.has_side_effects = true;
     b.step("check-invariants", "Check the freestanding core boundary").dependOn(&run.step);
+}
+
+fn v2EntryModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_ptx: bool) *std.Build.Module {
+    const root = b.createModule(.{ .root_source_file = b.path("src/v2_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    root.addImport("v2", root);
+    root.addImport("zord_core", root);
+    const options = b.addOptions();
+    options.addOption(bool, "test_ptx", test_ptx);
+    root.addOptions("v2_entry_options", options);
+    linkV2Frameworks(root, target);
+    return root;
+}
+
+fn linkV2Frameworks(module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    if (target.result.os.tag != .macos) return;
+    module.linkFramework("Metal", .{});
+    module.linkFramework("Foundation", .{});
+    module.linkFramework("IOKit", .{});
+    module.linkSystemLibrary("objc", .{});
+}
+
+fn addUefi(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const root = b.createModule(.{
+        .root_source_file = b.path("src/zord_os_entry.zig"),
+        .target = target,
+        .optimize = if (optimize == .debug) .small else optimize,
+        .link_libc = false,
+    });
+    root.addImport("zord_core", root);
+    const exe = b.addExecutable(.{ .name = "zord-os", .root_module = root });
+    b.step("uefi", "Build and install the freestanding ZordOS EFI application").dependOn(&b.addInstallArtifact(exe, .{}).step);
 }
 
 fn runTests(b: *std.Build, suite: *std.Build.Step.Compile) *std.Build.Step {

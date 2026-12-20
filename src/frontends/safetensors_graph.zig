@@ -383,6 +383,7 @@ fn maybeEXL3(weights: *const Weights, entry: *Weight, allocator: Allocator, scra
     if (!std.mem.endsWith(u8, entry.name, suffix) or entry.storage_shape.rank != 3) return;
     const dims = entry.storage_shape.dims;
     const codec: CodecId = switch (dims[2].static) {
+        16 => .exl3_mul1_r2,
         24 => .exl3_mul1_r3,
         32 => .exl3_mul1_r4,
         40 => .exl3_mul1_r5,
@@ -419,7 +420,13 @@ pub const Literal = struct { id: ir.ValueId, bytes: []const u8 };
 /// Ordered, 4-byte-aligned physical ranges backing one flat byte tensor.
 /// The descriptors of the original checkpoint ranges remain unchanged.
 pub const PackedBank = struct { id: ir.ValueId, pieces: []const ir.ValueId };
-pub const Topology = struct { layers: usize, literals: []const Literal = &.{}, banks: []const PackedBank = &.{} };
+pub const GraphKind = enum { text, latent_moe, audio_encoder_decoder, image_autoencoder, video_encoder_predictor, video_denoiser, video_autoencoder, video_generation };
+pub const Topology = struct {
+    layers: usize,
+    kind: GraphKind = .text,
+    literals: []const Literal = &.{},
+    banks: []const PackedBank = &.{},
+};
 
 /// Aggregate headers before recognizing codecs, so partners can live in
 /// different shards. Weight IDs follow insertion order; physical ranges do not
@@ -429,6 +436,7 @@ pub const Checkpoint = struct {
     mul1: std.StringHashMapUnmanaged(bool) = .empty,
     tied_head: ?[]const u8 = null,
     hple: ?HpleTable = null,
+    engram: std.AutoHashMapUnmanaged(usize, HpleTable) = .empty,
 
     pub fn init(allocator: Allocator) Checkpoint {
         return .{ .weights = .{ .arena = .init(allocator) } };
@@ -457,8 +465,14 @@ pub const Checkpoint = struct {
     }
 
     pub fn setHple(self: *Checkpoint, files: FileIo, path: []const u8, shard: u32) !void {
-        if (self.hple != null) return error.AmbiguousHple;
-        self.hple = try HpleTable.read(self.weights.arena.child_allocator, files, path, shard);
+        const table = try HpleTable.read(self.weights.arena.child_allocator, files, path, shard);
+        if (table.layer) |layer| {
+            if (self.hple != null or self.engram.contains(layer)) return error.AmbiguousHple;
+            try self.engram.put(self.weights.arena.allocator(), layer, table);
+        } else {
+            if (self.hple != null or self.engram.count() != 0) return error.AmbiguousHple;
+            self.hple = table;
+        }
     }
 
     /// A named token embedding plus its sibling layer stack opts into text
@@ -477,19 +491,35 @@ pub const Checkpoint = struct {
         const quant = quant_config orelse member(config, "quantization_config") orelse member(text_cfg, "quantization_config");
         try self.classify(member(quant, "quantization") orelse quant);
         _ = try self.weights.addToGraph(graph);
-        const schema = try Schema.discover(self.weights.entries()) orelse {
-            if (self.hple != null) return error.UnusedHple;
-            return null;
-        };
         var b: Lower = .{
             .g = graph,
             .checkpoint = self,
             .cfg = text_cfg orelse config,
             .tie_embeddings = try flag(text_cfg, "tie_word_embeddings", try flag(config, "tie_word_embeddings", false)),
         };
-        const result = try b.lower(schema);
-        try verifySsa(graph);
-        return result;
+        const root = Scope.from(&b, "");
+        if (root.get("embed.weight") != null and root.get("layers.0.attn.q_norm.weight") != null and
+            root.get("layers.0.ffn.gate.weight") != null)
+        {
+            const result = try latentMoe(root);
+            try verifySsa(graph);
+            return result;
+        }
+        if (self.engram.count() != 0) return error.UnusedHple;
+        if (try Media.discover(&b)) |media| {
+            if (self.hple != null) return error.UnusedHple;
+            b.cfg = config;
+            const result = try media.lower(&b);
+            try verifySsa(graph);
+            return result;
+        }
+        if (try Schema.discover(self.weights.entries())) |schema| {
+            const result = try b.lower(schema);
+            try verifySsa(graph);
+            return result;
+        }
+        if (self.hple != null) return error.UnusedHple;
+        return null;
     }
 
     fn classify(self: *Checkpoint, quant: ?std.json.Value) !void {
@@ -555,6 +585,7 @@ fn scalarScale(w: *const Weight) bool {
 const HpleTable = struct {
     desc: ir.TensorDesc,
     width: u64,
+    layer: ?usize,
 
     fn read(a: Allocator, files: FileIo, path: []const u8, shard: u32) !HpleTable {
         const file = try files.openRead(path);
@@ -588,7 +619,8 @@ const HpleTable = struct {
             row_bytes != try std.math.mul(u64, blocks, code_bytes + 2) or
             offset < end or offset % 64 != 0 or offset > size or
             size - offset != try std.math.mul(u64, rows, row_bytes)) return error.InvalidHpleLayout;
-        return .{ .width = width, .desc = .{
+        const layer: ?usize = if (try integer(h, "layer_idx")) |n| std.math.cast(usize, n) orelse return error.InvalidHpleHeader else null;
+        return .{ .width = width, .layer = layer, .desc = .{
             .id = ir.invalid_id,
             .kind = .weight,
             .dtype = .packed_quant,
@@ -774,7 +806,11 @@ const Lower = struct {
     }
 
     fn input(b: *Lower) !Id {
-        const id = try b.g.addValue(.{ .id = undefined, .kind = .input, .dtype = .u32, .shape = sequenceShape(&.{seq}) });
+        return b.inputOf(.u32, &.{seq});
+    }
+
+    fn inputOf(b: *Lower, dtype: ir.DType, dimensions: []const u64) !Id {
+        const id = try b.g.addValue(.{ .id = undefined, .kind = .input, .dtype = dtype, .shape = sequenceShape(dimensions) });
         try b.g.graph_inputs.append(b.g.allocator, id);
         return id;
     }
@@ -1489,22 +1525,7 @@ const Scope = struct {
         // Keep the structural per-expert representation for shapes that do
         // not fit the packed Hadamard matrix ABI. Loading a graph does not
         // require every backend to have an executable schedule for it.
-        if (width % 128 != 0 or out % 128 != 0) {
-            var sum: ?Id = null;
-            for (0..experts) |i| {
-                const w = try (try s.numbered("", i)).projection(name);
-                if (w.bias != null or !sameShape(b.shape(w.weight), .fromStatic(&.{ out, width }))) return error.InvalidExpertShape;
-                var args: Operands = .{};
-                args.add(x);
-                args.add(w.weight);
-                args.add(routes);
-                args.add(try b.range(i, 1));
-                w.addPartners(&args);
-                const y = try b.fop(.{ .grouped_matmul = .{ .groups_axis = 1 } }, args.slice(), &.{ seq, top_k, out });
-                sum = if (sum) |prior| try b.bin(.add, prior, y) else y;
-            }
-            return sum orelse error.InvalidExpertCount;
-        }
+        if (width % 128 != 0 or out % 128 != 0) return routedPerExpert(s, name, x, routes, experts, top_k, out);
         // Descriptor columns: trellis byte offset, rate×2, input sign offset,
         // output sign offset, optional output scale byte offset (UINT_MAX if
         // absent). Metadata vectors in this bank are little-endian FP16.
@@ -1545,6 +1566,949 @@ const Scope = struct {
         return b.boundary(try b.fop(.{ .orth_transform = .{ .kind = .had128, .inverse = true } }, &.{ product, bank, routes, meta }, &.{ seq, top_k, out }));
     }
 };
+
+/// Explicit media recipes. Detection uses intersecting tensor roles, not a
+/// model_type/class string. Each recipe owns dimensional and convention checks.
+const Media = enum {
+    audio_encoder_decoder,
+    image_autoencoder,
+    video_encoder_predictor,
+    video_denoiser,
+    video_autoencoder,
+    video_generation,
+
+    fn discover(b: *const Lower) !?Media {
+        const tests = [_]struct { Media, []const u8, []const u8 }{
+            .{ .audio_encoder_decoder, "model.encoder.conv1.weight", "model.decoder.embed_positions.weight" },
+            .{ .image_autoencoder, "encoder.down_blocks.0.resnets.0.conv1.weight", "decoder.up_blocks.0.resnets.0.conv1.weight" },
+            .{ .video_encoder_predictor, "encoder.embeddings.patch_embeddings.proj.weight", "encoder.layer.0.attention.query.weight" },
+            .{ .video_denoiser, "patch_embedding.weight", "head.modulation" },
+            .{ .video_autoencoder, "encoder.conv1.weight", "decoder.conv1.weight" },
+        };
+        var selected: ?Media = null;
+        for (tests) |entry| if (b.find(entry[1]) != null and b.find(entry[2]) != null) {
+            if (selected == .video_denoiser and entry[0] == .video_autoencoder) {
+                selected = .video_generation;
+            } else {
+                if (selected != null) return error.AmbiguousMediaTopology;
+                selected = entry[0];
+            }
+        };
+        return selected;
+    }
+
+    fn lower(kind: Media, b: *Lower) !Topology {
+        const layers = switch (kind) {
+            .audio_encoder_decoder => try audio(b),
+            .image_autoencoder => try vae2d(b),
+            .video_encoder_predictor => try videoViT(b),
+            .video_denoiser => try videoDenoiser(b),
+            .video_autoencoder => try causalVae(b),
+            .video_generation => try videoDenoiser(b) + try causalVae(b),
+        };
+        return .{ .kind = std.meta.stringToEnum(GraphKind, @tagName(kind)).?, .layers = layers, .literals = b.literals.items };
+    }
+};
+
+fn stackCount(scope: Scope, prefix: []const u8, representative: []const u8, config_key: ?[]const u8) !usize {
+    // Derive the highest index from weight names, then require a dense stack.
+    const stem = try scope.child(prefix);
+    var count: usize = 0;
+    for (scope.b.checkpoint.weights.entries()) |w| {
+        if (!std.mem.startsWith(u8, w.name, stem.name)) continue;
+        const tail = w.name[stem.name.len..];
+        const dot = std.mem.findScalar(u8, tail, '.') orelse continue;
+        if (dot == 0) continue;
+        for (tail[0..dot]) |c| if (!std.ascii.isDigit(c)) return error.InvalidLayerIndex;
+        if (dot > 1 and tail[0] == '0') return error.InvalidLayerIndex;
+        const i = std.fmt.parseInt(usize, tail[0..dot], 10) catch return error.InvalidLayerIndex;
+        if (i >= scope.b.checkpoint.weights.entries().len) return error.InvalidLayerIndex;
+        count = @max(count, i + 1);
+    }
+    if (config_key) |key| if (try integer(scope.b.cfg, key)) |declared| if (declared != count) return error.InvalidLayerCount;
+    if (representative.len != 0) for (0..count) |i| {
+        _ = try (try scope.numbered(prefix, i)).require(representative);
+    };
+    return count;
+}
+
+fn layerNorm(b: *Lower, x: Id, weight: ?Id, bias: ?Id) !Id {
+    const xs = b.shape(x);
+    const axis = xs.rank - 1;
+    const width = try nonzero(sizeAt(xs, axis));
+    const mean = try b.bin(.mul, try b.reduce(x, axis, true, false), try b.scalar(1 / @as(f32, @floatFromInt(width))));
+    const centered = try b.bin(.sub, x, mean);
+    const norm = try b.normalize(centered, weight, false);
+    return if (bias) |id| b.bin(.add, norm, try b.float(id)) else norm;
+}
+
+fn normAt(s: Scope, x: Id, stem: []const u8) !Id {
+    const n = try s.child(stem);
+    return layerNorm(s.b, x, try n.require("weight"), n.get("bias"));
+}
+
+fn mediaConv(s: Scope, x: Id, comptime stem: []const u8, strides: [3]u32, padding: enum { same, valid, trailing, causal }) !Id {
+    const b = s.b;
+    const w = try s.require(stem ++ ".weight");
+    const ws = b.shape(w);
+    const xs = b.shape(x);
+    if (ws.rank < 3 or ws.rank > 5 or xs.rank != ws.rank or sizeAt(xs, 1) != sizeAt(ws, 1)) return error.InvalidConvolutionShape;
+    const channels = try nonzero(sizeAt(ws, 0));
+    var attr: ir.ConvAttr = .{ .spatial_rank = ws.rank - 2, .strides = strides };
+    var out = xs;
+    out.dims[1] = .{ .static = channels };
+    for (0..attr.spatial_rank) |i| {
+        const taps = std.math.cast(u32, try nonzero(sizeAt(ws, i + 2))) orelse return error.InvalidConvolutionShape;
+        const begin: u32 = switch (padding) {
+            .valid, .trailing => 0,
+            .same => (taps - 1) / 2,
+            .causal => if (i == 0 and attr.spatial_rank == 3) taps - 1 else (taps - 1) / 2,
+        };
+        const end: u32 = switch (padding) {
+            .valid => 0,
+            .trailing => (taps - 1) / 2,
+            .same, .causal => taps - 1 - begin,
+        };
+        attr.pads[i] = begin;
+        attr.pads[i + 3] = end;
+        const padded = try std.math.add(u64, try nonzero(sizeAt(xs, i + 2)), @as(u64, begin) + end);
+        if (padded < taps or strides[i] == 0) return error.InvalidConvolutionShape;
+        out.dims[i + 2] = .{ .static = 1 + (padded - taps) / strides[i] };
+    }
+    var args: Operands = .{};
+    args.add(x);
+    args.add(w);
+    if (s.get(stem ++ ".bias")) |id| {
+        if (!sameShape(b.shape(id), .fromStatic(&.{channels}))) return error.InvalidConvolutionShape;
+        args.add(id);
+    }
+    return b.emit(.{ .conv_nd = attr }, args.slice(), .f32, out);
+}
+
+fn activation(cfg: ?std.json.Value, key: []const u8, default: ir.UnaryKind) !ir.UnaryKind {
+    const name = jsonText(cfg, key) orelse return default;
+    if (eql(name, "gelu") or eql(name, "gelu_pytorch_tanh") or eql(name, "gelu_new")) return .gelu;
+    if (eql(name, "silu") or eql(name, "swish")) return .silu;
+    if (eql(name, "relu")) return .relu;
+    return error.UnsupportedActivation;
+}
+
+fn ffn(s: Scope, x: Id, up: []const u8, down: []const u8, act: ir.UnaryKind) !Id {
+    return s.project(try s.b.u(act, try s.project(x, up)), down);
+}
+
+const MediaAttention = struct {
+    q: []const u8,
+    k: []const u8,
+    v: []const u8,
+    o: []const u8,
+    causal: bool = false,
+    norm_qk: bool = false,
+    rope: ?SpatialRope = null,
+
+    fn apply(spec: MediaAttention, s: Scope, query: Id, kv: Id, heads: u64) !Id {
+        const b = s.b;
+        var q = try s.project(query, spec.q);
+        var k = try s.project(kv, spec.k);
+        const v = try s.project(kv, spec.v);
+        if (spec.norm_qk) {
+            q = try b.normalize(q, try s.require("norm_q.weight"), false);
+            k = try b.normalize(k, try s.require("norm_k.weight"), false);
+        }
+        const qs = sizeAt(b.shape(q), 0);
+        const ks = sizeAt(b.shape(k), 0);
+        const d = try exactDiv(sizeAt(b.shape(q), 1), heads);
+        if (sizeAt(b.shape(k), 1) != heads * d) return error.InvalidAttentionShape;
+        const vd = try exactDiv(sizeAt(b.shape(v), 1), heads);
+        q = try b.reshape(q, &.{ qs, heads, d });
+        k = try b.reshape(k, &.{ ks, heads, d });
+        if (spec.rope) |r| {
+            q = try r.apply(b, q);
+            k = try r.apply(b, k);
+        }
+        const vh = try b.reshape(v, &.{ ks, heads, vd });
+        const attn = try b.fop(.{ .sdpa = .{ .causal = spec.causal } }, &.{
+            try b.transpose(q, &.{ 1, 0, 2 }), try b.transpose(k, &.{ 1, 0, 2 }), try b.transpose(vh, &.{ 1, 0, 2 }),
+        }, &.{ heads, qs, vd });
+        return s.project(try b.reshape(try b.transpose(attn, &.{ 1, 0, 2 }), &.{ qs, vd * heads }), spec.o);
+    }
+};
+
+/// The external rotary factors are explicit f32 graph inputs [tokens,1,d].
+/// Their contract is cos/sin for adjacent pairs in temporal/height/width
+/// bands, repeated twice per pair; unrotated tail lanes use cos=1,sin=0.
+/// Keeping factors external also supports changing mask/patch coordinates.
+const SpatialRope = struct {
+    cos: Id,
+    sin: Id,
+    partners: Id,
+    signs: Id,
+
+    fn init(b: *Lower, tokens: u64, head_dim: u64) !SpatialRope {
+        if (head_dim == 0 or head_dim > 4096 or head_dim % 2 != 0) return error.InvalidAttentionShape;
+        const a = b.arena();
+        const partner = try a.alloc(u32, @intCast(head_dim));
+        const signs = try a.alloc(f32, @intCast(head_dim));
+        for (partner, signs, 0..) |*p, *sign, i| {
+            p.* = @intCast(i ^ 1);
+            sign.* = if (i % 2 == 0) -1 else 1;
+        }
+        return .{
+            .cos = try b.inputOf(.f32, &.{ tokens, 1, head_dim }),
+            .sin = try b.inputOf(.f32, &.{ tokens, 1, head_dim }),
+            .partners = try b.literal(u32, partner, &.{head_dim}),
+            .signs = try b.literal(f32, signs, &.{head_dim}),
+        };
+    }
+
+    fn apply(r: SpatialRope, b: *Lower, x: Id) !Id {
+        const paired = try b.emit(.{ .gather = .{ .axis = -1 } }, &.{ x, r.partners }, .f32, b.shape(x));
+        return b.bin(.add, try b.bin(.mul, x, r.cos), try b.bin(.mul, try b.bin(.mul, paired, r.signs), r.sin));
+    }
+};
+
+fn appendOutput(b: *Lower, out: Id) !void {
+    try b.g.graph_outputs.append(b.g.allocator, out);
+}
+
+fn audio(b: *Lower) !usize {
+    const enc = Scope.from(b, "model.encoder.");
+    const dec = Scope.from(b, "model.decoder.");
+    const enc_layers = try stackCount(enc, "layers.", "self_attn.q_proj.weight", "encoder_layers");
+    const dec_layers = try stackCount(dec, "layers.", "self_attn.q_proj.weight", "decoder_layers");
+    _ = try nonzero(enc_layers);
+    _ = try nonzero(dec_layers);
+    const ep = try enc.require("embed_positions.weight");
+    const es = b.shape(ep);
+    const emb = try dec.require("embed_tokens.weight");
+    const dp = try dec.require("embed_positions.weight");
+    const frames = try nonzero(sizeAt(es, 0));
+    const width = try nonzero(sizeAt(es, 1));
+    if (try integer(b.cfg, "max_source_positions")) |n| if (n != frames) return error.InvalidTensorShape;
+    if (try integer(b.cfg, "d_model")) |n| if (n != width) return error.InvalidTensorShape;
+    const mel = try nonzero(sizeAt(b.shape(try enc.require("conv1.weight")), 1));
+    if (try integer(b.cfg, "num_mel_bins")) |n| if (n != mel) return error.InvalidTensorShape;
+    if (sizeAt(b.shape(emb), 1) != width or sizeAt(b.shape(dp), 1) != width) return error.InvalidTensorShape;
+    const sample = try b.inputOf(.f32, &.{ 1, mel, try std.math.mul(u64, frames, 2) });
+    const tok = try b.input();
+    const pos = try b.input();
+    const act = try activation(b.cfg, "activation_function", .gelu);
+    const ec = try b.u(act, try mediaConv(enc, sample, "conv1", .{ 1, 1, 1 }, .same));
+    var memory = try b.u(act, try mediaConv(enc, ec, "conv2", .{ 2, 1, 1 }, .same));
+    memory = try b.transpose(try b.reshape(memory, &.{ width, frames }), &.{ 1, 0 });
+    memory = try b.bin(.add, memory, try b.float(ep));
+    const spec: MediaAttention = .{ .q = "q_proj", .k = "k_proj", .v = "v_proj", .o = "out_proj" };
+    const eh = try requiredInteger(b.cfg, "encoder_attention_heads");
+    const dh = try requiredInteger(b.cfg, "decoder_attention_heads");
+    for (0..enc_layers) |i| {
+        const s = try enc.numbered("layers.", i);
+        const n = try normAt(s, memory, "self_attn_layer_norm.");
+        memory = try b.bin(.add, memory, try spec.apply(try s.child("self_attn."), n, n, eh));
+        memory = try b.bin(.add, memory, try ffn(s, try normAt(s, memory, "final_layer_norm."), "fc1", "fc2", act));
+    }
+    memory = try normAt(enc, memory, "layer_norm.");
+    const vocab = sizeAt(b.shape(emb), 0);
+    if (try integer(b.cfg, "vocab_size")) |n| if (n != vocab) return error.InvalidTensorShape;
+    const words = try b.fop(.{ .gather = .{} }, &.{ emb, tok }, &.{ seq, width });
+    const positions = try b.fop(.{ .gather = .{} }, &.{ dp, pos }, &.{ seq, width });
+    const tokens = if (try flag(b.cfg, "scale_embedding", false)) try b.bin(.mul, words, try b.scalar(@sqrt(@as(f32, @floatFromInt(width))))) else words;
+    var x = try b.bin(.add, tokens, positions);
+    var self_spec = spec;
+    self_spec.causal = true;
+    for (0..dec_layers) |i| {
+        const s = try dec.numbered("layers.", i);
+        const n = try normAt(s, x, "self_attn_layer_norm.");
+        x = try b.bin(.add, x, try self_spec.apply(try s.child("self_attn."), n, n, dh));
+        x = try b.bin(.add, x, try spec.apply(try s.child("encoder_attn."), try normAt(s, x, "encoder_attn_layer_norm."), memory, dh));
+        x = try b.bin(.add, x, try ffn(s, try normAt(s, x, "final_layer_norm."), "fc1", "fc2", act));
+    }
+    const head = try Scope.from(b, "").projectionOptional("proj_out") orelse Projection{ .weight = emb };
+    if (sizeAt(b.shape(head.weight), 0) != vocab) return error.InvalidProjectionShape;
+    try appendOutput(b, try b.matrix(try normAt(dec, x, "layer_norm."), head));
+    return enc_layers + dec_layers;
+}
+
+fn spatialSize(s: ir.Shape) !u64 {
+    var result: u64 = 1;
+    for (2..s.rank) |i| result = try std.math.mul(u64, result, try nonzero(sizeAt(s, i)));
+    return result;
+}
+
+fn spatialTokens(b: *Lower, x: Id) !Id {
+    const s = b.shape(x);
+    if (sizeAt(s, 0) != 1) return error.InvalidMediaBatch;
+    return b.transpose(try b.reshape(x, &.{ sizeAt(s, 1), try spatialSize(s) }), &.{ 1, 0 });
+}
+
+fn unflattenSpatial(b: *Lower, tokens: Id, shape: ir.Shape) !Id {
+    var dims: [ir.max_rank]u64 = undefined;
+    for (0..shape.rank) |i| dims[i] = try nonzero(sizeAt(shape, i));
+    return b.reshape(try b.transpose(tokens, &.{ 1, 0 }), dims[0..shape.rank]);
+}
+
+fn groupNorm(s: Scope, x: Id, groups: u64) !Id {
+    const b = s.b;
+    const xs = b.shape(x);
+    const channels = try nonzero(sizeAt(xs, 1));
+    const ng = try exactDiv(channels, groups);
+    const spatial = try spatialSize(xs);
+    const grouped = try b.reshape(x, &.{ 1, groups, try std.math.mul(u64, ng, spatial) });
+    const norm = try layerNorm(b, grouped, null, null);
+    const w = try b.reshape(try b.float(try s.require("weight")), &.{ 1, channels, 1 });
+    const bias = try b.reshape(try b.float(try s.require("bias")), &.{ 1, channels, 1 });
+    const affine = try b.bin(.add, try b.bin(.mul, try b.reshape(norm, &.{ 1, channels, spatial }), w), bias);
+    var dims: [ir.max_rank]u64 = undefined;
+    for (0..xs.rank) |i| dims[i] = sizeAt(xs, i);
+    return b.reshape(affine, dims[0..xs.rank]);
+}
+
+fn resnet2d(s: Scope, x: Id, groups: u64, act: ir.UnaryKind) !Id {
+    const b = s.b;
+    const h = try mediaConv(s, try b.u(act, try groupNorm(try s.child("norm1."), x, groups)), "conv1", .{ 1, 1, 1 }, .same);
+    const y = try mediaConv(s, try b.u(act, try groupNorm(try s.child("norm2."), h, groups)), "conv2", .{ 1, 1, 1 }, .same);
+    const residual = if (s.get("conv_shortcut.weight") != null) try mediaConv(s, x, "conv_shortcut", .{ 1, 1, 1 }, .valid) else x;
+    return b.bin(.add, y, residual);
+}
+
+fn resizeSpatial(b: *Lower, x: Id) !Id {
+    var out = b.shape(x);
+    for (out.rank - 2..out.rank) |i| out.dims[i] = .{ .static = try std.math.mul(u64, 2, try nonzero(sizeAt(out, i))) };
+    return b.emit(.{ .pad_slice_reshape = .{ .kind = .upsample_nearest, .scale_factor = 2 } }, &.{x}, .f32, out);
+}
+
+fn vaeMid(s: Scope, x0: Id, groups: u64, act: ir.UnaryKind, layers: *usize) !Id {
+    const b = s.b;
+    const mid = try s.child("mid_block.");
+    const resnets = try stackCount(mid, "resnets.", "conv1.weight", null);
+    const attention = try stackCount(mid, "attentions.", "to_q.weight", null);
+    if (resnets == 0 or (attention != 0 and resnets != attention + 1)) return error.InvalidLayerCount;
+    var x = x0;
+    for (0..resnets) |i| {
+        if (i > 0 and attention != 0) {
+            const attn = try mid.numbered("attentions.", i - 1);
+            const flat = try spatialTokens(b, try groupNorm(try attn.child("group_norm."), x, groups));
+            const spec: MediaAttention = .{ .q = "to_q", .k = "to_k", .v = "to_v", .o = "to_out.0" };
+            x = try b.bin(.add, x, try unflattenSpatial(b, try spec.apply(attn, flat, flat, 1), b.shape(x)));
+        }
+        x = try resnet2d(try mid.numbered("resnets.", i), x, groups, act);
+    }
+    layers.* += resnets + attention;
+    return x;
+}
+
+fn vae2d(b: *Lower) !usize {
+    const root = Scope.from(b, "");
+    const enc = try root.child("encoder.");
+    const dec = try root.child("decoder.");
+    const n = try nonzero(try integer(b.cfg, "sample_size") orelse 256);
+    const groups = try requiredInteger(b.cfg, "norm_num_groups");
+    const eps = try number(b.cfg, "norm_eps", 1e-6);
+    if (eps <= 0 or eps > 1) return error.InvalidModelMetadata;
+    b.epsilon = @floatCast(eps);
+    const act = try activation(b.cfg, "act_fn", .silu);
+    const channels = try nonzero(sizeAt(b.shape(try enc.require("conv_in.weight")), 1));
+    const latent = try nonzero(sizeAt(b.shape(try dec.require("conv_in.weight")), 1));
+    if (try integer(b.cfg, "in_channels")) |v| if (v != channels) return error.InvalidTensorShape;
+    if (try integer(b.cfg, "latent_channels")) |v| if (v != latent) return error.InvalidTensorShape;
+    var layers: usize = 0;
+    var x = try mediaConv(enc, try b.inputOf(.f32, &.{ 1, channels, n, n }), "conv_in", .{ 1, 1, 1 }, .same);
+    const downs = try stackCount(enc, "down_blocks.", "resnets.0.conv1.weight", null);
+    const ups = try stackCount(dec, "up_blocks.", "resnets.0.conv1.weight", null);
+    if (downs == 0 or downs != ups) return error.InvalidLayerCount;
+    for (0..downs) |i| {
+        const block = try enc.numbered("down_blocks.", i);
+        const resnets = try stackCount(block, "resnets.", "conv1.weight", "layers_per_block");
+        for (0..resnets) |j| x = try resnet2d(try block.numbered("resnets.", j), x, groups, act);
+        layers += resnets;
+        if (block.get("downsamplers.0.conv.weight") != null) {
+            x = try mediaConv(try block.child("downsamplers.0."), x, "conv", .{ 2, 2, 1 }, .trailing);
+            layers += 1;
+        }
+    }
+    x = try vaeMid(enc, x, groups, act, &layers);
+    x = try mediaConv(enc, try b.u(act, try groupNorm(try enc.child("conv_norm_out."), x, groups)), "conv_out", .{ 1, 1, 1 }, .same);
+    if (root.get("quant_conv.weight") != null) x = try mediaConv(root, x, "quant_conv", .{ 1, 1, 1 }, .valid);
+    if (sizeAt(b.shape(x), 1) != 2 * latent) return error.InvalidTensorShape;
+    // Encoder returns posterior moments; decoder receives a caller-supplied
+    // sampled latent in checkpoint units (no implicit RNG or external scale).
+    try appendOutput(b, x);
+    x = try b.inputOf(.f32, &.{ 1, latent, sizeAt(b.shape(x), 2), sizeAt(b.shape(x), 3) });
+    if (root.get("post_quant_conv.weight") != null) x = try mediaConv(root, x, "post_quant_conv", .{ 1, 1, 1 }, .valid);
+    x = try mediaConv(dec, x, "conv_in", .{ 1, 1, 1 }, .same);
+    x = try vaeMid(dec, x, groups, act, &layers);
+    for (0..ups) |i| {
+        const block = try dec.numbered("up_blocks.", i);
+        const resnets = try stackCount(block, "resnets.", "conv1.weight", null);
+        if (try integer(b.cfg, "layers_per_block")) |v| if (v + 1 != resnets) return error.InvalidLayerCount;
+        for (0..resnets) |j| x = try resnet2d(try block.numbered("resnets.", j), x, groups, act);
+        layers += resnets;
+        if (block.get("upsamplers.0.conv.weight") != null) {
+            x = try mediaConv(try block.child("upsamplers.0."), try resizeSpatial(b, x), "conv", .{ 1, 1, 1 }, .same);
+            layers += 1;
+        }
+    }
+    x = try mediaConv(dec, try b.u(act, try groupNorm(try dec.child("conv_norm_out."), x, groups)), "conv_out", .{ 1, 1, 1 }, .same);
+    if (sizeAt(b.shape(x), 2) != n or sizeAt(b.shape(x), 3) != n) return error.InvalidTensorShape;
+    try appendOutput(b, x);
+    return layers;
+}
+
+const UnitStride: [3]u32 = .{ 1, 1, 1 };
+
+fn patchStrides(s: ir.Shape) ![3]u32 {
+    if (s.rank != 5) return error.InvalidConvolutionShape;
+    var strides: [3]u32 = undefined;
+    for (&strides, 2..5) |*d, i| d.* = std.math.cast(u32, try nonzero(sizeAt(s, i))) orelse return error.InvalidConvolutionShape;
+    return strides;
+}
+
+fn vitStack(s: Scope, start: Id, layers: usize, heads: u64, act: ir.UnaryKind, rope: SpatialRope) !Id {
+    const b = s.b;
+    var x = start;
+    const spec: MediaAttention = .{ .q = "query", .k = "key", .v = "value", .o = "proj", .rope = rope };
+    for (0..layers) |i| {
+        const layer = try s.numbered("layer.", i);
+        const n = try normAt(layer, x, "norm1.");
+        x = try b.bin(.add, x, try spec.apply(try layer.child("attention."), n, n, heads));
+        x = try b.bin(.add, x, try ffn(try layer.child("mlp."), try normAt(layer, x, "norm2."), "fc1", "fc2", act));
+    }
+    return normAt(s, x, "layernorm.");
+}
+
+fn videoViT(b: *Lower) !usize {
+    const enc = Scope.from(b, "encoder.");
+    const pred = Scope.from(b, "predictor.");
+    const eps = try number(b.cfg, "layer_norm_eps", 1e-6);
+    if (eps <= 0 or eps > 1) return error.InvalidModelMetadata;
+    b.epsilon = @floatCast(eps);
+    const patch = try enc.child("embeddings.patch_embeddings.");
+    const ps = b.shape(try patch.require("proj.weight"));
+    const strides = try patchStrides(ps);
+    const size = try requiredInteger(b.cfg, "image_size");
+    const frames = try requiredInteger(b.cfg, "frames_per_clip");
+    _ = try exactDiv(frames, strides[0]);
+    _ = try exactDiv(size, strides[1]);
+    _ = try exactDiv(size, strides[2]);
+    if (try integer(b.cfg, "tubelet_size")) |n| if (n != strides[0]) return error.InvalidTensorShape;
+    if (try integer(b.cfg, "patch_size")) |n| if (n != strides[1] or n != strides[2]) return error.InvalidTensorShape;
+    const x = try b.inputOf(.f32, &.{ 1, sizeAt(ps, 1), frames, size, size });
+    const embedded = try spatialTokens(b, try mediaConv(patch, x, "proj", strides, .valid));
+    const tokens = sizeAt(b.shape(embedded), 0);
+    const w = sizeAt(b.shape(embedded), 1);
+    const heads = try requiredInteger(b.cfg, "num_attention_heads");
+    const enc_layers = try stackCount(enc, "layer.", "attention.query.weight", "num_hidden_layers");
+    _ = try nonzero(enc_layers);
+    const act = try activation(b.cfg, "hidden_act", .gelu);
+    const feature = try vitStack(enc, embedded, enc_layers, heads, act, try SpatialRope.init(b, tokens, try exactDiv(w, heads)));
+    try appendOutput(b, feature);
+    const layers = try stackCount(pred, "layer.", "attention.query.weight", "pred_num_hidden_layers");
+    if (layers == 0) return enc_layers;
+    const embeds = try pred.child("embeddings.");
+    const nc = try nonzero(try integer(b.cfg, "inspect_context_tokens") orelse tokens);
+    const nt = try nonzero(try integer(b.cfg, "inspect_target_tokens") orelse tokens);
+    if (nc > tokens or nt > tokens) return error.InvalidTensorShape;
+    const ids = try b.inputOf(.u32, &.{nc});
+    const context = try b.fop(.{ .gather = .{} }, &.{ feature, ids }, &.{ nc, w });
+    const projected = try embeds.project(context, "predictor_embeddings");
+    const pw = sizeAt(b.shape(projected), 1);
+    const mask_tokens = try b.float(try embeds.require("mask_tokens"));
+    const ms = b.shape(mask_tokens);
+    if (ms.rank != 4 or sizeAt(ms, 1) != 1 or sizeAt(ms, 2) != 1 or sizeAt(ms, 3) != pw) return error.InvalidTensorShape;
+    const mask_ids = try b.inputOf(.u32, &.{nt});
+    const target = try b.fop(.{ .gather = .{} }, &.{ try b.reshape(mask_tokens, &.{ sizeAt(ms, 0), pw }), mask_ids }, &.{ nt, pw });
+    const combined = try b.fop(.{ .pad_slice_reshape = .{ .kind = .concat, .axis = 0 } }, &.{ projected, target }, &.{ nc + nt, pw });
+    const ph = try requiredInteger(b.cfg, "pred_num_attention_heads");
+    const predicted = try vitStack(pred, combined, layers, ph, act, try SpatialRope.init(b, nc + nt, try exactDiv(pw, ph)));
+    const tail = try b.fop(.{ .gather = .{} }, &.{ predicted, try b.range(nc, nt) }, &.{ nt, pw });
+    try appendOutput(b, try pred.project(tail, "proj"));
+    return enc_layers + layers;
+}
+
+fn modulation(b: *Lower, cond: Id, index: u64) !Id {
+    const s = b.shape(cond);
+    if (s.rank != 2 or sizeAt(s, 0) <= index) return error.InvalidModulationShape;
+    return b.fop(.{ .gather = .{} }, &.{ cond, try b.range(index, 1) }, &.{ 1, sizeAt(s, 1) });
+}
+
+fn scaleShift(b: *Lower, x: Id, cond: Id, offset: u64) !Id {
+    const normalized = try layerNorm(b, x, null, null);
+    const scale = try b.bin(.add, try modulation(b, cond, offset + 1), try b.scalar(1));
+    return b.bin(.add, try b.bin(.mul, normalized, scale), try modulation(b, cond, offset));
+}
+
+fn videoDenoiser(b: *Lower) !usize {
+    const root = Scope.from(b, "");
+    const ps = b.shape(try root.require("patch_embedding.weight"));
+    const stride = try patchStrides(ps);
+    const channels = sizeAt(ps, 1);
+    const width = sizeAt(ps, 0);
+    if (try integer(b.cfg, "in_dim")) |n| if (n != channels) return error.InvalidTensorShape;
+    if (try integer(b.cfg, "dim")) |n| if (n != width) return error.InvalidTensorShape;
+    const eps = try number(b.cfg, "eps", 1e-6);
+    if (eps <= 0 or eps > 1) return error.InvalidModelMetadata;
+    b.epsilon = @floatCast(eps);
+    // The exported config doesn't fix resolution. A concrete legal shape is
+    // used for inspection, with optional checkpoint-local shape overrides.
+    const f = try integer(b.cfg, "inspect_latent_frames") orelse 5;
+    const h = try integer(b.cfg, "inspect_latent_height") orelse 16;
+    const w = try integer(b.cfg, "inspect_latent_width") orelse 16;
+    const pf = try exactDiv(f, stride[0]);
+    const ph = try exactDiv(h, stride[1]);
+    const pw = try exactDiv(w, stride[2]);
+    const tokens = try std.math.mul(u64, try std.math.mul(u64, pf, ph), pw);
+    var x = try spatialTokens(b, try mediaConv(root, try b.inputOf(.f32, &.{ 1, channels, f, h, w }), "patch_embedding", stride, .valid));
+    const txt = try requiredInteger(b.cfg, "text_len");
+    const text_in = try nonzero(sizeAt(b.shape(try root.require("text_embedding.0.weight")), 1));
+    const text = try ffn(root, try b.inputOf(.f32, &.{ txt, text_in }), "text_embedding.0", "text_embedding.2", .gelu);
+    // Explicit sinusoidal time features for the selected timestep: their
+    // frequency bands are a checkpoint config property, not learned weights.
+    const freq = try nonzero(sizeAt(b.shape(try root.require("time_embedding.0.weight")), 1));
+    if (try integer(b.cfg, "freq_dim")) |n| if (n != freq) return error.InvalidTensorShape;
+    const time = try ffn(root, try b.inputOf(.f32, &.{ 1, freq }), "time_embedding.0", "time_embedding.2", .silu);
+    const tm = try b.reshape(try root.project(try b.u(.silu, time), "time_projection.1"), &.{ 6, width });
+    const heads = try requiredInteger(b.cfg, "num_heads");
+    const rope = try SpatialRope.init(b, tokens, try exactDiv(width, heads));
+    const self: MediaAttention = .{ .q = "q", .k = "k", .v = "v", .o = "o", .norm_qk = true, .rope = rope };
+    var cross = self;
+    cross.rope = null;
+    const layers = try stackCount(root, "blocks.", "modulation", "num_layers");
+    _ = try nonzero(layers);
+    for (0..layers) |i| {
+        const block = try root.numbered("blocks.", i);
+        const m = try b.bin(.add, tm, try b.reshape(try b.float(try block.require("modulation")), &.{ 6, width }));
+        const n = try scaleShift(b, x, m, 0);
+        const attn = try self.apply(try block.child("self_attn."), n, n, heads);
+        x = try b.bin(.add, x, try b.bin(.mul, attn, try modulation(b, m, 2)));
+        x = try b.bin(.add, x, try cross.apply(try block.child("cross_attn."), try normAt(block, x, "norm3."), text, heads));
+        const feed = try ffn(block, try scaleShift(b, x, m, 3), "ffn.0", "ffn.2", .gelu);
+        x = try b.bin(.add, x, try b.bin(.mul, feed, try modulation(b, m, 5)));
+    }
+    const head = try root.child("head.");
+    const hm = try b.reshape(try b.float(try head.require("modulation")), &.{ 2, width });
+    const modulated = try b.bin(.add, hm, time);
+    const out = try head.project(try scaleShift(b, x, modulated, 0), "head");
+    const patch_volume = @as(u64, stride[0]) * stride[1] * stride[2];
+    const c = try exactDiv(sizeAt(b.shape(out), 1), patch_volume);
+    if (try integer(b.cfg, "out_dim")) |n| if (n != c) return error.InvalidTensorShape;
+    const patches = try b.reshape(out, &.{ pf, ph, pw, stride[0], stride[1], stride[2] * c });
+    const ordered = try b.transpose(patches, &.{ 0, 3, 1, 4, 2, 5 });
+    const voxels = try b.reshape(ordered, &.{ f, h, w, c });
+    try appendOutput(b, try b.reshape(try b.transpose(voxels, &.{ 3, 0, 1, 2 }), &.{ 1, c, f, h, w }));
+    return layers;
+}
+
+fn videoNorm(s: Scope, x: Id, comptime stem: []const u8) !Id {
+    const b = s.b;
+    const xs = b.shape(x);
+    const c = try nonzero(sizeAt(xs, 1));
+    const lanes = try spatialSize(xs);
+    const flat = try b.transpose(try b.reshape(x, &.{ c, lanes }), &.{ 1, 0 });
+    const energy = try b.reduce(try b.bin(.mul, flat, flat), 1, true, false);
+    const gain = try b.bin(.mul, try b.u(.rsqrt, try b.bin(.max, energy, try b.scalar(1e-24))), try b.scalar(@sqrt(@as(f32, @floatFromInt(c)))));
+    const norm = try b.bin(.mul, try b.bin(.mul, flat, gain), try b.reshape(try b.float(try s.require(stem ++ ".gamma")), &.{c}));
+    return unflattenSpatial(b, norm, xs);
+}
+
+fn vae3dResnet(s: Scope, x: Id) !Id {
+    const b = s.b;
+    const h = try mediaConv(s, try b.u(.silu, try videoNorm(s, x, "residual.0")), "residual.2", UnitStride, .causal);
+    const y = try mediaConv(s, try b.u(.silu, try videoNorm(s, h, "residual.3")), "residual.6", UnitStride, .causal);
+    return b.bin(.add, y, if (s.get("shortcut.weight") != null) try mediaConv(s, x, "shortcut", UnitStride, .valid) else x);
+}
+
+fn vae3dAttention(s: Scope, x: Id) !Id {
+    const b = s.b;
+    const xs = b.shape(x);
+    const c = sizeAt(xs, 1);
+    const t = sizeAt(xs, 2);
+    const h = sizeAt(xs, 3);
+    const w = sizeAt(xs, 4);
+    // Each frame is independent; SDPA's head axis is used as the frame axis.
+    const p = try b.transpose(try b.reshape(try videoNorm(s, x, "norm"), &.{ c, t, h, w }), &.{ 1, 0, 2, 3 });
+    const qkv = try mediaConv(s, p, "to_qkv", UnitStride, .valid);
+    const flat = try b.transpose(try b.reshape(qkv, &.{ t, 3 * c, h * w }), &.{ 0, 2, 1 });
+    const y = try b.fop(.{ .sdpa = .{ .causal = false } }, &.{ try b.slice(flat, 0, c), try b.slice(flat, c, c), try b.slice(flat, 2 * c, c) }, &.{ t, h * w, c });
+    const map = try b.reshape(try b.transpose(y, &.{ 0, 2, 1 }), &.{ t, c, h, w });
+    const out = try mediaConv(s, map, "proj", UnitStride, .valid);
+    return b.bin(.add, x, try b.reshape(try b.transpose(out, &.{ 1, 0, 2, 3 }), &.{ 1, c, t, h, w }));
+}
+
+fn timeSlice(b: *Lower, x: Id, begin: u64, count: u64) !Id {
+    var s = b.shape(x);
+    const t = sizeAt(s, 2);
+    if (begin > t or count > t - begin) return error.InvalidSlice;
+    if (begin == 0 and count == t) return x;
+    s.dims[2] = .{ .static = count };
+    return b.emit(.{ .gather = .{ .axis = 2 } }, &.{ x, try b.range(begin, count) }, .f32, s);
+}
+
+fn timeConcat(b: *Lower, x: Id, y: Id) !Id {
+    var out = b.shape(x);
+    const ys = b.shape(y);
+    const time = try std.math.add(u64, sizeAt(out, 2), sizeAt(ys, 2));
+    out.dims[2] = ys.dims[2];
+    if (!sameShape(out, ys)) return error.InvalidTensorShape;
+    out.dims[2] = .{ .static = time };
+    return b.emit(.{ .pad_slice_reshape = .{ .kind = .concat, .axis = 2 } }, &.{ x, y }, .f32, out);
+}
+
+fn vae3dResample(s: Scope, input: Id, up: bool) !Id {
+    const b = s.b;
+    var x = input;
+    const xs = b.shape(x);
+    const c = sizeAt(xs, 1);
+    const t = sizeAt(xs, 2);
+    const h = sizeAt(xs, 3);
+    const w = sizeAt(xs, 4);
+    const temporal = s.get("time_conv.weight") != null;
+    if (up and temporal and t > 1) {
+        const p = try mediaConv(s, x, "time_conv", UnitStride, .causal);
+        const doubled = try b.reshape(try timeSlice(b, p, 1, t - 1), &.{ 2, c, t - 1, h, w });
+        const interleaved = try b.reshape(try b.transpose(doubled, &.{ 1, 2, 0, 3, 4 }), &.{ 1, c, 2 * (t - 1), h, w });
+        x = try timeConcat(b, try timeSlice(b, x, 0, 1), interleaved);
+    }
+    const frames = sizeAt(b.shape(x), 2);
+    const frame_batch = try b.transpose(try b.reshape(x, &.{ c, frames, h, w }), &.{ 1, 0, 2, 3 });
+    const filtered = if (up) try mediaConv(s, try resizeSpatial(b, frame_batch), "resample.1", UnitStride, .same) else try mediaConv(s, frame_batch, "resample.1", .{ 2, 2, 1 }, .trailing);
+    const fs = b.shape(filtered);
+    x = try b.reshape(try b.transpose(filtered, &.{ 1, 0, 2, 3 }), &.{ 1, sizeAt(fs, 1), frames, sizeAt(fs, 2), sizeAt(fs, 3) });
+    if (!up and temporal and frames > 1) {
+        if (frames % 2 == 0) return error.InvalidVideoFrameCount;
+        x = try timeConcat(b, try timeSlice(b, x, 0, 1), try mediaConv(s, x, "time_conv", .{ 2, 1, 1 }, .valid));
+    }
+    return x;
+}
+
+fn vae3dStack(s: Scope, prefix: []const u8, input: Id, up: bool, layers: *usize) !Id {
+    const count = try stackCount(s, prefix, "", null);
+    _ = try nonzero(count);
+    var x = input;
+    for (0..count) |i| {
+        const block = try s.numbered(prefix, i);
+        x = if (block.get("residual.2.weight") != null) try vae3dResnet(block, x) else if (block.get("to_qkv.weight") != null) try vae3dAttention(block, x) else if (block.get("resample.1.weight") != null) try vae3dResample(block, x, up) else return error.UnsupportedCausalVaeBlock;
+    }
+    layers.* += count;
+    return x;
+}
+
+fn causalVae(b: *Lower) !usize {
+    const root = Scope.from(b, "");
+    const enc = try root.child("encoder.");
+    const dec = try root.child("decoder.");
+    const frames = try nonzero(try integer(b.cfg, "inspect_video_frames") orelse 17);
+    const height = try nonzero(try integer(b.cfg, "inspect_video_height") orelse 128);
+    const width = try nonzero(try integer(b.cfg, "inspect_video_width") orelse 128);
+    const in_channels = try nonzero(sizeAt(b.shape(try enc.require("conv1.weight")), 1));
+    const latent = try nonzero(sizeAt(b.shape(try dec.require("conv1.weight")), 1));
+    var blocks: usize = 0;
+    const pixels = try b.inputOf(.f32, &.{ 1, in_channels, frames, height, width });
+    var x = try mediaConv(enc, pixels, "conv1", UnitStride, .causal);
+    x = try vae3dStack(enc, "downsamples.", x, false, &blocks);
+    x = try vae3dStack(enc, "middle.", x, false, &blocks);
+    x = try mediaConv(enc, try b.u(.silu, try videoNorm(enc, x, "head.0")), "head.2", UnitStride, .causal);
+    const moments = try mediaConv(root, x, "conv1", UnitStride, .valid);
+    try appendOutput(b, moments);
+    const m = b.shape(moments);
+    if (sizeAt(m, 1) != 2 * latent) return error.InvalidTensorShape;
+    const sample = try b.inputOf(.f32, &.{ 1, latent, sizeAt(m, 2), sizeAt(m, 3), sizeAt(m, 4) });
+    x = try mediaConv(root, sample, "conv2", UnitStride, .valid);
+    x = try mediaConv(dec, x, "conv1", UnitStride, .causal);
+    x = try vae3dStack(dec, "middle.", x, true, &blocks);
+    x = try vae3dStack(dec, "upsamples.", x, true, &blocks);
+    x = try mediaConv(dec, try b.u(.silu, try videoNorm(dec, x, "head.0")), "head.2", UnitStride, .causal);
+    if (!sameShape(b.shape(pixels), b.shape(x))) return error.InvalidTensorShape;
+    try appendOutput(b, x);
+    return blocks;
+}
+
+/// Windowed shared-latent attention + independently packed experts. This
+/// structural path intentionally rejects compressed/indexed attention, which
+/// has a different cache/update contract and cannot be modeled as plain SDPA.
+fn latentMoe(root: Scope) !Topology {
+    const b = root.b;
+    const count = try stackCount(root, "layers.", "attn.q_norm.weight", "num_hidden_layers");
+    _ = try nonzero(count);
+    if (member(b.cfg, "compress_ratios")) |ratios| {
+        if (ratios != .array or ratios.array.items.len != count) return error.InvalidModelMetadata;
+        for (ratios.array.items) |ratio| {
+            if (ratio != .integer or ratio.integer < 0) return error.InvalidModelMetadata;
+            if (ratio.integer != 0) return error.UnsupportedCompressedAttention;
+        }
+    }
+    if (b.checkpoint.hple != null) return error.UnusedHple;
+    const eps = try number(b.cfg, "rms_norm_eps", 1e-6);
+    if (eps <= 0 or eps > 1) return error.InvalidModelMetadata;
+    b.epsilon = @floatCast(eps);
+    const emb = try root.require("embed.weight");
+    const vocab = try nonzero(sizeAt(b.shape(emb), 0));
+    b.width = try nonzero(sizeAt(b.shape(emb), 1));
+    if (try integer(b.cfg, "hidden_size")) |v| if (v != b.width) return error.InvalidTensorShape;
+    if (try integer(b.cfg, "vocab_size")) |v| if (v != vocab) return error.InvalidTensorShape;
+    b.streams = try nonzero(try integer(b.cfg, "hc_mult") orelse 1);
+    if (b.streams > 32) return error.InvalidModelMetadata;
+    const token = try b.input();
+    const position = try b.pos();
+    const dim = try nonzero(try requiredInteger(b.cfg, "head_dim"));
+    const rope = try latentRope(b, position, dim);
+    const mask = try slidingMask(b, position, try nonzero(try requiredInteger(b.cfg, "sliding_window")));
+    const flat = try b.fop(.{ .gather = .{} }, &.{ emb, token }, &.{ seq, b.width });
+    const ws = try std.math.mul(u64, b.width, b.streams);
+    if (ws > 1_048_576) return error.InvalidTensorShape;
+    const tile = try b.arena().alloc(u32, @intCast(ws));
+    for (tile, 0..) |*i, j| i.* = @intCast(j % b.width);
+    var x = try b.reshape(try b.fop(.{ .gather = .{ .axis = -1 } }, &.{ flat, try b.literal(u32, tile, &.{ws}) }, &.{ seq, ws }), &.{ seq, b.streams, b.width });
+    const first = try b.arena().alloc(f32, @intCast(b.streams));
+    @memset(first, 0);
+    first[0] = 1;
+    var pre = try b.literal(f32, first, &.{ b.streams, 1 });
+    const engram_layers = member(b.cfg, "engram_layer_ids");
+    if (engram_layers) |ls| if (ls != .array) return error.InvalidModelMetadata;
+    var used: usize = 0;
+    for (0..count) |i| {
+        const layer = try root.numbered("layers.", i);
+        if (layer.get("attn.compressor.norm.weight") != null) return error.UnsupportedCompressedAttention;
+        var engram_index: ?usize = null;
+        if (engram_layers) |ls| for (ls.array.items, 0..) |entry, j| {
+            if (entry != .integer or entry.integer < 0 or entry.integer >= count) return error.InvalidModelMetadata;
+            if (entry.integer == i) {
+                if (engram_index != null) return error.InvalidModelMetadata;
+                engram_index = j;
+            }
+        };
+        if (engram_index) |j| {
+            const table = b.checkpoint.engram.get(i) orelse return error.MissingHple;
+            const rows = member(b.cfg, "engram_num_embeddings") orelse return error.MissingModelMetadata;
+            if (rows != .array or j >= rows.array.items.len or rows.array.items[j] != .integer or
+                rows.array.items[j].integer != sizeAt(table.desc.shape, 0)) return error.InvalidHpleLayout;
+            x = try latentEngram(try layer.child("engram."), x, table);
+            used += 1;
+        } else if (layer.get("engram.q_weight") != null) return error.MissingModelMetadata;
+
+        const attn_mix = try streamMix(layer, x, "attn");
+        const q = try b.normalize(try collapseStreams(b, x, pre), try layer.require("attn_norm.weight"), false);
+        x = try mergeStreams(b, x, attn_mix, try latentAttention(try layer.child("attn."), q, dim, mask, rope));
+        const ffn_mix = try streamMix(layer, x, "ffn");
+        const m = try b.normalize(try collapseStreams(b, x, attn_mix.pre), try layer.require("ffn_norm.weight"), false);
+        x = try mergeStreams(b, x, ffn_mix, try latentExperts(try layer.child("ffn."), m));
+        pre = ffn_mix.pre;
+    }
+    if (used != b.checkpoint.engram.count()) return error.UnusedHple;
+    const final = try b.normalize(try collapseStreams(b, x, pre), try root.require("norm.weight"), false);
+    const head = try root.projection("head");
+    if (sizeAt(b.shape(head.weight), 0) != vocab) return error.InvalidProjectionShape;
+    try appendOutput(b, try b.matrix(final, head));
+    return .{ .layers = count, .kind = .latent_moe, .literals = b.literals.items };
+}
+
+const StreamMix = struct { pre: Id, post: Id, comb: Id };
+
+fn collapseStreams(b: *Lower, x: Id, pre: Id) !Id {
+    return b.reduce(try b.bin(.mul, x, pre), 1, false, false);
+}
+
+fn mergeStreams(b: *Lower, x: Id, mix: StreamMix, delta: Id) !Id {
+    const combined = try b.fop(.{ .matmul = .{ .transpose_b = false } }, &.{ try b.transpose(mix.comb, &.{ 0, 2, 1 }), x }, &.{ seq, b.streams, b.width });
+    const injected = try b.fop(.{ .binary = .mul }, &.{ mix.post, try b.reshape(delta, &.{ seq, 1, b.width }) }, &.{ seq, b.streams, b.width });
+    return b.bin(.add, combined, injected);
+}
+
+fn streamMix(s: Scope, x: Id, comptime branch: []const u8) !StreamMix {
+    const b = s.b;
+    const n = b.streams;
+    const h = b.width;
+    const f = try s.require("hc_" ++ branch ++ "_fn");
+    const weights = try b.float(try s.require("hc_" ++ branch ++ "_scale"));
+    const base = try b.float(try s.require("hc_" ++ branch ++ "_base"));
+    if (!sameShape(b.shape(weights), .fromStatic(&.{3})) or !sameShape(b.shape(base), .fromStatic(&.{2 * n + n * n}))) return error.InvalidResidualShape;
+    const normed = try b.normalize(try b.reshape(x, &.{ seq, n * h }), null, false);
+    const raw = try b.matrix(normed, .{ .weight = f });
+    if (sizeAt(b.shape(raw), 1) != 2 * n + n * n) return error.InvalidResidualShape;
+    const eps = try number(b.cfg, "hc_eps", 1e-6);
+    const iters = try nonzero(try integer(b.cfg, "hc_sinkhorn_iters") orelse 1);
+    if (eps <= 0 or eps > 1 or iters > 128) return error.InvalidModelMetadata;
+    const e = try b.scalar(@floatCast(eps));
+    var branches: [3]Id = undefined;
+    for (&branches, 0..) |*p, i| {
+        const len = if (i == 2) n * n else n;
+        p.* = try b.bin(.add, try b.bin(.mul, try b.slice(raw, i * n, len), try b.slice(weights, i, 1)), try b.slice(base, i * n, len));
+    }
+    const pre = try b.bin(.add, try b.u(.sigmoid, branches[0]), e);
+    const post = try b.bin(.mul, try b.u(.sigmoid, branches[1]), try b.scalar(2));
+    var comb = try b.reshape(branches[2], &.{ seq, n, n });
+    comb = try b.u(.exp, try b.bin(.sub, comb, try b.reduce(comb, 2, true, true)));
+    comb = try b.bin(.add, try b.bin(.div, comb, try b.reduce(comb, 2, true, false)), e);
+    comb = try b.bin(.div, comb, try b.bin(.add, try b.reduce(comb, 1, true, false), e));
+    for (1..iters) |_| {
+        comb = try b.bin(.div, comb, try b.bin(.add, try b.reduce(comb, 2, true, false), e));
+        comb = try b.bin(.div, comb, try b.bin(.add, try b.reduce(comb, 1, true, false), e));
+    }
+    return .{ .pre = try b.reshape(pre, &.{ seq, n, 1 }), .post = try b.reshape(post, &.{ seq, n, 1 }), .comb = comb };
+}
+
+fn latentRope(b: *Lower, position: Id, dim: u64) !?SpatialRope {
+    const span = try integer(b.cfg, "qk_rope_head_dim") orelse dim;
+    if (span == 0) return null;
+    if (span > dim or span % 2 != 0 or dim % 2 != 0 or dim > 4096) return error.InvalidRope;
+    const base = try number(b.cfg, "rope_theta", 10000);
+    if (base <= 0) return error.InvalidRope;
+    const a = b.arena();
+    const p = try a.alloc(u32, @intCast(dim));
+    const f = try a.alloc(f32, @intCast(dim));
+    const signs = try a.alloc(f32, @intCast(dim));
+    for (p, f, signs, 0..) |*partner, *freq, *sign, i| {
+        partner.* = @intCast(i ^ 1);
+        sign.* = if (i % 2 == 0) -1 else 1;
+        freq.* = if (i < dim - span) 0 else @floatCast(std.math.pow(f64, base, -2 * @as(f64, @floatFromInt((i - (dim - span)) / 2)) / @as(f64, @floatFromInt(span))));
+        if (!std.math.isFinite(freq.*)) return error.InvalidRope;
+    }
+    const rot = try b.fop(.{ .binary = .mul }, &.{ try b.reshape(try b.float(position), &.{ seq, 1, 1 }), try b.literal(f32, f, &.{dim}) }, &.{ seq, 1, dim });
+    return .{
+        .cos = try b.u(.cos, rot),
+        .sin = try b.u(.sin, rot),
+        .partners = try b.literal(u32, p, &.{dim}),
+        .signs = try b.literal(f32, signs, &.{dim}),
+    };
+}
+
+fn slidingMask(b: *Lower, pos: Id, window: u64) !Id {
+    const p = try b.float(pos);
+    // Values are integral absolute positions. The two positive-part tests
+    // encode q < k and q - k >= window. A 1 marks a masked logit.
+    const delta = try b.fop(.{ .binary = .sub }, &.{ try b.reshape(p, &.{ 1, seq, 1 }), try b.reshape(p, &.{ 1, 1, seq }) }, &.{ 1, seq, seq });
+    const older = try b.bin(.max, try b.bin(.sub, delta, try b.scalar(@floatFromInt(window - 1))), try b.scalar(0));
+    return b.bin(.max, try b.u(.neg, delta), older);
+}
+
+fn latentAttention(s: Scope, x: Id, dim: u64, mask: Id, rope: ?SpatialRope) !Id {
+    const b = s.b;
+    const heads = try nonzero(try requiredInteger(b.cfg, "num_attention_heads"));
+    const query_rank = try nonzero(try requiredInteger(b.cfg, "q_lora_rank"));
+    const low = try s.project(x, "wq_a");
+    if (sizeAt(b.shape(low), 1) != query_rank) return error.InvalidAttentionShape;
+    var q = try b.reshape(try s.project(try b.normalize(low, try s.require("q_norm.weight"), false), "wq_b"), &.{ seq, heads, dim });
+    var kv = try b.reshape(try b.normalize(try s.project(x, "wkv"), try s.require("kv_norm.weight"), false), &.{ seq, 1, dim });
+    if (rope) |r| {
+        q = try r.apply(b, q);
+        kv = try r.apply(b, kv);
+    }
+    const shared = try b.reshape(kv, &.{ seq, dim });
+    const queries = try b.transpose(q, &.{ 1, 0, 2 });
+    const dots = try b.fop(.{ .matmul = .{} }, &.{ queries, shared }, &.{ heads, seq, seq });
+    const scaled = try b.bin(.mul, dots, try b.scalar(1 / @sqrt(@as(f32, @floatFromInt(dim)))));
+    const scores = try b.fop(.{ .where = {} }, &.{ mask, try b.scalar(-std.math.inf(f32)), scaled }, &.{ heads, seq, seq });
+    const sink = try b.reshape(try b.float(try s.require("attn_sink")), &.{ heads, 1, 1 });
+    const max = try b.bin(.max, try b.reduce(scores, 2, true, true), sink);
+    const exps = try b.u(.exp, try b.bin(.sub, scores, max));
+    const denom = try b.bin(.add, try b.reduce(exps, 2, true, false), try b.u(.exp, try b.fop(.{ .binary = .sub }, &.{ sink, max }, &.{ heads, seq, 1 })));
+    const ctx = try b.fop(.{ .matmul = .{ .transpose_b = false } }, &.{ try b.bin(.div, exps, denom), shared }, &.{ heads, seq, dim });
+    var merged = try b.transpose(ctx, &.{ 1, 0, 2 });
+    if (rope) |r| {
+        var inv = r;
+        inv.sin = try b.u(.neg, inv.sin);
+        merged = try inv.apply(b, merged);
+    }
+    merged = try b.reshape(merged, &.{ seq, try std.math.mul(u64, heads, dim) });
+    const groups = try nonzero(try requiredInteger(b.cfg, "o_groups"));
+    const group_width = try std.math.mul(u64, try exactDiv(heads, groups), dim);
+    const rank = try nonzero(try requiredInteger(b.cfg, "o_lora_rank"));
+    const output = try s.child("wo_a.");
+    const full = try s.projectionOptional("wo_a");
+    var projected: ?Id = null;
+    for (0..groups) |i| {
+        const group_input = try b.slice(merged, i * group_width, group_width);
+        const p = if (full) |p| blk: {
+            // Flat grouped payload is only accepted for one group; splitting
+            // packed weights requires physical row descriptors per group.
+            if (groups != 1) return error.UnsupportedGroupedProjection;
+            break :blk p;
+        } else try (try output.child("slice.")).projection(try std.fmt.allocPrint(b.arena(), "{d}", .{i}));
+        const y = try b.matrix(group_input, p);
+        if (sizeAt(b.shape(y), 1) != rank) return error.InvalidAttentionShape;
+        projected = if (projected) |prior| try b.fop(.{ .pad_slice_reshape = .{ .kind = .concat, .axis = -1 } }, &.{ prior, y }, &.{ seq, (i + 1) * rank }) else y;
+    }
+    return s.project(projected.?, "wo_b");
+}
+
+fn routedPerExpert(s: Scope, name: []const u8, x: Id, routes: Id, experts: u64, selected: u64, out: u64) !Id {
+    const b = s.b;
+    const xs = b.shape(x);
+    const width = sizeAt(xs, xs.rank - 1);
+    var sum: ?Id = null;
+    for (0..experts) |i| {
+        const w = try (try s.numbered("", i)).projection(name);
+        if (w.bias != null or !sameShape(b.shape(w.weight), .fromStatic(&.{ out, width }))) return error.InvalidExpertShape;
+        var args: Operands = .{};
+        args.add(x);
+        args.add(w.weight);
+        args.add(routes);
+        args.add(try b.range(i, 1));
+        w.addPartners(&args);
+        const y = try b.fop(.{ .grouped_matmul = .{ .groups_axis = 1 } }, args.slice(), &.{ seq, selected, out });
+        sum = if (sum) |prior| try b.bin(.add, prior, y) else y;
+    }
+    return sum orelse error.InvalidExpertCount;
+}
+
+fn swiglu(b: *Lower, gate0: Id, up0: Id, limit: f32) !Id {
+    var gate = gate0;
+    var up = up0;
+    if (limit > 0) {
+        const high = try b.scalar(limit);
+        gate = try b.bin(.min, gate, high);
+        up = try b.bin(.max, try b.bin(.min, up, high), try b.scalar(-limit));
+    }
+    return b.bin(.mul, try b.u(.silu, gate), up);
+}
+
+fn latentExperts(s: Scope, x: Id) !Id {
+    const b = s.b;
+    const logits = try b.matrix(x, .{ .weight = try s.require("gate.weight") });
+    const experts = try nonzero(sizeAt(b.shape(logits), 1));
+    const used = try nonzero(try requiredInteger(b.cfg, "num_experts_per_tok"));
+    if (experts != try requiredInteger(b.cfg, "n_routed_experts") or experts > b.checkpoint.weights.entries().len or used > experts or experts > std.math.maxInt(u32)) return error.InvalidExpertCount;
+    const ff = try nonzero(try requiredInteger(b.cfg, "moe_intermediate_size"));
+    const score = jsonText(b.cfg, "scoring_func") orelse "sqrtsoftplus";
+    if (!eql(score, "sqrtsoftplus")) return error.UnsupportedRouterScoring;
+    const probabilities = try b.u(.sqrt, try b.u(.softplus, logits));
+    const selection = try b.bin(.add, probabilities, try b.float(try s.require("gate.bias")));
+    const route = try b.emit(.{ .topk = .{ .k = @intCast(used) } }, &.{selection}, .u32, sequenceShape(&.{ seq, used }));
+    var factors = try b.fop(.{ .gather = .{ .axis = -1 } }, &.{ probabilities, route }, &.{ seq, used });
+    if (try flag(b.cfg, "norm_topk_prob", true)) factors = try b.bin(.div, factors, try b.bin(.max, try b.reduce(factors, 1, true, false), try b.scalar(1e-20)));
+    factors = try b.bin(.mul, factors, try b.scalar(@floatCast(try number(b.cfg, "routed_scaling_factor", 1))));
+    const bank = try s.child("experts.");
+    const limit: f32 = @floatCast(try number(b.cfg, "swiglu_limit", 0));
+    const gated = try swiglu(b, try routedPerExpert(bank, "w1", x, route, experts, used, ff), try routedPerExpert(bank, "w3", x, route, experts, used, ff), limit);
+    const weighted = try b.bin(.mul, gated, try b.reshape(factors, &.{ seq, used, 1 }));
+    const routed = try b.reduce(try routedPerExpert(bank, "w2", weighted, route, experts, used, b.width), 1, false, false);
+    const shared = try s.child("shared_experts.");
+    const h = try swiglu(b, try shared.project(x, "w1"), try shared.project(x, "w3"), limit);
+    return b.bin(.add, routed, try shared.project(h, "w2"));
+}
+
+fn latentEngram(s: Scope, x: Id, table: HpleTable) !Id {
+    const b = s.b;
+    const heads = try nonzero(try requiredInteger(b.cfg, "engram_n_heads"));
+    if (table.width != try requiredInteger(b.cfg, "engram_head_dim")) return error.InvalidHpleLayout;
+    const width = try std.math.mul(u64, heads, table.width);
+    // V4.x Engram hashes the remapped n-grams outside the projection graph.
+    // Bind one row ID per head and token, already including bucket offsets.
+    const rows = try b.inputOf(.u32, &.{ seq, heads });
+    const table_id = try b.g.addValue(table.desc);
+    const features = try b.fop(.{ .gather = .{} }, &.{ table_id, rows }, &.{ seq, heads, table.width });
+    const projection = try s.project(try b.reshape(features, &.{ seq, width }), "wkv");
+    const hidden = b.width;
+    const keys = try b.reshape(try b.slice(projection, 0, hidden * b.streams), &.{ seq, b.streams, hidden });
+    const value = try b.reshape(try b.slice(projection, hidden * b.streams, hidden), &.{ seq, 1, hidden });
+    const q = try b.normalize(x, try s.require("q_weight"), false);
+    const k = try b.normalize(keys, try s.require("k_weight"), false);
+    const dot = try b.bin(.mul, try b.reduce(try b.bin(.mul, q, k), 2, true, false), try b.scalar(1 / @sqrt(@as(f32, @floatFromInt(hidden)))));
+    const abs = try b.u(.abs, dot);
+    const mag = try b.u(.sqrt, try b.bin(.max, abs, try b.scalar(1e-6)));
+    const negative = try b.bin(.max, try b.u(.neg, dot), try b.scalar(0));
+    const signed = try b.emit(.{ .where = {} }, &.{ negative, try b.u(.neg, mag), mag }, .f32, b.shape(dot));
+    const scaled = try b.fop(.{ .binary = .mul }, &.{ try b.u(.sigmoid, signed), value }, &.{ seq, b.streams, hidden });
+    return b.bin(.add, x, scaled);
+}
 
 fn layerType(config: ?std.json.Value, i: usize) ![]const u8 {
     const types = member(config, "layer_types") orelse return "full_attention";
@@ -1727,9 +2691,9 @@ test "EXL3 mul1 codec preserves physical trellis and separate scale bindings" {
     try testing.expectEqual(ir.DType.f16, weights.get("proj.svh").?.desc.dtype);
 
     const unsupported =
-        \\{"__metadata__":{"codebook":"mul1"},"proj.trellis":{"dtype":"U16","shape":[1,1,16],"data_offsets":[0,32]},"proj.suh":{"dtype":"F16","shape":[16],"data_offsets":[32,64]},"proj.svh":{"dtype":"F16","shape":[16],"data_offsets":[64,96]}}
+        \\{"__metadata__":{"codebook":"mul1"},"proj.trellis":{"dtype":"U16","shape":[1,1,20],"data_offsets":[0,40]},"proj.suh":{"dtype":"F16","shape":[16],"data_offsets":[40,72]},"proj.svh":{"dtype":"F16","shape":[16],"data_offsets":[72,104]}}
     ;
-    var raw = try parseHeader(testing.allocator, unsupported, 8 + unsupported.len + 96, .{});
+    var raw = try parseHeader(testing.allocator, unsupported, 8 + unsupported.len + 104, .{});
     defer raw.deinit();
     try testing.expectEqual(ir.DType.u16, raw.get("proj.trellis").?.desc.dtype);
 }
