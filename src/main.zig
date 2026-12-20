@@ -37,7 +37,7 @@ const usage = "zord-engine " ++ version ++ " (pure-zig)\n" ++
     \\                  [--image FILE | --video FRAME,FRAME,...] [--speculative sam|tree [--draft-tokens 4]]
     \\  zord-engine bench --model DIR --hple FILE [--lm-head-bits 16|8|6] [--backend auto|metal|vulkan]
     \\                    [--prompt-tokens 64 | --prompt-ids ID,ID,... | --prompt TEXT [--tokenizer DIR]]
-    \\                    [--decode-tokens 64] [--warmup 1] [--runs 3] [--seed 42] [--no-lookahead] [--serial] [--fused-router] [--prefill-chunk 1..64] [--vector-prefill]
+    \\                    [--decode-tokens 64] [--warmup 1] [--runs 3] [--seed 42] [--no-lookahead] [--serial] [--fused-router] [--prefill-chunk 1..256] [--vector-prefill]
     \\                    [--temperature 0] [--top-p 1] (sampling: single lane, no profile/speculation)
     \\                    [--profile [--verify-router]] [--batch-size 1|4] [--speculative sam|tree [--draft-tokens 4]]
     \\
