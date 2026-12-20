@@ -1,10 +1,13 @@
-//! API validation, service adaptation, and response encoding. No runtime/model dependencies.
+//! API validation, service adaptation, and response encoding.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
-const Message = @import("chat_prompt.zig").Message;
-const Media = @import("chat_prompt.zig").Media;
+const chat_prompt = @import("chat_prompt.zig");
+const Message = chat_prompt.Message;
+const Media = chat_prompt.Media;
+const ReasoningEffort = chat_prompt.ReasoningEffort;
 const release = @import("version.zig");
+const inference = @import("service.zig");
 const HttpRequest = std.http.Server.Request;
 const Writer = std.Io.Writer;
 const eql = std.mem.eql;
@@ -14,9 +17,28 @@ const powered: std.http.Header = .{ .name = "X-Powered-By", .value = powered_by 
 const json_type: std.http.Header = .{ .name = "Content-Type", .value = "application/json" };
 const sse_headers = [_]std.http.Header{ powered, .{ .name = "Content-Type", .value = "text/event-stream" }, .{ .name = "Cache-Control", .value = "no-cache" } };
 const max_messages = 512;
-const max_tokens = 32768;
+// The service clamps after tokenizing; a large requested limit does not
+// increase allocation or execution beyond the loaded context window.
+const max_tokens = @min(std.math.maxInt(usize), std.math.maxInt(i64));
 const max_batch = 128;
 const max_tools = 64;
+
+pub const Observation = struct {
+    status: std.http.Status = .ok,
+    prompt_tokens: usize = 0,
+    prefix_hit: bool = false,
+    ttft: f64 = 0,
+    generated: usize = 0,
+    decode_tps: f64 = 0,
+    tool_calls: usize = 0,
+    failure: ?[]const u8 = null,
+
+    fn reject(obs: *Observation, req: *HttpRequest, style: ErrorStyle, f: Failure) !void {
+        obs.status = f.status;
+        obs.failure = f.code;
+        try sendError(req, style, f);
+    }
+};
 
 pub const ErrorStyle = enum { openai, anthropic };
 pub const Route = enum {
@@ -85,7 +107,8 @@ pub const Failure = struct {
                     else => if (@backingInt(f.status) < 500) "invalid_request_error" else "api_error",
                 },
                 .message = f.message,
-            } }, .{}, w),
+                .code = if (eql(u8, f.code, "context_length_exceeded")) f.code else null,
+            } }, .{ .emit_null_optional_fields = false }, w),
         }
     }
 };
@@ -118,17 +141,26 @@ fn errorWithHeader(req: *HttpRequest, style: ErrorStyle, f: Failure, extra: ?std
 }
 
 fn jsonResponse(a: Allocator, req: *HttpRequest, payload: anytype) !void {
-    const bytes = std.json.Stringify.valueAlloc(a, payload, .{}) catch return sendError(req, .openai, .internal);
+    const bytes = try std.json.Stringify.valueAlloc(a, payload, .{});
     try req.respond(bytes, .{ .version = req.head.version, .keep_alive = false, .extra_headers = &.{ powered, json_type } });
 }
 
-fn serviceFailure(err: anyerror) Failure {
+fn serviceFailure(err: anyerror, usage: inference.ContextUsage, detail: []u8) Failure {
     return switch (err) {
         error.QueueFull, error.ShuttingDown => .unavailable,
-        error.InvalidContextLength, error.ContextLengthExceeded, error.PromptTooLong, error.SequenceTooLong, error.ContextFull => .{
-            .status = .bad_request,
-            .code = "context_length_exceeded",
-            .message = "The input and output token budget exceed the model context window.",
+        error.InvalidContextLength, error.ContextLengthExceeded, error.PromptTooLong, error.SequenceTooLong, error.ContextFull => blk: {
+            var f: Failure = .{
+                .status = .bad_request,
+                .code = "context_length_exceeded",
+                .message = "The input and output token budget exceed the model context window.",
+            };
+            if (usage.max_context != 0) {
+                var w: Writer = .fixed(detail);
+                w.print("{s} ", .{f.message}) catch break :blk f;
+                usage.format(&w) catch break :blk f;
+                f.message = w.buffered();
+            }
+            break :blk f;
         },
         error.InvalidRequest, error.EmptyPrompt, error.EmptyInput, error.InvalidMaxTokens, error.InvalidStopSequence, error.TooManyStopSequences, error.InvalidSamplingParameters, error.ExplicitChatControlToken, error.InvalidUtf8, error.InvalidToolJson, error.InvalidToolName, error.InvalidToolCalls, error.InvalidToolArguments, error.InvalidToolResult => .{
             .status = .bad_request,
@@ -195,17 +227,7 @@ fn parseJson(a: Allocator, bytes: []const u8) !Value {
     return std.json.parseFromSliceLeaky(Value, a, bytes, .{ .duplicate_field_behavior = .@"error" });
 }
 
-const Generation = struct {
-    messages: []const Message,
-    max_tokens: usize,
-    temperature: f32,
-    top_p: f32,
-    top_k: usize,
-    stop: []const []const u8,
-    tools: ?[]const u8,
-    json_object: bool,
-    thinking: bool,
-};
+const Generation = inference.Request;
 
 const ToolSpec = struct {
     names: []const []const u8 = &.{},
@@ -424,6 +446,10 @@ const Validator = struct {
                 if (!eql(u8, mime, "image/png") and !eql(u8, mime, "image/jpeg") and !eql(u8, mime, "image/x-portable-pixmap")) return v.fail("messages", "Unsupported image media type.");
                 const uri = try std.fmt.allocPrint(v.a, "data:{s};base64,{s}", .{ mime, bytes });
                 media = .{ .image = try v.inlineImage(.{ .string = uri }, "messages") };
+            } else if (role == .assistant and is(kind, "thinking")) {
+                if (string(field(part, "thinking")) == null) return v.fail("messages", "Expected text in each thinking block.");
+                // The native assistant-history template takes final text and calls,
+                // not prior reasoning blocks replayed by an Anthropic client.
             } else if (role == .assistant and is(kind, "tool_use")) {
                 const id = string(field(part, "id")) orelse "";
                 const name = string(field(part, "name")) orelse "";
@@ -498,6 +524,34 @@ const Validator = struct {
         return spec;
     }
 
+    fn effort(v: *Validator, val: Value, param: []const u8) !?ReasoningEffort {
+        if (val == .null) return null;
+        if (string(val)) |level| if (std.meta.stringToEnum(ReasoningEffort, level)) |e| return e;
+        return v.fail(param, "Expected one of none, minimal, low, medium, or high.");
+    }
+
+    const ThinkingMode = struct { enabled: bool, effort: ?ReasoningEffort };
+
+    fn thinkingMode(v: *Validator, data: Value, route: Route) !ThinkingMode {
+        const legacy: ?bool = switch (field(data, "thinking")) {
+            .null => null,
+            .bool => |enabled| if (route == .chat) enabled else return v.unsupported("thinking"),
+            .object => |obj| if (route == .messages and is(obj.get("type") orelse .null, "disabled")) false else return v.unsupported("thinking"),
+            else => return v.unsupported("thinking"),
+        };
+        const reasoning = field(data, "reasoning");
+        const nested = if (route == .responses and reasoning != .null) blk: {
+            const obj = object(reasoning) orelse return v.fail("reasoning", "Expected a reasoning options object.");
+            for (obj.keys()) |key| if (!eql(u8, key, "effort")) return v.unsupported("reasoning");
+            break :blk try v.effort(field(reasoning, "effort"), "reasoning.effort");
+        } else null;
+        const requested = (try v.effort(field(data, "reasoning_effort"), "reasoning_effort")) orelse nested;
+        // Precedence for the boolean: enable_thinking > reasoning_effort >
+        // reasoning.effort > legacy thinking. An effort level is a prompt hint,
+        // not a hard budget; explicitly enabling with "none" uses the default hint.
+        return .{ .enabled = try v.flag(data, "enable_thinking", if (requested) |e| e != .none else legacy orelse false), .effort = requested };
+    }
+
     fn generation(v: *Validator, data: Value, route: Route) !GenerationOptions {
         const key: []const u8 = switch (route) {
             .chat => if (field(data, "max_completion_tokens") == .null) "max_tokens" else "max_completion_tokens",
@@ -507,13 +561,7 @@ const Validator = struct {
         };
         if (route == .messages and field(data, key) == .null) return v.fail(key, "max_tokens is required.");
         const n = try v.count(data, key, 256, 1, max_tokens);
-        var thinking = try v.flag(data, "enable_thinking", false);
-        if (field(data, "thinking") != .null) {
-            const val = field(data, "thinking");
-            if (val == .bool and route == .chat) {
-                thinking = val.bool;
-            } else if (!(route == .messages and is(field(val, "type"), "disabled"))) return v.unsupported("thinking");
-        }
+        const thinking = try v.thinkingMode(data, route);
         const fmt = switch (route) {
             .chat => field(data, "response_format"),
             .responses => field(field(data, "text"), "format"),
@@ -531,7 +579,7 @@ const Validator = struct {
                 if (try v.number(data, option, 0, 0, 0) != 0) unreachable;
         }
         if (route == .responses) {
-            for ([_][]const u8{ "previous_response_id", "conversation", "reasoning", "prompt" }) |option|
+            for ([_][]const u8{ "previous_response_id", "conversation", "prompt" }) |option|
                 if (field(data, option) != .null) return v.unsupported(option);
             if (try v.flag(data, "store", false)) return v.unsupported("store");
             const truncation = field(data, "truncation");
@@ -540,7 +588,7 @@ const Validator = struct {
         }
         const spec = try v.toolSpec(data, route);
         if (spec.raw != null and json_mode) return v.fail("response_format", "JSON object mode and active tools cannot be combined.");
-        if (thinking and (json_mode or spec.raw != null)) return v.fail("thinking", "Thinking cannot be combined with structured output.");
+        if (thinking.enabled and json_mode) return v.fail("thinking", "Thinking cannot be combined with JSON object mode.");
         const stream_options = field(data, "stream_options");
         if (stream_options != .null and (route != .chat or stream_options != .object)) return v.unsupported("stream_options");
         var messages = try v.messageList(data, route);
@@ -567,7 +615,8 @@ const Validator = struct {
                 .stop = try v.stopList(data, if (route == .messages) "stop_sequences" else "stop"),
                 .tools = spec.raw,
                 .json_object = json_mode,
-                .thinking = thinking,
+                .thinking = thinking.enabled,
+                .reasoning_effort = thinking.effort,
             },
             .stream = try v.flag(data, "stream", false),
             .include_usage = try v.flag(stream_options, "include_usage", false),
@@ -646,17 +695,26 @@ const TextBlock = struct {
     annotations: [0]struct {} = .{},
     logprobs: [0]struct {} = .{},
 };
+const ReasoningTextBlock = struct { type: []const u8 = "reasoning_text", text: []const u8 };
 const OutputItem = struct {
     id: []const u8,
-    type: []const u8 = "message",
-    role: []const u8 = "assistant",
     status: []const u8,
-    content: []const TextBlock,
-};
+    kind: SegmentKind,
+    text: ?[]const u8 = null,
 
-fn outputItem(meta: Meta, status: []const u8, content: []const TextBlock) OutputItem {
-    return .{ .id = meta.output_id, .status = status, .content = content };
-}
+    pub fn jsonStringify(item: OutputItem, jw: anytype) !void {
+        switch (item.kind) {
+            .text => {
+                const content: []const TextBlock = if (item.text) |t| &.{.{ .text = t }} else &.{};
+                try jw.write(.{ .id = item.id, .type = "message", .role = "assistant", .status = item.status, .content = content });
+            },
+            .reasoning => {
+                const content: []const ReasoningTextBlock = if (item.text) |t| &.{.{ .text = t }} else &.{};
+                try jw.write(.{ .id = item.id, .type = "reasoning", .status = item.status, .summary = [0]struct {}{}, .content = content });
+            },
+        }
+    }
+};
 
 fn responseObject(meta: Meta, status: []const u8, output: []const OutputItem, usage: ?@typeInfo(@TypeOf(Tokens.responses)).@"fn".return_type.?, incomplete: bool) ResponseObject {
     return .{
@@ -695,7 +753,45 @@ const ResponseObject = struct {
 };
 
 const ToolCall = struct { id: []const u8, name: []const u8, input: Value, arguments: []const u8 };
-const Output = struct { text: []const u8, calls: []const ToolCall = &.{} };
+const SegmentKind = enum { text, reasoning };
+const Segment = struct {
+    kind: SegmentKind,
+    id: []const u8,
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn item(s: Segment, status: []const u8, include_text: bool) OutputItem {
+        return .{ .id = s.id, .status = status, .kind = s.kind, .text = if (include_text) s.bytes.items else null };
+    }
+};
+const Block = union(enum) { segment: Segment, tool: usize };
+const Output = struct {
+    blocks: []const Block,
+    calls: []const ToolCall,
+    segment_open: bool,
+
+    fn joined(output: Output, a: Allocator, kind: SegmentKind) ![]const u8 {
+        var first: ?[]const u8 = null;
+        var out: std.ArrayList(u8) = .empty;
+        for (output.blocks) |block| switch (block) {
+            .segment => |s| if (s.kind == kind) {
+                if (first) |prefix| {
+                    if (out.items.len == 0) try out.appendSlice(a, prefix);
+                    try out.appendSlice(a, s.bytes.items);
+                } else first = s.bytes.items;
+            },
+            .tool => {},
+        };
+        return if (out.items.len != 0) out.items else first orelse "";
+    }
+
+    fn responseItems(output: Output, a: Allocator, status: []const u8) ![]const OutputItem {
+        const items = try a.alloc(OutputItem, output.blocks.len);
+        for (items, output.blocks, 0..) |*item, block, i| {
+            item.* = block.segment.item(if (output.segment_open and i + 1 == items.len) status else "completed", true);
+        }
+        return items;
+    }
+};
 const whitespace = " \t\r\n";
 fn trim(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, whitespace);
@@ -704,46 +800,23 @@ fn starts(s: []const u8, prefix: []const u8) bool {
     return std.mem.startsWith(u8, s, prefix);
 }
 
-fn parseToolCall(a: Allocator, meta: Meta, spec: ToolSpec, calls: *std.ArrayList(ToolCall), name: []const u8, args: Value) !void {
-    if (!spec.has(name) or args != .object or calls.items.len >= max_tools or (!spec.parallel and calls.items.len > 0))
-        return error.InvalidModelOutput;
-    if (spec.named) |forced| if (!eql(u8, forced, name)) return error.InvalidModelOutput;
-    try calls.append(a, .{
-        .id = try std.fmt.allocPrint(a, "call_{s}_{d}", .{ meta.id, calls.items.len }),
-        .name = name,
-        .input = args,
-        .arguments = try std.json.Stringify.valueAlloc(a, args, .{}),
-    });
-}
+const CallData = struct { name: []const u8, args: Value };
 
-fn parseJsonCall(a: Allocator, meta: Meta, spec: ToolSpec, calls: *std.ArrayList(ToolCall), raw: Value) !void {
+fn jsonCall(a: Allocator, raw: Value) !CallData {
     const fn_field = field(raw, "function");
     const call = if (fn_field == .null) raw else fn_field;
     const name = string(field(call, "name")) orelse return error.InvalidModelOutput;
     var args = field(call, "arguments");
-    if (string(args)) |s| args = try parseJson(a, s);
-    try parseToolCall(a, meta, spec, calls, name, args);
+    if (string(args)) |s| args = try modelJson(a, s);
+    return .{ .name = name, .args = args };
 }
 
-const Cursor = struct {
-    rest: []const u8,
-
-    fn skip(self: *Cursor, s: []const u8) !void {
-        if (!starts(self.rest, s)) return error.InvalidModelOutput;
-        self.rest = self.rest[s.len..];
-    }
-
-    fn until(self: *Cursor, delim: []const u8) ![]const u8 {
-        const end = std.mem.find(u8, self.rest, delim) orelse return error.InvalidModelOutput;
-        const result = self.rest[0..end];
-        self.rest = self.rest[end + delim.len ..];
-        return result;
-    }
-
-    fn ws(self: *Cursor) void {
-        self.rest = std.mem.trimStart(u8, self.rest, whitespace);
-    }
-};
+fn modelJson(a: Allocator, raw: []const u8) !Value {
+    return parseJson(a, raw) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidModelOutput,
+    };
+}
 
 fn schemaString(definitions: Value, name: []const u8, key: []const u8) bool {
     if (definitions != .array) return false;
@@ -755,124 +828,561 @@ fn schemaString(definitions: Value, name: []const u8, key: []const u8) bool {
     return false;
 }
 
-fn markupCall(a: Allocator, meta: Meta, spec: ToolSpec, defs: Value, calls: *std.ArrayList(ToolCall), cur: *Cursor, deepseek: bool) !void {
-    try cur.skip(if (deepseek) "<｜DSML｜ invoke name=\"" else "<function=");
-    const name = trim(try cur.until(if (deepseek) "\">" else ">"));
-    const close = if (deepseek) "</｜DSML｜ invoke>" else "</function>";
-    var args: std.json.ObjectMap = .empty;
-    cur.ws();
-    while (!starts(cur.rest, close)) {
-        try cur.skip(if (deepseek) "<｜DSML｜ parameter name=\"" else "<parameter=");
-        const key = trim(try cur.until(if (deepseek) "\" string=\"" else ">"));
-        const force_string = if (deepseek) blk: {
-            const mode = try cur.until("\">");
-            if (eql(u8, mode, "true")) break :blk true;
-            if (!eql(u8, mode, "false")) return error.InvalidModelOutput;
-            break :blk false;
-        } else schemaString(defs, name, key);
-        const raw = try cur.until(if (deepseek) "</｜DSML｜ parameter>" else "</parameter>");
-        const val = if (deepseek) raw else trim(raw);
-        const parsed: Value = if (force_string) .{ .string = val } else parseJson(a, trim(val)) catch |err| fallback: {
-            if (err == error.OutOfMemory or deepseek) return err;
-            break :fallback .{ .string = val };
-        };
-        const gop = try args.getOrPut(a, key);
-        if (key.len == 0 or gop.found_existing or args.count() > max_messages) return error.InvalidModelOutput;
-        gop.value_ptr.* = parsed;
-        cur.ws();
+const open_think = "<think>";
+const close_think = "</think>";
+const open_qwen = "<tool_call>";
+const close_qwen = "</tool_call>";
+const open_ds = "<｜DSML｜ calls>";
+const close_ds = "</｜DSML｜ calls>";
+const open_invoke = "<｜DSML｜ invoke name=\"";
+const close_invoke = "</｜DSML｜ invoke>";
+const open_function = "<function=";
+const close_function = "</function>";
+const reserved_tool = [_][]const u8{ "<tool_call", "</tool_call", "<｜DSML｜", "</｜DSML｜", "<｜tool▁call" };
+const json_fence = "```json";
+const close_fence = "```";
+const max_markup = 1024 * 1024;
+
+fn jsonOutput(a: Allocator, raw: []const u8) ![]const u8 {
+    if (!std.unicode.utf8ValidateSlice(raw)) return error.InvalidModelOutput;
+    var text = trim(raw);
+    if (starts(text, open_think)) {
+        const end = std.mem.find(u8, text, close_think) orelse return error.InvalidModelOutput;
+        text = trim(text[end + close_think.len ..]);
+    } else if (starts(text, close_think)) {
+        text = trim(text[close_think.len..]);
     }
-    try cur.skip(close);
-    try parseToolCall(a, meta, spec, calls, name, .{ .object = args });
+    if (starts(text, json_fence) and std.mem.endsWith(u8, text, close_fence) and text.len > json_fence.len + close_fence.len)
+        text = trim(text[json_fence.len .. text.len - close_fence.len]);
+    if ((try modelJson(a, text)) != .object) return error.InvalidModelOutput;
+    return text;
 }
 
-fn structuredOutput(a: Allocator, meta: Meta, opts: GenerationOptions, raw: []const u8) !Output {
-    if (!std.unicode.utf8ValidateSlice(raw)) return error.InvalidModelOutput;
-    const spec = opts.tool_spec;
-    if (spec.raw == null and !opts.request.json_object) return .{ .text = raw };
-    var text = trim(raw);
-    if (starts(text, "<think>")) {
-        const end = std.mem.find(u8, text, "</think>") orelse return error.InvalidModelOutput;
-        text = trim(text[end + "</think>".len ..]);
-    } else if (starts(text, "</think>")) {
-        text = trim(text["</think>".len..]);
+// Find an object boundary without rescanning unfinished input on every token.
+// Syntax and object contents are validated by the bounded JSON parser after that.
+const JsonBoundary = struct {
+    pos: usize = 0,
+    depth: usize = 0,
+    quoted: bool = false,
+    escaped: bool = false,
+
+    fn advance(b: *JsonBoundary, bytes: []const u8) error{InvalidModelOutput}!?usize {
+        while (b.pos < bytes.len) {
+            if (b.pos == max_markup) return error.InvalidModelOutput;
+            const c = bytes[b.pos];
+            b.pos += 1;
+            if (b.quoted) {
+                if (b.escaped) b.escaped = false else if (c == '\\') {
+                    b.escaped = true;
+                } else if (c == '"') b.quoted = false;
+                continue;
+            }
+            switch (c) {
+                '"' => b.quoted = true,
+                '{', '[' => {
+                    b.depth += 1;
+                    if (b.depth > 48) return error.InvalidModelOutput;
+                },
+                '}', ']' => {
+                    b.depth -= 1;
+                    if (b.depth == 0) return b.pos;
+                },
+                else => {},
+            }
+        }
+        return null;
     }
-    if (starts(text, "```json") and std.mem.endsWith(u8, text, "```") and text.len > "```json```".len)
-        text = trim(text["```json".len .. text.len - 3]);
-    if (opts.request.json_object) {
-        if ((try parseJson(a, text)) != .object) return error.InvalidModelOutput;
-        return .{ .text = text };
-    }
-    var calls: std.ArrayList(ToolCall) = .empty;
-    if (starts(text, "{")) {
-        const envelope: Value = parseJson(a, text) catch |err| blk: {
-            if (err == error.OutOfMemory) return err;
-            break :blk .null;
+};
+
+// One parser for live and buffered output. Only an incomplete UTF-8 character,
+// possible tag/legacy envelope, or current tool field needs to wait for input.
+// Slices retained in the output must not reference the reusable pending buffer.
+const OutputParser = struct {
+    const Phase = enum {
+        probe,
+        probe_fence,
+        probe_json,
+        probe_fence_end,
+        plain,
+        qwen_body,
+        qwen_json,
+        qwen_end,
+        ds_body,
+        call_name,
+        call_item,
+        parameter_head,
+        parameter_mode,
+        parameter_data,
+    };
+    const Tag = enum { think, end_think, qwen, deepseek };
+
+    a: Allocator,
+    meta: Meta,
+    spec: ToolSpec,
+    expose_reasoning: bool,
+    reasoning: bool,
+    phase: Phase,
+    sse: ?*Sse = null,
+    obs: *Observation,
+    pending: std.ArrayList(u8) = .empty,
+    head: usize = 0,
+    scanned: usize = 0,
+    blocks: std.ArrayList(Block) = .empty,
+    calls: std.ArrayList(ToolCall) = .empty,
+    segment_open: bool = false,
+    trim_leading: bool = false,
+    after_tool: bool = false,
+    saw_answer: bool = false,
+    json: JsonBoundary = .{},
+    legacy_offset: usize = 0,
+    legacy_calls: Value = .null,
+    deepseek: bool = false,
+    group_call_offset: usize = 0,
+    call: CallData = undefined,
+    args: std.json.ObjectMap = .empty,
+    parameter: []const u8 = undefined,
+    force_string: bool = false,
+    definitions: ?Value = null,
+    wrote_bytes: bool = false,
+    callback_error: ?anyerror = null,
+
+    fn init(a: Allocator, meta: Meta, opts: GenerationOptions, family: []const u8, sse: ?*Sse, obs: *Observation) OutputParser {
+        // Both native templates end in an open <think> when thinking is enabled.
+        const implicit = opts.request.thinking and (starts(family, "qwen4") or starts(family, "deepseek_v4"));
+        return .{
+            .a = a,
+            .meta = meta,
+            .spec = opts.tool_spec,
+            .sse = sse,
+            .obs = obs,
+            .expose_reasoning = opts.request.thinking,
+            .reasoning = implicit,
+            .phase = if (opts.tool_spec.raw != null and !implicit) .probe else .plain,
         };
-        const items = field(envelope, "tool_calls");
-        if (items != .null) {
-            if (items != .array or items.array.items.len == 0) return error.InvalidModelOutput;
-            for (items.array.items) |item| try parseJsonCall(a, meta, spec, &calls, item);
-            return .{ .text = "", .calls = calls.items };
+    }
+
+    fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
+        const p: *OutputParser = @ptrCast(@alignCast(ctx));
+        if (p.callback_error) |err| return err;
+        if (bytes.len == 0) return;
+        p.wrote_bytes = true;
+        p.feed(bytes) catch |err| {
+            p.callback_error = err;
+            return err;
+        };
+    }
+
+    fn start(ctx: *anyopaque) anyerror!void {
+        const p: *OutputParser = @ptrCast(@alignCast(ctx));
+        if (p.callback_error) |err| return err;
+        p.sse.?.start() catch |err| {
+            p.callback_error = err;
+            return err;
+        };
+    }
+
+    fn idle(ctx: *anyopaque) anyerror!void {
+        const p: *OutputParser = @ptrCast(@alignCast(ctx));
+        if (p.callback_error) |err| return err;
+        p.sse.?.keepalive() catch |err| {
+            p.callback_error = err;
+            return err;
+        };
+    }
+
+    fn feed(p: *OutputParser, bytes: []const u8) !void {
+        try p.pending.appendSlice(p.a, bytes);
+        try p.drain(false);
+        if (p.head != 0) {
+            const rest = p.pending.items[p.head..];
+            @memmove(p.pending.items[0..rest.len], rest);
+            p.pending.items.len = rest.len;
+            p.head = 0;
         }
     }
-    const open_qwen = "<tool_call>";
-    const close_qwen = "</tool_call>";
-    const open_ds = "<｜DSML｜ calls>";
-    const close_ds = "</｜DSML｜ calls>";
-    var plain: std.ArrayList(u8) = .empty;
-    var cur: Cursor = .{ .rest = text };
-    var defs: ?Value = null;
-    while (true) {
-        const q = std.mem.find(u8, cur.rest, open_qwen) orelse cur.rest.len;
-        const d = std.mem.find(u8, cur.rest, open_ds) orelse cur.rest.len;
-        const first = @min(q, d);
-        try plain.appendSlice(a, cur.rest[0..first]);
-        if (first == cur.rest.len) break;
-        cur.rest = cur.rest[first..];
-        if (q < d) {
-            try cur.skip(open_qwen);
-            cur.ws();
-            if (starts(cur.rest, "{")) {
-                // A closing marker inside a JSON string does not end this block.
-                var scanner = std.json.Scanner.initCompleteInput(a, cur.rest[0..@min(cur.rest.len, 1024 * 1024)]);
-                defer scanner.deinit();
-                try scanner.skipValue();
-                try parseJsonCall(a, meta, spec, &calls, try parseJson(a, cur.rest[0..scanner.cursor]));
-                cur.rest = cur.rest[scanner.cursor..];
-                cur.ws();
-                try cur.skip(close_qwen);
-            } else {
-                if (defs == null) defs = try parseJson(a, spec.raw.?);
-                try markupCall(a, meta, spec, defs.?, &calls, &cur, false);
-                cur.ws();
-                try cur.skip(close_qwen);
+
+    fn remaining(p: *const OutputParser) []const u8 {
+        return p.pending.items[p.head..];
+    }
+
+    fn consume(p: *OutputParser, n: usize) void {
+        p.head += n;
+        p.scanned = 0;
+    }
+
+    fn skipSpace(p: *OutputParser) void {
+        const bytes = p.remaining();
+        p.consume(bytes.len - std.mem.trimStart(u8, bytes, whitespace).len);
+    }
+
+    fn copyValid(p: *OutputParser, bytes: []const u8) ![]const u8 {
+        if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidModelOutput;
+        return p.a.dupe(u8, bytes);
+    }
+
+    fn endSegment(p: *OutputParser) !void {
+        if (!p.segment_open) return;
+        const index = p.blocks.items.len - 1;
+        if (p.sse) |s| try s.endSegment(index, p.blocks.items[index].segment, "completed");
+        p.segment_open = false;
+    }
+
+    fn newSegment(p: *OutputParser, kind: SegmentKind) !*Segment {
+        try p.endSegment();
+        const index = p.blocks.items.len;
+        const id = if (p.meta.output_id.len == 0) "" else switch (kind) {
+            .text => if (index == 0) p.meta.output_id else try std.fmt.allocPrint(p.a, "{s}_{d}", .{ p.meta.output_id, index }),
+            .reasoning => try std.fmt.allocPrint(p.a, "rs_{s}_{d}", .{ p.meta.id, index }),
+        };
+        try p.blocks.append(p.a, .{ .segment = .{ .kind = kind, .id = id } });
+        const s = &p.blocks.items[index].segment;
+        if (p.sse) |stream| try stream.beginSegment(index, s.*);
+        p.segment_open = true;
+        return s;
+    }
+
+    fn emit(p: *OutputParser, kind: SegmentKind, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        const current = if (p.segment_open) &p.blocks.items[p.blocks.items.len - 1].segment else null;
+        const s = if (current != null and current.?.kind == kind) current.? else try p.newSegment(kind);
+        try s.bytes.appendSlice(p.a, bytes);
+        if (p.sse) |stream| try stream.delta(p.blocks.items.len - 1, s.*, bytes);
+    }
+
+    fn prose(p: *OutputParser, bytes: []const u8, complete: bool) !usize {
+        var end: usize = 0;
+        while (end < bytes.len) {
+            const n = std.unicode.utf8ByteSequenceLength(bytes[end]) catch return error.InvalidModelOutput;
+            if (n > bytes.len - end) {
+                if (complete) return error.InvalidModelOutput;
+                break;
             }
+            if (!std.unicode.utf8ValidateSlice(bytes[end..][0..n])) return error.InvalidModelOutput;
+            end += n;
+        }
+        if (p.reasoning) {
+            if (p.expose_reasoning) try p.emit(.reasoning, bytes[0..end]);
         } else {
-            try cur.skip(open_ds);
-            cur.ws();
-            const count = calls.items.len;
-            while (!starts(cur.rest, close_ds)) {
-                try markupCall(a, meta, spec, .null, &calls, &cur, true);
-                cur.ws();
+            const text = if (p.trim_leading) std.mem.trimStart(u8, bytes[0..end], whitespace) else bytes[0..end];
+            if (p.after_tool and trim(text).len == 0) {
+                // The next non-space character may just be split mid-codepoint.
+                if (end < bytes.len) return 0;
+            } else if (text.len != 0) {
+                p.trim_leading = false;
+                p.after_tool = false;
+                p.saw_answer = true;
+                try p.emit(.text, text);
             }
-            if (count == calls.items.len) return error.InvalidModelOutput;
-            try cur.skip(close_ds);
+        }
+        return end;
+    }
+
+    fn emitCall(p: *OutputParser, call: CallData) !void {
+        const i = p.calls.items.len;
+        if (!p.spec.has(call.name) or call.args != .object or i >= max_tools or (!p.spec.parallel and i != 0))
+            return error.InvalidModelOutput;
+        if (p.spec.named) |forced| if (!eql(u8, forced, call.name)) return error.InvalidModelOutput;
+        const tool: ToolCall = .{
+            .id = try std.fmt.allocPrint(p.a, "call_{s}_{d}", .{ p.meta.id, i }),
+            .name = call.name,
+            .input = call.args,
+            .arguments = try std.json.Stringify.valueAlloc(p.a, call.args, .{}),
+        };
+        try p.endSegment();
+        try p.calls.append(p.a, tool);
+        try p.blocks.append(p.a, .{ .tool = i });
+        p.obs.tool_calls = p.calls.items.len;
+        p.saw_answer = true;
+        p.trim_leading = false;
+        p.after_tool = true;
+        if (p.sse) |stream| try stream.tool(p.blocks.items.len - 1, i, tool);
+    }
+
+    fn emitEnvelope(p: *OutputParser, items: Value) !void {
+        if (items != .array or items.array.items.len == 0) return error.InvalidModelOutput;
+        for (items.array.items) |item| try p.emitCall(try jsonCall(p.a, item));
+    }
+
+    fn tag(p: *OutputParser, t: Tag) !void {
+        switch (t) {
+            .think => {
+                if (!p.reasoning and p.expose_reasoning) try p.endSegment();
+                p.reasoning = true;
+                p.after_tool = false;
+            },
+            .end_think => {
+                if (p.reasoning and p.expose_reasoning) try p.endSegment();
+                p.reasoning = false;
+                p.trim_leading = !p.saw_answer;
+                if (p.spec.raw != null and !p.saw_answer) p.phase = .probe;
+            },
+            .qwen => {
+                try p.endSegment();
+                p.deepseek = false;
+                p.phase = .qwen_body;
+            },
+            .deepseek => {
+                try p.endSegment();
+                p.deepseek = true;
+                p.group_call_offset = p.calls.items.len;
+                p.phase = .ds_body;
+            },
         }
     }
-    if (spec.required and calls.items.len == 0) return error.InvalidModelOutput;
-    if (std.mem.find(u8, plain.items, "</tool_call") != null or std.mem.find(u8, plain.items, "<｜DSML｜") != null or
-        std.mem.find(u8, plain.items, "</｜DSML｜") != null or std.mem.find(u8, plain.items, "<｜tool▁call") != null or
-        std.mem.find(u8, plain.items, "<tool_call") != null) return error.InvalidModelOutput;
-    return .{ .text = trim(plain.items), .calls = calls.items };
-}
+
+    // Searches resume near the previous boundary, not from the start of a
+    // potentially large argument. delimiters can span callbacks.
+    fn until(p: *OutputParser, delim: []const u8) !?[]const u8 {
+        const bytes = p.remaining();
+        if (std.mem.findPos(u8, bytes, p.scanned, delim)) |at| {
+            if (at > max_markup) return error.InvalidModelOutput;
+            p.consume(at + delim.len);
+            return bytes[0..at];
+        }
+        if (bytes.len > max_markup + delim.len) return error.InvalidModelOutput;
+        p.scanned = bytes.len -| (delim.len - 1);
+        return null;
+    }
+
+    fn waitFor(eof: bool) error{InvalidModelOutput}!void {
+        if (eof) return error.InvalidModelOutput;
+    }
+
+    fn oneOf(bytes: []const u8, first: []const u8, second: []const u8) !?bool {
+        if (starts(bytes, first)) return true;
+        if (starts(bytes, second)) return false;
+        if (starts(first, bytes) or starts(second, bytes)) return null;
+        return error.InvalidModelOutput;
+    }
+
+    fn drain(p: *OutputParser, eof: bool) anyerror!void {
+        parse: while (true) switch (p.phase) {
+            .probe => {
+                // Legacy unmarked JSON is special only at the start of the answer.
+                p.skipSpace();
+                const bytes = p.remaining();
+                if (starts(bytes, "{")) {
+                    p.legacy_offset = 0;
+                    p.json = .{};
+                    p.phase = .probe_json;
+                } else if (starts(bytes, json_fence)) {
+                    p.scanned = json_fence.len;
+                    p.phase = .probe_fence;
+                } else if (!eof and starts(json_fence, bytes)) return else p.phase = .plain;
+            },
+            .probe_fence => {
+                const bytes = p.remaining();
+                const skipped = p.scanned;
+                p.scanned = bytes.len - std.mem.trimStart(u8, bytes[skipped..], whitespace).len;
+                if (p.scanned == bytes.len and !eof and bytes.len < max_markup) return;
+                if (starts(bytes[p.scanned..], "{") and p.scanned < max_markup) {
+                    p.legacy_offset = p.scanned;
+                    p.json = .{ .pos = p.scanned };
+                    p.phase = .probe_json;
+                } else p.phase = .plain;
+            },
+            .probe_json, .qwen_json => {
+                const strict = p.phase == .qwen_json;
+                const bytes = p.remaining();
+                const end = p.json.advance(bytes) catch |err| {
+                    if (strict) return err;
+                    p.phase = .plain;
+                    continue :parse;
+                } orelse {
+                    if (!eof or strict) return waitFor(eof);
+                    p.phase = .plain;
+                    continue :parse;
+                };
+                const raw = try p.copyValid(bytes[if (strict) 0 else p.legacy_offset..end]);
+                const value = modelJson(p.a, raw) catch |err| {
+                    if (strict or err == error.OutOfMemory) return err;
+                    p.phase = .plain;
+                    continue :parse;
+                };
+                if (strict) {
+                    p.call = try jsonCall(p.a, value);
+                    p.consume(end);
+                    p.phase = .qwen_end;
+                } else {
+                    const items = field(value, "tool_calls");
+                    if (items == .null) {
+                        p.phase = .plain;
+                    } else if (p.legacy_offset != 0) {
+                        p.legacy_calls = items;
+                        p.scanned = end;
+                        p.phase = .probe_fence_end;
+                    } else {
+                        try p.emitEnvelope(items);
+                        p.consume(end);
+                        p.phase = .plain;
+                    }
+                }
+            },
+            .probe_fence_end => {
+                const bytes = p.remaining();
+                p.scanned = bytes.len - std.mem.trimStart(u8, bytes[p.scanned..], whitespace).len;
+                const rest = bytes[p.scanned..];
+                if (starts(rest, close_fence)) {
+                    try p.emitEnvelope(p.legacy_calls);
+                    p.consume(p.scanned + close_fence.len);
+                    p.phase = .plain;
+                } else if (!eof and bytes.len < max_markup and starts(close_fence, rest)) return else p.phase = .plain;
+            },
+            .plain => {
+                const bytes = p.remaining();
+                var from: usize = 0;
+                if (p.after_tool) {
+                    const nonspace = bytes.len - std.mem.trimStart(u8, bytes[p.scanned..], whitespace).len;
+                    if (nonspace == bytes.len and !eof and bytes.len < max_markup) {
+                        p.scanned = nonspace;
+                        return;
+                    }
+                    if (nonspace == bytes.len and (eof or bytes.len >= max_markup)) {
+                        p.consume(nonspace);
+                        return;
+                    }
+                    from = nonspace;
+                    p.scanned = 0;
+                }
+                while (std.mem.findScalarPos(u8, bytes, from, '<')) |i| {
+                    const rest = bytes[i..];
+                    var partial = false;
+                    inline for (.{ .{ open_think, Tag.think }, .{ close_think, Tag.end_think }, .{ open_qwen, Tag.qwen }, .{ open_ds, Tag.deepseek } }) |marker| {
+                        if ((marker[1] == .think or marker[1] == .end_think) or (!p.reasoning and p.spec.raw != null)) {
+                            if (starts(rest, marker[0])) {
+                                _ = try p.prose(bytes[0..i], true);
+                                p.consume(i + marker[0].len);
+                                try p.tag(marker[1]);
+                                continue :parse;
+                            }
+                            partial = partial or starts(marker[0], rest);
+                        }
+                    }
+                    if (!p.reasoning and p.spec.raw != null) {
+                        for (reserved_tool) |prefix| {
+                            // A complete reserved prefix can still be part of a split opener.
+                            if (starts(rest, prefix) and (eof or !partial)) return error.InvalidModelOutput;
+                            partial = partial or starts(prefix, rest);
+                        }
+                    }
+                    if (partial and !eof) {
+                        if (p.after_tool and trim(bytes[0..i]).len == 0) return;
+                        _ = try p.prose(bytes[0..i], true);
+                        p.consume(i);
+                        return;
+                    }
+                    from = i + 1;
+                }
+                p.consume(try p.prose(bytes, eof));
+                return;
+            },
+            .qwen_body => {
+                p.skipSpace();
+                const bytes = p.remaining();
+                const xml = try oneOf(bytes, open_function, "{") orelse return waitFor(eof);
+                if (xml) {
+                    if (p.definitions == null) p.definitions = try modelJson(p.a, p.spec.raw.?);
+                    p.consume(open_function.len);
+                    p.phase = .call_name;
+                } else {
+                    p.json = .{};
+                    p.phase = .qwen_json;
+                }
+            },
+            .qwen_end => {
+                p.skipSpace();
+                const bytes = p.remaining();
+                if (!starts(bytes, close_qwen)) {
+                    if (!starts(close_qwen, bytes)) return error.InvalidModelOutput;
+                    return waitFor(eof);
+                }
+                p.consume(close_qwen.len);
+                try p.emitCall(p.call);
+                p.phase = .plain;
+            },
+            .ds_body => {
+                p.skipSpace();
+                const invoke = try oneOf(p.remaining(), open_invoke, close_ds) orelse return waitFor(eof);
+                if (invoke) {
+                    p.consume(open_invoke.len);
+                    p.phase = .call_name;
+                } else {
+                    if (p.calls.items.len == p.group_call_offset) return error.InvalidModelOutput;
+                    p.consume(close_ds.len);
+                    p.phase = .plain;
+                }
+            },
+            .call_name => {
+                const name = trim(try p.until(if (p.deepseek) "\">" else ">") orelse return waitFor(eof));
+                if (!p.spec.has(name)) return error.InvalidModelOutput;
+                p.call.name = try p.copyValid(name);
+                p.args = .empty;
+                p.phase = .call_item;
+            },
+            .call_item => {
+                p.skipSpace();
+                const open_parameter: []const u8 = if (p.deepseek) "<｜DSML｜ parameter name=\"" else "<parameter=";
+                const close: []const u8 = if (p.deepseek) close_invoke else close_function;
+                const parameter = try oneOf(p.remaining(), open_parameter, close) orelse return waitFor(eof);
+                if (parameter) {
+                    p.consume(open_parameter.len);
+                    p.phase = .parameter_head;
+                } else {
+                    p.consume(close.len);
+                    p.call.args = .{ .object = p.args };
+                    if (p.deepseek) try p.emitCall(p.call);
+                    p.phase = if (p.deepseek) .ds_body else .qwen_end;
+                }
+            },
+            .parameter_head => {
+                const name = trim(try p.until(if (p.deepseek) "\" string=\"" else ">") orelse return waitFor(eof));
+                if (name.len == 0 or p.args.count() >= max_messages) return error.InvalidModelOutput;
+                p.parameter = try p.copyValid(name);
+                if (p.deepseek) {
+                    p.phase = .parameter_mode;
+                } else {
+                    p.force_string = schemaString(p.definitions.?, p.call.name, p.parameter);
+                    p.phase = .parameter_data;
+                }
+            },
+            .parameter_mode => {
+                const mode = try p.until("\">") orelse return waitFor(eof);
+                if (!eql(u8, mode, "true") and !eql(u8, mode, "false")) return error.InvalidModelOutput;
+                p.force_string = eql(u8, mode, "true");
+                p.phase = .parameter_data;
+            },
+            .parameter_data => {
+                const raw = try p.until(if (p.deepseek) "</｜DSML｜ parameter>" else "</parameter>") orelse return waitFor(eof);
+                const val = try p.copyValid(if (p.deepseek) raw else trim(raw));
+                const parsed: Value = if (p.force_string) .{ .string = val } else modelJson(p.a, trim(val)) catch |err| fallback: {
+                    if (err == error.OutOfMemory or p.deepseek) return err;
+                    break :fallback .{ .string = val };
+                };
+                const gop = try p.args.getOrPut(p.a, p.parameter);
+                if (gop.found_existing) return error.InvalidModelOutput;
+                gop.value_ptr.* = parsed;
+                p.phase = .call_item;
+            },
+        };
+    }
+
+    fn finish(p: *OutputParser) !Output {
+        try p.drain(true);
+        if (p.spec.required and p.calls.items.len == 0) return error.InvalidModelOutput;
+        if (p.blocks.items.len == 0) _ = try p.newSegment(.text);
+        return .{ .blocks = p.blocks.items, .calls = p.calls.items, .segment_open = p.segment_open };
+    }
+};
 
 const AnthropicBlock = union(enum) {
     text: []const u8,
+    thinking: []const u8,
     tool: ToolCall,
 
     pub fn jsonStringify(self: AnthropicBlock, jw: anytype) !void {
         switch (self) {
             .text => |text| try jw.write(.{ .type = "text", .text = text }),
+            .thinking => |text| try jw.write(.{ .type = "thinking", .thinking = text }),
             .tool => |call| try jw.write(.{ .type = "tool_use", .id = call.id, .name = call.name, .input = call.input }),
         }
     }
@@ -904,7 +1414,29 @@ fn nonStreaming(a: Allocator, req: *HttpRequest, route: Route, meta: Meta, outpu
         .chat => {
             const calls = try a.alloc(ChatTool, output.calls.len);
             for (calls, output.calls) |*dest, src| dest.* = .{ .id = src.id, .function = .{ .name = src.name, .arguments = src.arguments } };
-            const ChatMessage = struct { role: []const u8 = "assistant", content: ?[]const u8, tool_calls: ?[]const ChatTool = null };
+            const text = try output.joined(a, .text);
+            const reasoning = try output.joined(a, .reasoning);
+            const ChatMessage = struct {
+                role: []const u8 = "assistant",
+                content: ?[]const u8,
+                tool_calls: ?[]const ChatTool = null,
+                reasoning_content: ?[]const u8 = null,
+
+                pub fn jsonStringify(msg: @This(), jw: anytype) !void {
+                    try jw.beginObject();
+                    try jw.objectField("role");
+                    try jw.write(msg.role);
+                    try jw.objectField("content");
+                    try jw.write(msg.content);
+                    try jw.objectField("tool_calls");
+                    try jw.write(msg.tool_calls);
+                    if (msg.reasoning_content) |value| {
+                        try jw.objectField("reasoning_content");
+                        try jw.write(value);
+                    }
+                    try jw.endObject();
+                }
+            };
             const Choice = struct { index: usize = 0, message: ChatMessage, finish_reason: []const u8 };
             try jsonResponse(a, req, .{
                 .id = meta.id,
@@ -912,7 +1444,11 @@ fn nonStreaming(a: Allocator, req: *HttpRequest, route: Route, meta: Meta, outpu
                 .created = meta.created,
                 .model = meta.model,
                 .choices = &[_]Choice{.{
-                    .message = .{ .content = if (calls.len != 0 and output.text.len == 0) null else output.text, .tool_calls = if (calls.len == 0) null else calls },
+                    .message = .{
+                        .content = if (text.len == 0 and (calls.len != 0 or reasoning.len != 0)) null else text,
+                        .tool_calls = if (calls.len == 0) null else calls,
+                        .reasoning_content = if (reasoning.len == 0) null else reasoning,
+                    },
                     .finish_reason = chatStop(finish, calls.len != 0),
                 }},
                 .usage = tokens.chat(),
@@ -920,14 +1456,17 @@ fn nonStreaming(a: Allocator, req: *HttpRequest, route: Route, meta: Meta, outpu
         },
         .responses => {
             const status = if (finish == .length) "incomplete" else "completed";
-            const item = outputItem(meta, status, &.{.{ .text = output.text }});
-            try jsonResponse(a, req, responseObject(meta, status, &.{item}, tokens.responses(), finish == .length));
+            try jsonResponse(a, req, responseObject(meta, status, try output.responseItems(a, status), tokens.responses(), finish == .length));
         },
         .messages => {
-            const include_text: usize = @intFromBool(output.text.len != 0 or output.calls.len == 0);
-            const blocks = try a.alloc(AnthropicBlock, output.calls.len + include_text);
-            if (include_text != 0) blocks[0] = .{ .text = output.text };
-            for (blocks[include_text..], output.calls) |*b, call| b.* = .{ .tool = call };
+            const blocks = try a.alloc(AnthropicBlock, output.blocks.len);
+            for (blocks, output.blocks) |*dest, src| dest.* = switch (src) {
+                .segment => |s| switch (s.kind) {
+                    .text => .{ .text = s.bytes.items },
+                    .reasoning => .{ .thinking = s.bytes.items },
+                },
+                .tool => |i| .{ .tool = output.calls[i] },
+            };
             try jsonResponse(a, req, anthropicObject(meta, blocks, anthropicStop(finish, output.calls.len != 0), tokens));
         },
         else => unreachable,
@@ -939,15 +1478,13 @@ const Sse = struct {
     route: Route,
     meta: Meta,
     include_usage: bool,
+    usage: *const inference.ContextUsage,
+    control: ?*inference.Control,
+    obs: *Observation,
     body: ?std.http.BodyWriter = null,
     buffer: [4096]u8 = undefined,
     started: bool = false,
-    text_started: bool = false,
-    emitted_text: bool = false,
     sequence: usize = 0,
-    partial: [4]u8 = undefined,
-    partial_len: usize = 0,
-    callback_error: ?anyerror = null,
 
     fn event(s: *Sse, name: ?[]const u8, base: anytype, value: anytype) !void {
         const body = &s.body.?;
@@ -1000,6 +1537,7 @@ const Sse = struct {
     }
 
     fn start(s: *Sse) !void {
+        if (s.control) |control| if (control.isCancelled()) return error.Canceled;
         if (s.started) return;
         s.started = true; // Even failed headers must never be attempted twice.
         const version = s.req.head.version;
@@ -1009,79 +1547,100 @@ const Sse = struct {
             .transfer_encoding = if (version == .@"HTTP/1.0") .none else .chunked,
             .extra_headers = &sse_headers,
         } });
+        s.obs.status = .ok;
         switch (s.route) {
             .chat => try s.chatDelta(.{ .role = "assistant", .content = "" }, null),
             .responses => {
                 const resp = responseObject(s.meta, "in_progress", &.{}, null, false);
                 try s.responsesEvent("response.created", .{ .response = resp });
                 try s.responsesEvent("response.in_progress", .{ .response = resp });
-                try s.responsesEvent("response.output_item.added", .{ .output_index = 0, .item = outputItem(s.meta, "in_progress", &.{}) });
-                try s.responsesEvent("response.content_part.added", .{ .item_id = s.meta.output_id, .output_index = 0, .content_index = 0, .part = TextBlock{ .text = "" } });
             },
-            .messages => try s.anthropicEvent("message_start", .{ .message = anthropicObject(s.meta, &.{}, null, .{}) }),
+            .messages => try s.anthropicEvent("message_start", .{ .message = anthropicObject(s.meta, &.{}, null, .{ .input = s.usage.prompt_tokens }) }),
             else => unreachable,
         }
     }
 
-    fn startText(s: *Sse) !void {
-        if (s.text_started) return;
-        s.text_started = true;
-        try s.anthropicEvent("content_block_start", .{ .index = 0, .content_block = .{ .type = "text", .text = "" } });
-    }
-
-    fn delta(s: *Sse, bytes: []const u8) !void {
-        if (bytes.len == 0) return;
+    fn keepalive(s: *Sse) !void {
         try s.start();
-        s.emitted_text = true;
+        const body = &s.body.?;
+        try body.writer.writeAll(": keepalive\n\n");
+        try body.writer.flush();
+        try body.flush();
+    }
+
+    fn beginSegment(s: *Sse, index: usize, seg: Segment) !void {
+        try s.start();
         switch (s.route) {
-            .chat => try s.chatDelta(.{ .content = bytes }, null),
-            .responses => try s.responsesEvent("response.output_text.delta", .{ .item_id = s.meta.output_id, .output_index = 0, .content_index = 0, .delta = bytes, .logprobs = [0]struct {}{} }),
-            .messages => {
-                try s.startText();
-                try s.anthropicEvent("content_block_delta", .{ .index = 0, .delta = .{ .type = "text_delta", .text = bytes } });
+            .chat => {},
+            .responses => {
+                try s.responsesEvent("response.output_item.added", .{ .output_index = index, .item = seg.item("in_progress", false) });
+                if (seg.kind == .text)
+                    try s.responsesEvent("response.content_part.added", .{ .item_id = seg.id, .output_index = index, .content_index = 0, .part = TextBlock{ .text = "" } });
+            },
+            .messages => switch (seg.kind) {
+                .text => try s.anthropicEvent("content_block_start", .{ .index = index, .content_block = .{ .type = "text", .text = "" } }),
+                .reasoning => try s.anthropicEvent("content_block_start", .{ .index = index, .content_block = .{ .type = "thinking", .thinking = "" } }),
             },
             else => unreachable,
         }
     }
 
-    fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
-        const s: *Sse = @ptrCast(@alignCast(ctx));
-        if (s.callback_error) |err| return err;
-        s.feed(bytes) catch |err| {
-            s.callback_error = err;
-            return err;
-        };
+    fn delta(s: *Sse, index: usize, seg: Segment, bytes: []const u8) !void {
+        switch (s.route) {
+            .chat => switch (seg.kind) {
+                .text => try s.chatDelta(.{ .content = bytes }, null),
+                .reasoning => try s.chatDelta(.{ .reasoning_content = bytes }, null),
+            },
+            .responses => switch (seg.kind) {
+                .text => try s.responsesEvent("response.output_text.delta", .{ .item_id = seg.id, .output_index = index, .content_index = 0, .delta = bytes, .logprobs = [0]struct {}{} }),
+                .reasoning => try s.responsesEvent("response.reasoning_text.delta", .{ .item_id = seg.id, .output_index = index, .content_index = 0, .delta = bytes }),
+            },
+            .messages => switch (seg.kind) {
+                .text => try s.anthropicEvent("content_block_delta", .{ .index = index, .delta = .{ .type = "text_delta", .text = bytes } }),
+                .reasoning => try s.anthropicEvent("content_block_delta", .{ .index = index, .delta = .{ .type = "thinking_delta", .thinking = bytes } }),
+            },
+            else => unreachable,
+        }
     }
 
-    fn feed(s: *Sse, input: []const u8) !void {
-        var bytes = input;
-        if (s.partial_len != 0) {
-            const n = std.unicode.utf8ByteSequenceLength(s.partial[0]) catch return error.InvalidModelOutput;
-            const take = @min(n - s.partial_len, bytes.len);
-            @memcpy(s.partial[s.partial_len..][0..take], bytes[0..take]);
-            s.partial_len += take;
-            if (s.partial_len < n) return;
-            if (!std.unicode.utf8ValidateSlice(s.partial[0..n])) return error.InvalidModelOutput;
-            try s.delta(s.partial[0..n]);
-            s.partial_len = 0;
-            bytes = bytes[take..];
+    fn endSegment(s: *Sse, index: usize, seg: Segment, status: []const u8) !void {
+        switch (s.route) {
+            .chat => {},
+            .responses => {
+                const text = seg.bytes.items;
+                switch (seg.kind) {
+                    .text => {
+                        try s.responsesEvent("response.output_text.done", .{ .item_id = seg.id, .output_index = index, .content_index = 0, .text = text, .logprobs = [0]struct {}{} });
+                        try s.responsesEvent("response.content_part.done", .{ .item_id = seg.id, .output_index = index, .content_index = 0, .part = TextBlock{ .text = text } });
+                    },
+                    .reasoning => try s.responsesEvent("response.reasoning_text.done", .{ .item_id = seg.id, .output_index = index, .content_index = 0, .text = text }),
+                }
+                try s.responsesEvent("response.output_item.done", .{ .output_index = index, .item = seg.item(status, true) });
+            },
+            .messages => try s.anthropicEvent("content_block_stop", .{ .index = index }),
+            else => unreachable,
         }
-        var end: usize = 0;
-        while (end < bytes.len) {
-            const n = std.unicode.utf8ByteSequenceLength(bytes[end]) catch return error.InvalidModelOutput;
-            if (n > bytes.len - end) {
-                @memcpy(s.partial[0 .. bytes.len - end], bytes[end..]);
-                s.partial_len = bytes.len - end;
-                break;
-            }
-            if (!std.unicode.utf8ValidateSlice(bytes[end..][0..n])) return error.InvalidModelOutput;
-            end += n;
+    }
+
+    fn tool(s: *Sse, block_index: usize, call_index: usize, call: ToolCall) !void {
+        try s.start();
+        switch (s.route) {
+            .chat => {
+                const Indexed = struct { index: usize, id: []const u8, type: []const u8 = "function", function: struct { name: []const u8, arguments: []const u8 } };
+                try s.chatDelta(.{ .tool_calls = &[_]Indexed{.{ .index = call_index, .id = call.id, .function = .{ .name = call.name, .arguments = call.arguments } }} }, null);
+            },
+            .messages => {
+                try s.anthropicEvent("content_block_start", .{ .index = block_index, .content_block = .{ .type = "tool_use", .id = call.id, .name = call.name, .input = Value{ .object = .empty } } });
+                try s.anthropicEvent("content_block_delta", .{ .index = block_index, .delta = .{ .type = "input_json_delta", .partial_json = call.arguments } });
+                try s.anthropicEvent("content_block_stop", .{ .index = block_index });
+            },
+            else => unreachable,
         }
-        try s.delta(bytes[0..end]);
     }
 
     fn fail(s: *Sse, failure: Failure) !void {
-        if (!s.started) return sendError(s.req, s.route.errorStyle(), failure);
+        if (!s.started) return s.obs.reject(s.req, s.route.errorStyle(), failure);
+        s.obs.failure = failure.code;
         const body = if (s.body) |*b| b else return error.WriteFailed;
         switch (s.route) {
             .chat => {
@@ -1100,29 +1659,20 @@ const Sse = struct {
         try body.end();
     }
 
-    fn finish(s: *Sse, output: Output, reason: Finish, tokens: Tokens) !void {
-        if (!std.unicode.utf8ValidateSlice(output.text) or s.partial_len != 0) return s.fail(.invalid_output);
+    fn finish(s: *Sse, a: Allocator, output: Output, reason: Finish, tokens: Tokens) !void {
         try s.start();
-        if (!s.emitted_text) try s.delta(output.text);
+        const status = if (reason == .length) "incomplete" else "completed";
+        if (output.segment_open)
+            try s.endSegment(output.blocks.len - 1, output.blocks[output.blocks.len - 1].segment, status);
         switch (s.route) {
             .chat => {
-                for (output.calls, 0..) |call, i| {
-                    const Indexed = struct { index: usize, id: []const u8, type: []const u8 = "function", function: struct { name: []const u8, arguments: []const u8 } };
-                    try s.chatDelta(.{ .tool_calls = &[_]Indexed{.{ .index = i, .id = call.id, .function = .{ .name = call.name, .arguments = call.arguments } }} }, null);
-                }
                 try s.chatDelta(Value{ .object = .empty }, chatStop(reason, output.calls.len != 0));
                 if (s.include_usage) try s.chatChunk([0]struct {}{}, tokens.chat());
                 try s.body.?.writer.writeAll("data: [DONE]\n\n");
             },
             .responses => {
-                const text = output.text;
-                const part: TextBlock = .{ .text = text };
-                const status = if (reason == .length) "incomplete" else "completed";
-                const item = outputItem(s.meta, status, &.{part});
-                try s.responsesEvent("response.output_text.done", .{ .item_id = s.meta.output_id, .output_index = 0, .content_index = 0, .text = text, .logprobs = [0]struct {}{} });
-                try s.responsesEvent("response.content_part.done", .{ .item_id = s.meta.output_id, .output_index = 0, .content_index = 0, .part = part });
-                try s.responsesEvent("response.output_item.done", .{ .output_index = 0, .item = item });
-                const resp = responseObject(s.meta, status, &.{item}, tokens.responses(), reason == .length);
+                const items = try output.responseItems(a, status);
+                const resp = responseObject(s.meta, status, items, tokens.responses(), reason == .length);
                 if (reason == .length) {
                     try s.responsesEvent("response.incomplete", .{ .response = resp });
                 } else {
@@ -1130,14 +1680,6 @@ const Sse = struct {
                 }
             },
             .messages => {
-                if (output.calls.len == 0) try s.startText();
-                if (s.text_started) try s.anthropicEvent("content_block_stop", .{ .index = 0 });
-                for (output.calls, 0..) |call, i| {
-                    const index = i + @intFromBool(s.text_started);
-                    try s.anthropicEvent("content_block_start", .{ .index = index, .content_block = .{ .type = "tool_use", .id = call.id, .name = call.name, .input = Value{ .object = .empty } } });
-                    try s.anthropicEvent("content_block_delta", .{ .index = index, .delta = .{ .type = "input_json_delta", .partial_json = call.arguments } });
-                    try s.anthropicEvent("content_block_stop", .{ .index = index });
-                }
                 try s.anthropicEvent("message_delta", .{ .delta = .{ .stop_reason = anthropicStop(reason, output.calls.len != 0), .stop_sequence = @as(?[]const u8, null) }, .usage = tokens.messages() });
                 try s.anthropicEvent("message_stop", .{});
             },
@@ -1147,49 +1689,85 @@ const Sse = struct {
     }
 };
 
-fn serveGeneration(io: std.Io, a: Allocator, service: anytype, req: *HttpRequest, route: Route, opts: GenerationOptions) !void {
-    const style = route.errorStyle();
-    const meta = Meta.init(io, a, service.model_id, route, opts.request) catch return sendError(req, style, .internal);
-    var sse: Sse = .{ .route = route, .req = req, .meta = meta, .include_usage = opts.include_usage };
-    const r = opts.request;
-    const ctx: *anyopaque = &sse;
-    const callback: *const fn (*anyopaque, []const u8) anyerror!void = Sse.write;
-    const result = service.generate(a, .{
-        .messages = r.messages,
-        .max_tokens = r.max_tokens,
-        .temperature = r.temperature,
-        .top_p = r.top_p,
-        .top_k = r.top_k,
-        .stop = r.stop,
-        .tools = r.tools,
-        .json_object = r.json_object,
-        .thinking = r.thinking,
-    }, if (opts.stream and !r.json_object and r.tools == null) .{ .context = ctx, .write = callback } else null) catch |err| {
-        const callback_err = sse.callback_error orelse err;
-        if (callback_err == error.WriteFailed or callback_err == error.Canceled) return callback_err;
-        const failure: Failure = if (callback_err == error.InvalidModelOutput) .invalid_output else serviceFailure(err);
-        if (opts.stream) return sse.fail(failure);
-        return sendError(req, style, failure);
-    };
-    if (sse.callback_error) |err| {
-        if (err == error.WriteFailed) return err;
-        return sse.fail(.invalid_output);
+fn generationFailure(sse: *Sse, err: anyerror) !void {
+    if (err == error.Canceled) {
+        sse.obs.failure = "canceled";
+        if (!sse.started) {
+            sse.obs.status = .service_unavailable;
+        } else if (sse.control == null or !sse.control.?.isCancelled()) {
+            try sse.fail(.{ .status = .service_unavailable, .code = "canceled", .message = "The generation was canceled." });
+        }
+        return err;
     }
+    if (err == error.WriteFailed) {
+        sse.obs.failure = "write_failed";
+        if (!sse.started) sse.obs.status = .internal_server_error;
+        return err;
+    }
+    var detail: [384]u8 = undefined;
+    try sse.fail(if (err == error.InvalidModelOutput) .invalid_output else serviceFailure(err, sse.usage.*, &detail));
+}
+
+fn finishOutput(parser: *OutputParser, json_mode: bool, result: []const u8) !Output {
+    if (json_mode) {
+        try parser.emit(.text, try jsonOutput(parser.a, result));
+    } else if (!parser.wrote_bytes) {
+        // A stand-in (or an empty generation) may never call write. Once any
+        // bytes have arrived, only the incremental parser owns the output.
+        try parser.feed(result);
+    }
+    return parser.finish();
+}
+
+fn ServiceType(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| p.child,
+        else => T,
+    };
+}
+
+fn observeGeneration(obs: *Observation, prompt: usize, generated: usize, stats: anytype) void {
+    obs.prompt_tokens = prompt;
+    obs.prefix_hit = stats.prefix_hit;
+    obs.ttft = stats.ttft;
+    obs.generated = generated;
+    const decode = stats.elapsed - stats.ttft;
+    obs.decode_tps = if (decode > 0) @as(f64, @floatFromInt(generated -| 1)) / decode else 0;
+}
+
+fn serveGeneration(io: std.Io, a: Allocator, service: anytype, req: *HttpRequest, route: Route, opts: GenerationOptions, control: ?*inference.Control, obs: *Observation) !void {
+    const meta = try Meta.init(io, a, service.model_id, route, opts.request);
+    var usage: inference.ContextUsage = .{};
+    var sse: Sse = .{ .route = route, .req = req, .meta = meta, .include_usage = opts.include_usage, .usage = &usage, .control = control, .obs = obs };
+    var parser = OutputParser.init(a, meta, opts, service.model_family, if (opts.stream) &sse else null, obs);
+    const r = opts.request;
+    var progress: inference.Progress = .{};
+    var request = r;
+    request.control = control;
+    request.context_usage = &usage;
+    request.progress = &progress;
+    const result = service.generate(a, request, if (opts.stream and !r.json_object) .{
+        .context = &parser,
+        .write = OutputParser.write,
+        .start = if (r.tools != null) OutputParser.start else null,
+        .idle = OutputParser.idle,
+    } else null) catch |err| {
+        observeGeneration(obs, usage.prompt_tokens, progress.completion_tokens, progress.stats);
+        return generationFailure(&sse, parser.callback_error orelse err);
+    };
     const tokens: Tokens = .{ .input = result.prompt_tokens, .output = result.completion_tokens };
     const reason: Finish = switch (result.finish_reason) {
         .stop => .stop,
         .length => .length,
     };
-    const output = structuredOutput(a, meta, opts, result.text) catch |err| {
-        const failure: Failure = if (err == error.OutOfMemory) .internal else .invalid_output;
-        if (opts.stream) return sse.fail(failure);
-        return sendError(req, style, failure);
-    };
-    if (opts.stream) return sse.finish(output, reason, tokens);
+    observeGeneration(obs, tokens.input, tokens.output, result.stats);
+    if (parser.callback_error) |err| return generationFailure(&sse, err);
+    const output = finishOutput(&parser, r.json_object, result.text) catch |err| return generationFailure(&sse, err);
+    if (opts.stream) return sse.finish(a, output, reason, tokens) catch |err| generationFailure(&sse, err);
     try nonStreaming(a, req, route, meta, output, reason, tokens);
 }
 
-fn serveEmbedding(v: *Validator, service: anytype, req: *HttpRequest, data: Value) !void {
+fn serveEmbedding(v: *Validator, service: anytype, req: *HttpRequest, data: Value, control: ?*inference.Control, obs: *Observation) !void {
     const raw = field(data, "input");
     var single: [1]Value = .{raw};
     const inputs = switch (raw) {
@@ -1205,14 +1783,23 @@ fn serveEmbedding(v: *Validator, service: anytype, req: *HttpRequest, data: Valu
     if (field(data, "dimensions") != .null) return v.unsupported("dimensions");
     const Entry = struct { object: []const u8 = "embedding", index: usize, embedding: Value };
     const rows = try v.a.alloc(Entry, inputs.len);
-    var tokens: usize = 0;
+    const Service = ServiceType(@TypeOf(service));
     for (inputs, rows, 0..) |input, *row, index| {
-        const result = service.embed(v.a, input.string) catch |err| {
-            if (err == error.Canceled) return err;
-            return sendError(req, .openai, serviceFailure(err));
+        var usage: inference.ContextUsage = .{};
+        const result = (if (@hasDecl(Service, "embedControlled"))
+            service.embedControlled(v.a, input.string, control, &usage)
+        else
+            service.embed(v.a, input.string)) catch |err| {
+            obs.prompt_tokens +|= usage.prompt_tokens;
+            if (err == error.Canceled) {
+                obs.status = .service_unavailable;
+                return err;
+            }
+            var detail: [384]u8 = undefined;
+            return obs.reject(req, .openai, serviceFailure(err, usage, &detail));
         };
-        tokens +|= result.prompt_tokens;
-        for (result.embedding) |f| if (!std.math.isFinite(f)) return sendError(req, .openai, .invalid_output);
+        obs.prompt_tokens +|= result.prompt_tokens;
+        for (result.embedding) |f| if (!std.math.isFinite(f)) return obs.reject(req, .openai, .invalid_output);
         row.* = .{ .index = index, .embedding = if (base64) .{ .string = try floatBase64(v.a, result.embedding) } else blk: {
             var floats = std.json.Array.init(v.a);
             try floats.ensureTotalCapacity(result.embedding.len);
@@ -1220,7 +1807,7 @@ fn serveEmbedding(v: *Validator, service: anytype, req: *HttpRequest, data: Valu
             break :blk .{ .array = floats };
         } };
     }
-    try jsonResponse(v.a, req, .{ .object = "list", .model = service.model_id, .data = rows, .usage = .{ .prompt_tokens = tokens, .total_tokens = tokens } });
+    try jsonResponse(v.a, req, .{ .object = "list", .model = service.model_id, .data = rows, .usage = .{ .prompt_tokens = obs.prompt_tokens, .total_tokens = obs.prompt_tokens } });
 }
 
 fn floatBase64(a: Allocator, floats: []const f32) ![]const u8 {
@@ -1256,7 +1843,21 @@ fn serveMetrics(req: *HttpRequest, m: anytype) !void {
     try req.respond(w.buffered(), .{ .version = req.head.version, .keep_alive = false, .extra_headers = &.{ powered, .{ .name = "Content-Type", .value = "text/plain; version=0.0.4; charset=utf-8" } } });
 }
 
-pub fn handle(io: std.Io, a: Allocator, service: anytype, req: *HttpRequest, route: Route, body: []const u8) !void {
+pub fn handle(io: std.Io, a: Allocator, service: anytype, req: *HttpRequest, route: Route, body: []const u8, control: ?*inference.Control, obs: *Observation) !void {
+    return handleRequest(io, a, service, req, route, body, control, obs) catch |err| switch (err) {
+        error.OutOfMemory => obs.reject(req, route.errorStyle(), .internal),
+        else => {
+            if (obs.failure == null) obs.failure = switch (err) {
+                error.Canceled => "canceled",
+                error.WriteFailed => "write_failed",
+                else => "internal_error",
+            };
+            return err;
+        },
+    };
+}
+
+fn handleRequest(io: std.Io, a: Allocator, service: anytype, req: *HttpRequest, route: Route, body: []const u8, control: ?*inference.Control, obs: *Observation) !void {
     switch (route) {
         .health => {
             const m = service.metrics();
@@ -1267,17 +1868,166 @@ pub fn handle(io: std.Io, a: Allocator, service: anytype, req: *HttpRequest, rou
         else => {},
     }
     const style = route.errorStyle();
-    const data = parseJson(a, body) catch |err| return sendError(req, style, if (err == error.OutOfMemory) .internal else .invalid_json);
-    if (data != .object) return sendError(req, style, .invalid_json);
+    const data = parseJson(a, body) catch |err| return obs.reject(req, style, if (err == error.OutOfMemory) .internal else .invalid_json);
+    if (data != .object) return obs.reject(req, style, .invalid_json);
     var v: Validator = .{ .a = a };
-    v.checkModel(data, service.model_id) catch return sendError(req, style, v.issue);
+    v.checkModel(data, service.model_id) catch return obs.reject(req, style, v.issue);
     if (route == .embeddings) {
-        return serveEmbedding(&v, service, req, data) catch |err| switch (err) {
-            error.InvalidRequest => sendError(req, style, v.issue),
-            error.OutOfMemory => sendError(req, style, .internal),
+        return serveEmbedding(&v, service, req, data, control, obs) catch |err| switch (err) {
+            error.InvalidRequest => obs.reject(req, style, v.issue),
             else => err,
         };
     }
-    const opts = v.generation(data, route) catch |err| return sendError(req, style, if (err == error.OutOfMemory) .internal else v.issue);
-    try serveGeneration(io, a, service, req, route, opts);
+    const opts = v.generation(data, route) catch |err| return obs.reject(req, style, if (err == error.OutOfMemory) .internal else v.issue);
+    try serveGeneration(io, a, service, req, route, opts, control, obs);
+}
+
+fn testParser(a: Allocator, family: []const u8, thinking: bool, obs: *Observation) !OutputParser {
+    var v: Validator = .{ .a = a };
+    const request = try parseJson(a,
+        \\{"messages":[{"role":"user","content":"Weather?"}],"tools":[{"type":"function","function":{"name":"weather","parameters":{"properties":{"city":{"type":"string"}}}}}]}
+    );
+    var opts = try v.generation(request, .chat);
+    opts.request.thinking = thinking;
+    return .init(a, .{ .id = "test", .output_id = "", .created = 0, .model = "test", .max_output_tokens = 20, .temperature = 0, .top_p = 1 }, opts, family, null, obs);
+}
+
+test "server HTTP parser separates implicit reasoning and split UTF-8 before live Qwen and DeepSeek calls" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var obs: Observation = .{};
+    var p = try testParser(a, "qwen4_moe", true, &obs);
+    try p.feed("think \xf0\x9f");
+    try t.expectEqualStrings("think ", p.blocks.items[0].segment.bytes.items);
+    try p.feed("\x98\x80</th");
+    try p.feed("ink>Check<tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"</tool_call>😀\"}}");
+    try t.expectEqual(@as(usize, 0), p.calls.items.len);
+    try p.feed("</tool_call>");
+    try t.expectEqual(@as(usize, 1), obs.tool_calls);
+    try p.feed(" <｜DSML｜ calls>");
+    const invoke = "<｜DSML｜ invoke name=\"weather\"><｜DSML｜ parameter name=\"city\" string=\"true\">X</｜DSML｜ invoke>Y</｜DSML｜ parameter></｜DSML｜ invoke>";
+    for (invoke) |byte| try p.feed(&.{byte});
+    try t.expectEqual(@as(usize, 2), obs.tool_calls); // The outer group has not closed yet.
+    try p.feed("</｜DSML｜ calls> \xf0\x9f");
+    try p.feed("\x98\x80 done");
+    const output = try p.finish();
+    try t.expectEqualStrings("think 😀", try output.joined(a, .reasoning));
+    try t.expectEqualStrings("Check 😀 done", try output.joined(a, .text));
+    try t.expectEqualStrings("</tool_call>😀", field(output.calls[0].input, "city").string);
+    try t.expectEqualStrings("X</｜DSML｜ invoke>Y", field(output.calls[1].input, "city").string);
+    try t.expectEqualStrings("call_test_0", output.calls[0].id);
+    try t.expectEqualStrings("call_test_1", output.calls[1].id);
+
+    p = try testParser(a, "deepseek_v4", true, &obs);
+    const ds = try finishOutput(&p, false, "implicit</think>answer");
+    try t.expectEqualStrings("implicit", try ds.joined(a, .reasoning));
+    try t.expectEqualStrings("answer", try ds.joined(a, .text));
+}
+
+test "server HTTP parser accepts legacy tool envelopes without delaying ordinary prose or replaying output" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var obs: Observation = .{};
+    var p = try testParser(a, "qwen4", false, &obs);
+    const envelope = "```json\n{\"tool_calls\":[{\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Rome\\\"}\"}}]}\n```";
+    for (envelope) |byte| try OutputParser.write(&p, &.{byte});
+    try t.expectEqual(@as(usize, 1), p.calls.items.len);
+    const output = try finishOutput(&p, false, envelope);
+    try t.expectEqualStrings("Rome", field(output.calls[0].input, "city").string);
+    try t.expectEqualStrings("", try output.joined(a, .text));
+
+    p = try testParser(a, "qwen4", false, &obs);
+    try OutputParser.write(&p, "A sentence with <");
+    try t.expectEqualStrings("A sentence with ", p.blocks.items[0].segment.bytes.items);
+    try OutputParser.write(&p, " math.");
+    const prose = try finishOutput(&p, false, "different result.text is not replayed");
+    try t.expectEqualStrings("A sentence with < math.", try prose.joined(a, .text));
+
+    p = try testParser(a, "qwen4", false, &obs);
+    try OutputParser.write(&p, "{\"normal\":");
+    try t.expectEqual(@as(usize, 0), p.blocks.items.len);
+    try OutputParser.write(&p, "true}");
+    try t.expectEqualStrings("{\"normal\":true}", p.blocks.items[0].segment.bytes.items);
+}
+
+test "server HTTP parser rejects truncated tool blocks and keeps JSON object mode literal" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var obs: Observation = .{};
+    var p = try testParser(a, "qwen4", false, &obs);
+    try p.feed("<tool_call><function=weather><parameter=city>1984</parameter></function>");
+    try t.expectEqual(@as(usize, 0), p.calls.items.len);
+    try t.expectError(error.InvalidModelOutput, p.finish());
+
+    p = try testParser(a, "qwen4", false, &obs);
+    try p.feed("<tool_call><function=weather><parameter=city>1984</parameter></function></tool_call>");
+    const markup = try p.finish();
+    try t.expectEqualStrings("1984", field(markup.calls[0].input, "city").string);
+
+    const literal = "{\"tag\":\"<think>inside JSON</think>\"}";
+    try t.expectEqualStrings(literal, try jsonOutput(a, "```json\n" ++ literal ++ "\n```"));
+    try t.expectError(error.InvalidModelOutput, jsonOutput(a, "```json\n[]\n```"));
+}
+
+test "server HTTP reasoning effort validates levels and an explicit boolean takes precedence" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var v: Validator = .{ .a = a };
+    for ([_][]const u8{ "minimal", "low", "medium", "high" }) |level| {
+        const body = try std.fmt.allocPrint(a, "{{\"reasoning_effort\":\"{s}\",\"thinking\":false}}", .{level});
+        const mode = try v.thinkingMode(try parseJson(a, body), .chat);
+        try t.expect(mode.enabled);
+        try t.expectEqualStrings(level, @tagName(mode.effort.?));
+    }
+    try t.expect(!(try v.thinkingMode(try parseJson(a, "{\"enable_thinking\":false,\"reasoning_effort\":\"high\"}"), .chat)).enabled);
+    try t.expect((try v.thinkingMode(try parseJson(a, "{\"enable_thinking\":true,\"reasoning_effort\":\"none\"}"), .chat)).enabled);
+    try t.expect(!(try v.thinkingMode(try parseJson(a, "{\"reasoning_effort\":\"none\",\"thinking\":true}"), .chat)).enabled);
+    try t.expect((try v.thinkingMode(try parseJson(a, "{\"reasoning\":{\"effort\":\"low\"}}"), .responses)).enabled);
+    try t.expectError(error.InvalidRequest, v.thinkingMode(try parseJson(a, "{\"reasoning_effort\":\"extreme\"}"), .chat));
+    try t.expectEqualStrings("reasoning_effort", v.issue.param.?);
+}
+
+test "server HTTP observation distinguishes context rejection before and after SSE commitment" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |committed| {
+        var r = std.Io.Reader.fixed("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        var w: Writer.Allocating = .init(t.allocator);
+        defer w.deinit();
+        var http: std.http.Server = .init(&r, &w.writer);
+        var req = try http.receiveHead();
+        var obs: Observation = .{};
+        const usage: inference.ContextUsage = .{ .prompt_tokens = 41, .max_context = 40, .requested_max_tokens = 3 };
+        var sse: Sse = .{
+            .req = &req,
+            .route = .chat,
+            .meta = .{ .id = "test", .output_id = "", .created = 0, .model = "test", .max_output_tokens = 3, .temperature = 0, .top_p = 1 },
+            .include_usage = false,
+            .usage = &usage,
+            .control = null,
+            .obs = &obs,
+        };
+        if (committed) try sse.keepalive();
+        observeGeneration(&obs, usage.prompt_tokens, 3, inference.Stats{ .prefix_hit = true, .ttft = 0.125, .elapsed = 0.375 });
+        try generationFailure(&sse, error.ContextLengthExceeded);
+        try t.expectEqual(if (committed) std.http.Status.ok else .bad_request, obs.status);
+        try t.expectEqualStrings("context_length_exceeded", obs.failure.?);
+        try t.expectEqual(usage.prompt_tokens, obs.prompt_tokens);
+        try t.expectEqual(@as(usize, 3), obs.generated);
+        try t.expectEqual(@as(f64, 8), obs.decode_tps);
+        try t.expect(obs.prefix_hit);
+        const wire = w.written();
+        try t.expect(starts(wire, if (committed) "HTTP/1.1 200 " else "HTTP/1.1 400 "));
+        try t.expectEqual(committed, std.mem.find(u8, wire, ": keepalive\n\n") != null);
+        try t.expectEqual(committed, std.mem.find(u8, wire, "data: {\"error\"") != null);
+        try t.expect(std.mem.find(u8, wire, "context_length_exceeded") != null);
+        try t.expect(std.mem.find(u8, wire, "41") != null);
+    }
 }

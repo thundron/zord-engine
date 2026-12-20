@@ -1,7 +1,8 @@
 const std = @import("std");
 const version = @import("version.zig");
 const server = @import("server.zig");
-const Message = @import("chat_prompt.zig").Message;
+const serving = @import("service.zig");
+const prompt = @import("chat_prompt.zig");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const Value = std.json.Value;
@@ -11,19 +12,15 @@ const StandIn = struct {
     backend: []const u8 = "test-backend",
     model_family: []const u8 = "qwen4",
 
-    const Request = struct {
-        messages: []const Message,
-        max_tokens: usize,
-        temperature: f32,
-        top_p: f32,
-        top_k: usize,
-        stop: []const []const u8,
-        tools: ?[]const u8,
-        json_object: bool,
-        thinking: bool,
+    const Request = serving.Request;
+    const Sink = serving.Sink;
+    const Result = struct {
+        text: []const u8,
+        prompt_tokens: usize = 7,
+        completion_tokens: usize = 2,
+        finish_reason: serving.Finish = .stop,
+        stats: serving.Stats = .{},
     };
-    const Sink = struct { context: *anyopaque, write: *const fn (*anyopaque, []const u8) anyerror!void };
-    const Result = struct { text: []const u8, prompt_tokens: usize = 7, completion_tokens: usize = 2, finish_reason: enum { stop, length } = .stop, stats: void = {} };
 
     pub fn generate(_: StandIn, _: Allocator, r: Request, sink: ?Sink) !Result {
         const last = r.messages[r.messages.len - 1];
@@ -32,19 +29,41 @@ const StandIn = struct {
             .video => |frames| if (frames.len != 2 or !std.mem.startsWith(u8, frames[0], "data:image/png;base64,")) return error.TestUnexpectedMedia,
         };
         if (std.mem.eql(u8, last.content, "busy")) return error.QueueFull;
-        if (std.mem.eql(u8, last.content, "context")) return error.ContextLengthExceeded;
+        if (std.mem.eql(u8, last.content, "context")) {
+            if (r.context_usage) |ctx| ctx.* = .{ .prompt_tokens = 16384, .max_context = 16384, .requested_max_tokens = r.max_tokens };
+            return error.ContextLengthExceeded;
+        }
         if (std.mem.eql(u8, last.content, "zero")) return .{ .text = "zero callbacks", .completion_tokens = 0 };
         if (std.mem.eql(u8, last.content, "options")) {
             if (r.messages.len != 2 or r.messages[0].role != .developer or !std.mem.eql(u8, r.messages[0].content, "rules") or
                 r.max_tokens != 5 or r.temperature != 0.25 or r.top_p != 0.5 or r.top_k != 4 or r.stop.len != 1 or
                 !std.mem.eql(u8, r.stop[0], "END") or !r.thinking) return error.TestWrongOptions;
+            return .{ .text = "</think>hello 😀" };
         }
         if (r.json_object) return .{ .text = if (std.mem.eql(u8, last.content, "bad json")) "not JSON" else "```json\n{\"ok\":true}\n```" };
-        if (r.tools != null) {
-            if (sink != null or std.mem.find(u8, r.tools.?, "weather") == null) return error.TestWrongTools;
-            if (std.mem.eql(u8, last.content, "deepseek")) return .{ .text = "<｜DSML｜ calls><｜DSML｜ invoke name=\"weather\"><｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>" };
-            if (std.mem.eql(u8, last.content, "bad tool")) return .{ .text = "<tool_call>{\"name\":\"unknown\",\"arguments\":{}}</tool_call>" };
-            return .{ .text = "<tool_call><function=weather><parameter=city>Paris</parameter></function></tool_call>" };
+        if (r.tools) |tools| {
+            if (std.mem.find(u8, tools, "weather") == null) return error.TestWrongTools;
+            const qwen = "<tool_call><function=weather><parameter=city>Paris</parameter></function></tool_call>";
+            const deepseek = "<｜DSML｜ calls><｜DSML｜ invoke name=\"weather\"><｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+            const bad = "<tool_call>{\"name\":\"unknown\",\"arguments\":{}}</tool_call>";
+            const explicit = "<think>plan 😀</think>Checking " ++ qwen ++ " Done.";
+            const implicit = "plan 😀</think>Checking " ++ qwen ++ " Done.";
+            const text = if (std.mem.eql(u8, last.content, "deepseek")) deepseek else if (std.mem.eql(u8, last.content, "bad tool")) bad else if (std.mem.eql(u8, last.content, "thinking tools")) blk: {
+                if (!r.thinking or r.reasoning_effort != .high) return error.TestWrongOptions;
+                break :blk implicit;
+            } else if (std.mem.eql(u8, last.content, "explicit reasoning")) blk: {
+                if (!r.thinking) return error.TestWrongOptions;
+                break :blk explicit;
+            } else if (std.mem.eql(u8, last.content, "no reasoning")) blk: {
+                if (r.thinking or r.reasoning_effort != .none) return error.TestWrongOptions;
+                break :blk qwen;
+            } else qwen;
+            if (sink) |s| {
+                try (s.start orelse return error.TestMissingStart)(s.context);
+                try (s.idle orelse return error.TestMissingIdle)(s.context);
+                for (text) |byte| try s.write(s.context, &.{byte});
+            }
+            return .{ .text = text };
         }
         if (sink) |s| {
             try s.write(s.context, "hello ");
@@ -143,20 +162,32 @@ fn no(text: []const u8, needle: []const u8) !void {
 }
 
 fn raw(request: []const u8) !Exchange {
+    return rawWith(StandIn{}, request);
+}
+
+fn rawWith(service: anytype, request: []const u8) !Exchange {
     var r = std.Io.Reader.fixed(request);
     // receiveHead uses the reader's buffer size as an upper bound.
     var w: std.Io.Writer.Allocating = .init(testing.allocator);
     defer w.deinit();
     var http: std.http.Server = .init(&r, &w.writer);
     http.reader.max_head_len = @min(http.reader.max_head_len, server.max_head_bytes);
-    try server.serveHttp(testing.io, testing.allocator, StandIn{}, &http);
+    try server.serveHttp(testing.io, testing.allocator, service, &http);
     return .{ .wire = try w.toOwnedSlice() };
 }
 
 fn post(path: []const u8, body: []const u8) !Exchange {
-    const request = try std.fmt.allocPrint(testing.allocator, "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ path, body.len, body });
+    return postWith(StandIn{}, path, body);
+}
+
+fn postWith(service: anytype, path: []const u8, body: []const u8) !Exchange {
+    const request = try postRequest(testing.allocator, path, body);
     defer testing.allocator.free(request);
-    return raw(request);
+    return rawWith(service, request);
+}
+
+fn postRequest(a: Allocator, path: []const u8, body: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ path, body.len, body });
 }
 
 fn get(comptime path: []const u8) !Exchange {
@@ -171,7 +202,7 @@ const chat_path = "/v1/chat/completions";
 const responses_path = "/v1/responses";
 const anthropic_path = "/v1/messages";
 
-test "models, health, and Prometheus histograms" {
+test "server models, health, and Prometheus histograms" {
     const models = try get("/v1/models?ignored=1");
     defer models.deinit();
     try models.status("200");
@@ -192,7 +223,7 @@ test "models, health, and Prometheus histograms" {
     try contains(metrics.wire, "zord_engine_tpot_seconds_sum 0.5\n");
 }
 
-test "chat request mapping and JSON completion" {
+test "server chat request mapping and JSON completion" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const exchange = try post(chat_path,
@@ -208,7 +239,7 @@ test "chat request mapping and JSON completion" {
     try testing.expectEqual(@as(i64, 9), field(field(obj, "usage"), "total_tokens").integer);
 }
 
-test "response and Anthropic nonstreaming schemas" {
+test "server response and Anthropic nonstreaming schemas" {
     const responses = try post(responses_path,
         \\{"instructions":"brief","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}],"max_output_tokens":1,"store":false}
     );
@@ -226,7 +257,7 @@ test "response and Anthropic nonstreaming schemas" {
     try contains(messages.wire, "\"input_tokens\":7,\"output_tokens\":2");
 }
 
-test "embedding batch and little endian FP32 base64" {
+test "server embedding batch and little endian FP32 base64" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const e = try post("/v1/embeddings", "{\"input\":[\"abc\",\"abcd\"],\"encoding_format\":\"base64\"}");
@@ -245,7 +276,7 @@ test "embedding batch and little endian FP32 base64" {
     try testing.expectEqual(@as(f64, -2.5), field(row, "embedding").array.items[1].float);
 }
 
-test "SSE Chat, Responses and Anthropic have distinct lifecycle and valid UTF-8" {
+test "server SSE Chat, Responses and Anthropic have distinct lifecycle and valid UTF-8" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -287,7 +318,7 @@ test "SSE Chat, Responses and Anthropic have distinct lifecycle and valid UTF-8"
     try no(m, "[DONE]");
 }
 
-test "zero-callback SSE completion, errors before headers, and SSE-only errors after headers" {
+test "server zero-callback SSE completion, errors before headers, and SSE-only errors after headers" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -312,7 +343,7 @@ test "zero-callback SSE completion, errors before headers, and SSE-only errors a
     try no(f, "response.completed");
 }
 
-test "JSON mode buffers to validate output, custom tool streams validate call arguments" {
+test "server JSON mode buffers to validate output, custom tool streams validate call arguments" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -341,7 +372,7 @@ test "JSON mode buffers to validate output, custom tool streams validate call ar
     try bad_tool.status("502");
 }
 
-test "typed HTTP framing, validation, and unsupported media errors" {
+test "server typed HTTP framing, validation, and unsupported media errors" {
     const cases = [_]struct { request: []const u8, status: []const u8, evidence: []const u8 }{
         .{ .request = "GET /unknown HTTP/1.1\r\n\r\n", .status = "404", .evidence = "not_found" },
         .{ .request = "GET /v1/messages HTTP/1.1\r\n\r\n", .status = "405", .evidence = "Allow: POST" },
@@ -372,6 +403,9 @@ test "typed HTTP framing, validation, and unsupported media errors" {
     defer context.deinit();
     try context.status("400");
     try contains(context.wire, "context_length_exceeded");
+    try contains(context.wire, "prompt_tokens (16384)");
+    try contains(context.wire, "requested_max_tokens (256)");
+    try contains(context.wire, "max_context (16384)");
     const missing = try post(responses_path, "{\"model\":\"missing\",\"input\":\"hello\"}");
     defer missing.deinit();
     try missing.status("404");
@@ -381,7 +415,7 @@ test "typed HTTP framing, validation, and unsupported media errors" {
     try busy.status("503");
 }
 
-test "HTTP vision accepts inline data for images and video frames, never remote URLs" {
+test "server HTTP vision accepts inline data for images and video frames, never remote URLs" {
     const image = try post("/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}},{\"type\":\"text\",\"text\":\"image\"}]}]}");
     defer image.deinit();
     try image.status("200");
@@ -393,7 +427,7 @@ test "HTTP vision accepts inline data for images and video frames, never remote 
     try remote.status("400");
 }
 
-test "bounded framing is independent of request buffering" {
+test "server bounded framing is independent of request buffering" {
     var filler: [server.max_head_bytes]u8 = undefined;
     @memset(&filler, 'a');
     const oversized_head = try std.fmt.allocPrint(testing.allocator, "GET /health HTTP/1.1\r\nX-Long: {s}\r\n\r\n", .{&filler});
@@ -412,6 +446,328 @@ test "bounded framing is independent of request buffering" {
     try trailer.status("200");
 }
 
-test "worker pool options compile against the concrete service seam" {
+test "server worker pool options compile against the concrete service seam" {
     try testing.expectError(error.InvalidWorkerCount, server.run(testing.io, testing.allocator, StandIn{}, .{ .workers = 0 }));
+}
+
+const weather = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\"}}]";
+
+test "server tool SSE emits keepalive, split UTF-8 reasoning, content, and live indexed calls" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const live = try post(chat_path, "{\"stream\":true,\"reasoning_effort\":\"high\",\"messages\":[{\"role\":\"user\",\"content\":\"thinking tools\"}]," ++ weather ++ "}");
+    defer live.deinit();
+    try live.status("200");
+    const wire = try live.decode(a);
+    try contains(wire, ": keepalive\n\n");
+    try no(wire, "<think>");
+    try no(wire, "<tool_call>");
+    try no(wire, "<function=");
+    var content: std.ArrayList(u8) = .empty;
+    var reasoning: std.ArrayList(u8) = .empty;
+    var count: usize = 0;
+    var stopped = false;
+    var lines = std.mem.splitScalar(u8, wire, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: {") or stopped) continue;
+        const value = try std.json.parseFromSliceLeaky(Value, a, line[6..], .{});
+        const choice = field(value, "choices").array.items[0];
+        const delta = field(choice, "delta");
+        const text = field(delta, "content");
+        const thought = field(delta, "reasoning_content");
+        if (text == .string) try content.appendSlice(a, text.string);
+        if (thought == .string) try reasoning.appendSlice(a, thought.string);
+        const calls = field(delta, "tool_calls");
+        if (calls == .array) for (calls.array.items) |call| {
+            try testing.expectEqualStrings("Checking ", content.items);
+            try testing.expectEqualStrings("plan 😀", reasoning.items);
+            try testing.expectEqual(@as(i64, @intCast(count)), field(call, "index").integer);
+            try testing.expect(std.mem.startsWith(u8, field(call, "id").string, "call_"));
+            try testing.expectEqualStrings("function", field(call, "type").string);
+            const function = field(call, "function");
+            try testing.expectEqualStrings("weather", field(function, "name").string);
+            try testing.expectEqualStrings("{\"city\":\"Paris\"}", field(function, "arguments").string);
+            count += 1;
+        };
+        const finish_reason = field(choice, "finish_reason");
+        if (finish_reason == .string) {
+            try testing.expectEqualStrings("tool_calls", finish_reason.string);
+            try testing.expectEqual(@as(usize, 1), count);
+            stopped = true;
+        }
+    }
+    try testing.expect(stopped);
+    try testing.expectEqualStrings("Checking  Done.", content.items);
+    try testing.expect(std.mem.endsWith(u8, wire, "data: [DONE]\n\n"));
+
+    const full = try post(chat_path, "{\"enable_thinking\":true,\"messages\":[{\"role\":\"user\",\"content\":\"explicit reasoning\"}]," ++ weather ++ "}");
+    defer full.deinit();
+    try full.status("200");
+    const msg = field(field(try full.json(a), "choices").array.items[0], "message");
+    try testing.expectEqualStrings("plan 😀", field(msg, "reasoning_content").string);
+    try testing.expectEqualStrings("Checking  Done.", field(msg, "content").string);
+    try testing.expectEqual(@as(usize, 1), field(msg, "tool_calls").array.items.len);
+
+    const disabled = try post(chat_path, "{\"reasoning_effort\":\"none\",\"messages\":[{\"role\":\"user\",\"content\":\"no reasoning\"}]," ++ weather ++ "}");
+    defer disabled.deinit();
+    try disabled.status("200");
+    try no(disabled.wire, "reasoning_content");
+
+    const invalid = try post(chat_path,
+        \\{"reasoning_effort":"extreme","messages":[{"role":"user","content":"hi"}]}
+    );
+    defer invalid.deinit();
+    try invalid.status("400");
+    try contains(invalid.wire, "reasoning_effort");
+}
+
+test "server real service clamps max_tokens and reports exact prompt counts before SSE" {
+    const message = [_]prompt.Message{.{ .role = .user, .content = "Hi" }};
+    const formatted = try prompt.format(testing.allocator, .qwen4, &message, false, null, false);
+    defer testing.allocator.free(formatted);
+    const context = formatted.len + 3;
+    const s = try serving.Service.open(testing.io, std.heap.smp_allocator, .{ .synthetic = true, .context = context, .slots = 1 }, 0);
+    defer s.close();
+    const clamped = try postWith(s, chat_path,
+        \\{"max_tokens":65536,"messages":[{"role":"user","content":"Hi"}]}
+    );
+    defer clamped.deinit();
+    try clamped.status("200");
+    try contains(clamped.wire, "\"completion_tokens\":3");
+    try contains(clamped.wire, "\"finish_reason\":\"length\"");
+
+    const too_long = try postWith(s, chat_path, "{\"stream\":true,\"max_tokens\":4096,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]," ++ weather ++ "}");
+    defer too_long.deinit();
+    try too_long.status("400");
+    try no(too_long.wire, "text/event-stream");
+    try contains(too_long.wire, "context_length_exceeded");
+    try contains(too_long.wire, "requested_max_tokens (4096)");
+    const expected = try std.fmt.allocPrint(testing.allocator, "max_context ({d})", .{context});
+    defer testing.allocator.free(expected);
+    try contains(too_long.wire, expected);
+}
+
+test "server checkpoint templates receive reasoning effort alongside tools" {
+    const a = testing.allocator;
+    const messages: []const prompt.Message = &.{.{ .role = .user, .content = "Weather?" }};
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"weather\"}}]";
+    const qwen = try prompt.formatWithEffort(a, .qwen4, messages, true, .minimal, tools, false);
+    defer a.free(qwen);
+    try contains(qwen, "Reasoning effort is set to minimal.");
+    try contains(qwen, "<tool_call>");
+    try testing.expect(std.mem.endsWith(u8, qwen, "<think>"));
+    const deepseek = try prompt.formatWithEffort(a, .deepseek_v4, messages, true, .medium, tools, false);
+    defer a.free(deepseek);
+    try contains(deepseek, "Reasoning Effort: 50");
+    try contains(deepseek, "<｜DSML｜ calls>");
+    try testing.expect(std.mem.endsWith(u8, deepseek, "<think>"));
+}
+
+test "server missing model, config, tokenizer, HPLE and vision diagnostics identify the exact path" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var diagnostics: std.Io.Writer.Allocating = .init(a);
+    defer diagnostics.deinit();
+    const missing_root = try std.fs.path.join(scratch, &.{ root, "missing-model" });
+    try testing.expectError(error.FileNotFound, serving.checkModelPathsWithDiagnostics(io, a, .{ .root = missing_root }, &diagnostics.writer));
+    try contains(diagnostics.writer.buffered(), missing_root);
+    try contains(diagnostics.writer.buffered(), "--model DIR");
+    for ([_]struct { file: []const u8, hint: []const u8 }{
+        .{ .file = "config.json", .hint = "--model DIR" },
+        .{ .file = "tokenizer.json", .hint = "--tokenizer DIR or FILE" },
+        .{ .file = "weights.hple", .hint = "--hple PATH" },
+        .{ .file = "vision.safetensors", .hint = "install the vision weights" },
+    }) |item| {
+        diagnostics.writer.end = 0;
+        const path = try std.fs.path.join(scratch, &.{ root, item.file });
+        const opt: serving.Options = .{
+            .root = root,
+            .hple = if (std.mem.endsWith(u8, item.file, ".hple")) path else null,
+            .vision_enabled = std.mem.eql(u8, item.file, "vision.safetensors"),
+        };
+        try testing.expectError(error.FileNotFound, serving.checkModelPathsWithDiagnostics(io, a, opt, &diagnostics.writer));
+        try contains(diagnostics.writer.buffered(), path);
+        try contains(diagnostics.writer.buffered(), item.hint);
+        try tmp.dir.writeFile(io, .{ .sub_path = item.file, .data = "{}" });
+    }
+}
+
+// Delay the inference owner at a prefill boundary, not the HTTP worker. This
+// simulates a long backend operation without model weights or GPU timings.
+const GatedService = struct {
+    model_id: []const u8 = "synthetic",
+    model_family: []const u8 = "qwen4",
+    backend: []const u8 = "cpu",
+    inner: *serving.Service,
+    release: std.atomic.Value(bool) = .init(false),
+    at_boundary: std.atomic.Value(bool) = .init(false),
+    failure: ?anyerror = null,
+
+    const Probe = struct {
+        gate: *GatedService,
+        caller: std.Thread.Id,
+        peer: *serving.Control,
+        checks: usize = 0,
+
+        fn check(ctx: ?*anyopaque) bool {
+            const self: *Probe = @ptrCast(@alignCast(ctx.?));
+            if (self.peer.isCancelled()) return true;
+            if (std.Thread.getCurrentId() == self.caller) return false;
+            self.checks += 1;
+            if (self.checks == 6) {
+                self.gate.at_boundary.store(true, .release);
+                while (!self.gate.release.load(.acquire)) {
+                    std.Io.sleep(testing.io, .fromMilliseconds(2), .awake) catch unreachable;
+                }
+            }
+            return self.peer.isCancelled();
+        }
+    };
+
+    pub fn generate(self: *GatedService, a: Allocator, request: serving.Request, sink: ?serving.Sink) !serving.Result {
+        var r = request;
+        var probe: Probe = .{ .gate = self, .caller = std.Thread.getCurrentId(), .peer = r.control.? };
+        var control: serving.Control = .{ .probe = Probe.check, .ctx = &probe };
+        r.control = &control;
+        return self.inner.generate(a, r, sink);
+    }
+
+    pub fn embed(self: *GatedService, a: Allocator, input: []const u8) !serving.Embedding {
+        return self.inner.embed(a, input);
+    }
+
+    pub fn metrics(self: *GatedService) serving.Metrics {
+        return self.inner.metrics();
+    }
+
+    fn exchange(self: *GatedService, stream: std.Io.net.Stream) void {
+        defer stream.close(testing.io);
+        server.serveStream(testing.io, std.heap.smp_allocator, self, stream) catch |err| {
+            self.failure = err;
+        };
+    }
+};
+
+fn awaitWire(stream: std.Io.net.Stream, a: Allocator, needle: []const u8) ![]u8 {
+    const io = testing.io;
+    const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(6), .clock = .awake });
+    var wire: std.ArrayList(u8) = .empty;
+    errdefer wire.deinit(a);
+    while (std.mem.find(u8, wire.items, needle) == null) {
+        var buf: [1024]u8 = undefined;
+        var vec = [_][]u8{&buf};
+        var storage: [1]std.Io.Operation.Storage = undefined;
+        var batch: std.Io.Batch = .init(&storage);
+        defer batch.cancel(io);
+        batch.addAt(0, .{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &vec } });
+        try batch.awaitConcurrent(io, .{ .deadline = deadline });
+        const read = try batch.next().?.result.net_read;
+        if (read.data_len == 0) return error.EndOfStream;
+        try wire.appendSlice(a, buf[0..read.data_len]);
+    }
+    return wire.toOwnedSlice(a);
+}
+
+fn waitQueued(engine: *serving.Service, expected: usize) !void {
+    const io = testing.io;
+    const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake });
+    while (engine.metrics().queued != expected) {
+        if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.QueueStateTimeout;
+        try std.Io.sleep(io, .fromMilliseconds(2), .awake);
+    }
+}
+
+test "server real socket receives tool headers and timed prefill heartbeat then releases disconnected lane" {
+    if (!@import("builtin").os.tag.isDarwin() and @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    const a = testing.allocator;
+    const engine = try serving.Service.open(io, std.heap.smp_allocator, .{ .synthetic = true, .slots = 1 }, 1);
+    defer engine.close();
+    engine.prefill_chunk = 1;
+    var gate: GatedService = .{ .inner = engine };
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    var closed = false;
+    defer if (!closed) client.close(io);
+    const accepted = try listener.accept(io);
+    const worker = std.Thread.spawn(.{}, GatedService.exchange, .{ &gate, accepted }) catch |err| {
+        accepted.close(io);
+        return err;
+    };
+    var joined = false;
+    defer if (!joined) {
+        if (!closed) {
+            client.close(io);
+            closed = true;
+        }
+        gate.release.store(true, .release);
+        worker.join();
+    };
+    const request = try postRequest(a, chat_path, "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]," ++ weather ++ "}");
+    defer a.free(request);
+    var tx = client.writer(io, &.{});
+    try tx.interface.writeAll(request);
+    const headers = try awaitWire(client, a, ": keepalive\n\n");
+    defer a.free(headers);
+    try contains(headers, "HTTP/1.1 200 OK");
+    try contains(headers, "Content-Type: text/event-stream");
+    try no(headers, "[DONE]");
+    try testing.expect(gate.at_boundary.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), engine.metrics().active);
+    try testing.expectEqual(@as(usize, 0), engine.metrics().generated);
+
+    // The active lane is still blocked. Abandon a second client while it is
+    // queued; its ticket must be unlinked without waiting for the active lane.
+    {
+        var queued: GatedService = .{ .inner = engine, .release = .init(true) };
+        const queued_client = try listener.socket.address.connect(io, .{ .mode = .stream });
+        var queued_closed = false;
+        defer if (!queued_closed) queued_client.close(io);
+        const queued_socket = try listener.accept(io);
+        const queued_worker = std.Thread.spawn(.{}, GatedService.exchange, .{ &queued, queued_socket }) catch |err| {
+            queued_socket.close(io);
+            return err;
+        };
+        var queued_joined = false;
+        defer if (!queued_joined) {
+            if (!queued_closed) {
+                queued_client.close(io);
+                queued_closed = true;
+            }
+            gate.release.store(true, .release);
+            queued_worker.join();
+        };
+        var queued_tx = queued_client.writer(io, &.{});
+        try queued_tx.interface.writeAll(request);
+        try waitQueued(engine, 1);
+        queued_client.close(io);
+        queued_closed = true;
+        try waitQueued(engine, 0);
+        queued_worker.join();
+        queued_joined = true;
+        try testing.expectEqual(@as(?anyerror, error.Canceled), queued.failure);
+        try testing.expectEqual(@as(usize, 1), engine.metrics().active);
+    }
+
+    client.close(io);
+    closed = true;
+    gate.release.store(true, .release);
+    worker.join();
+    joined = true;
+    try testing.expectEqual(@as(?anyerror, error.Canceled), gate.failure);
+    try testing.expectEqual(@as(usize, 0), engine.metrics().active);
+    try testing.expectEqual(@as(usize, 0), engine.metrics().generated);
+    const next = try engine.generate(a, .{ .messages = &.{.{ .role = .user, .content = "next" }}, .max_tokens = 1 }, null);
+    defer a.free(next.text);
+    try testing.expectEqual(@as(usize, 1), next.completion_tokens);
 }

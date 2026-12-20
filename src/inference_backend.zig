@@ -19,6 +19,11 @@ const Allocator = std.mem.Allocator;
 
 pub const Device = enum { auto, metal, vulkan };
 pub const Speculation = enum { off, sam, tree, cascade };
+/// Sentinel used only before Backend.init resolves the model's limit. Keeping
+/// it above all real limits also permits pre-load CLI token-limit checks.
+pub const auto_context = std.math.maxInt(usize);
+const legacy_context_limit = 262_144;
+const legacy_context_default = 4096;
 pub const Options = struct {
     root: ?[]const u8 = null,
     hple: ?[]const u8 = null,
@@ -27,15 +32,24 @@ pub const Options = struct {
     synthetic: bool = false,
     synthetic_deepseek: bool = false,
     bits: u8 = 16,
+    /// Independent of LM-head precision. Quantized caches are Metal-only.
+    kv_bits: u8 = 16,
     speculation: Speculation = .off,
     vision_enabled: bool = false,
     slots: ?usize = null,
-    context: usize = 4096,
+    context: usize = auto_context,
     prefix_cache_size: usize = 0,
 };
 
+fn resolveContext(request: usize, limit: usize, default: usize) !usize {
+    const n = if (request == auto_context) @min(default, limit) else request;
+    if (n < 2 or n > limit) return error.InvalidContextLength;
+    return n;
+}
+
 pub const Backend = struct {
     a: Allocator,
+    /// Resolved options: context is always an actual admission limit.
     options: Options,
     model_id: []const u8,
     model_family: family.Family,
@@ -52,12 +66,15 @@ pub const Backend = struct {
         vulkan: if (vulkan.enabled) *Vulkan else noreturn,
     },
 
-    pub fn init(io: std.Io, a: Allocator, opt: Options) !Backend {
-        if (opt.context < 2 or opt.context > 262144) return error.InvalidContextLength;
+    pub fn init(io: std.Io, a: Allocator, requested: Options) !Backend {
+        var opt = requested;
+        if (opt.context != auto_context) _ = try resolveContext(opt.context, config.max_context, config.max_context);
+        if (opt.kv_bits != 16 and opt.kv_bits != 8 and opt.kv_bits != 4) return error.InvalidKvBits;
         if (opt.slots) |n| if (n == 0 or n > 16) return error.InvalidBatchSize;
         if (opt.synthetic_deepseek) {
             if (opt.root != null or opt.hple != null or opt.tokenizer != null or opt.vision_enabled or
-                opt.synthetic or opt.bits != 16 or opt.prefix_cache_size != 0) return error.InvalidSyntheticOptions;
+                opt.synthetic or opt.bits != 16 or opt.kv_bits != 16 or opt.prefix_cache_size != 0) return error.InvalidSyntheticOptions;
+            opt.context = try resolveContext(opt.context, legacy_context_limit, legacy_context_default);
             const n = opt.slots orelse 16;
             const instance = try flash.Engine.fromFixture(a, n, opt.context, opt.speculation == .cascade);
             errdefer instance.deinit(a);
@@ -66,14 +83,16 @@ pub const Backend = struct {
         }
         if (opt.synthetic) {
             if (opt.root != null or opt.hple != null or opt.tokenizer != null or opt.backend != .auto or opt.vision_enabled or
-                opt.speculation != .off or opt.bits != 16 or opt.prefix_cache_size != 0) return error.InvalidSyntheticOptions;
+                opt.speculation != .off or opt.bits != 16 or opt.kv_bits != 16 or opt.prefix_cache_size != 0) return error.InvalidSyntheticOptions;
+            opt.context = try resolveContext(opt.context, legacy_context_limit, legacy_context_default);
             return .{ .a = a, .options = opt, .model_id = "synthetic", .model_family = .qwen4_moe, .name = "cpu", .slots = opt.slots orelse 16, .vocab = 256, .eos = &.{}, .data = .{ .synthetic = .{} } };
         }
         const root = opt.root orelse return error.InvalidArguments;
         const info = try identify(io, a, root);
         if (info.family == .deepseek_v4) {
             if (info.profile != .published_v41) return error.UnsupportedDeepSeekLayout;
-            if (opt.prefix_cache_size != 0 or opt.bits == 8) return error.UnsupportedDeepSeekBackendOption;
+            if (opt.prefix_cache_size != 0 or opt.bits == 8 or opt.kv_bits != 16) return error.UnsupportedDeepSeekBackendOption;
+            opt.context = try resolveContext(opt.context, legacy_context_limit, legacy_context_default);
             const n = opt.slots orelse 1;
             var tok = try openTokenizer(io, a, opt.tokenizer orelse root);
             errdefer tok.deinit();
@@ -109,6 +128,7 @@ pub const Backend = struct {
             const resources = try Metal.open(io, a, opt, n);
             self.data = .{ .metal = resources };
             errdefer resources.close(a);
+            self.options.context = resources.engines[0].capacity;
             self.vocab = resources.cfg.vocab_size;
             if (try generationEos(io, a, root, self.vocab)) |ids| {
                 self.eos = ids;
@@ -116,13 +136,14 @@ pub const Backend = struct {
             } else self.eos = resources.cfg.eos_token_ids;
         } else {
             if (!vulkan.enabled) return error.VulkanDisabledAtBuildTime;
-            if (opt.vision_enabled or opt.prefix_cache_size != 0) return error.UnsupportedVulkanOption;
+            if (opt.vision_enabled or opt.prefix_cache_size != 0 or opt.kv_bits != 16) return error.UnsupportedVulkanOption;
             if (opt.speculation == .cascade) return error.MissingNeuralDraftHead;
             if (n != 1 and opt.speculation != .off) return error.UnsupportedBatchOptions;
             self.name = "vulkan";
             const resources = try Vulkan.open(io, a, opt, n);
             self.data = .{ .vulkan = resources };
             errdefer resources.close(a);
+            self.options.context = resources.engine.capacity;
             self.vocab = resources.cfg.vocab_size;
             if (try generationEos(io, a, root, self.vocab)) |ids| {
                 self.eos = ids;
@@ -511,7 +532,7 @@ const Metal = if (has_metal) struct {
         const root = opt.root.?;
         self.cfg = try config.Config.load(a, root);
         errdefer self.cfg.deinit();
-        if (opt.context > self.cfg.max_position_embeddings) return error.InvalidContextLength;
+        const capacity = try resolveContext(opt.context, @min(config.max_context, self.cfg.max_position_embeddings), config.max_context);
         try metal_engine.validateConfig(&self.cfg);
         var quant = try config.QuantizationConfig.load(a, root);
         defer quant.deinit();
@@ -532,8 +553,10 @@ const Metal = if (has_metal) struct {
         var ready: usize = 0;
         errdefer for (self.engines[0..ready]) |*engine| engine.deinit();
         for (self.engines) |*engine| {
-            engine.* = try metal_engine.Engine.initBatch(a, self.device, &self.model, opt.context, opt.bits, self.width);
+            engine.* = try metal_engine.Engine.initBatchWithKv(a, self.device, &self.model, capacity, opt.bits, self.width, opt.kv_bits);
             ready += 1;
+            // Honor a serving slab of up to 256 rows in one engine submission.
+            engine.prefill_chunk = metal_engine.max_prefill_chunk;
             if (opt.speculation != .off and !engine.supportsSpeculative()) return error.UnsupportedSpeculativeBackend;
         }
         self.prefix = try PrefixCache.init(a, opt.prefix_cache_size);
@@ -565,13 +588,14 @@ const Vulkan = if (vulkan.enabled) struct {
         errdefer a.destroy(self);
         self.cfg = try config.Config.load(a, opt.root.?);
         errdefer self.cfg.deinit();
-        if (opt.context > self.cfg.max_position_embeddings) return error.InvalidContextLength;
+        // Vulkan still allocates its KV cache at startup; keep its existing default.
+        const capacity = try resolveContext(opt.context, @min(legacy_context_limit, self.cfg.max_position_embeddings), legacy_context_default);
         try vk_engine.validateConfig(&self.cfg);
         self.hple = try openHple(io, a, opt);
         errdefer self.hple.deinit();
         self.device = try vulkan.Device.init();
         errdefer self.device.deinit();
-        self.engine = try vk_engine.Engine.initBatch(a, &self.device, opt.root.?, &self.cfg, opt.context, opt.bits, lanes);
+        self.engine = try vk_engine.Engine.initBatch(a, &self.device, opt.root.?, &self.cfg, capacity, opt.bits, lanes);
         errdefer self.engine.deinit();
         if (opt.speculation != .off) try self.engine.prepareSpeculation();
         return self;
@@ -584,6 +608,21 @@ const Vulkan = if (vulkan.enabled) struct {
         a.destroy(self);
     }
 } else struct {};
+
+test "Qwen4 backend context resolves model defaults without lifting explicit limits" {
+    const t = std.testing;
+    try t.expectEqual(config.max_context, try resolveContext(auto_context, config.max_context, config.max_context));
+    try t.expectEqual(262_144, try resolveContext(auto_context, 262_144, config.max_context));
+    try t.expectEqual(1234, try resolveContext(1234, config.max_context, config.max_context));
+    try t.expectError(error.InvalidContextLength, resolveContext(config.max_context, 262_144, config.max_context));
+    try t.expectError(error.InvalidContextLength, resolveContext(0, config.max_context, config.max_context));
+    try t.expectError(error.InvalidContextLength, resolveContext(1, config.max_context, config.max_context));
+    try t.expectError(error.InvalidKvBits, Backend.init(t.io, t.allocator, .{ .synthetic = true, .kv_bits = 6 }));
+    try t.expectError(error.InvalidSyntheticOptions, Backend.init(t.io, t.allocator, .{ .synthetic = true, .kv_bits = 4 }));
+    var backend = try Backend.init(t.io, t.allocator, .{ .synthetic = true });
+    defer backend.deinit();
+    try t.expectEqual(legacy_context_default, backend.options.context);
+}
 
 /// A tiny deterministic recurrent decoder for protocol and queue tests. No
 /// checkpoint, GPU, reference Flash tensor, or production performance claims.

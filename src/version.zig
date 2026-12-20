@@ -1,2 +1,2 @@
-pub const number = "1.24.1";
+pub const number = "1.25.0";
 pub const powered_by = "zord-engine/" ++ number;

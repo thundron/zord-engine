@@ -1,26 +1,40 @@
 const std = @import("std");
+const qwen4_config = @import("qwen4_config.zig");
 const service = @import("service.zig");
 const server = @import("server.zig");
 const chat = @import("chat.zig");
+const user_config = @import("user_config.zig");
 
 pub const Mode = enum { chat, serve };
 pub const usage =
-    \\  zord-engine serve [--host 127.0.0.1] [--port 8000] [--workers 64]
+    \\  zord-engine serve [--host 127.0.0.1] [--port 8000] [--workers 64] [--quiet|--no-quiet]
     \\                    [--max-queue-depth 32] [--max-batch-size 1..16] [--prefix-cache-size 0]
-    \\  zord-engine chat [--prompt TEXT] [--max-tokens 64] [--thinking]
-    \\  Both: --model DIR [--tokenizer DIR|FILE] [--hple FILE] [--vision]
-    \\        [--backend auto|metal|vulkan] [--lm-head-bits 16|8|6]
-    \\        [--speculative off|sam|tree|cascade] [--max-context 4096]
+    \\  zord-engine chat [--prompt TEXT] [--max-tokens 4096] [--thinking]
+    \\  Both: [--model DIR] [--tokenizer DIR|FILE] [--hple FILE] [--vision|--no-vision]
+    \\        [--backend auto|metal|vulkan] [--lm-head-bits 16|8|6] [--kv-bits 16|8|4]
+    \\        [--speculative off|sam|tree|cascade] [--max-context 2..1048576]
+    \\        [--prefill-chunk 1..256] (default 256)
     \\        or --synthetic | --synthetic-deepseek
+    \\  CLI options override ZORD_* environment settings and zord-engine/config.json
+    \\  in $XDG_CONFIG_HOME (if absolute) or $HOME/.config. The JSON file uses
+    \\  snake_case keys and booleans such as "vision": false.
     \\
 ;
 
 pub fn execute(init: std.process.Init, out: *std.Io.Writer, mode: Mode, args: []const []const u8) !void {
     if (args.len == 1 and std.mem.eql(u8, args[0], "--help")) return out.writeAll(usage);
-    const opt = try Cli.parse(mode, args);
+    var arena = std.heap.ArenaAllocator.init(init.gpa);
+    defer arena.deinit();
+    const opt = blk: {
+        var err_buf: [1024]u8 = undefined;
+        var stderr = std.Io.File.stderr().writerStreaming(init.io, &err_buf);
+        defer stderr.interface.flush() catch {};
+        break :blk try resolve(init.io, arena.allocator(), init.environ_map, &stderr.interface, mode, args);
+    };
     const a = std.heap.smp_allocator;
     const engine = try service.Service.open(init.io, a, opt.model, opt.max_queue);
     defer engine.close();
+    engine.prefill_chunk = opt.prefill_chunk;
     switch (mode) {
         .chat => try chat.run(init.io, a, out, engine, opt.chat_options),
         .serve => try server.run(init.io, a, engine, opt.server_options),
@@ -32,14 +46,62 @@ const Cli = struct {
     chat_options: chat.Options = .{},
     server_options: server.Options = .{ .workers = 64 },
     max_queue: usize = 32,
+    prefill_chunk: usize = service.default_prefill_chunk,
+};
+
+fn resolve(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, diag: *std.Io.Writer, mode: Mode, argv: []const []const u8) !Cli {
+    const cli = try Arguments.parse(mode, argv);
+    const synthetic = cli.synthetic or cli.synthetic_deepseek;
+    const file = try user_config.loadFile(io, a, env, diag);
+    const environment = try user_config.loadEnv(env, cli.settings, mode == .serve, synthetic, diag);
+    const settings = file.settings.overlay(environment.settings).overlay(cli.settings);
+
+    var opt: Cli = .{ .chat_options = cli.chat_options };
+    // Synthetic flags take precedence over a configured model and its files.
+    // Explicit tokenizer/HPLE flags still reach Service.open for validation.
+    opt.model.root = if (synthetic) null else settings.model orelse return error.InvalidArguments;
+    opt.model.tokenizer = if (synthetic) cli.settings.tokenizer else settings.tokenizer;
+    opt.model.hple = if (synthetic) cli.settings.hple else settings.hple;
+    opt.model.synthetic = cli.synthetic;
+    opt.model.synthetic_deepseek = cli.synthetic_deepseek;
+    opt.model.backend = settings.backend orelse opt.model.backend;
+    opt.model.bits = settings.lm_head_bits orelse opt.model.bits;
+    opt.model.kv_bits = settings.kv_bits orelse opt.model.kv_bits;
+    opt.model.context = settings.max_context orelse opt.model.context;
+    opt.model.speculation = settings.speculative orelse opt.model.speculation;
+    opt.model.vision_enabled = settings.vision orelse opt.model.vision_enabled;
+    opt.prefill_chunk = settings.prefill_chunk orelse opt.prefill_chunk;
+    switch (mode) {
+        .chat => opt.model.slots = 1,
+        .serve => {
+            opt.model.slots = settings.max_batch_size orelse opt.model.slots;
+            opt.model.prefix_cache_size = settings.prefix_cache_size orelse opt.model.prefix_cache_size;
+            opt.server_options.host = settings.host orelse opt.server_options.host;
+            opt.server_options.port = settings.port orelse opt.server_options.port;
+            opt.server_options.workers = settings.workers orelse opt.server_options.workers;
+            opt.server_options.quiet = settings.quiet orelse opt.server_options.quiet;
+            opt.max_queue = settings.max_queue_depth orelse opt.max_queue;
+            opt.server_options.config_source = file.path orelse if (environment.used) "environment" else if (argv.len != 0) "CLI" else "defaults";
+        },
+    }
+    return opt;
+}
+
+const Arguments = struct {
+    settings: user_config.Settings = .{},
+    chat_options: chat.Options = .{},
+    synthetic: bool = false,
+    synthetic_deepseek: bool = false,
 
     const Flag = enum {
         model,
         tokenizer,
         hple,
         vision,
+        @"no-vision",
         backend,
         @"lm-head-bits",
+        @"kv-bits",
         speculative,
         @"max-context",
         synthetic,
@@ -53,10 +115,27 @@ const Cli = struct {
         @"max-queue-depth",
         @"max-batch-size",
         @"prefix-cache-size",
+        @"prefill-chunk",
+        quiet,
+        @"no-quiet",
+
+        fn setting(comptime flag: Flag) user_config.Field {
+            return switch (flag) {
+                .model, .tokenizer, .hple, .backend, .speculative, .host, .port, .workers => @field(user_config.Field, @tagName(flag)),
+                .@"lm-head-bits" => .lm_head_bits,
+                .@"kv-bits" => .kv_bits,
+                .@"max-context" => .max_context,
+                .@"max-queue-depth" => .max_queue_depth,
+                .@"max-batch-size" => .max_batch_size,
+                .@"prefix-cache-size" => .prefix_cache_size,
+                .@"prefill-chunk" => .prefill_chunk,
+                else => unreachable,
+            };
+        }
     };
 
-    fn parse(mode: Mode, args: []const []const u8) !Cli {
-        var self: Cli = .{};
+    fn parse(mode: Mode, args: []const []const u8) !Arguments {
+        var self: Arguments = .{};
         var seen: std.EnumSet(Flag) = .empty;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
@@ -67,13 +146,20 @@ const Cli = struct {
             seen.insert(flag);
             switch (flag) {
                 .prompt, .@"max-tokens", .thinking => if (mode != .chat) return error.InvalidArguments,
-                .host, .port, .workers, .@"max-queue-depth", .@"max-batch-size", .@"prefix-cache-size" => if (mode != .serve) return error.InvalidArguments,
+                .host, .port, .workers, .@"max-queue-depth", .@"max-batch-size", .@"prefix-cache-size", .quiet, .@"no-quiet" => if (mode != .serve) return error.InvalidArguments,
                 else => {},
             }
             switch (flag) {
-                .vision => self.model.vision_enabled = true,
-                .synthetic => self.model.synthetic = true,
-                .@"synthetic-deepseek" => self.model.synthetic_deepseek = true,
+                .vision, .@"no-vision" => {
+                    if (self.settings.vision != null) return error.InvalidArguments;
+                    self.settings.vision = flag == .vision;
+                },
+                .quiet, .@"no-quiet" => {
+                    if (self.settings.quiet != null) return error.InvalidArguments;
+                    self.settings.quiet = flag == .quiet;
+                },
+                .synthetic => self.synthetic = true,
+                .@"synthetic-deepseek" => self.synthetic_deepseek = true,
                 .thinking => self.chat_options.thinking = true,
                 else => {
                     i += 1;
@@ -81,51 +167,163 @@ const Cli = struct {
                     const value = args[i];
                     if (flag != .prompt and (value.len == 0 or std.mem.startsWith(u8, value, "--"))) return error.InvalidArguments;
                     switch (flag) {
-                        .model => self.model.root = value,
-                        .tokenizer => self.model.tokenizer = value,
-                        .hple => self.model.hple = value,
-                        .backend => self.model.backend = std.meta.stringToEnum(@TypeOf(self.model.backend), value) orelse return error.InvalidArguments,
-                        .speculative => self.model.speculation = std.meta.stringToEnum(@TypeOf(self.model.speculation), value) orelse return error.InvalidArguments,
-                        .@"lm-head-bits" => {
-                            self.model.bits = try number(u8, value, 6, 16);
-                            if (self.model.bits != 6 and self.model.bits != 8 and self.model.bits != 16) return error.InvalidArguments;
-                        },
-                        .@"max-context" => self.model.context = try number(usize, value, 2, 262144),
                         .prompt => self.chat_options.prompt = value,
-                        .@"max-tokens" => self.chat_options.max_tokens = try number(usize, value, 1, 262143),
-                        .host => self.server_options.host = value,
-                        .port => self.server_options.port = try number(u16, value, 0, 65535),
-                        .workers => self.server_options.workers = try number(usize, value, 1, 128),
-                        .@"max-queue-depth" => self.max_queue = try number(usize, value, 0, 4096),
-                        .@"max-batch-size" => self.model.slots = try number(usize, value, 1, 16),
-                        .@"prefix-cache-size" => self.model.prefix_cache_size = try number(usize, value, 0, 64),
-                        else => unreachable,
+                        .@"max-tokens" => {
+                            const n = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArguments;
+                            if (n == 0 or n >= qwen4_config.max_context) return error.InvalidArguments;
+                            self.chat_options.max_tokens = n;
+                        },
+                        .vision, .@"no-vision", .quiet, .@"no-quiet", .synthetic, .@"synthetic-deepseek", .thinking => unreachable,
+                        inline else => |f| self.settings.setText(f.setting(), value) catch return error.InvalidArguments,
                     }
                 },
             }
         }
-        const source = @as(usize, @intFromBool(self.model.root != null)) + @intFromBool(self.model.synthetic) + @intFromBool(self.model.synthetic_deepseek);
-        if (source != 1) return error.InvalidArguments;
-        if (mode == .chat) {
-            if (self.chat_options.max_tokens >= self.model.context) return error.InvalidArguments;
-            self.model.slots = 1;
-        }
+        const source = @as(usize, @intFromBool(self.settings.model != null)) + @intFromBool(self.synthetic) + @intFromBool(self.synthetic_deepseek);
+        if (source > 1) return error.InvalidArguments;
         return self;
     }
 };
 
-fn number(comptime T: type, text: []const u8, low: T, high: T) !T {
-    const v = std.fmt.parseInt(T, text, 10) catch return error.InvalidArguments;
-    if (v < low or v > high) return error.InvalidArguments;
-    return v;
-}
-
-test "serve and chat mode options do not cross and model source is unique" {
+test "server and chat mode options do not cross and model source is unique" {
     const t = std.testing;
-    const s = try Cli.parse(.serve, &.{ "--synthetic", "--port", "0", "--max-queue-depth", "0" });
+    var env: std.process.Environ.Map = .init(t.allocator);
+    defer env.deinit();
+    var diag: std.Io.Writer = .failing;
+    const s = try resolve(t.io, t.allocator, &env, &diag, .serve, &.{ "--synthetic", "--port", "0", "--max-queue-depth", "0" });
     try t.expectEqual(@as(u16, 0), s.server_options.port);
     try t.expectEqual(@as(usize, 0), s.max_queue);
-    try t.expectError(error.InvalidArguments, Cli.parse(.serve, &.{ "--synthetic", "--thinking" }));
-    try t.expectError(error.InvalidArguments, Cli.parse(.chat, &.{ "--synthetic", "--model", "/tmp/model" }));
-    try t.expectError(error.InvalidArguments, Cli.parse(.serve, &.{ "--synthetic", "--synthetic" }));
+    try t.expectEqual(@as(usize, 256), s.prefill_chunk);
+    try t.expectEqual(false, s.server_options.quiet);
+    try t.expectEqualStrings("CLI", s.server_options.config_source);
+    try env.put("ZORD_MODEL", "env/model");
+    const env_only = try resolve(t.io, t.allocator, &env, &diag, .serve, &.{});
+    try t.expectEqualStrings("env/model", env_only.model.root.?);
+    try t.expectEqualStrings("environment", env_only.server_options.config_source);
+    try t.expect((try resolve(t.io, t.allocator, &env, &diag, .serve, &.{"--quiet"})).server_options.quiet);
+    env.clearRetainingCapacity();
+    try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{ "--synthetic", "--thinking" }));
+    try t.expectError(error.InvalidArguments, Arguments.parse(.chat, &.{ "--synthetic", "--quiet" }));
+    try t.expectError(error.InvalidArguments, Arguments.parse(.chat, &.{ "--synthetic", "--model", "/tmp/model" }));
+    try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{ "--synthetic", "--synthetic" }));
+    try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{ "--vision", "--no-vision" }));
+    try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{ "--quiet", "--no-quiet" }));
+    try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{ "--prefill-chunk", "0" }));
+    try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{ "--prefill-chunk", "257" }));
+    try t.expectError(error.InvalidArguments, resolve(t.io, t.allocator, &env, &diag, .serve, &.{}));
+    const c = try resolve(t.io, t.allocator, &env, &diag, .chat, &.{ "--synthetic", "--max-context", "32", "--max-tokens", "128", "--prefill-chunk", "1" });
+    try t.expectEqual(@as(usize, 128), c.chat_options.max_tokens);
+    try t.expectEqual(@as(usize, 1), c.prefill_chunk);
+    const long_ctx = try resolve(t.io, t.allocator, &env, &diag, .serve, &.{ "--model", "m", "--max-context", "1048576", "--kv-bits", "4" });
+    try t.expectEqual(@as(usize, 1_048_576), long_ctx.model.context);
+    try t.expectEqual(@as(u8, 4), long_ctx.model.kv_bits);
+    try t.expectError(error.InvalidArguments, Arguments.parse(.serve, &.{ "--model", "m", "--kv-bits", "6" }));
+}
+
+test "server precedence is CLI over environment over the persistent file over defaults" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(t.allocator);
+    defer env.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    try env.put("XDG_CONFIG_HOME", root);
+    try tmp.dir.createDirPath(t.io, "zord-engine");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "zord-engine/config.json",
+        .data =
+        \\{"model":"file/model", "tokenizer":"file/tokenizer", "hple":"file/head",
+        \\ "backend":"vulkan", "host":"127.0.0.2", "port":8100, "max_context":256,
+        \\ "max_batch_size":4, "lm_head_bits":8, "kv_bits":8, "speculative":"tree", "vision":true,
+        \\ "prefill_chunk":24, "quiet":true, "workers":7, "max_queue_depth":3,
+        \\ "prefix_cache_size":2}
+        ,
+    });
+    var diag: std.Io.Writer.Allocating = .init(t.allocator);
+    defer diag.deinit();
+    const f = try resolve(t.io, a, &env, &diag.writer, .serve, &.{});
+    try t.expectEqualStrings("file/model", f.model.root.?);
+    try t.expectEqualStrings("file/tokenizer", f.model.tokenizer.?);
+    try t.expectEqualStrings("file/head", f.model.hple.?);
+    try t.expectEqual(.vulkan, f.model.backend);
+    try t.expectEqualStrings("127.0.0.2", f.server_options.host);
+    try t.expectEqual(8100, f.server_options.port);
+    try t.expectEqual(256, f.model.context);
+    try t.expectEqual(@as(?usize, 4), f.model.slots);
+    try t.expectEqual(8, f.model.bits);
+    try t.expectEqual(8, f.model.kv_bits);
+    try t.expectEqual(.tree, f.model.speculation);
+    try t.expect(f.model.vision_enabled);
+    try t.expectEqual(24, f.prefill_chunk);
+    try t.expect(f.server_options.quiet);
+    try t.expectEqual(7, f.server_options.workers);
+    try t.expectEqual(3, f.max_queue);
+    try t.expectEqual(2, f.model.prefix_cache_size);
+    const path = try std.fs.path.join(a, &.{ root, "zord-engine", "config.json" });
+    try t.expectEqualStrings(path, f.server_options.config_source);
+
+    for ([_][2][]const u8{
+        .{ "ZORD_MODEL", "env/model" },
+        .{ "ZORD_TOKENIZER", "env/tokenizer" },
+        .{ "ZORD_HPLE", "env/head" },
+        .{ "ZORD_BACKEND", "metal" },
+        .{ "ZORD_HOST", "127.0.0.3" },
+        .{ "ZORD_PORT", "8200" },
+        .{ "ZORD_MAX_CONTEXT", "512" },
+        .{ "ZORD_MAX_BATCH_SIZE", "2" },
+        .{ "ZORD_LM_HEAD_BITS", "6" },
+        .{ "ZORD_KV_BITS", "4" },
+        .{ "ZORD_SPECULATIVE", "sam" },
+        .{ "ZORD_VISION", "false" },
+        .{ "ZORD_PREFILL_CHUNK", "64" },
+        .{ "ZORD_QUIET", "0" },
+    }) |pair| try env.put(pair[0], pair[1]);
+    const e = try resolve(t.io, a, &env, &diag.writer, .serve, &.{});
+    try t.expectEqualStrings("env/model", e.model.root.?);
+    try t.expectEqualStrings("env/tokenizer", e.model.tokenizer.?);
+    try t.expectEqualStrings("env/head", e.model.hple.?);
+    try t.expectEqual(.metal, e.model.backend);
+    try t.expectEqualStrings("127.0.0.3", e.server_options.host);
+    try t.expectEqual(8200, e.server_options.port);
+    try t.expectEqual(512, e.model.context);
+    try t.expectEqual(@as(?usize, 2), e.model.slots);
+    try t.expectEqual(6, e.model.bits);
+    try t.expectEqual(4, e.model.kv_bits);
+    try t.expectEqual(.sam, e.model.speculation);
+    try t.expect(!e.model.vision_enabled);
+    try t.expectEqual(64, e.prefill_chunk);
+    try t.expect(!e.server_options.quiet);
+    try t.expectEqual(7, e.server_options.workers);
+
+    try env.put("ZORD_VISION", "true");
+    try env.put("ZORD_QUIET", "1");
+    try env.put("ZORD_PORT", "not-a-port");
+    const c = try resolve(t.io, a, &env, &diag.writer, .serve, &.{
+        "--model", "cli/model", "--port", "0", "--no-vision", "--no-quiet", "--prefill-chunk", "256",
+    });
+    try t.expectEqualStrings("cli/model", c.model.root.?);
+    try t.expectEqualStrings("env/tokenizer", c.model.tokenizer.?);
+    try t.expectEqual(0, c.server_options.port);
+    try t.expect(!c.model.vision_enabled);
+    try t.expect(!c.server_options.quiet);
+    try t.expectEqual(256, c.prefill_chunk);
+    try t.expectEqual(0, diag.written().len);
+
+    // Chat still receives shared settings but never consumes server-only values.
+    const ch = try resolve(t.io, a, &env, &diag.writer, .chat, &.{});
+    try t.expectEqualStrings("env/model", ch.model.root.?);
+    try t.expectEqual(@as(?usize, 1), ch.model.slots);
+    try t.expectEqual(512, ch.model.context);
+    try t.expectEqual(0, ch.model.prefix_cache_size);
+    const synth = try resolve(t.io, a, &env, &diag.writer, .serve, &.{ "--synthetic", "--port", "0" });
+    try t.expect(synth.model.synthetic);
+    try t.expectEqual(null, synth.model.root);
+    try t.expectEqual(null, synth.model.hple);
+    try t.expectEqual(null, synth.model.tokenizer);
+    try t.expectError(error.InvalidEnvironmentSetting, resolve(t.io, a, &env, &diag.writer, .serve, &.{}));
+    try t.expect(std.mem.find(u8, diag.written(), "ZORD_PORT") != null);
 }

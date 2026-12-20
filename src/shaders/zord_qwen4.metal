@@ -136,6 +136,7 @@ struct GDN { uint key_heads, value_heads, key_width, value_width; };
 struct QSA {
     uint heads, kv_heads, width, rotary, position;
     float rope_position, epsilon;
+    uint kv_bits;
 };
 struct PLE { uint width, taps, dilation, position; };
 struct Router { uint experts, top_k, renormalize; };
@@ -143,7 +144,7 @@ struct SwiGLU { uint count, round_silu; };
 struct Head { uint in_size, out_size, group_size, round_output; };
 static_assert(sizeof(Count) == 4 && sizeof(Embed) == 12 && sizeof(Matvec) == 8 &&
               sizeof(Norm) == 12 && sizeof(HC) == 12 && sizeof(Residual) == 8 &&
-              sizeof(Conv) == 8 && sizeof(GDN) == 16 && sizeof(QSA) == 28 &&
+              sizeof(Conv) == 8 && sizeof(GDN) == 16 && sizeof(QSA) == 32 &&
               sizeof(PLE) == 16 && sizeof(Router) == 12 && sizeof(SwiGLU) == 8 &&
               sizeof(Head) == 16, "Qwen4 stage parameter ABI r1");
 
@@ -940,12 +941,46 @@ inline float qsa_norm_value(device const ushort* x, device const ushort* w, uint
     return bf16_round((bf16_load(x[j]) * inv) * (1.0f + bf16_load(w[j])));
 }
 
+// Per KV head: BF16, or eight BF16 scales followed by signed Q8 / biased
+// Q4 codes. Groups of 32 contiguous channels share a scale (same ABI as
+// qsa_online.metal). Dequantization rounds back to BF16 at the cache boundary.
+inline uint qsa_head_bytes(uint d, uint bits) {
+    return bits == 16u ? 2u * d : d / 16u + d * bits / 8u;
+}
+
+inline int qsa_code(device const uchar* codes, uint j, uint bits) {
+    if (bits == 8u) return int(as_type<char>(codes[j]));
+    return int((codes[j / 2u] >> ((j & 1u) * 4u)) & 15u) - 8;
+}
+
+inline float qsa_cache_value(device const uchar* row, uint d, uint j, uint bits) {
+    device const ushort* words = reinterpret_cast<device const ushort*>(row);
+    if (bits == 16u) return bf16_load(words[j]);
+    return bf16_round(bf16_load(words[j / 32u]) * float(qsa_code(row + d / 16u, j, bits)));
+}
+
+inline void qsa_pack_group(float v, device uchar* row, uint d, uint j, uint bits, uint lane) {
+    const int limit = bits == 8u ? 127 : 7;
+    const float amax = simd_max(abs(v));
+    const ushort scale = bf16_store(amax / float(limit));
+    const float stored = bf16_load(scale);
+    const int code = stored > 0.0f ? int(clamp(rint(v / stored), -float(limit), float(limit))) : 0;
+    if (lane == 0u) reinterpret_cast<device ushort*>(row)[j / 32u] = scale;
+    device uchar* codes = row + d / 16u;
+    if (bits == 8u) {
+        codes[j] = as_type<uchar>(char(code));
+    } else {
+        const uint peer = uint(simd_shuffle_xor(code, 1u) + 8);
+        if ((lane & 1u) == 0u) codes[j / 2u] = uchar(uint(code + 8) | (peer << 4u));
+    }
+}
+
 // Grid Y walks a causal slab in one stream; a single token has Y=0.
 template <bool Axial>
 inline void qsa_prepare(
     device const ushort* qg, device const ushort* k, device const ushort* v,
     device const ushort* q_norm, device const ushort* k_norm, device const float* inv_freq,
-    device ushort* q, device ushort* kcache, device ushort* vcache,
+    device ushort* q, device uchar* kcache, device uchar* vcache,
     device const float* positions, QSA p, uint2 g, uint lane) {
     const uint h = g.x, row = g.y, d = p.width;
     const size_t raw_offset = size_t(row) * (2u * (p.heads + p.kv_heads) * d);
@@ -955,10 +990,10 @@ inline void qsa_prepare(
     q += size_t(row) * p.heads * d;
     const bool key = h >= p.heads;
     const uint kh = key ? h - p.heads : 0u;
-    const size_t cache_base = (size_t(p.position + row) * p.kv_heads + kh) * d;
+    const size_t cache_base = (size_t(p.position + row) * p.kv_heads + kh) * qsa_head_bytes(d, p.kv_bits);
     device const ushort* x = key ? k + size_t(kh) * d : qg + size_t(h) * (2u * d);
     device const ushort* w = key ? k_norm : q_norm;
-    device ushort* dst = key ? kcache + cache_base : q + size_t(h) * d;
+    device ushort* dst = key ? reinterpret_cast<device ushort*>(kcache + cache_base) : q + size_t(h) * d;
     const float inv = rms_inverse(x, d, lane, p.epsilon);
     const uint half_rot = p.rotary / 2u;
     for (uint j = lane; j < d; j += 32u) {
@@ -975,8 +1010,13 @@ inline void qsa_prepare(
             const float cosine = precise::cos(angle), sine = precise::sin(angle);
             value = value * cosine + (upper ? other : -other) * sine;
         }
-        dst[j] = bf16_store(value);
-        if (key) vcache[cache_base + j] = v[size_t(kh) * d + j];
+        if (!key || p.kv_bits == 16u) {
+            dst[j] = bf16_store(value);
+            if (key) reinterpret_cast<device ushort*>(vcache + cache_base)[j] = v[size_t(kh) * d + j];
+        } else {
+            qsa_pack_group(bf16_round(value), kcache + cache_base, d, j, p.kv_bits, lane);
+            qsa_pack_group(bf16_load(v[size_t(kh) * d + j]), vcache + cache_base, d, j, p.kv_bits, lane);
+        }
     }
 }
 
@@ -984,8 +1024,8 @@ kernel void qwen4_qsa_prepare(
     device const ushort* qg [[buffer(0)]], device const ushort* k [[buffer(1)]],
     device const ushort* v [[buffer(2)]], device const ushort* q_norm [[buffer(3)]],
     device const ushort* k_norm [[buffer(4)]], device const float* inv_freq [[buffer(5)]],
-    device ushort* q [[buffer(6)]], device ushort* kcache [[buffer(7)]],
-    device ushort* vcache [[buffer(8)]], constant QSA& p [[buffer(9)]],
+    device ushort* q [[buffer(6)]], device uchar* kcache [[buffer(7)]],
+    device uchar* vcache [[buffer(8)]], constant QSA& p [[buffer(9)]],
     uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     qsa_prepare<false>(qg, k, v, q_norm, k_norm, inv_freq, q, kcache, vcache, nullptr, p, g, lane);
 }
@@ -994,8 +1034,8 @@ kernel void qwen4_qsa_prepare_mrope64(
     device const ushort* qg [[buffer(0)]], device const ushort* k [[buffer(1)]],
     device const ushort* v [[buffer(2)]], device const ushort* q_norm [[buffer(3)]],
     device const ushort* k_norm [[buffer(4)]], device const float* inv_freq [[buffer(5)]],
-    device ushort* q [[buffer(6)]], device ushort* kcache [[buffer(7)]],
-    device ushort* vcache [[buffer(8)]], device const float* positions [[buffer(9)]],
+    device ushort* q [[buffer(6)]], device uchar* kcache [[buffer(7)]],
+    device uchar* vcache [[buffer(8)]], device const float* positions [[buffer(9)]],
     constant QSA& p [[buffer(10)]], uint2 g [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
     qsa_prepare<true>(qg, k, v, q_norm, k_norm, inv_freq, q, kcache, vcache, positions, p, g, lane);
@@ -1003,18 +1043,19 @@ kernel void qwen4_qsa_prepare_mrope64(
 
 // Matches qsa_online.metal and the Zig launch parameters.
 struct QSAActiveRow { uint lane, position; float rope_position; };
-struct QSAActive { uint capacity; QSAActiveRow rows[16]; };
+struct QSAActive { uint capacity, kv_bits; QSAActiveRow rows[16]; };
 
 kernel void qwen4_qsa_prepare_active(
     device const ushort* raw [[buffer(0)]], device const ushort* q_norm [[buffer(1)]],
     device const ushort* k_norm [[buffer(2)]], device const float* inv_freq [[buffer(3)]],
-    device ushort* q [[buffer(4)]], device ushort* kcache [[buffer(5)]],
-    device ushort* vcache [[buffer(6)]], constant QSAActive& active [[buffer(7)]],
+    device ushort* q [[buffer(4)]], device uchar* kcache [[buffer(5)]],
+    device uchar* vcache [[buffer(6)]], constant QSAActive& active [[buffer(7)]],
     uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint heads = 16u, kv_heads = 2u, d = 256u;
     const QSAActiveRow row = active.rows[g.y];
-    const size_t cache_base = size_t(row.lane) * active.capacity * kv_heads * d;
-    const QSA p{heads, kv_heads, d, 64u, row.position, row.rope_position, 1e-6f};
+    if (row.lane == 0xffffffffu) return; // Detached lane uses its own binding.
+    const size_t cache_base = size_t(row.lane) * active.capacity * kv_heads * qsa_head_bytes(d, active.kv_bits);
+    const QSA p{heads, kv_heads, d, 64u, row.position, row.rope_position, 1e-6f, active.kv_bits};
     const device ushort* qg = raw + size_t(g.y) * 2u * (heads + kv_heads) * d;
     const device ushort* k = qg + 2u * heads * d;
     qsa_prepare<false>(qg, k, k + kv_heads * d, q_norm, k_norm, inv_freq,
@@ -1033,21 +1074,31 @@ kernel void qwen4_replace_vision_rows(
 }
 
 kernel void qwen4_qsa_scores(
-    device const ushort* q [[buffer(0)]], device const ushort* kcache [[buffer(1)]],
+    device const ushort* q [[buffer(0)]], device const uchar* kcache [[buffer(1)]],
     device float* scores [[buffer(2)]], constant QSA& p [[buffer(3)]],
     uint2 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     const uint t = group.x * 4u + simd, h = group.y, length = p.position + 1u;
     if (t >= length) return;
     const uint kh = h / (p.heads / p.kv_heads), d = p.width;
-    const size_t kv = (size_t(t) * p.kv_heads + kh) * d;
-    const float dot = bf16_dot(q + size_t(h) * d, kcache + kv, d, lane);
+    const size_t kv = (size_t(t) * p.kv_heads + kh) * qsa_head_bytes(d, p.kv_bits);
+    q += size_t(h) * d;
+    float dot = 0.0f;
+    if (p.kv_bits == 16u) {
+        dot = bf16_dot(q, reinterpret_cast<device const ushort*>(kcache + kv), d, lane);
+    } else {
+        for (uint j = 0u; j < d; j += 32u) {
+            const uint i = j + lane;
+            dot = fma(bf16_load(q[i]), qsa_cache_value(kcache + kv, d, i, p.kv_bits), dot);
+        }
+        for (ushort j = 16; j; j >>= 1u) dot += simd_shuffle_down(dot, j);
+    }
     if (lane == 0) scores[size_t(h) * length + t] = dot * precise::rsqrt(float(d));
 }
 
 kernel void qwen4_qsa_attend(
     device const ushort* qg [[buffer(0)]], device const float* scores [[buffer(1)]],
-    device const ushort* vcache [[buffer(2)]], device ushort* out [[buffer(3)]],
+    device const uchar* vcache [[buffer(2)]], device ushort* out [[buffer(3)]],
     constant QSA& p [[buffer(4)]], uint h [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -1072,8 +1123,8 @@ kernel void qwen4_qsa_attend(
     for (uint i = tid; i < d; i += 128u) {
         float val = 0.0f;
         for (uint t = 0; t < length; ++t) {
-            const size_t kv = (size_t(t) * p.kv_heads + kh) * d;
-            val = fma(precise::exp(logits[t] - high), bf16_load(vcache[kv + i]), val);
+            const size_t kv = (size_t(t) * p.kv_heads + kh) * qsa_head_bytes(d, p.kv_bits);
+            val = fma(precise::exp(logits[t] - high), qsa_cache_value(vcache + kv, d, i, p.kv_bits), val);
         }
         out[size_t(h) * d + i] = bf16_store(bf16_round(val * inv) * sigmoid_stable(bf16_load(gate[i])));
     }
