@@ -66,7 +66,11 @@ fn mainInner(init: std.process.Init, out: *Writer) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const a = init.gpa;
     const invoked = std.fs.path.basename(args[0]);
-    if (eq(invoked, "zord-chat") or eq(invoked, "zord-chat.exe")) return service_cli.execute(init, out, .chat, args[1..]);
+    if (eq(invoked, "zord-chat") or eq(invoked, "zord-chat.exe")) {
+        if (args.len == 2 and (eq(args[1], "--version") or eq(args[1], "-v")))
+            return out.writeAll("zord-engine " ++ version ++ " (pure-zig)\n");
+        return service_cli.execute(init, out, .chat, args[1..]);
+    }
     if (args.len < 2) return error.InvalidArguments;
     const cmd = args[1];
     if (eq(cmd, "--help") or eq(cmd, "help")) {
