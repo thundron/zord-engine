@@ -1092,6 +1092,35 @@ fn codegenLayout(spec: msl.CodegenSpec) !Layout {
             }
             break :blk 0;
         },
+        .conv_nd => |p| blk: {
+            const layout = try p.layout();
+            s[1] = Slot.floats(layout.input_len);
+            s[2] = Slot.floats(layout.weight_len);
+            break :blk p.out_c;
+        },
+        .fft => |p| blk: {
+            const layout = try p.layout();
+            s[1] = Slot.floats(layout.input_len);
+            break :blk 0;
+        },
+        .scatter_add => |p| blk: {
+            const lens = try p.inputLengths();
+            s[1] = Slot.floats(lens[0]);
+            s[2] = Slot.floats(lens[1]);
+            s[3] = Slot.words(lens[2]);
+            break :blk 0;
+        },
+        .loop_region => |p| blk: {
+            s[1] = Slot.floats(p.width);
+            const inv = p.invariantCount();
+            if (inv != 0) s[2] = Slot.floats(@as(usize, p.width) * inv);
+            break :blk 0;
+        },
+        .upsample_nd => |p| blk: {
+            const layout = try p.layout();
+            s[1] = Slot.floats(layout.input_len);
+            break :blk 0;
+        },
         .gather => |p| blk: {
             s[1] = Slot.floats(@as(usize, p.rows) * p.width);
             s[3] = Slot.words(p.count);

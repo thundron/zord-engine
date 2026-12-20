@@ -160,6 +160,7 @@ fn workItems(spec: CodegenSpec) contract.Error!u32 {
         .sdpa => |p| p.queries * p.q_heads * (if (p.pass == .partial) p.splits else @as(u32, 1)),
         .orth_transform => |p| p.rows,
         .scan_linear => |p| p.channels,
+        .fft => |p| (try p.layout()).work_items,
         .tensor => |p| p.workItems(n),
         else => n,
     };
@@ -195,6 +196,7 @@ const Op = enum(u16) {
     composite_construct = 80,
     composite_extract = 81,
     copy_object = 83,
+    f_to_u = 109,
     s_to_f = 111,
     u_to_f = 112,
     bitcast = 124,
@@ -214,6 +216,7 @@ const Op = enum(u16) {
     ugt = 172,
     uge = 174,
     ult = 176,
+    slt = 177,
     ford_equal = 180,
     ford_lt = 184,
     ford_gt = 186,
@@ -222,6 +225,7 @@ const Op = enum(u16) {
     bit_or = 197,
     bit_xor = 198,
     bit_and = 199,
+    bit_reverse = 204,
     control_barrier = 224,
     merge_value = 245,
     loop_merge = 246,
@@ -234,6 +238,8 @@ const Op = enum(u16) {
 
 const Ext = enum(u32) {
     abs = 4,
+    floor = 8,
+    ceil = 9,
     sin = 13,
     cos = 14,
     tanh = 21,
@@ -259,6 +265,7 @@ const Decoration = enum(u32) {
     binding = 33,
     descriptor_set = 34,
     offset = 35,
+    no_contraction = 42,
 };
 
 const Stream = struct {
@@ -547,6 +554,9 @@ pub const SpirvBuilder = struct {
     fn asFloat(b: *SpirvBuilder, value: Id) !Id {
         return b.result(.u_to_f, b.ty_f32, &.{value});
     }
+    fn asUint(b: *SpirvBuilder, value: Id) !Id {
+        return b.result(.f_to_u, b.ty_u32, &.{value});
+    }
     fn negate(b: *SpirvBuilder, value: Id) !Id {
         return b.result(.fnegate, b.ty_f32, &.{value});
     }
@@ -605,7 +615,7 @@ pub fn emit(allocator: Allocator, spec: KernelSpec) Error![]u32 {
     return emitCodegen(allocator, spec.codegen());
 }
 
-/// Emit an owned binary SPIR-V 1.3 module for the full v2.1 contract.
+/// Emit an owned binary SPIR-V 1.3 module for the lowered codegen contract.
 pub fn emitCodegen(allocator: Allocator, spec: CodegenSpec) Error![]u32 {
     const count = try workItems(spec);
     var b: SpirvBuilder = .{ .allocator = allocator };
@@ -632,6 +642,7 @@ pub fn emitCodegen(allocator: Allocator, spec: CodegenSpec) Error![]u32 {
     }
     const private_count = switch (spec) {
         .scan_linear => |p| p.state_width,
+        .fft => |p| p.attr.fft_len * 2,
         .sdpa => |p| if (p.pass == .combine) 0 else p.head_dim + attention_tile,
         else => 0,
     };
@@ -661,6 +672,11 @@ pub fn emitCodegen(allocator: Allocator, spec: CodegenSpec) Error![]u32 {
         .matvec_quant => |p| try emitLinear(&b, i, out, x, p.k, p.n, p.codec_id, p.epilogue, false),
         .matmul_tiled => |p| try emitLinear(&b, i, out, x, p.k, p.n, p.codec_id, p.epilogue, true),
         .conv2d_direct => |p| try emitConv(&b, i, out, x, p),
+        .conv_nd => |p| try emitConvNd(&b, i, out, x, p),
+        .fft => |p| try emitFft(&b, i, out, x, p),
+        .scatter_add => |p| try emitScatterAdd(&b, i, out, x, p),
+        .loop_region => |p| try emitLoopRegion(&b, i, out, x, p),
+        .upsample_nd => |p| try emitUpsampleNd(&b, i, out, x, p),
         .reduce_norm => |p| try emitReduce(&b, i, out, x, p),
         .gather => |p| try emitGatherRows(&b, i, out, .{ .buf = x, .codec = .f32, .k = p.width, .n = p.rows }),
         .grouped_matmul => |p| try emitGroupedMatmul(&b, i, out, x, p),
@@ -915,6 +931,18 @@ fn operandIndex(b: *SpirvBuilder, i: Id, broadcast: contract.Elementwise.Broadca
     return if (broadcast.period >= ceilDiv(count, broadcast.repeat)) base else b.imm(.umod, base, broadcast.period);
 }
 
+fn binary(b: *SpirvBuilder, kind: ir.BinaryKind, a: Id, c: Id) Allocator.Error!Id {
+    return switch (kind) {
+        .add => b.fi(.fadd, a, c),
+        .sub => b.fi(.fsub, a, c),
+        .mul => b.fi(.fmul, a, c),
+        .div => b.fi(.fdiv, a, c),
+        .min => b.xf(.fmin, &.{ a, c }),
+        .max => b.xf(.fmax, &.{ a, c }),
+        .pow => b.xf(.pow, &.{ a, c }),
+    };
+}
+
 fn emitElementwise(b: *SpirvBuilder, i: Id, out: Buffer, x: Buffer, p: contract.Elementwise) !void {
     const a = try b.read(x, try operandIndex(b, i, p.lhsBroadcast(), p.count));
     const v = switch (p.op) {
@@ -922,16 +950,7 @@ fn emitElementwise(b: *SpirvBuilder, i: Id, out: Buffer, x: Buffer, p: contract.
         .binary => |kind| blk: {
             const rhs = try b.buffer(.float, 2, true);
             const j = try operandIndex(b, i, p.rhsBroadcast(), p.count);
-            const c = try b.read(rhs, j);
-            break :blk switch (kind) {
-                .add => try b.fi(.fadd, a, c),
-                .sub => try b.fi(.fsub, a, c),
-                .mul => try b.fi(.fmul, a, c),
-                .div => try b.fi(.fdiv, a, c),
-                .min => try b.xf(.fmin, &.{ a, c }),
-                .max => try b.xf(.fmax, &.{ a, c }),
-                .pow => try b.xf(.pow, &.{ a, c }),
-            };
+            break :blk try binary(b, kind, a, try b.read(rhs, j));
         },
         .rope => |width| blk: {
             const rhs = try b.buffer(.float, 2, true);
@@ -1630,6 +1649,432 @@ fn emitConv(b: *SpirvBuilder, i: Id, out: Buffer, x: Buffer, p: contract.Conv2d)
     const next = try b.ifResult(inside, .float, sum, loop.get(0));
     try b.loopEnd(loop, &.{next});
     try b.write(out, i, try applyEpilogue(b, p.epilogue, loop.get(0), i, channel));
+}
+
+fn fftWindow(b: *SpirvBuilder, p: contract.Fft, j: Id) !Id {
+    const n = p.attr.fft_len;
+    if (p.attr.window == .none or n == 1) return b.f(1);
+    // sin²(pi*j/N) equals periodic Hann. Reflect into [0, N/2] to
+    // avoid loss of precision near either endpoint (especially in iSTFT).
+    const folded = try b.choose(.uint, try b.cmp(.ugt, j, try b.u(n / 2)), try b.ui(.isub, try b.u(n), j), j);
+    const theta = try b.fi(.fmul, try b.asFloat(folded), try b.f(std.math.pi / @as(f32, @floatFromInt(n))));
+    const s = try b.xf(.sin, &.{theta});
+    return b.choose(.float, try b.cmp(.iequal, j, try b.u(0)), try b.f(0), try b.fi(.fmul, s, s));
+}
+
+/// Each stage visits every pair across all contiguous radix-2 blocks once,
+/// overwriting the pair after reading both inputs.
+fn fftButterflies(b: *SpirvBuilder, p: contract.Fft, l: contract.Fft.Layout) !void {
+    const state = b.private_state;
+    var half: u32 = 1;
+    while (half < l.radix2_len) : (half *= 2) {
+        const butterfly = try b.loopBegin(try b.u(l.n / 2), &.{});
+        const j = try b.imm(.umod, butterfly.index, half);
+        // Each block has half butterflies, but occupies 2*half samples.
+        const block = try b.ui(.isub, butterfly.index, j);
+        const left = try b.ui(.iadd, try b.imm(.imul, block, 2), j);
+        const base = try b.imm(.imul, left, 2);
+        const other = try b.imm(.iadd, base, half * 2);
+        const ai = try b.imm(.iadd, base, 1);
+        const ci = try b.imm(.iadd, other, 1);
+        const a_re = try b.readFloat(state, base);
+        const a_im = try b.readFloat(state, ai);
+        const c_re = try b.readFloat(state, other);
+        const c_im = try b.readFloat(state, ci);
+        const twiddled: [2]Id = if (half == 1) .{ c_re, c_im } else blk: {
+            const sign: f32 = if (p.attr.inverse) 1 else -1;
+            const angle = try b.fi(.fmul, try b.asFloat(j), try b.f(sign * std.math.pi / @as(f32, @floatFromInt(half))));
+            const cos = try b.xf(.cos, &.{angle});
+            const sin = try b.xf(.sin, &.{angle});
+            break :blk .{
+                try b.fi(.fsub, try b.fi(.fmul, c_re, cos), try b.fi(.fmul, c_im, sin)),
+                try b.fi(.fadd, try b.fi(.fmul, c_re, sin), try b.fi(.fmul, c_im, cos)),
+            };
+        };
+        try b.writeFloat(state, base, try b.fi(.fadd, a_re, twiddled[0]));
+        try b.writeFloat(state, ai, try b.fi(.fadd, a_im, twiddled[1]));
+        try b.writeFloat(state, other, try b.fi(.fsub, a_re, twiddled[0]));
+        try b.writeFloat(state, ci, try b.fi(.fsub, a_im, twiddled[1]));
+        try b.loopEnd(butterfly, &.{});
+    }
+}
+
+fn fftLoadFrame(b: *SpirvBuilder, x: Buffer, p: contract.Fft, l: contract.Fft.Layout, base: Id) !void {
+    const state = b.private_state;
+    const load = try b.loopBegin(try b.u(l.n), &.{});
+    const j = load.index;
+    const zero = try b.f(0);
+    var re: Id = undefined;
+    var im: Id = undefined;
+    if (p.attr.inverse) {
+        const negative = if (p.attr.real_input) try b.cmp(.uge, j, try b.u(l.bins)) else null;
+        const bin = if (negative) |mirror|
+            try b.choose(.uint, mirror, try b.ui(.isub, try b.u(l.n), j), j)
+        else
+            j;
+        const freq = try b.ui(.iadd, base, try b.imm(.imul, bin, 2));
+        re = try b.read(x, freq);
+        im = try b.read(x, try b.imm(.iadd, freq, 1));
+        if (negative) |mirror| {
+            // Mirror the negative frequencies and make the self-conjugate
+            // DC/Nyquist bins real, including the N=1 DC-only transform.
+            im = try b.choose(.float, mirror, try b.negate(im), im);
+            const self = try b.cmp(.iequal, try b.imm(.umod, j, @max(1, l.n / 2)), try b.u(0));
+            im = try b.choose(.float, self, zero, im);
+        }
+    } else {
+        const time = try b.ui(.iadd, base, try b.imm(.imul, j, l.components));
+        const window = try fftWindow(b, p, j);
+        re = try b.fi(.fmul, try b.read(x, time), window);
+        im = if (p.attr.real_input) zero else try b.fi(.fmul, try b.read(x, try b.imm(.iadd, time, 1)), window);
+    }
+    // Group by residue modulo the odd radix, then reverse bits within each block.
+    const inner = if (l.odd_radix == 1) j else try b.imm(.udiv, j, l.odd_radix);
+    // Avoid a shift by 32 on the length-one path.
+    const rev = if (l.radix2_len == 1) inner else try b.imm(.shift_right_logical, try b.result(.bit_reverse, b.ty_u32, &.{inner}), 32 - @as(u32, @ctz(l.radix2_len)));
+    const sample = if (l.odd_radix == 1) rev else try b.ui(.iadd, try b.imm(.imul, try b.imm(.umod, j, l.odd_radix), l.radix2_len), rev);
+    const slot = try b.imm(.imul, sample, 2);
+    try b.writeFloat(state, slot, re);
+    try b.writeFloat(state, try b.imm(.iadd, slot, 1), im);
+    try b.loopEnd(load, &.{});
+}
+
+/// Join the same inner bin from each radix-2 block, with the phase for
+/// that block's input residue. Read without overwriting the block spectra.
+fn fftJoin(b: *SpirvBuilder, p: contract.Fft, l: contract.Fft.Layout, k: Id) ![2]Id {
+    const state = b.private_state;
+    const inner = try b.imm(.imul, try b.imm(.umod, k, l.radix2_len), 2);
+    const zero = try b.f(0);
+    const residue = try b.loopBegin(try b.u(l.odd_radix), &.{
+        .{ .ty = b.ty_f32, .id = zero },
+        .{ .ty = b.ty_f32, .id = zero },
+    });
+    const slot = try b.ui(.iadd, try b.imm(.imul, residue.index, l.radix2_len * 2), inner);
+    const re = try b.readFloat(state, slot);
+    const im = try b.readFloat(state, try b.imm(.iadd, slot, 1));
+    const phase = try b.imm(.umod, try b.ui(.imul, residue.index, k), l.n);
+    const sign: f32 = if (p.attr.inverse) 1 else -1;
+    const angle = try b.fi(.fmul, try b.asFloat(phase), try b.f(sign * 2 * std.math.pi / @as(f32, @floatFromInt(l.n))));
+    const cos = try b.xf(.cos, &.{angle});
+    const sin = try b.xf(.sin, &.{angle});
+    const rot_re = try b.fi(.fsub, try b.fi(.fmul, re, cos), try b.fi(.fmul, im, sin));
+    const rot_im = try b.fi(.fadd, try b.fi(.fmul, re, sin), try b.fi(.fmul, im, cos));
+    try b.loopEnd(residue, &.{ try b.fi(.fadd, residue.get(0), rot_re), try b.fi(.fadd, residue.get(1), rot_im) });
+    return .{ residue.get(0), residue.get(1) };
+}
+
+fn fftNormalize(b: *SpirvBuilder, out: Buffer, p: contract.Fft, l: contract.Fft.Layout, batch_base: Id) !void {
+    const time = try b.loopBegin(try b.u(l.signal_len), &.{});
+    const t = time.index;
+    const quotient = try b.imm(.udiv, t, l.hop);
+    const last = try b.choose(.uint, try b.cmp(.ult, quotient, try b.u(p.frames)), quotient, try b.u(p.frames - 1));
+    const delta = try b.ui(.isub, t, try b.imm(.imul, last, l.hop));
+    const covered = try b.cmp(.ult, delta, try b.u(l.n));
+    const active = try b.ifBegin(covered);
+    // Only enumerate frames whose windows contain t. Going backwards from
+    // the latest frame, the window index advances by hop for each such frame.
+    const available = try b.imm(.iadd, try b.imm(.udiv, try b.ui(.isub, try b.u(l.n - 1), delta), l.hop), 1);
+    const previous = try b.imm(.iadd, last, 1);
+    const count = try b.choose(.uint, try b.cmp(.ult, available, previous), available, previous);
+    const zero = try b.f(0);
+    const norm = if (p.attr.window == .none or l.n == 1) try b.asFloat(count) else blk: {
+        const overlap = try b.loopBegin(count, &.{.{ .ty = b.ty_f32, .id = zero }});
+        const j = try b.ui(.iadd, delta, try b.imm(.imul, overlap.index, l.hop));
+        const w = try fftWindow(b, p, j);
+        const next = try b.xf(.fma, &.{ w, w, overlap.get(0) });
+        try b.loopEnd(overlap, &.{next});
+        break :blk overlap.get(0);
+    };
+    const nonzero = try b.ifBegin(try b.cmp(.ford_gt, norm, zero));
+    const sample = try b.ui(.iadd, batch_base, try b.imm(.imul, t, l.components));
+    for (0..l.components) |c| {
+        const at = try b.imm(.iadd, sample, @intCast(c));
+        try b.write(out, at, try b.fi(.fdiv, try b.read(out, at), norm));
+    }
+    try b.ifEnd(nonzero);
+    try b.ifEnd(active);
+    try b.loopEnd(time, &.{});
+}
+
+fn emitFft(b: *SpirvBuilder, i: Id, out: Buffer, x: Buffer, p: contract.Fft) !void {
+    const l = try p.layout();
+    const state = b.private_state;
+    const words = l.bins * 2;
+    if (!p.attr.inverse) {
+        const batch = try b.imm(.udiv, i, p.frames);
+        const frame = try b.imm(.umod, i, p.frames);
+        const start = try b.ui(.iadd, try b.imm(.imul, batch, l.signal_len), try b.imm(.imul, frame, l.hop));
+        try fftLoadFrame(b, x, p, l, try b.imm(.imul, start, l.components));
+        try fftButterflies(b, p, l);
+        const freq_base = try b.imm(.imul, i, words);
+        if (l.odd_radix == 1) {
+            const store = try b.loopBegin(try b.u(words), &.{});
+            const at = try b.ui(.iadd, freq_base, store.index);
+            try b.write(out, at, try b.readFloat(state, store.index));
+            try b.loopEnd(store, &.{});
+        } else {
+            const store = try b.loopBegin(try b.u(l.bins), &.{});
+            const value = try fftJoin(b, p, l, store.index);
+            const at = try b.ui(.iadd, freq_base, try b.imm(.imul, store.index, 2));
+            try b.write(out, at, value[0]);
+            try b.write(out, try b.imm(.iadd, at, 1), value[1]);
+            try b.loopEnd(store, &.{});
+        }
+        return;
+    }
+
+    // One invocation owns this whole batch, so overlap-add needs no atomics
+    // or inter-invocation synchronization. Slot 0 is read as well as written.
+    const signal_words = l.signal_len * l.components;
+    const batch_base = try b.imm(.imul, i, signal_words);
+    const zero = try b.f(0);
+    const init = try b.loopBegin(try b.u(signal_words), &.{});
+    try b.write(out, try b.ui(.iadd, batch_base, init.index), zero);
+    try b.loopEnd(init, &.{});
+
+    const frame = try b.loopBegin(try b.u(p.frames), &.{});
+    const global_frame = try b.ui(.iadd, try b.imm(.imul, i, p.frames), frame.index);
+    try fftLoadFrame(b, x, p, l, try b.imm(.imul, global_frame, words));
+    try fftButterflies(b, p, l);
+    const frame_sample = try b.imm(.imul, frame.index, l.hop);
+    const start = try b.ui(.iadd, batch_base, try b.imm(.imul, frame_sample, l.components));
+    const store = try b.loopBegin(try b.u(l.n), &.{});
+    const w = try fftWindow(b, p, store.index);
+    const contribution = try b.ifBegin(try b.cmp(.ford_gt, w, zero));
+    const sample = try b.ui(.iadd, start, try b.imm(.imul, store.index, l.components));
+    const slot = if (l.odd_radix == 1) try b.imm(.imul, store.index, 2) else undefined;
+    const joined = if (l.odd_radix != 1) try fftJoin(b, p, l, store.index) else undefined;
+    const scale = try b.f(1 / @as(f32, @floatFromInt(l.n)));
+    for (0..l.components) |c| {
+        const at = try b.imm(.iadd, sample, @intCast(c));
+        const value = if (l.odd_radix == 1) try b.readFloat(state, try b.imm(.iadd, slot, @intCast(c))) else joined[c];
+        const scaled = try b.fi(.fmul, value, scale);
+        try b.write(out, at, try b.xf(.fma, &.{ scaled, w, try b.read(out, at) }));
+    }
+    try b.ifEnd(contribution);
+    try b.loopEnd(store, &.{});
+    try b.loopEnd(frame, &.{});
+    try fftNormalize(b, out, p, l, batch_base);
+}
+
+/// Unflatten the active, slow-to-fast spatial axes of a plane.
+fn spatialCoords(b: *SpirvBuilder, site: Id, dims: []const u32) ![3]Id {
+    var result: [3]Id = undefined;
+    var rest = site;
+    var d = dims.len;
+    while (d > 1) {
+        d -= 1;
+        result[d] = try b.imm(.umod, rest, dims[d]);
+        rest = try b.imm(.udiv, rest, dims[d]);
+    }
+    result[0] = rest;
+    return result;
+}
+
+fn emitConvNd(b: *SpirvBuilder, i: Id, out: Buffer, x: Buffer, p: contract.ConvNd) !void {
+    const l = try p.layout();
+    const rank = p.attr.spatial_rank;
+    const w = try b.buffer(.float, 2, true);
+    const in_group = p.in_c / p.attr.groups;
+    const out_group = p.out_c / p.attr.groups;
+    const plane = try b.imm(.udiv, i, l.out_plane);
+    const oc = try b.imm(.umod, plane, p.out_c);
+    const batch = try b.imm(.udiv, plane, p.out_c);
+    const group = try b.imm(.udiv, oc, out_group);
+    const oc_in_group = if (p.attr.transposed) try b.imm(.umod, oc, out_group) else undefined;
+    const first_ic = try b.imm(.imul, group, in_group);
+    const outputs = try spatialCoords(b, try b.imm(.umod, i, l.out_plane), l.out_spatial[0..rank]);
+
+    const taps = in_group * l.kernel_plane;
+    const loop = try b.loopBegin(try b.u(taps), &.{.{ .ty = b.ty_f32, .id = try b.f(0) }});
+    const tap = try b.imm(.umod, loop.index, l.kernel_plane);
+    const kernels = try spatialCoords(b, tap, l.kernel[0..rank]);
+    var input_site: Id = try b.u(0);
+    var valid: ?Id = null;
+    for (0..rank) |d| {
+        const stride = p.attr.strides[d];
+        const k = try b.imm(.imul, kernels[d], p.attr.dilations[d]);
+        const positive = if (p.attr.transposed)
+            try b.imm(.iadd, outputs[d], p.attr.pads[d])
+        else
+            try b.ui(.iadd, try b.imm(.imul, outputs[d], stride), k);
+        const negative = if (p.attr.transposed) k else try b.u(p.attr.pads[d]);
+        const nonnegative = try b.cmp(.uge, positive, negative);
+        const v = try b.ui(.isub, positive, negative);
+        const pos = if (p.attr.transposed and stride != 1) try b.imm(.udiv, v, stride) else v;
+        var inside = try b.cmp(.logical_and, nonnegative, try b.cmp(.ult, pos, try b.u(l.in_spatial[d])));
+        if (p.attr.transposed and stride != 1) {
+            const on_stride = try b.cmp(.iequal, try b.imm(.umod, v, stride), try b.u(0));
+            inside = try b.cmp(.logical_and, inside, on_stride);
+        }
+        valid = if (valid) |prev| try b.cmp(.logical_and, prev, inside) else inside;
+        input_site = try b.ui(.iadd, try b.imm(.imul, input_site, l.in_spatial[d]), pos);
+    }
+
+    // No speculative loads for padded or off-stride taps. The transposed
+    // filter's outer axis is the global input channel, not the output channel.
+    const check = try b.ifBegin(valid.?);
+    const ic = try b.ui(.iadd, first_ic, try b.imm(.udiv, loop.index, l.kernel_plane));
+    const input_plane = try b.ui(.iadd, try b.imm(.imul, batch, p.in_c), ic);
+    const input_idx = try b.ui(.iadd, try b.imm(.imul, input_plane, l.in_plane), input_site);
+    const weight_idx = if (p.attr.transposed) blk: {
+        const pair = try b.ui(.iadd, try b.imm(.imul, ic, out_group), oc_in_group);
+        break :blk try b.ui(.iadd, try b.imm(.imul, pair, l.kernel_plane), tap);
+    } else try b.ui(.iadd, try b.imm(.imul, oc, taps), loop.index);
+    const sum = try b.xf(.fma, &.{ try b.read(x, input_idx), try b.read(w, weight_idx), loop.get(0) });
+    const next = try b.ifResult(check, .float, sum, loop.get(0));
+    try b.loopEnd(loop, &.{next});
+    try b.write(out, i, try applyEpilogue(b, p.epilogue, loop.get(0), i, oc));
+}
+
+fn emitScatterAdd(b: *SpirvBuilder, i: Id, out: Buffer, x: Buffer, p: contract.ScatterAdd) !void {
+    const update = try b.buffer(.float, 2, true);
+    const indices = try b.buffer(.uint, 3, true);
+    const outer = try b.imm(.udiv, i, p.width * p.inner);
+    const lane = try b.imm(.umod, i, p.inner);
+    const target = try b.imm(.umod, try b.imm(.udiv, i, p.inner), p.width);
+    const outer_updates = try b.imm(.imul, outer, p.updates);
+    const loop = try b.loopBegin(try b.u(p.updates), &.{.{ .ty = b.ty_f32, .id = try b.read(x, i) }});
+    const j = try b.ui(.iadd, outer_updates, loop.index);
+    const u = try b.ui(.iadd, try b.imm(.imul, j, p.inner), lane);
+    const bits = try b.read(indices, if (p.shared_indices) j else u);
+    const signed = try b.result(.bitcast, b.ty_i32, &.{bits});
+    const negative = try b.cmp(.slt, signed, try b.literal(b.ty_i32, 0));
+    const wrapped = try b.choose(.uint, negative, try b.imm(.iadd, bits, p.width), bits);
+    // Any index still negative has an unsigned representation too large to
+    // equal target. Out-of-range positive indices are likewise ignored.
+    const match = try b.ifBegin(try b.cmp(.iequal, wrapped, target));
+    const sum = try b.fi(.fadd, loop.get(0), try b.read(update, u));
+    try b.decorate(sum, .no_contraction, &.{});
+    const next = try b.ifResult(match, .float, sum, loop.get(0));
+    try b.loopEnd(loop, &.{next});
+    try b.write(out, i, loop.get(0));
+}
+
+fn emitLoopRegion(b: *SpirvBuilder, i: Id, out: Buffer, x: Buffer, p: contract.LoopRegion) !void {
+    const rhs = if (p.invariantCount() != 0) try b.buffer(.float, 2, true) else undefined;
+    const loop = try b.loopBegin(try b.u(p.trips), &.{.{ .ty = b.ty_f32, .id = try b.read(x, i) }});
+    var value = loop.get(0);
+    var invariant: u32 = 0;
+    for (p.steps[0..p.step_count]) |step| switch (step) {
+        .unary => |op| value = try unary(b, op, value),
+        .binary => |op| {
+            const j = try b.imm(.iadd, i, invariant * p.width);
+            value = try binary(b, op, value, try b.read(rhs, j));
+            switch (op) {
+                .add, .sub, .mul, .div => try b.decorate(value, .no_contraction, &.{}),
+                else => {},
+            }
+            invariant += 1;
+        },
+    };
+    try b.loopEnd(loop, &.{value});
+    try b.write(out, i, loop.get(0));
+}
+
+fn resampleCoord(b: *SpirvBuilder, o: Id, input: u32, output: u32, attr: ir.ViewAttr) !Id {
+    if (input == 1 or (attr.coordinate_mode == .align_corners and output == 1)) return b.f(0);
+    const x = try b.asFloat(o);
+    const ni = try b.f(@floatFromInt(input));
+    const no = try b.f(@floatFromInt(output));
+    const half = try b.f(0.5);
+    const upper = try b.f(@floatFromInt(input - 1));
+    const coord = switch (attr.coordinate_mode) {
+        .asymmetric => try b.fi(.fdiv, try b.fi(.fmul, x, ni), no),
+        .half_pixel => try b.fi(.fsub, try b.fi(.fdiv, try b.fi(.fmul, try b.fi(.fadd, x, half), ni), no), half),
+        .align_corners => try b.fi(.fdiv, try b.fi(.fmul, x, upper), try b.f(@floatFromInt(output - 1))),
+    };
+    return b.xf(.fclamp, &.{ coord, try b.f(0), upper });
+}
+
+fn nearestCoord(b: *SpirvBuilder, j: Id, input: u32, output: u32, attr: ir.ViewAttr) !Id {
+    if (input == 1) return b.u(0);
+    // Layout bounds 2*input*output, so the rational fits in u32.
+    const rational: struct { num: Id, den: u32 } = switch (attr.coordinate_mode) {
+        .asymmetric => .{ .num = try b.imm(.imul, j, input), .den = output },
+        .half_pixel => blk: {
+            const twice_center = try b.imm(.iadd, try b.imm(.imul, j, 2), 1);
+            const center = try b.imm(.imul, twice_center, input);
+            const out = try b.u(output);
+            const clamped = try b.choose(.uint, try b.cmp(.ugt, center, out), center, out);
+            break :blk .{ .num = try b.ui(.isub, clamped, out), .den = 2 * output };
+        },
+        .align_corners => .{ .num = try b.imm(.imul, j, input - 1), .den = @max(output - 1, 1) },
+    };
+    const q = try b.imm(.udiv, rational.num, rational.den);
+    const rounded = if (attr.nearest_mode == .floor) q else blk: {
+        const r = try b.imm(.umod, rational.num, rational.den);
+        const increment = switch (attr.nearest_mode) {
+            .floor => unreachable,
+            .ceil => try b.cmp(.ugt, r, try b.u(0)),
+            .round_prefer_floor, .round_prefer_ceil => try b.cmp(
+                if (attr.nearest_mode == .round_prefer_floor) .ugt else .uge,
+                r,
+                try b.ui(.isub, try b.u(rational.den), r),
+            ),
+        };
+        break :blk try b.choose(.uint, increment, try b.imm(.iadd, q, 1), q);
+    };
+    const last = try b.u(input - 1);
+    return b.choose(.uint, try b.cmp(.ult, rounded, last), rounded, last);
+}
+
+fn emitUpsampleNd(b: *SpirvBuilder, i: Id, out: Buffer, x: Buffer, p: contract.UpsampleNd) !void {
+    const l = try p.layout();
+    const rank = p.spatial_rank;
+    const base = try b.imm(.imul, try b.imm(.udiv, i, l.out_plane), l.in_plane);
+    const coords = try spatialCoords(b, try b.imm(.umod, i, l.out_plane), l.output[0..rank]);
+    var offset = base;
+    var next_offset: [3]Id = undefined;
+    var fractions: [3]Id = undefined;
+    var stride = l.in_plane;
+    for (0..rank) |d| {
+        stride /= l.input[d];
+        if (p.attr.kind == .upsample_nearest) {
+            const nearest = try nearestCoord(b, coords[d], l.input[d], l.output[d], p.attr);
+            offset = try b.ui(.iadd, offset, try b.imm(.imul, nearest, stride));
+            continue;
+        }
+        const coord = try resampleCoord(b, coords[d], l.input[d], l.output[d], p.attr);
+        const lo = try b.xf(.floor, &.{coord});
+        offset = try b.ui(.iadd, offset, try b.imm(.imul, try b.asUint(lo), stride));
+        // Ceil is already in bounds and equals floor at integral sites.
+        const hi = try b.xf(.ceil, &.{coord});
+        const step = try b.asUint(try b.fi(.fsub, hi, lo));
+        next_offset[d] = try b.imm(.imul, step, stride);
+        fractions[d] = try b.fi(.fsub, coord, lo);
+    }
+    if (p.attr.kind == .upsample_nearest) {
+        try b.write(out, i, try b.read(x, offset));
+        return;
+    }
+
+    // Bits select the neighboring samples along each axis (fast axis in
+    // bit zero). Reduce adjacent pairs with weighted linear interpolation.
+    var corners: [8]Id = undefined;
+    var count = @as(usize, 1) << @intCast(rank);
+    for (corners[0..count], 0..) |*corner, mask| {
+        var j = offset;
+        for (0..rank) |d| {
+            if ((mask >> @intCast(rank - 1 - d)) & 1 != 0) j = try b.ui(.iadd, j, next_offset[d]);
+        }
+        corner.* = try b.read(x, j);
+    }
+    var d = rank;
+    while (d != 0) {
+        d -= 1;
+        count /= 2;
+        const alpha = fractions[d];
+        const beta = try b.fi(.fsub, try b.f(1), alpha);
+        const exact = try b.cmp(.ford_equal, alpha, try b.f(0));
+        for (0..count) |j| {
+            const a = corners[2 * j];
+            const c = corners[2 * j + 1];
+            const sum = try b.fi(.fadd, try b.fi(.fmul, a, beta), try b.fi(.fmul, c, alpha));
+            corners[j] = try b.choose(.float, exact, a, sum);
+        }
+    }
+    try b.write(out, i, corners[0]);
 }
 
 fn emitMaxPool(b: *SpirvBuilder, i: Id, out: Buffer, x: Buffer, p: contract.Reduce) !void {

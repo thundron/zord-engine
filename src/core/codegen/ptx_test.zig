@@ -116,6 +116,93 @@ pub fn validationSuite(context: anytype, validate: fn (@TypeOf(context), ptx.Cod
     try c.add(.{ .probe_bandwidth = 259 });
     try c.add(.{ .probe_fma = .{ .count = 67 } });
     try c.add(.{ .matvec_quant = .{ .codec_id = .fp8_e4m3, .k = 1, .n = std.math.maxInt(u32) - 3, .rows_per_wg = 3 } });
+    for ([_]u8{ 1, 2, 3 }) |rank| for ([_]bool{ false, true }) |transposed| try c.add(.{ .conv_nd = .{
+        .attr = .{
+            .spatial_rank = rank,
+            .groups = 2,
+            .strides = .{ 2, 1, 3 },
+            .pads = .{ 2, 1, 0, 0, 3, 1 },
+            .dilations = .{ 2, 1, 2 },
+            .transposed = transposed,
+            .output_padding = if (transposed) .{ 1, 0, 2 } else @splat(0),
+        },
+        .batch = 2,
+        .in_c = 4,
+        .out_c = 6,
+        .input = .{ 8, 5, 6 },
+        .kernel = .{ 3, 2, 2 },
+        .epilogue = ep,
+    } });
+    for ([_]u32{ 1, 16, 400, shared.Fft.max_len }) |len| {
+        for ([_]bool{ false, true }) |inverse| for ([_]bool{ false, true }) |real| for ([_]bool{ false, true }) |hann| {
+            try c.add(.{ .fft = .{
+                .attr = .{
+                    .fft_len = len,
+                    .hop_length = if (len == 1) 0 else if (real) len / 2 else len + 1,
+                    .inverse = inverse,
+                    .real_input = real,
+                    .window = if (hann) .hann else .none,
+                },
+                .batch = 2,
+                .frames = 3,
+            } });
+        };
+    }
+    for ([_]bool{ false, true }) |shared_indices| try c.add(.{ .scatter_add = .{
+        .outer = 3,
+        .width = 13,
+        .inner = 5,
+        .updates = 9,
+        .shared_indices = shared_indices,
+    } });
+    for (std.enums.values(shared.ir.BinaryKind)) |op| {
+        if (op == .pow) continue;
+        var loop: shared.LoopRegion = .{ .width = 13, .trips = 11, .step_count = 4 };
+        loop.steps[0..4].* = .{ .{ .binary = op }, .{ .unary = .abs }, .{ .binary = .mul }, .{ .unary = .relu } };
+        try c.add(.{ .loop_region = loop });
+    }
+    try c.add(.{ .loop_region = .{ .width = 9, .trips = 4, .step_count = 1 } });
+    var empty_loop: shared.LoopRegion = .{ .width = 9, .trips = 0, .step_count = 1 };
+    empty_loop.steps[0] = .{ .binary = .sub };
+    try c.add(.{ .loop_region = empty_loop });
+    for ([_]u8{ 2, 3 }) |rank| {
+        for (std.enums.values(@FieldType(shared.ir.ViewAttr, "coordinate_mode"))) |coord| {
+            const base: shared.UpsampleNd = .{
+                .attr = .{ .kind = .upsample_linear, .coordinate_mode = coord },
+                .spatial_rank = rank,
+                .planes = 3,
+                .input = .{ 5, 4, 3 },
+                .output = .{ 8, 7, 9 },
+            };
+            try c.add(.{ .upsample_nd = base });
+            var nearest = base;
+            nearest.attr.kind = .upsample_nearest;
+            for (std.enums.values(@FieldType(shared.ir.ViewAttr, "nearest_mode"))) |mode| {
+                nearest.attr.nearest_mode = mode;
+                try c.add(.{ .upsample_nd = nearest });
+            }
+        }
+        for ([_]bool{ false, true }) |linear| try c.add(.{ .upsample_nd = .{
+            .attr = .{ .kind = if (linear) .upsample_linear else .upsample_nearest, .coordinate_mode = .align_corners },
+            .spatial_rank = rank,
+            .planes = 3,
+            .input = .{ 7, 1, 5 },
+            .output = .{ 1, 3, 9 },
+        } });
+    }
+    // A wide axis near the exact-coordinate bound plus a small axis with
+    // half-pixel and align-corners ties and a singleton output axis.
+    for (std.enums.values(@FieldType(shared.ir.ViewAttr, "coordinate_mode"))) |coord| {
+        for (std.enums.values(@FieldType(shared.ir.ViewAttr, "nearest_mode"))) |mode| {
+            try c.add(.{ .upsample_nd = .{
+                .attr = .{ .kind = .upsample_nearest, .coordinate_mode = coord, .nearest_mode = mode },
+                .spatial_rank = 3,
+                .planes = 1,
+                .input = .{ 32767, 6, 3 },
+                .output = .{ 32768, 9, 1 },
+            } });
+        }
+    }
     return c.n;
 }
 
@@ -200,7 +287,7 @@ test "all PTX fixtures have balanced structure, matching signatures and bounded 
             try std.testing.expect(launch.dispatch.local[0] <= 1024);
         }
     }.check);
-    try std.testing.expectEqual(@as(usize, 198), n);
+    try std.testing.expectEqual(@as(usize, 292), n);
 }
 
 test "numeric profiles emit ISA 8.5 baseline and 8.6 for compute 10.0" {
@@ -312,6 +399,137 @@ test "scan and transforms use warp collectives with register slabs" {
     try omits(ht, "bar.sync");
 }
 
+test "grouped transposed conv branches over nonaligned taps on every axis and binds epilogue" {
+    const spec: ptx.CodegenSpec = .{ .conv_nd = .{
+        .attr = .{ .spatial_rank = 3, .groups = 2, .transposed = true, .strides = .{ 2, 3, 2 } },
+        .in_c = 4,
+        .out_c = 6,
+        .input = .{ 3, 4, 5 },
+        .kernel = .{ 2, 2, 2 },
+        .epilogue = try pipelineEpilogue(),
+    } };
+    const launch = try ptx.describeCodegen(spec, target);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 4, 5 }, launch.parameterSlots());
+    const text = try ptx.emitCodegen(gpa, spec, target);
+    defer gpa.free(text);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, text, "setp.lt.s32 %p0, %r6, 0;"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, text, "setp.ne.u32 %p0, %r11, 0;"));
+    try contains(text, "mad.wide.u32 %a, %r4, 4, %buf4;");
+    try contains(text, "mad.wide.u32 %a, %r0, 4, %buf5;");
+}
+
+test "FFT launches frame or batch work and inverse owns overlap-add output" {
+    var fft: shared.Fft = .{ .attr = .{ .fft_len = 16, .hop_length = 4, .window = .hann }, .batch = 3, .frames = 17 };
+    const fwd = try ptx.describeCodegen(.{ .fft = fft }, target);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1 }, fwd.parameterSlots());
+    try std.testing.expectEqual([3]u32{ 2, 1, 1 }, fwd.dispatch.groups);
+    try std.testing.expectEqual([3]u32{ 32, 1, 1 }, fwd.dispatch.local);
+    const forward = try ptx.emitCodegen(gpa, .{ .fft = fft }, target);
+    defer gpa.free(forward);
+    try contains(forward, ".local .align 8 .b8 fft_data[128];");
+    try contains(forward, "brev.b32");
+    try contains(forward, "@%p0 bra FFT_STAGE;");
+    try omits(forward, "FFT_JOIN:");
+    try omits(forward, "IFFT_ZERO:");
+
+    fft.attr.inverse = true;
+    const inv = try ptx.describeCodegen(.{ .fft = fft }, target);
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, inv.dispatch.groups);
+    const inverse = try ptx.emitCodegen(gpa, .{ .fft = fft }, target);
+    defer gpa.free(inverse);
+    try contains(inverse, "@%p1 neg.f32 %f1, %f1;");
+    try contains(inverse, "IFFT_ZERO:");
+    try contains(inverse, "IFFT_ADD:");
+    try contains(inverse, "IFFT_NORM_TAP:");
+    try omits(inverse, "atom.");
+
+    fft.attr.fft_len = 1;
+    const singleton = try ptx.emitCodegen(gpa, .{ .fft = fft }, target);
+    defer gpa.free(singleton);
+    try omits(singleton, "FFT_STAGE:");
+    try omits(singleton, "sin.approx");
+}
+
+test "400-point FFT joins 25 radix-2 blocks in both directions" {
+    var fft: shared.Fft = .{ .attr = .{ .fft_len = 400, .hop_length = 160, .window = .hann }, .batch = 2, .frames = 3 };
+    for ([_]bool{ false, true }) |inverse| {
+        fft.attr.inverse = inverse;
+        const source = try ptx.emitCodegen(gpa, .{ .fft = fft }, target);
+        defer gpa.free(source);
+        try contains(source, ".local .align 8 .b8 fft_data[3200];");
+        try contains(source, "div.u32 %r7, %r6, 25;\n    brev.b32 %r7, %r7;\n    shr.u32 %r7, %r7, 28;");
+        try contains(source, "rem.u32 %r8, %r6, 25;\n    mad.lo.u32 %r7, %r8, 16, %r7;");
+        try contains(source, "setp.lt.u32 %p0, %r6, 200;\n    @%p0 bra FFT_BUTTERFLY;");
+        try contains(source, "setp.le.u32 %p0, %r11, 16;\n    @%p0 bra FFT_STAGE;");
+        try contains(source, "and.b32 %r8, %r6, 15;\n    mov.u32 %r7, 0;\nFFT_JOIN:");
+        try contains(source, "mul.lo.u32 %r9, %r7, %r6;\n    rem.u32 %r9, %r9, 400;");
+        try contains(source, "setp.lt.u32 %p0, %r7, 25;\n    @%p0 bra FFT_JOIN;");
+        if (inverse) {
+            try contains(source, "setp.eq.u32 %p2, %r6, 0;\n    setp.eq.or.u32 %p2, %r6, 200, %p2;\n    @%p2 mov.f32 %f1, 0f00000000;");
+            try contains(source, "IFFT_ADD:\n    mov.f32 %f0, 0f00000000;\n    and.b32 %r8, %r6, 15;");
+            try omits(source, "add.rn.f32 %f1, %f1, %f5;");
+        } else {
+            try contains(source, "FFT_STORE:\n    mov.f32 %f0, 0f00000000;\n    mov.f32 %f1, 0f00000000;\n    and.b32 %r8, %r6, 15;");
+            try contains(source, "add.rn.f32 %f1, %f1, %f5;");
+        }
+    }
+}
+
+test "scatter add uses ordered scalar gather and loop region packs only binary invariants" {
+    const scatter: ptx.CodegenSpec = .{ .scatter_add = .{ .outer = 2, .width = 13, .inner = 3, .updates = 9 } };
+    const launch = try ptx.describeCodegen(scatter, target);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3 }, launch.parameterSlots());
+    const st = try ptx.emitCodegen(gpa, scatter, target);
+    defer gpa.free(st);
+    try contains(st, "ld.global.s32");
+    try contains(st, "@%p0 add.s32 %r9, %r9, 13;");
+    try contains(st, "add.rn.f32 %f0, %f0, %f1;");
+    try contains(st, "@%p0 bra SCATTER_ADD_UPDATE;");
+    try omits(st, "atom.");
+    try omits(st, "fma.");
+
+    var loop: shared.LoopRegion = .{ .width = 13, .trips = 7, .step_count = 3 };
+    loop.steps[0..3].* = .{ .{ .binary = .sub }, .{ .unary = .neg }, .{ .binary = .div } };
+    const lt = try ptx.emitCodegen(gpa, .{ .loop_region = loop }, target);
+    defer gpa.free(lt);
+    try omits(lt, ".align 4 p3");
+    try contains(lt, "add.u32 %r4, %r0, 0;");
+    try contains(lt, "add.u32 %r4, %r0, 13;");
+    try contains(lt, "@%p0 bra LOOP_REGION_BODY;");
+    loop.trips = 0;
+    const empty = try ptx.emitCodegen(gpa, .{ .loop_region = loop }, target);
+    defer gpa.free(empty);
+    try contains(empty, ".align 4 p2");
+    try omits(empty, "LOOP_REGION_BODY:");
+    try omits(empty, "4, %buf2;");
+}
+
+test "upsample distinguishes exact nearest ties and emits eight linear corners in 3D" {
+    var upsample: shared.UpsampleNd = .{
+        .attr = .{ .kind = .upsample_nearest, .coordinate_mode = .half_pixel, .nearest_mode = .round_prefer_floor },
+        .spatial_rank = 3,
+        .planes = 2,
+        .input = .{ 2, 4, 7 },
+        .output = .{ 3, 7, 11 },
+    };
+    const floor = try ptx.emitCodegen(gpa, .{ .upsample_nd = upsample }, target);
+    defer gpa.free(floor);
+    try contains(floor, "mul.lo.u32 %r5, %r5, 2;\n    max.u32 %r5, %r5, 3;\n    sub.u32 %r5, %r5, 3;");
+    try contains(floor, "div.u32 %r10, %r5, 6;\n    rem.u32 %r5, %r5, 6;\n    sub.u32 %r6, 6, %r5;");
+    try contains(floor, "setp.gt.u32 %p0, %r5, %r6;");
+    try contains(floor, "@%p0 add.u32 %r10, %r10, 1;\n    min.u32 %r10, %r10, 1;");
+    try omits(floor, "div.u64");
+    try omits(floor, "cvt.rn.f32");
+    upsample.attr.nearest_mode = .round_prefer_ceil;
+    const ceil = try ptx.emitCodegen(gpa, .{ .upsample_nd = upsample }, target);
+    defer gpa.free(ceil);
+    try contains(ceil, "setp.ge.u32 %p0, %r5, %r6;");
+    upsample.attr.kind = .upsample_linear;
+    const linear = try ptx.emitCodegen(gpa, .{ .upsample_nd = upsample }, target);
+    defer gpa.free(linear);
+    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, linear, "ld.global.f32"));
+}
+
 test "unsupported or malformed shared contracts do not produce PTX or dispatch" {
     var ep: shared.EpilogueChain = .{};
     try ep.append(.{ .add_bias = shared.ir.invalid_id });
@@ -323,6 +541,12 @@ test "unsupported or malformed shared contracts do not produce PTX or dispatch" 
         .{ .spec = .{ .orth_transform = .{ .kind = .none, .rows = 11 } }, .err = error.InvalidShape },
         .{ .spec = .{ .reduce_norm = .{ .kind = .max_pool2d, .width = 4, .pool = .{ .in_h = 2, .in_w = 2, .kh = 2, .kw = 2 } } }, .err = error.UnsupportedKernel },
         .{ .spec = .{ .sdpa_decode = .{ .head_dim = 16, .q_heads = 4, .kv_heads = 2, .tokens = 5, .position_slot = true, .runtime_visible = true } }, .err = error.InvalidShape },
+        .{ .spec = .{ .conv_nd = .{ .attr = .{ .transposed = true, .output_padding = .{ 1, 0, 0 } }, .in_c = 1, .out_c = 1, .input = @splat(1), .kernel = @splat(1) } }, .err = error.InvalidShape },
+        .{ .spec = .{ .fft = .{ .attr = .{ .fft_len = 3 } } }, .err = error.InvalidShape },
+        .{ .spec = .{ .scatter_add = .{ .width = 1 << 31, .updates = 1 } }, .err = error.InvalidShape },
+        .{ .spec = .{ .loop_region = .{ .width = 1, .trips = 1, .step_count = 0 } }, .err = error.InvalidShape },
+        .{ .spec = .{ .upsample_nd = .{ .attr = .{ .kind = .upsample_linear }, .spatial_rank = 1, .planes = 1, .input = @splat(1), .output = @splat(1) } }, .err = error.InvalidShape },
+        .{ .spec = .{ .upsample_nd = .{ .attr = .{ .kind = .upsample_nearest }, .spatial_rank = 2, .planes = 1, .input = .{ 32768, 1, 1 }, .output = .{ 32768, 1, 1 } } }, .err = error.InvalidShape },
     };
     for (cases) |item| {
         try std.testing.expectError(item.err, ptx.describeCodegen(item.spec, target));

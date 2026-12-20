@@ -38,6 +38,52 @@ const narrow_codecs = [_]metal.CodecId{
 };
 const cache_codecs = [_]metal.CodecId{ .f32, .bf16, .gguf_q8_0, .gguf_q4_0 };
 
+const modality_convs = [_]struct { name: []const u8, p: metal.ConvNd, out: [3]u32 }{
+    .{ .name = "conv_1d", .p = .{ .attr = .{ .spatial_rank = 1, .strides = .{ 2, 1, 1 }, .pads = .{ 1, 0, 0, 2, 0, 0 }, .dilations = .{ 2, 1, 1 } }, .batch = 2, .in_c = 3, .out_c = 5, .input = .{ 7, 1, 1 }, .kernel = .{ 3, 1, 1 } }, .out = .{ 3, 1, 1 } },
+    .{ .name = "conv_2d_grouped", .p = .{ .attr = .{ .groups = 2, .strides = .{ 1, 2, 1 }, .pads = .{ 1, 0, 0, 0, 2, 0 }, .dilations = .{ 2, 1, 1 } }, .batch = 2, .in_c = 4, .out_c = 6, .input = .{ 5, 4, 1 }, .kernel = .{ 2, 3, 1 } }, .out = .{ 4, 2, 1 } },
+    .{ .name = "conv_3d_causal_depthwise", .p = .{ .attr = .{ .spatial_rank = 3, .groups = 2, .strides = .{ 1, 2, 2 }, .pads = .{ 4, 0, 1, 0, 1, 0 }, .dilations = .{ 2, 1, 2 } }, .batch = 2, .in_c = 2, .out_c = 4, .input = .{ 4, 3, 5 }, .kernel = .{ 3, 2, 2 } }, .out = .{ 4, 2, 2 } },
+    .{ .name = "conv_transpose_1d", .p = .{ .attr = .{ .spatial_rank = 1, .transposed = true, .groups = 2, .strides = .{ 2, 1, 1 }, .pads = .{ 2, 0, 0, 1, 0, 0 }, .dilations = .{ 2, 1, 1 }, .output_padding = .{ 1, 0, 0 } }, .batch = 2, .in_c = 4, .out_c = 6, .input = .{ 4, 1, 1 }, .kernel = .{ 3, 1, 1 } }, .out = .{ 9, 1, 1 } },
+    .{ .name = "conv_transpose_2d", .p = .{ .attr = .{ .transposed = true, .groups = 2, .strides = .{ 3, 2, 1 }, .pads = .{ 0, 2, 0, 1, 0, 0 }, .dilations = .{ 1, 2, 1 }, .output_padding = .{ 2, 1, 0 } }, .batch = 2, .in_c = 6, .out_c = 4, .input = .{ 2, 3, 1 }, .kernel = .{ 2, 3, 1 } }, .out = .{ 6, 8, 1 } },
+    .{ .name = "conv_transpose_3d", .p = .{ .attr = .{ .spatial_rank = 3, .transposed = true, .strides = .{ 2, 1, 2 }, .pads = .{ 1, 1, 0, 0, 1, 1 }, .dilations = .{ 1, 2, 1 }, .output_padding = .{ 1, 1, 0 } }, .in_c = 2, .out_c = 3, .input = .{ 2, 2, 3 }, .kernel = .{ 2, 2, 2 } }, .out = .{ 4, 3, 5 } },
+};
+
+const modality_ffts = [_]struct { name: []const u8, p: metal.Fft }{
+    .{ .name = "fft_real_hann", .p = .{ .attr = .{ .fft_len = 16, .hop_length = 5, .window = .hann }, .batch = 3, .frames = 4, .signal_len = 33 } },
+    .{ .name = "ifft_real_hann", .p = .{ .attr = .{ .inverse = true, .fft_len = 16, .hop_length = 5, .window = .hann }, .batch = 2, .frames = 4 } },
+    .{ .name = "fft_complex", .p = .{ .attr = .{ .real_input = false, .fft_len = 8 }, .batch = 2, .frames = 2 } },
+    .{ .name = "ifft_complex_gapped", .p = .{ .attr = .{ .inverse = true, .real_input = false, .fft_len = 8, .hop_length = 11 }, .batch = 3, .frames = 3 } },
+    .{ .name = "ifft_complex_hann", .p = .{ .attr = .{ .inverse = true, .real_input = false, .fft_len = 16, .hop_length = 3, .window = .hann }, .batch = 2, .frames = 3 } },
+    .{ .name = "fft_length_one", .p = .{ .attr = .{ .fft_len = 1, .window = .hann }, .frames = 3 } },
+    .{ .name = "fft_400_hann", .p = .{ .attr = .{ .fft_len = 400, .hop_length = 160, .window = .hann }, .batch = 2, .frames = 3, .signal_len = 721 } },
+    .{ .name = "ifft_400_hann", .p = .{ .attr = .{ .inverse = true, .fft_len = 400, .hop_length = 160, .window = .hann }, .frames = 3 } },
+    .{ .name = "fft_1024", .p = .{ .attr = .{ .fft_len = 1024, .window = .hann }, .batch = 2 } },
+};
+
+const modality_resize = [_]struct { name: []const u8, p: metal.UpsampleNd }{
+    .{ .name = "nearest_2d_floor", .p = .{ .attr = .{ .kind = .upsample_nearest, .coordinate_mode = .half_pixel }, .spatial_rank = 2, .planes = 2, .input = .{ 3, 4, 1 }, .output = .{ 37, 8, 1 } } },
+    .{ .name = "nearest_3d_ceil", .p = .{ .attr = .{ .kind = .upsample_nearest, .nearest_mode = .ceil, .coordinate_mode = .half_pixel }, .spatial_rank = 3, .planes = 2, .input = .{ 3, 2, 2 }, .output = .{ 21, 4, 5 } } },
+    .{ .name = "nearest_2d_ties_floor", .p = .{ .attr = .{ .kind = .upsample_nearest, .nearest_mode = .round_prefer_floor, .coordinate_mode = .half_pixel }, .spatial_rank = 2, .planes = 1, .input = .{ 1, 4, 1 }, .output = .{ 2, 14, 1 } } },
+    .{ .name = "nearest_2d_ties_ceil", .p = .{ .attr = .{ .kind = .upsample_nearest, .nearest_mode = .round_prefer_ceil, .coordinate_mode = .half_pixel }, .spatial_rank = 2, .planes = 1, .input = .{ 1, 2, 1 }, .output = .{ 2, 41, 1 } } },
+    .{ .name = "bilinear_half_pixel", .p = .{ .attr = .{ .kind = .upsample_linear, .coordinate_mode = .half_pixel }, .spatial_rank = 2, .planes = 2, .input = .{ 3, 4, 1 }, .output = .{ 5, 8, 1 } } },
+    .{ .name = "trilinear_align_corners", .p = .{ .attr = .{ .kind = .upsample_linear, .coordinate_mode = .align_corners }, .spatial_rank = 3, .planes = 2, .input = .{ 2, 3, 4 }, .output = .{ 1, 4, 7 } } },
+};
+
+const modality_loop: metal.LoopRegion = .{
+    .width = 95,
+    .trips = 7,
+    .step_count = 4,
+    .steps = .{ .{ .binary = .mul }, .{ .binary = .add }, .{ .unary = .neg }, .{ .unary = .abs }, .{ .unary = .neg }, .{ .unary = .neg }, .{ .unary = .neg }, .{ .unary = .neg } },
+};
+
+fn modalityConv(fixture: usize) !metal.ConvNd {
+    var p = modality_convs[fixture].p;
+    if (fixture == 1) {
+        try p.epilogue.append(.{ .add_bias = 13 });
+        try p.epilogue.append(.{ .unary = .relu });
+    }
+    return p;
+}
+
 /// The same fixture inventory is used by freestanding tests and host-side
 /// compiler/validator drivers. The core suite itself launches no tools.
 pub fn validationSuite(validate: fn (CodegenSpec) anyerror!void) !void {
@@ -142,6 +188,13 @@ pub fn validationSuite(validate: fn (CodegenSpec) anyerror!void) !void {
     try validate(.{ .probe_bandwidth = 256 });
     try validate(.{ .probe_bandwidth = 259 });
     try validate(.{ .probe_fma = .{ .count = 67 } });
+    for (modality_convs, 0..) |_, i| try validate(.{ .conv_nd = try modalityConv(i) });
+    for (modality_ffts) |f| try validate(.{ .fft = f.p });
+    try validate(.{ .fft = .{ .attr = .{ .inverse = true, .fft_len = 4096, .hop_length = 512, .window = .hann }, .frames = 2 } });
+    for ([_]bool{ false, true }) |shared| try validate(.{ .scatter_add = .{ .outer = 2, .width = 5, .inner = 13, .updates = 9, .shared_indices = shared } });
+    try validate(.{ .loop_region = modality_loop });
+    try validate(.{ .loop_region = .{ .width = 37, .trips = 0, .step_count = 1 } });
+    for (modality_resize) |f| try validate(.{ .upsample_nd = f.p });
 }
 
 test "all Metal fixtures emit an in-memory kernel" {
@@ -1283,6 +1336,313 @@ test "v2.1 shape and buffer failures do not mutate outputs or emit partial kerne
     try std.testing.expectEqual(@as([64]f32, @splat(-7)), sentinel);
 }
 
+/// Deterministic inputs shared with the host's live parity driver. The
+/// callback runs synchronously; input and epilogue slices are borrowed only
+/// for the call. CPU tests below use independent oracles on these inputs.
+pub fn modalityParitySuite(a: std.mem.Allocator, ctx: anytype, run: fn (@TypeOf(ctx), []const u8, CodegenSpec, cpu.Buffers) anyerror!void) !void {
+    for (modality_convs, 0..) |f, i| {
+        const p = try modalityConv(i);
+        const l = try p.layout();
+        const x = try a.alloc(f32, l.input_len);
+        defer a.free(x);
+        const w = try a.alloc(f32, l.weight_len);
+        defer a.free(w);
+        for (x, 0..) |*v, j| v.* = sample(j, 17) * 0.125;
+        for (w, 0..) |*v, j| v.* = sample(j, 21) * 0.125;
+        const bias = [_]f32{ -0.75, -0.25, 0, 0.25, 0.5, 0.75 };
+        try run(ctx, f.name, .{ .conv_nd = p }, .{ .input = x, .rhs = w, .epilogue = if (p.epilogue.len != 0) &.{&bias} else &.{} });
+    }
+    for (modality_ffts) |f| {
+        const l = try f.p.layout();
+        const x = try a.alloc(f32, l.input_len);
+        defer a.free(x);
+        // Arbitrary spectra can amplify edge samples by 1/window. Keep the
+        // long inverse fixture in range while exercising those edge bins.
+        const amp: f32 = if (f.p.attr.inverse and f.p.attr.fft_len >= 400) 0.0078125 else 0.125;
+        for (x, 0..) |*v, i| v.* = sample(i, 7) * amp;
+        try run(ctx, f.name, .{ .fft = f.p }, .{ .input = x });
+    }
+    const routes = [_]i32{ 2, -3, 2, -1, 0, 3, 4, std.math.minInt(i32), 5, 3, 3, 0, -4, 1, 4, -2, -6, std.math.maxInt(i32) };
+    var base: [2 * 5 * 13]f32 = undefined;
+    var updates: [2 * 9 * 13]f32 = undefined;
+    var indices: [updates.len]u32 = undefined;
+    for (&base, 0..) |*v, i| v.* = sample(i, 31);
+    for (&updates, &indices, 0..) |*v, *idx, i| {
+        v.* = sample(i, 19);
+        const lane = i % 13;
+        const dest = routes[i / 13];
+        idx.* = @bitCast(if (lane == 0 or dest < 0 or dest >= 5) dest else @mod(dest + @as(i32, @intCast(lane)), 5));
+    }
+    base[2 * 13] = 0;
+    updates[0] = 16777216;
+    updates[13] = 1;
+    updates[26] = -16777216;
+    for ([_]bool{ false, true }) |shared| try run(ctx, if (shared) "scatter_mesh_edges" else "scatter_elements", .{ .scatter_add = .{
+        .outer = 2,
+        .width = 5,
+        .inner = 13,
+        .updates = 9,
+        .shared_indices = shared,
+    } }, .{ .input = &base, .rhs = &updates, .indices = if (shared) @as(*const [routes.len]u32, @ptrCast(&routes)) else &indices });
+    var init: [modality_loop.width]f32 = undefined;
+    var rhs: [2 * modality_loop.width]f32 = undefined;
+    for (&init, 0..) |*v, i| v.* = sample(i, 7);
+    for (&rhs, 0..) |*v, i| v.* = sample(i, 13) * 0.125;
+    try run(ctx, "loop_rollout", .{ .loop_region = modality_loop }, .{ .input = &init, .rhs = &rhs });
+    try run(ctx, "loop_zero_trips", .{ .loop_region = .{ .width = init.len, .trips = 0, .step_count = 1 } }, .{ .input = &init });
+    for (modality_resize) |f| {
+        const l = try f.p.layout();
+        const x = try a.alloc(f32, l.input_len);
+        defer a.free(x);
+        for (x, 0..) |*v, i| {
+            const q = coordinates(i % l.in_plane, l.input);
+            v.* = @floatFromInt(3 * (i / l.in_plane) + q[0] + 2 * q[1] + 4 * q[2]);
+        }
+        try run(ctx, f.name, .{ .upsample_nd = f.p }, .{ .input = x });
+    }
+}
+
+fn coordinates(i: usize, dims: [3]u32) [3]usize {
+    return .{ i / dims[2] / dims[1], i / dims[2] % dims[1], i % dims[2] };
+}
+
+fn convOracle(f: metal.ConvNd, out_dims: [3]u32, b: cpu.Buffers, want: []f64) !void {
+    const ip = @as(usize, f.input[0]) * f.input[1] * f.input[2];
+    const kp = @as(usize, f.kernel[0]) * f.kernel[1] * f.kernel[2];
+    const op = @as(usize, out_dims[0]) * out_dims[1] * out_dims[2];
+    const ic_group = f.in_c / f.attr.groups;
+    const oc_group = f.out_c / f.attr.groups;
+    @memset(want, 0);
+    // Input-driven scatter into output cells, as opposed to the kernels'
+    // output-driven gather. Accumulate in double precision for the oracle.
+    for (0..f.batch) |n| for (0..f.in_c) |ic| for (0..ip) |pos| {
+        const x = coordinates(pos, f.input);
+        for (0..kp) |k| {
+            const t = coordinates(k, f.kernel);
+            var out: usize = 0;
+            for (0..3) |d| {
+                const xi: i64 = @intCast(x[d]);
+                const ki: i64 = @intCast(t[d]);
+                const stride: i64 = f.attr.strides[d];
+                const dil: i64 = f.attr.dilations[d];
+                const pad: i64 = f.attr.pads[d];
+                const num = if (f.attr.transposed) xi * stride + ki * dil - pad else xi + pad - ki * dil;
+                if (num < 0 or (!f.attr.transposed and @mod(num, stride) != 0)) break;
+                const coord = if (f.attr.transposed) num else @divTrunc(num, stride);
+                if (coord >= out_dims[d]) break;
+                out = out * out_dims[d] + @as(usize, @intCast(coord));
+            } else {
+                const first = (ic / ic_group) * oc_group;
+                for (first..first + oc_group) |oc| {
+                    const w = if (f.attr.transposed) ic * oc_group + oc - first else oc * ic_group + ic % ic_group;
+                    want[(n * f.out_c + oc) * op + out] += @as(f64, b.input[(n * f.in_c + ic) * ip + pos]) * b.rhs[w * kp + k];
+                }
+            }
+        }
+    };
+    if (f.epilogue.len != 0) for (want, 0..) |*v, i| {
+        v.* = @max(0.0, v.* + b.epilogue[0][i / op % f.out_c]);
+    };
+}
+
+fn fftWindow(f: metal.Fft, n: u32, j: usize) f64 {
+    if (f.attr.window == .none or n == 1) return 1;
+    return (1 - @cos(2 * std.math.pi * fromInt(j) / fromInt(n))) / 2;
+}
+
+fn fftOracle(f: metal.Fft, x: []const f32, want: []f64) !void {
+    const l = try f.layout();
+    @memset(want, 0);
+    for (0..f.batch) |batch| {
+        const start = batch * l.signal_len * l.components;
+        if (!f.attr.inverse) {
+            for (0..f.frames) |frame| for (0..l.bins) |bin| {
+                var accum: [2]f64 = @splat(0);
+                for (0..l.n) |j| {
+                    const angle = -2 * std.math.pi * fromInt(j * bin) / fromInt(l.n);
+                    const src = start + (frame * l.hop + j) * l.components;
+                    const w = fftWindow(f, l.n, j);
+                    const a = @as(f64, x[src]) * w;
+                    const b = if (l.components == 2) @as(f64, x[src + 1]) * w else 0;
+                    accum[0] += a * @cos(angle) - b * @sin(angle);
+                    accum[1] += a * @sin(angle) + b * @cos(angle);
+                }
+                const dest = ((batch * f.frames + frame) * l.bins + bin) * 2;
+                want[dest..][0..2].* = accum;
+            };
+        } else {
+            for (0..l.signal_len) |sample_index| {
+                var denom: f64 = 0;
+                var accum: [2]f64 = @splat(0);
+                for (0..f.frames) |frame| {
+                    const off = frame * l.hop;
+                    if (sample_index < off or sample_index - off >= l.n) continue;
+                    const j = sample_index - off;
+                    const w = fftWindow(f, l.n, j);
+                    denom += w * w;
+                    for (0..l.n) |bin| {
+                        const angle = 2 * std.math.pi * fromInt(j * bin) / fromInt(l.n);
+                        const mirror = bin >= l.bins;
+                        const src = ((batch * f.frames + frame) * l.bins + (if (mirror) l.n - bin else bin)) * 2;
+                        const a = @as(f64, x[src]) * w / fromInt(l.n);
+                        const im = if (l.components == 1 and (bin == 0 or bin == l.n / 2)) 0 else x[src + 1];
+                        const b = @as(f64, im) * w / fromInt(l.n) * (if (mirror) @as(f64, -1) else 1);
+                        accum[0] += a * @cos(angle) - b * @sin(angle);
+                        accum[1] += a * @sin(angle) + b * @cos(angle);
+                    }
+                }
+                if (denom != 0) for (0..l.components) |c| {
+                    want[start + sample_index * l.components + c] = accum[c] / denom;
+                };
+            }
+        }
+    }
+}
+
+fn runModalityOracle(_: void, name: []const u8, spec: CodegenSpec, inputs: cpu.Buffers) !void {
+    const n = try spec.outputLen();
+    const actual = try gpa.alloc(f32, n);
+    defer gpa.free(actual);
+    const want = try gpa.alloc(f64, n);
+    defer gpa.free(want);
+    var b = inputs;
+    b.out = actual;
+    try cpu.runCodegen(spec, b);
+    errdefer std.debug.print("multimodal fixture: {s}\n", .{name});
+    switch (spec) {
+        .conv_nd => |p| {
+            for (modality_convs) |f| {
+                if (!std.mem.eql(u8, f.name, name)) continue;
+                const l = try p.layout();
+                try std.testing.expectEqual(f.out, l.out_spatial);
+                try convOracle(p, f.out, b, want);
+                break;
+            } else return error.MissingFixture;
+        },
+        .fft => |p| try fftOracle(p, b.input, want),
+        .scatter_add => |p| {
+            // Exercise source-order edge accumulation (including exact
+            // non-associativity) with an independent, input-driven oracle.
+            const exact = try gpa.dupe(f32, b.input);
+            defer gpa.free(exact);
+            for (0..p.outer) |o| for (0..p.updates) |j| for (0..p.inner) |k| {
+                const edge = o * p.updates + j;
+                const src = edge * p.inner + k;
+                const raw: i32 = @bitCast(b.indices[if (p.shared_indices) edge else src]);
+                const dest = if (raw < 0) raw + @as(i32, @intCast(p.width)) else raw;
+                if (dest < 0 or dest >= p.width) continue;
+                exact[(o * p.width + @as(usize, @intCast(dest))) * p.inner + k] += b.rhs[src];
+            };
+            try expectBits(exact, actual);
+            return;
+        },
+        .loop_region => |p| {
+            for (want, b.input, 0..) |*v, seed, i| {
+                var carry = seed;
+                for (0..p.trips) |_| carry = @abs(-(carry * b.rhs[i] + b.rhs[p.width + i]));
+                v.* = carry;
+            }
+        },
+        .upsample_nd => |p| {
+            const l = try p.layout();
+            for (want, 0..) |*v, i| {
+                const q = coordinates(i % l.out_plane, l.output);
+                var result = fromInt(3 * (i / l.out_plane));
+                for (0..3) |d| {
+                    const x = fromInt(q[d]);
+                    const input = fromInt(l.input[d]);
+                    const output = fromInt(l.output[d]);
+                    const t = switch (p.attr.coordinate_mode) {
+                        .asymmetric => x * input / output,
+                        .half_pixel => (x + 0.5) * input / output - 0.5,
+                        .align_corners => if (output == 1) 0 else x * (input - 1) / (output - 1),
+                    };
+                    const clamped = std.math.clamp(t, 0, input - 1);
+                    const y = if (p.attr.kind == .upsample_linear) clamped else switch (p.attr.nearest_mode) {
+                        .floor => @floor(clamped),
+                        .ceil => @ceil(clamped),
+                        .round_prefer_floor => @ceil(clamped - 0.5),
+                        .round_prefer_ceil => @floor(clamped + 0.5),
+                    };
+                    result += fromInt(@as(u32, 1) << @as(u5, @intCast(d))) * y;
+                }
+                v.* = result;
+            }
+        },
+        else => unreachable,
+    }
+    for (want, actual, 0..) |w, v, i| {
+        if (@abs(w - v) > 1e-4 or !std.math.isFinite(v)) {
+            std.debug.print("multimodal word {d}: want {d}, got {d}\n", .{ i, w, v });
+            return error.NumericalMismatch;
+        }
+    }
+}
+
+test "multimodal CPU kernels match input-driven, DFT and analytic oracles" {
+    try modalityParitySuite(gpa, {}, runModalityOracle);
+}
+
+test "FFT plus inverse reconstruct covered samples with periodic Hann overlap-add" {
+    const p: metal.Fft = .{ .attr = .{ .fft_len = 32, .hop_length = 9, .window = .hann }, .batch = 2, .frames = 4 };
+    const l = comptime p.layout() catch unreachable;
+    var in: [l.input_len]f32 = undefined;
+    var spec: [l.output_len]f32 = undefined;
+    var got: [in.len]f32 = undefined;
+    for (&in, 0..) |*x, i| x.* = sample(i, 4) * 0.125;
+    try cpu.runCodegen(.{ .fft = p }, .{ .input = &in, .out = &spec });
+    var inverse = p;
+    inverse.attr.inverse = true;
+    try cpu.runCodegen(.{ .fft = inverse }, .{ .input = &spec, .out = &got });
+    for (got, in, 0..) |x, y, i| try std.testing.expectApproxEqAbs(if (i % l.signal_len == 0) 0 else y, x, 1e-4);
+}
+
+test "multimodal layout validation fails before launch and writes" {
+    const bad = [_]CodegenSpec{
+        .{ .conv_nd = .{ .attr = .{ .spatial_rank = 0 }, .in_c = 4, .out_c = 6, .input = @splat(1), .kernel = @splat(1) } },
+        .{ .conv_nd = .{ .attr = .{ .spatial_rank = 1, .groups = 3 }, .in_c = 4, .out_c = 6, .input = @splat(1), .kernel = @splat(1) } },
+        .{ .conv_nd = .{ .attr = .{ .spatial_rank = 1, .transposed = true, .output_padding = .{ 1, 0, 0 } }, .in_c = 4, .out_c = 6, .input = @splat(1), .kernel = @splat(1) } },
+        .{ .fft = .{ .attr = .{ .fft_len = 3 } } },
+        .{ .fft = .{ .attr = .{ .fft_len = 8 }, .signal_len = 17 } },
+        .{ .fft = .{ .attr = .{ .fft_len = 8 }, .frames = std.math.maxInt(u32) } },
+        .{ .scatter_add = .{ .width = std.math.maxInt(u32), .updates = 1 } },
+        .{ .loop_region = .{ .width = 1, .trips = 1, .step_count = 9 } },
+        .{ .upsample_nd = .{ .attr = .{ .kind = .reshape }, .spatial_rank = 2, .planes = 1, .input = @splat(1), .output = @splat(1) } },
+    };
+    for (bad) |p| {
+        var dst = [_]f32{37};
+        try std.testing.expectError(error.InvalidShape, metal.emitCodegen(gpa, p));
+        try std.testing.expectError(error.InvalidShape, spirv.emitCodegen(gpa, p));
+        try std.testing.expectError(error.InvalidShape, cpu.runCodegen(p, .{ .out = &dst }));
+        try std.testing.expectEqual(@as(f32, 37), dst[0]);
+    }
+}
+
+test "lower multimodal IR nodes and reject escaping loop carries" {
+    var graph = ir.Graph.init(gpa);
+    defer graph.deinit();
+    const s = ir.Shape.fromStatic(&.{4});
+    const x = try graph.addValue(.{ .id = 0, .dtype = .f32, .shape = s, .kind = .input });
+    const gain = try graph.addValue(.{ .id = 0, .dtype = .f32, .shape = s, .kind = .input });
+    const carry = try graph.addValue(.{ .id = 0, .dtype = .f32, .shape = s });
+    const body = try graph.addNode(.{ .binary = .mul }, &.{ x, gain }, carry);
+    const negated = try graph.addValue(.{ .id = 0, .dtype = .f32, .shape = s });
+    _ = try graph.addNode(.{ .unary = .neg }, &.{carry}, negated);
+    const y = try graph.addValue(.{ .id = 0, .dtype = .f32, .shape = s });
+    const loop = try graph.addNode(.{ .loop_region = .{ .body_start = body, .body_end = body + 2, .trips_sym = 0 } }, &.{ x, gain }, y);
+    const lowered = try metal.lowerMultimodal(&graph, loop, &.{3});
+    try std.testing.expectEqual(body, lowered.body.?.start);
+    try std.testing.expectEqual(gain, lowered.invariants[0]);
+    const initial = [_]f32{ 2, 4, 6, 8 };
+    const factors = [_]f32{ 4, 1, 0.5, 2 };
+    var out: [4]f32 = undefined;
+    try cpu.runCodegen(lowered.spec, .{ .input = &initial, .rhs = &factors, .out = &out });
+    try std.testing.expectEqualSlices(f32, &.{ -128, -4, -0.75, -64 }, &out);
+    try std.testing.expectError(error.InvalidShape, metal.lowerMultimodal(&graph, loop, &.{}));
+    try graph.graph_outputs.append(gpa, carry);
+    try std.testing.expectError(error.InvalidShape, metal.lowerMultimodal(&graph, loop, &.{3}));
+}
+
 fn allocCheck(a: std.mem.Allocator) !void {
     const spec: Spec = .{ .matvec_quant = .{ .k = 512, .n = 11, .codec_id = .gguf_q4_k, .epilogue = try pipelineEpilogue() } };
     const source = try metal.emit(a, spec);
@@ -1310,6 +1670,7 @@ fn freestandingCheck(spec: *const CodegenSpec, b: *const cpu.Buffers, storage: [
     const allocator = scratch.allocator();
     const source = metal.emitCodegen(allocator, spec.*) catch return 0;
     const words = spirv.emitCodegen(allocator, spec.*) catch return 0;
+    const ptx_source = @import("ptx.zig").emitCodegen(allocator, spec.*, .{ .sm_major = 8, .sm_minor = 0 }) catch return 0;
     cpu.runCodegen(spec.*, b.*) catch return 0;
-    return source.len + words.len;
+    return source.len + words.len + ptx_source.len;
 }

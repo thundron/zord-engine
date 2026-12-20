@@ -1,23 +1,57 @@
-//! Versioned ZordIR interchange. Binary v1 starts with `ZGRF\x01`, then four
-//! unsigned LEB128 counts (values, nodes, inputs, outputs). It stores unsigned
-//! fields as LEB128, signed byte fields and booleans as one byte, and f32 bits
-//! little-endian. Only active shape dimensions, inputs and epilogue ops are
-//! serialized. Union tags are zero-based declaration ordinals; payload fields
-//! are in declaration order. Changing the Core schema requires a wire version
-//! review. No Zig struct layout, padding, allocator or weight data goes on disk.
+//! Versioned ZordIR interchange. Binary starts with `ZGRF` and a version byte,
+//! then four unsigned LEB128 counts (values, nodes, inputs, outputs). It stores
+//! unsigned fields as LEB128, signed byte fields and booleans as one byte, and
+//! f32 bits little-endian. Only active shape dimensions, inputs and epilogues
+//! are serialized. Union tags are zero-based declaration ordinals; payload
+//! fields are in declaration order. V2 adds ConvND output padding, FFT window
+//! and hop, ScatterAdd shared indices, and Resize coordinate/rounding modes.
+//! Binary and JSON writers keep emitting v1 when all v2 fields are defaults.
+//! Changing Core declarations requires a wire version review. No Zig struct
+//! layout, padding, allocator or weight data goes on disk.
 const std = @import("std");
 const ir = @import("v2").ir;
 const Allocator = std.mem.Allocator;
 
 const signature = "ZGRF";
-const version: u8 = 1;
+const Version = enum(u8) { legacy = 1, extensions = 2 };
 const BinError = error{ TruncatedGraph, InvalidEncoding, InvalidGraph, UnsupportedVersion, TrailingData };
+
+// Keep the v1 omission rules in one place for both formats. These fields use
+// their IR defaults when absent in old descriptors.
+fn isV2Field(comptime T: type, comptime name: []const u8) bool {
+    const eq = std.mem.eql;
+    if (T == ir.ConvAttr) return eq(u8, name, "output_padding");
+    if (T == ir.FftAttr) return eq(u8, name, "window") or eq(u8, name, "hop_length");
+    if (T == @FieldType(ir.Op, "scatter_add")) return eq(u8, name, "shared_indices");
+    if (T == ir.ViewAttr) return eq(u8, name, "coordinate_mode") or eq(u8, name, "nearest_mode");
+    return false;
+}
+
+fn chooseVersion(graph: *const ir.Graph) Version {
+    for (graph.nodes.items) |node| switch (node.op) {
+        inline else => |payload| {
+            const T = @TypeOf(payload);
+            if (@typeInfo(T) == .@"struct") {
+                const info = @typeInfo(T).@"struct";
+                inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+                    if (comptime isV2Field(T, name)) {
+                        if (!std.meta.eql(@field(payload, name), attrs.defaultValue(Field).?)) return .extensions;
+                    }
+                }
+            }
+        },
+    };
+    return .legacy;
+}
 
 /// Stream directly to a writer; there is no intermediate graph or byte buffer.
 pub fn writeBinary(graph: *const ir.Graph, writer: *std.Io.Writer) !void {
-    try validate(graph);
+    const version = chooseVersion(graph);
+    // Legacy tooling can still write an unbound topology stub. Readers and
+    // all extended descriptors require every published output to be bound.
+    try validate(graph, version == .legacy);
     try writer.writeAll(signature);
-    try writer.writeByte(version);
+    try writer.writeByte(@backingInt(version));
     try put(writer, graph.values.items.len);
     try put(writer, graph.nodes.items.len);
     try put(writer, graph.graph_inputs.items.len);
@@ -34,7 +68,10 @@ pub fn writeBinary(graph: *const ir.Graph, writer: *std.Io.Writer) !void {
     }
     for (graph.nodes.items) |node| {
         try put(writer, node.id);
-        try put(writer, node.op);
+        switch (version) {
+            .legacy => try put(writer, convert(WireType(ir.Op, .legacy_binary), node.op)),
+            .extensions => try put(writer, node.op),
+        }
         try put(writer, node.output);
         try putList(writer, node.inputSlice());
         try putList(writer, node.epilogue.slice());
@@ -55,7 +92,7 @@ pub fn encodeBinary(allocator: Allocator, graph: *const ir.Graph) ![]u8 {
 pub fn decodeBinary(allocator: Allocator, bytes: []const u8) !ir.Graph {
     var reader: Reader = .{ .rest = bytes };
     if (!std.mem.eql(u8, try reader.take(signature.len), signature)) return error.InvalidEncoding;
-    if ((try reader.byte()) != version) return error.UnsupportedVersion;
+    const version = std.enums.fromInt(Version, try reader.byte()) orelse return error.UnsupportedVersion;
     const nv = try reader.get(usize);
     const nn = try reader.get(usize);
     const ni = try reader.get(usize);
@@ -89,7 +126,10 @@ pub fn decodeBinary(allocator: Allocator, bytes: []const u8) !ir.Graph {
     for (0..nn) |_| {
         var node: ir.Node = .{
             .id = try reader.get(ir.NodeId),
-            .op = try reader.get(ir.Op),
+            .op = switch (version) {
+                .legacy => convert(ir.Op, try reader.get(WireType(ir.Op, .legacy_binary))),
+                .extensions => try reader.get(ir.Op),
+            },
             .output = try reader.get(ir.ValueId),
         };
         node.input_count = try reader.list(ir.ValueId, &node.inputs);
@@ -99,7 +139,7 @@ pub fn decodeBinary(allocator: Allocator, bytes: []const u8) !ir.Graph {
     for (0..ni) |_| graph.graph_inputs.appendAssumeCapacity(try reader.get(ir.ValueId));
     for (0..no) |_| graph.graph_outputs.appendAssumeCapacity(try reader.get(ir.ValueId));
     if (reader.rest.len != 0) return error.TrailingData;
-    try validate(&graph);
+    try validate(&graph, false);
     return graph;
 }
 
@@ -210,21 +250,53 @@ const Reader = struct {
     }
 };
 
-fn validate(graph: *const ir.Graph) error{InvalidGraph}!void {
-    for (graph.values.items) |value| if (value.shape.rank > ir.max_rank) return error.InvalidGraph;
-    for (graph.nodes.items) |node| {
-        if (node.input_count > ir.max_inputs or node.epilogue.len > ir.max_epilogue_ops) return error.InvalidGraph;
+const no_definition = std.math.maxInt(usize);
+
+fn isDefined(graph: *const ir.Graph, definitions: []const usize, id: ir.ValueId, before: usize) bool {
+    if (id >= definitions.len) return false;
+    const definition = definitions[id];
+    if (definition != no_definition) return definition < before;
+    return switch (graph.values.items[id].kind) {
+        .weight, .constant, .state => true,
+        else => false,
+    };
+}
+
+// Validate the ordered SSA descriptor, not any particular backend's arities
+// or execution constraints. Loop payloads are preserved without interpreting
+// their bounds here. Values without producers may be external bindings.
+fn validate(graph: *const ir.Graph, allow_unbound_outputs: bool) error{ InvalidGraph, OutOfMemory }!void {
+    const definitions = try graph.allocator.alloc(usize, graph.values.items.len);
+    defer graph.allocator.free(definitions);
+    @memset(definitions, no_definition);
+    for (graph.values.items, 0..) |value, id| {
+        if (value.id != id or value.id == ir.invalid_id or value.shape.rank > ir.max_rank) return error.InvalidGraph;
+    }
+    for (graph.graph_inputs.items) |id| {
+        if (id >= definitions.len or definitions[id] != no_definition) return error.InvalidGraph;
+        definitions[id] = 0;
+    }
+    for (graph.nodes.items, 0..) |node, id| {
+        if (node.id != id or node.id == ir.invalid_id or node.input_count > ir.max_inputs or node.epilogue.len > ir.max_epilogue_ops)
+            return error.InvalidGraph;
+        if (node.output >= definitions.len or definitions[node.output] != no_definition) return error.InvalidGraph;
+        definitions[node.output] = id + 1;
+    }
+    for (graph.nodes.items, 1..) |node, before| {
+        for (node.inputSlice()) |id| if (!isDefined(graph, definitions, id, before)) return error.InvalidGraph;
         for (node.epilogue.slice()) |ep| switch (ep) {
             .add_bias, .mul_scale, .add_residual => |id| {
-                if (id >= graph.values.items.len or id == node.output) return error.InvalidGraph;
+                if (!isDefined(graph, definitions, id, before)) return error.InvalidGraph;
             },
             else => {},
         };
     }
-    graph.validate() catch return error.InvalidGraph;
+    for (graph.graph_outputs.items) |id| {
+        if (id >= definitions.len or (!allow_unbound_outputs and !isDefined(graph, definitions, id, graph.nodes.items.len + 1))) return error.InvalidGraph;
+    }
 }
 
-// JSON v1 uses named operation tags, arrays for variable-length fields, and
+// JSON uses named operation tags, arrays for variable-length fields, and
 // decimal strings for >53-bit integers. Finite floats are JSON numbers; other
 // IEEE 754 values are strings such as "bits:7fc00000" to preserve payloads.
 const JsonValue = struct {
@@ -237,17 +309,22 @@ const JsonValue = struct {
     storage_bytes: u64 = 0,
     storage_shard: u32 = 0,
 };
-const JsonNode = struct {
-    id: ir.NodeId,
-    op: JsonType(ir.Op),
-    inputs: []const ir.ValueId,
-    output: ir.ValueId,
-    epilogue: []const JsonType(ir.EpilogueOp) = &.{},
-};
+const JsonEpilogueOp = WireType(ir.EpilogueOp, .json);
+
+fn JsonNode(comptime version: Version) type {
+    return struct {
+        id: ir.NodeId,
+        op: WireType(ir.Op, if (version == .legacy) .legacy_json else .json),
+        inputs: []const ir.ValueId,
+        output: ir.ValueId,
+        epilogue: []const JsonEpilogueOp = &.{},
+    };
+}
+
 const JsonGraph = struct {
     version: u8,
     values: []const JsonValue,
-    nodes: []const JsonNode,
+    nodes: []const JsonNode(.extensions),
     inputs: []const ir.ValueId,
     outputs: []const ir.ValueId,
 };
@@ -281,17 +358,31 @@ const ExactFloat = struct {
     }
 };
 
-fn JsonType(comptime T: type) type {
+const WireMode = enum { legacy_binary, legacy_json, json };
+
+fn WireType(comptime T: type, comptime mode: WireMode) type {
     return switch (@typeInfo(T)) {
-        .float => ExactFloat,
+        .float => if (mode == .legacy_binary) T else ExactFloat,
         .@"struct" => |s| blk: {
+            var names: [s.field_names.len][]const u8 = undefined;
             var types: [s.field_names.len]type = undefined;
-            for (s.field_types, &types) |Field, *dest| dest.* = JsonType(Field);
-            break :blk @Struct(.auto, null, s.field_names, &types, &@splat(.{}));
+            var attrs: [s.field_names.len]std.builtin.Type.Struct.FieldAttributes = @splat(.{});
+            var len = 0;
+            for (s.field_names, s.field_types, s.field_attrs) |name, Field, field_attrs| {
+                const extension = isV2Field(T, name);
+                if (extension and mode != .json) continue;
+                names[len] = name;
+                types[len] = WireType(Field, mode);
+                // JSON v1 is a subset of v2. Only the extension fields may
+                // be absent; existing required fields remain required.
+                if (extension) attrs[len] = field_attrs;
+                len += 1;
+            }
+            break :blk @Struct(.auto, null, names[0..len], types[0..len], attrs[0..len]);
         },
         .@"union" => |u| blk: {
             var types: [u.field_names.len]type = undefined;
-            for (u.field_types, &types) |Field, *dest| dest.* = JsonType(Field);
+            for (u.field_types, &types) |Field, *dest| dest.* = WireType(Field, mode);
             break :blk @Union(.auto, u.tag_type, u.field_names, &types, &@splat(.{}));
         },
         else => T,
@@ -304,9 +395,12 @@ fn convert(comptime Dest: type, src: anytype) Dest {
     if (Dest == ExactFloat) return .{ .value = src };
     if (Src == ExactFloat) return src.value;
     return switch (@typeInfo(Src)) {
-        .@"struct" => |s| blk: {
+        .@"struct" => blk: {
             var dest: Dest = undefined;
-            inline for (s.field_names) |name| @field(dest, name) = convert(@FieldType(Dest, name), @field(src, name));
+            const info = @typeInfo(Dest).@"struct";
+            inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+                @field(dest, name) = if (@hasField(Src, name)) convert(Field, @field(src, name)) else attrs.defaultValue(Field).?;
+            }
             break :blk dest;
         },
         .@"union" => switch (src) {
@@ -317,14 +411,15 @@ fn convert(comptime Dest: type, src: anytype) Dest {
 }
 
 pub fn writeJson(graph: *const ir.Graph, writer: *std.Io.Writer) !void {
-    try validate(graph);
+    try validate(graph, false);
     var json: std.json.Stringify = .{ .writer = writer, .options = .{
         .emit_nonportable_numbers_as_strings = true,
         .emit_strings_as_arrays = true,
     } };
     try json.beginObject();
+    const version = chooseVersion(graph);
     try json.objectField("version");
-    try json.write(version);
+    try json.write(@backingInt(version));
     try json.objectField("values");
     try json.beginArray();
     for (graph.values.items) |*value| try json.write(JsonValue{
@@ -341,15 +436,17 @@ pub fn writeJson(graph: *const ir.Graph, writer: *std.Io.Writer) !void {
     try json.objectField("nodes");
     try json.beginArray();
     for (graph.nodes.items) |*node| {
-        var epilogue: [ir.max_epilogue_ops]JsonType(ir.EpilogueOp) = undefined;
-        for (node.epilogue.slice(), epilogue[0..node.epilogue.len]) |op, *out| out.* = convert(JsonType(ir.EpilogueOp), op);
-        try json.write(JsonNode{
-            .id = node.id,
-            .op = convert(JsonType(ir.Op), node.op),
-            .inputs = node.inputSlice(),
-            .output = node.output,
-            .epilogue = epilogue[0..node.epilogue.len],
-        });
+        var epilogue: [ir.max_epilogue_ops]JsonEpilogueOp = undefined;
+        for (node.epilogue.slice(), epilogue[0..node.epilogue.len]) |op, *out| out.* = convert(JsonEpilogueOp, op);
+        switch (version) {
+            inline else => |v| try json.write(JsonNode(v){
+                .id = node.id,
+                .op = convert(@FieldType(JsonNode(v), "op"), node.op),
+                .inputs = node.inputSlice(),
+                .output = node.output,
+                .epilogue = epilogue[0..node.epilogue.len],
+            }),
+        }
     }
     try json.endArray();
     try json.objectField("inputs");
@@ -370,7 +467,7 @@ pub fn decodeJson(allocator: Allocator, bytes: []const u8) !ir.Graph {
     const parsed = try std.json.parseFromSlice(JsonGraph, allocator, bytes, .{});
     defer parsed.deinit();
     const data = parsed.value;
-    if (data.version != version) return error.UnsupportedVersion;
+    const version = std.enums.fromInt(Version, data.version) orelse return error.UnsupportedVersion;
     var graph = ir.Graph.init(allocator);
     errdefer graph.deinit();
     try graph.values.ensureTotalCapacityPrecise(allocator, data.values.len);
@@ -404,6 +501,7 @@ pub fn decodeJson(allocator: Allocator, bytes: []const u8) !ir.Graph {
     }
     try graph.graph_inputs.appendSlice(allocator, data.inputs);
     try graph.graph_outputs.appendSlice(allocator, data.outputs);
-    try validate(&graph);
+    if (version == .legacy and chooseVersion(&graph) != .legacy) return error.InvalidGraph;
+    try validate(&graph, false);
     return graph;
 }

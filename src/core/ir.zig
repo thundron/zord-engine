@@ -182,6 +182,7 @@ pub const ConvAttr = struct {
     dilations: [3]u32 = .{ 1, 1, 1 },
     groups: u32 = 1,
     transposed: bool = false,
+    output_padding: [3]u32 = @splat(0), // ConvTranspose tail extension
 };
 
 pub const SdpaAttr = struct {
@@ -211,9 +212,22 @@ pub const ScanAttr = struct {
 };
 
 pub const FftAttr = struct {
+    pub const max_len = 4096;
+
+    /// Radix-2 transforms, plus short odd-radix joins of radix-2 blocks.
+    /// A mixed decomposition requires at least a four-point radix-2 block.
+    pub fn supportsLength(n: u32) bool {
+        if (n == 0 or n > max_len) return false;
+        return std.math.isPowerOfTwo(n) or (n % 4 == 0 and (n >> @as(u5, @intCast(@ctz(n)))) <= 25);
+    }
+
     inverse: bool = false,
+    /// Real time-domain signal in either direction; a real transform stores
+    /// only the non-negative frequencies, with interleaved complex pairs.
     real_input: bool = true,
     fft_len: u32 = 0,
+    hop_length: u32 = 0, // default = fft_len
+    window: enum(u8) { none, hann } = .none, // periodic Hann
 };
 
 pub const ViewAttr = struct {
@@ -221,6 +235,8 @@ pub const ViewAttr = struct {
     perm: [max_rank]u8 = .{ 0, 1, 2, 3, 4, 5 },
     axis: i8 = 0,
     scale_factor: u16 = 1,
+    coordinate_mode: enum(u8) { asymmetric, half_pixel, align_corners } = .asymmetric,
+    nearest_mode: enum(u8) { floor, ceil, round_prefer_floor, round_prefer_ceil } = .floor,
 };
 
 /// The 22 core universal ZordIR operations.
@@ -244,7 +260,7 @@ pub const Op = union(enum) {
 
     // 4. Indexing & Sparse Dynamics (4)
     gather: struct { axis: i8 = 0 },
-    scatter_add: struct { axis: i8 = 0 },
+    scatter_add: struct { axis: i8 = 0, shared_indices: bool = false },
     topk: TopKAttr,
     pad_slice_reshape: ViewAttr,
 
@@ -259,6 +275,9 @@ pub const Op = union(enum) {
     // 7. Control & Persistent State (4)
     state_read: struct { slot_id: u32 },
     state_write: struct { slot_id: u32 },
+    /// Body bounds are half-open. The elementwise subset's body precedes the
+    /// region, starts with input 0 as the initial carry, and each step uses
+    /// the prior result as its first input. Extra inputs are invariant captures.
     loop_region: struct { body_start: NodeId, body_end: NodeId, trips_sym: u16 },
     barrier_sync: struct { scope: enum(u8) { workgroup, device, multi_device } = .device },
 };

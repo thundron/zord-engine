@@ -620,6 +620,8 @@ pub const Lowered = struct {
         return &self.graph;
     }
 
+    /// Compile-time-only operands may have no IR value; their original
+    /// declarations remain available on `model.graph`.
     pub fn valueId(self: Lowered, name: []const u8) ?ir.ValueId {
         if (name.len == 0) return null;
         for (self.values, 0..) |v, i| if (eq(v.name, name)) return @intCast(i);
@@ -639,6 +641,7 @@ pub fn lowerWithOptions(allocator: Allocator, bytes: []const u8, options: Option
     var b: Builder = .{ .a = arena.allocator(), .graph = ir.Graph.init(allocator), .model = &model };
     errdefer b.graph.deinit();
     try b.build(options);
+    try b.removeFoldedOperands();
     try b.graph.validate();
     return .{
         .model = model,
@@ -683,6 +686,7 @@ const Builder = struct {
     named_symbols: std.StringHashMapUnmanaged(u16) = .empty,
     static_symbols: std.StringHashMapUnmanaged(u64) = .empty,
     extensions: std.ArrayList(Extension) = .empty,
+    folded_operands: std.AutoHashMapUnmanaged(ir.ValueId, void) = .empty,
     has_non_core_types: bool = false,
 
     fn intern(self: *Builder, name: []const u8) !ir.Dim {
@@ -837,6 +841,60 @@ const Builder = struct {
         return self.values.items[id].tensor;
     }
 
+    fn foldOperand(self: *Builder, node: Node, slot: usize) !Tensor {
+        const id = try self.required(node, slot);
+        const t = self.values.items[id].tensor orelse return error.UnsupportedDynamicParameter;
+        // Since IR v4, a graph input sharing an initializer may be overridden.
+        if (self.model.ir_version >= 4) {
+            for (self.model.graph.inputs) |input| if (eq(input.name, node.inputs[slot])) return error.UnsupportedDynamicParameter;
+        }
+        try self.folded_operands.put(self.a, id, {});
+        return t;
+    }
+
+    fn removeFoldedOperands(self: *Builder) !void {
+        if (self.folded_operands.count() == 0) return;
+        // A folded literal may still be a graph output or used by another IR
+        // instruction. Preserve it in those cases, including epilogue uses.
+        for (self.graph.graph_inputs.items) |id| _ = self.folded_operands.remove(id);
+        for (self.graph.graph_outputs.items) |id| _ = self.folded_operands.remove(id);
+        for (self.graph.nodes.items) |*node| {
+            for (node.inputSlice()) |id| _ = self.folded_operands.remove(id);
+            for (node.epilogue.slice()) |op| switch (op) {
+                .add_bias, .add_residual, .mul_scale => |id| _ = self.folded_operands.remove(id),
+                else => {},
+            };
+        }
+        if (self.folded_operands.count() == 0) return;
+        const remap = try self.a.alloc(ir.ValueId, self.values.items.len);
+        var len: usize = 0;
+        self.has_non_core_types = false;
+        for (self.graph.values.items, self.values.items, 0..) |descriptor, binding, i| {
+            if (self.folded_operands.contains(@intCast(i))) {
+                remap[i] = ir.invalid_id;
+                continue;
+            }
+            remap[i] = @intCast(len);
+            self.values.items[len] = binding;
+            self.graph.values.items[len] = descriptor;
+            self.graph.values.items[len].id = remap[i];
+            self.has_non_core_types = self.has_non_core_types or binding.elem_type.core() == null;
+            len += 1;
+        }
+        self.values.items.len = len;
+        self.graph.values.items.len = len;
+        for (self.graph.graph_inputs.items) |*id| id.* = remap[id.*];
+        for (self.graph.graph_outputs.items) |*id| id.* = remap[id.*];
+        for (self.graph.nodes.items) |*node| {
+            node.output = remap[node.output];
+            for (node.inputs[0..node.input_count]) |*id| id.* = remap[id.*];
+            for (node.epilogue.ops[0..node.epilogue.len]) |*op| switch (op.*) {
+                .add_bias, .add_residual, .mul_scale => |*id| id.* = remap[id.*],
+                else => {},
+            };
+        }
+    }
+
     fn bindInputShapes(self: *Builder, options: Options) !void {
         for (options.input_shapes, 0..) |spec, k| {
             for (options.input_shapes[0..k]) |earlier| if (eq(earlier.name, spec.name)) return error.DuplicateInputShape;
@@ -951,6 +1009,9 @@ const Builder = struct {
         if (eq(op, "MaxPool") and standardDomain(n.domain)) return self.pool(source, .max);
         if (eq(op, "LayerNormalization") and standardDomain(n.domain)) return self.layerNorm(source);
         if (eq(op, "BatchNormalization") and standardDomain(n.domain)) return self.batchNorm(source);
+        // An arbitrary ONNX Loop body and condition do not describe the
+        // core's fixed, counted elementwise loop region.
+        if (eq(op, "Loop") and standardDomain(n.domain)) return error.UnsupportedOperator;
         if (n.outputs.len != 1) return error.UnsupportedOutputArity;
         const name = n.outputs[0];
         if (!standardDomain(n.domain)) {
@@ -959,7 +1020,12 @@ const Builder = struct {
             return error.UnsupportedOperator;
         }
         if (eq(op, "Constant")) return self.constant(n);
-        if (eq(op, "Conv") or eq(op, "ConvInteger")) return self.convolution(source, eq(op, "ConvInteger"));
+        if (eq(op, "Conv") or eq(op, "ConvInteger") or eq(op, "ConvTranspose")) {
+            return self.convolution(source, eq(op, "ConvInteger"), eq(op, "ConvTranspose"));
+        }
+        if (eq(op, "GroupNormalization")) return self.groupNorm(n);
+        if (eq(op, "ScatterElements")) return self.scatterElements(n);
+        if (eq(op, "STFT")) return self.stft(n);
         if (eq(op, "MatMul") or eq(op, "Gemm") or eq(op, "MatMulInteger")) return self.lowerMatMul(source, eq(op, "Gemm"), eq(op, "MatMulInteger"));
         if (eq(op, "AveragePool")) return self.pool(source, .average);
         if (eq(op, "GlobalAveragePool")) return self.pool(source, .global_average);
@@ -1083,22 +1149,23 @@ const Builder = struct {
         _ = try self.addTensor(name, .{ .dims = try self.a.dupe(u64, dims), .elem_type = .int64, .raw_data = raw, .proto = &.{} }, .constant);
     }
 
-    fn convolution(self: *Builder, source: usize, integer: bool) !void {
+    fn convolution(self: *Builder, source: usize, integer: bool, transposed: bool) !void {
         const n = self.model.graph.nodes[source];
+        if (n.inputs.len < 2 or n.inputs.len > @as(usize, if (integer) 4 else 3)) return error.UnsupportedInputArity;
+        try onlyAttrs(n, if (transposed)
+            &.{ "kernel_shape", "strides", "dilations", "pads", "auto_pad", "group", "output_padding", "output_shape" }
+        else
+            &.{ "kernel_shape", "strides", "dilations", "pads", "auto_pad", "group" });
         const x = try self.required(n, 0);
         const w = try self.required(n, 1);
         const xi = self.desc(x);
         const wi = self.desc(w);
-        const win = try window(self, n, xi.shape, wi.shape, false);
+        const win = try window(self, n, xi.shape, wi.shape, false, transposed);
         const ty: Info = .{ .dtype = if (integer) .int32 else xi.dtype, .shape = win.shape };
-        if (win.needs_extension) {
-            _ = try self.extended(source, 0, ty, .{ .conv_nd = win.conv });
-            return;
-        }
         if (integer) {
             const x_zero = self.operand(n, 2);
             const w_zero = self.operand(n, 3);
-            if (!self.canCenter(x, x_zero, null) or !self.canCenter(w, w_zero, 0)) {
+            if (win.needs_extension or !self.canCenter(x, x_zero, null) or !self.canCenter(w, w_zero, 0)) {
                 _ = try self.extended(source, 0, ty, .{ .conv_nd = win.conv });
                 return;
             }
@@ -1108,12 +1175,17 @@ const Builder = struct {
             return;
         }
         if (xi.dtype != wi.dtype) return error.ElementTypeMismatch;
+        if (!isF32Computable(xi.dtype) and xi.dtype != .double) return error.UnsupportedElementType;
         const bias = self.operand(n, 2);
         if (bias) |v| {
             const bi = self.desc(v);
             if (bi.dtype != xi.dtype) return error.ElementTypeMismatch;
             if (bi.shape.rank != 1) return error.ShapeMismatch;
             try sameDim(bi.shape.dims[0], ty.shape.dims[1]);
+        }
+        if (win.needs_extension or !isF32Computable(xi.dtype)) {
+            _ = try self.extended(source, 0, ty, .{ .conv_nd = win.conv });
+            return;
         }
         _ = try self.emit(n.outputs[0], ty, .{ .conv_nd = win.conv }, &.{ x, w });
         if (bias) |v| try self.graph.nodes.items[self.graph.nodes.items.len - 1].epilogue.append(.{ .add_bias = v });
@@ -1246,7 +1318,7 @@ const Builder = struct {
             return;
         }
         if (n.outputs.len > 2) return error.UnsupportedOutputArity;
-        const win = try window(self, n, xi.shape, null, try iattr(n, "ceil_mode", 0) != 0);
+        const win = try window(self, n, xi.shape, null, try iattr(n, "ceil_mode", 0) != 0, false);
         const has_indices = n.outputs.len == 2 and n.outputs[1].len != 0;
         if (!has_indices and try self.staticPool(n.outputs[0], x, xi, win, kind == .max)) return;
         _ = try self.extended(source, 0, .{ .dtype = xi.dtype, .shape = win.shape }, extension_marker);
@@ -1419,15 +1491,22 @@ const Builder = struct {
 
     fn layerNorm(self: *Builder, source: usize) !void {
         const n = self.model.graph.nodes[source];
+        if (n.inputs.len < 2 or n.inputs.len > 3) return error.UnsupportedInputArity;
         if (n.outputs.len > 3) return error.UnsupportedOutputArity;
+        try onlyAttrs(n, &.{ "axis", "stash_type", "epsilon" });
         const input = try self.required(n, 0);
         const ty = self.desc(input);
         const scale = try self.required(n, 1);
         const bias = self.operand(n, 2);
         const axis = try axisIndex(try iattr(n, "axis", -1), ty.shape.rank);
         const stash = try elemType(try iattr(n, "stash_type", 1));
+        const epsilon = try normEpsilon(n);
+        if (self.desc(scale).dtype != ty.dtype) return error.ElementTypeMismatch;
         try checkUnidirectionalBroadcast(self.desc(scale).shape, ty.shape);
-        if (bias) |b| try checkUnidirectionalBroadcast(self.desc(b).shape, ty.shape);
+        if (bias) |b| {
+            if (self.desc(b).dtype != ty.dtype) return error.ElementTypeMismatch;
+            try checkUnidirectionalBroadcast(self.desc(b).shape, ty.shape);
+        }
         var stat: Info = .{ .dtype = stash, .shape = ty.shape };
         for (stat.shape.dims[axis..stat.shape.rank]) |*d| d.* = .{ .static = 1 };
         const count = try mulDims(self, ty.shape.dims[axis..ty.shape.rank]);
@@ -1438,22 +1517,72 @@ const Builder = struct {
             };
             return;
         }
+        const mean_name = if (n.outputs.len >= 2) n.outputs[1] else "";
+        const invstd_name = if (n.outputs.len == 3) n.outputs[2] else "";
+        const normalized = try self.normalize(input, axis, count.static, epsilon, mean_name, invstd_name);
+        const scaled = try self.binary(if (bias == null) n.outputs[0] else "", normalized, scale, .mul);
+        if (bias) |b| _ = try self.binary(n.outputs[0], scaled, b, .add);
+    }
+
+    fn normalize(self: *Builder, input: ir.ValueId, axis: usize, count: u64, epsilon: f32, mean_name: []const u8, invstd_name: []const u8) !ir.ValueId {
+        const ty = self.desc(input);
         const x = try self.toF32(input);
-        const count_value = try self.f32Scalar(@floatFromInt(count.static));
+        const count_value = try self.f32Scalar(@floatFromInt(count));
         var sum = x;
         for (axis..ty.shape.rank) |ax| sum = try self.reduce(sum, ax, false);
-        const mean = try self.binary(if (n.outputs.len >= 2) n.outputs[1] else "", sum, count_value, .div);
+        const mean = try self.binary(mean_name, sum, count_value, .div);
         const delta = try self.binary("", x, mean, .sub);
         var squares = try self.binary("", delta, delta, .mul);
         for (axis..ty.shape.rank) |ax| squares = try self.reduce(squares, ax, false);
         const variance = try self.binary("", squares, count_value, .div);
-        const eps = try self.f32Scalar(try fattr(n, "epsilon", 0.00001));
-        const adjusted = try self.binary("", variance, eps, .add);
-        const invstd = try self.emit(if (n.outputs.len == 3) n.outputs[2] else "", stat, .{ .unary = .rsqrt }, &.{adjusted});
-        var normalized = try self.binary("", delta, invstd, .mul);
-        if (ty.dtype != .float) normalized = try self.emit("", ty, .{ .unary = .cast }, &.{normalized});
-        const scaled = try self.binary(if (bias == null) n.outputs[0] else "", normalized, scale, .mul);
-        if (bias) |b| _ = try self.binary(n.outputs[0], scaled, b, .add);
+        const adjusted = try self.binary("", variance, try self.f32Scalar(epsilon), .add);
+        const invstd = try self.emit(invstd_name, self.desc(adjusted), .{ .unary = .rsqrt }, &.{adjusted});
+        const normalized = try self.binary("", delta, invstd, .mul);
+        return self.castValue(normalized, ty.dtype);
+    }
+
+    fn groupNorm(self: *Builder, n: Node) !void {
+        if (n.inputs.len != 3) return error.UnsupportedInputArity;
+        const opset = self.model.opset(n.domain) orelse 21;
+        if (opset < 18) return error.UnsupportedOpset;
+        const per_group = opset < 21;
+        try onlyAttrs(n, if (per_group) &.{ "num_groups", "epsilon" } else &.{ "num_groups", "epsilon", "stash_type" });
+        const x = try self.required(n, 0);
+        const ty = self.desc(x);
+        if (ty.shape.rank < 2) return error.ShapeMismatch;
+        // Opset 18 has no stash type (its statistics use input precision).
+        if (!isF32Computable(ty.dtype) or (per_group and ty.dtype != .float) or try iattr(n, "stash_type", 1) != 1) return error.UnsupportedNormalizationPrecision;
+        const groups = try positiveU32(try iattr(n, "num_groups", 0));
+        const c = ty.shape.dims[1];
+        if (c != .static) return error.UnsupportedDynamicParameter;
+        if (c.static == 0 or c.static % groups != 0) return error.ShapeMismatch;
+        var scale = try self.required(n, 1);
+        var bias = try self.required(n, 2);
+        for ([_]ir.ValueId{ scale, bias }) |p| {
+            const pi = self.desc(p);
+            if (pi.dtype != ty.dtype) return error.ElementTypeMismatch;
+            if (pi.shape.rank != 1) return error.ShapeMismatch;
+            try sameDim(pi.shape.dims[0], .{ .static = if (per_group) groups else c.static });
+        }
+        const spatial = try mulDims(self, ty.shape.dims[2..ty.shape.rank]);
+        if (spatial != .static or spatial.static == 0) return error.UnsupportedNormalizationShape;
+        const elements = try std.math.mul(u64, spatial.static, c.static / groups);
+        var grouped: ir.Shape = .{ .rank = 3 };
+        grouped.dims[0] = ty.shape.dims[0];
+        grouped.dims[1] = .{ .static = groups };
+        grouped.dims[2] = .{ .static = elements };
+        const split = try self.emit("", .{ .dtype = ty.dtype, .shape = grouped }, reshape_op, &.{x});
+        var normalized = try self.normalize(split, 2, elements, try normEpsilon(n), "", "");
+        if (!per_group) normalized = try self.emit("", ty, reshape_op, &.{normalized});
+        const rank = self.desc(normalized).shape.rank;
+        // Canonicalize the static channel/group extent in the affine views.
+        var affine: ir.Shape = .{ .rank = rank };
+        affine.dims[1] = .{ .static = if (per_group) groups else c.static };
+        scale = try self.emit("", .{ .dtype = ty.dtype, .shape = affine }, reshape_op, &.{scale});
+        bias = try self.emit("", .{ .dtype = ty.dtype, .shape = affine }, reshape_op, &.{bias});
+        const scaled = try self.binary("", normalized, scale, .mul);
+        const shifted = try self.binary(if (per_group) "" else n.outputs[0], scaled, bias, .add);
+        if (per_group) _ = try self.emit(n.outputs[0], ty, reshape_op, &.{shifted});
     }
 
     fn dynamicQuantize(self: *Builder, source: usize) !void {
@@ -1499,7 +1628,7 @@ const Builder = struct {
         const b = self.desc(try self.required(n, 3));
         const dtype = self.desc(try self.required(n, 7)).dtype;
         if (conv) {
-            const win = try window(self, n, a.shape, b.shape, false);
+            const win = try window(self, n, a.shape, b.shape, false, false);
             _ = try self.extended(source, 0, .{ .dtype = dtype, .shape = win.shape }, .{ .conv_nd = win.conv });
         } else {
             const out = try matmulShape(self, a.shape, b.shape);
@@ -1519,6 +1648,120 @@ const Builder = struct {
         for (ids.shape.slice()) |d| try pushDim(&out, d);
         for (data.shape.dims[axis + 1 .. data.shape.rank]) |d| try pushDim(&out, d);
         _ = try self.emit(n.outputs[0], .{ .dtype = data.dtype, .shape = out }, .{ .gather = .{ .axis = @intCast(axis) } }, &.{ x, indices });
+    }
+
+    fn scatterElements(self: *Builder, n: Node) !void {
+        if (n.inputs.len != 3) return error.UnsupportedInputArity;
+        try onlyAttrs(n, &.{ "axis", "reduction" });
+        if (!eq(try sattr(n, "reduction", "none"), "add")) return error.UnsupportedScatterReduction;
+        if ((self.model.opset(n.domain) orelse 16) < 16) return error.UnsupportedOpset;
+        const x = try self.required(n, 0);
+        var indices = try self.required(n, 1);
+        const updates = try self.required(n, 2);
+        const data = self.desc(x);
+        const idx = self.desc(indices);
+        const upd = self.desc(updates);
+        if (data.dtype != upd.dtype) return error.ElementTypeMismatch;
+        if (data.dtype != .float) return error.UnsupportedElementType;
+        const axis = try axisIndex(try iattr(n, "axis", 0), data.shape.rank);
+        if (idx.shape.rank != data.shape.rank or upd.shape.rank != data.shape.rank) return error.ShapeMismatch;
+        for (0..data.shape.rank) |i| {
+            if (!idx.shape.dims[i].eql(upd.shape.dims[i])) return error.ShapeMismatch;
+            // Core scatter addresses rectangular updates with unchanged dense
+            // non-axis dimensions. ONNX also allows smaller non-axis extents.
+            if (i != axis and !idx.shape.dims[i].eql(data.shape.dims[i])) return error.UnsupportedScatterShape;
+        }
+        const width = data.shape.dims[axis];
+        if (width == .static and width.static > std.math.maxInt(i32)) return error.UnsupportedScatterShape;
+        for (data.shape.slice(), idx.shape.slice()) |base, update| {
+            if ((base == .static and base.static == 0) or (update == .static and update.static == 0)) return error.UnsupportedScatterShape;
+        }
+        switch (idx.dtype) {
+            .int32 => {},
+            .int64 => {
+                // No lossy casts of runtime indices. Convert only a literal
+                // whose every value is representable, including negatives.
+                const t = try self.foldOperand(n, 1);
+                const count = try t.elementCount();
+                if (count > 1 << 20) return error.ParameterLimitExceeded;
+                const raw = try self.a.alloc(u8, @intCast(count * 4));
+                var it = try t.typedData();
+                for (0..@intCast(count)) |i| {
+                    const value: i64 = if (t.raw_data != null) try t.integer(i) else @bitCast((try it.next()) orelse return error.TruncatedTensorData);
+                    if (width == .static and (value < -@as(i64, @intCast(width.static)) or value >= @as(i64, @intCast(width.static)))) return error.InvalidScatterIndex;
+                    std.mem.writeInt(i32, raw[4 * i ..][0..4], std.math.cast(i32, value) orelse return error.InvalidScatterIndex, .little);
+                }
+                if (t.raw_data == null and try it.next() != null) return error.InvalidTensorDataLength;
+                indices = try self.addTensor("", .{ .dims = t.dims, .elem_type = .int32, .raw_data = raw, .proto = &.{} }, .constant);
+            },
+            else => return error.ElementTypeMismatch,
+        }
+        // IR input order follows ONNX: base, indices, updates.
+        _ = try self.emit(n.outputs[0], data, .{ .scatter_add = .{ .axis = @intCast(axis), .shared_indices = false } }, &.{ x, indices, updates });
+    }
+
+    fn scalarLength(self: *Builder, n: Node, slot: usize) !u32 {
+        const t = try self.foldOperand(n, slot);
+        if (t.dims.len != 0 or (t.elem_type != .int64 and t.elem_type != .int32)) return error.InvalidStftParameter;
+        const v = try t.integer(0);
+        if (t.raw_data == null) {
+            var it = try t.typedData();
+            _ = try it.next();
+            if (try it.next() != null) return error.InvalidTensorDataLength;
+        }
+        return positiveU32(v);
+    }
+
+    fn stft(self: *Builder, n: Node) !void {
+        if (n.inputs.len < 2 or n.inputs.len > 4) return error.UnsupportedInputArity;
+        if ((self.model.opset(n.domain) orelse 17) < 17) return error.UnsupportedOpset;
+        try onlyAttrs(n, &.{"onesided"});
+        const x = try self.required(n, 0);
+        const info = self.desc(x);
+        if (info.dtype != .float) return error.UnsupportedElementType;
+        if (info.shape.rank != 3) return error.ShapeMismatch;
+        const time = info.shape.dims[1];
+        const components = info.shape.dims[2];
+        if (time != .static or components != .static) return error.UnsupportedStftSignalShape;
+        const onesided = try iattr(n, "onesided", 1);
+        if (onesided != 0 and onesided != 1) return error.InvalidAttribute;
+        if (components.static != (if (onesided == 1) @as(u64, 1) else 2)) return error.UnsupportedStftSignalShape;
+        const hop = try self.scalarLength(n, 1);
+        const window_tensor = if (self.operand(n, 2) != null) try self.foldOperand(n, 2) else null;
+        if (window_tensor) |w| if (w.dims.len != 1 or w.elem_type != info.dtype) return error.InvalidStftParameter;
+        const length = if (self.operand(n, 3) != null) try self.scalarLength(n, 3) else std.math.cast(u32, if (window_tensor) |w| w.dims[0] else time.static) orelse return error.InvalidStftParameter;
+        if (length == 0 or length > time.static) return error.InvalidStftParameter;
+        if (!ir.FftAttr.supportsLength(length)) return error.UnsupportedFftLength;
+        var attr: ir.FftAttr = .{ .fft_len = length, .hop_length = hop, .real_input = onesided == 1 };
+        if (window_tensor) |w| {
+            if (w.dims[0] != length) return error.InvalidStftParameter;
+            var rectangular = true;
+            // Length-one transforms use a rectangular window; an all-zero
+            // literal is not equivalent to that special case.
+            var periodic_hann = length > 1;
+            var it = try w.typedData();
+            for (0..length) |i| {
+                const weight = if (w.raw_data != null) @as(f32, @floatCast(try w.floating(i))) else @as(f32, @bitCast(@as(u32, @intCast((try it.next()) orelse return error.TruncatedTensorData))));
+                const angle = 2 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(length));
+                // Do not approximate other windows by a named kernel window.
+                const hann64: f32 = @floatCast(0.5 - 0.5 * @cos(angle));
+                const hann32: f32 = 0.5 - 0.5 * @cos(@as(f32, @floatCast(angle)));
+                rectangular = rectangular and weight == 1;
+                periodic_hann = periodic_hann and (weight == hann64 or weight == hann32);
+            }
+            if (w.raw_data == null and try it.next() != null) return error.InvalidTensorDataLength;
+            if (!rectangular and !periodic_hann) return error.UnsupportedStftWindow;
+            attr.window = if (rectangular) .none else .hann;
+        }
+        const frames = (time.static - length) / hop + 1;
+        // Pass the full signal so the kernel has the correct batch stride;
+        // only the prefix covered by complete frames is transformed.
+        var out: ir.Shape = .{ .rank = 4 };
+        out.dims[0] = info.shape.dims[0];
+        out.dims[1] = .{ .static = frames };
+        out.dims[2] = .{ .static = if (attr.real_input) length / 2 + 1 else length };
+        out.dims[3] = .{ .static = 2 };
+        _ = try self.emit(n.outputs[0], .{ .dtype = info.dtype, .shape = out }, .{ .fft = attr }, &.{x});
     }
 
     fn inputInts(self: Builder, n: Node, slot: usize, key: []const u8) !?Ints {
@@ -1753,58 +1996,96 @@ const Builder = struct {
 
     fn resize(self: *Builder, source: usize) !void {
         const n = self.model.graph.nodes[source];
-        var ty = self.desc(try self.required(n, 0));
-        const mode = try sattr(n, "mode", "nearest");
-        const axes = try intsAttr(n, "axes");
-        const ext_op: ir.Op = if (eq(mode, "nearest")) .{ .pad_slice_reshape = .{ .kind = .upsample_nearest } } else if (eq(mode, "linear")) .{ .pad_slice_reshape = .{ .kind = .upsample_linear } } else extension_marker;
+        const x = try self.required(n, 0);
+        const src = self.desc(x);
         const opset = self.model.opset(n.domain) orelse 13;
-        const scales_slot: usize = if (opset <= 10 or eq(n.op_type, "Upsample")) 1 else 2;
-        const sizes = if (self.inputTensor(n, 3)) |t| try tensorInts(t) else null;
-        const scales = if (self.inputTensor(n, scales_slot)) |t| try tensorFloats(t) else if (n.attribute("scales")) |at| blk: {
-            var it = at.floats();
+        const upsample = eq(n.op_type, "Upsample");
+        const legacy = opset <= 10 or upsample;
+        const scales_attr = upsample and opset < 9;
+        if (!upsample and opset < 10) return error.UnsupportedOpset;
+        if (n.inputs.len > @as(usize, if (scales_attr) 1 else if (legacy) 2 else 4)) return error.UnsupportedInputArity;
+        if (legacy) {
+            try onlyAttrs(n, if (scales_attr) &.{ "mode", "scales" } else &.{"mode"});
+        } else {
+            try onlyAttrs(n, &.{ "mode", "coordinate_transformation_mode", "nearest_mode", "axes", "antialias", "keep_aspect_ratio_policy", "exclude_outside", "cubic_coeff_a", "extrapolation_value" });
+        }
+        if (src.shape.rank != 4 and src.shape.rank != 5) return error.UnsupportedResizeShape;
+        if (src.dtype != .float) return error.UnsupportedElementType;
+        const mode = try sattr(n, "mode", "nearest");
+        var view: ir.ViewAttr = .{ .kind = if (eq(mode, "nearest")) .upsample_nearest else if (eq(mode, "linear")) .upsample_linear else return error.UnsupportedResizeMode };
+        const coordinates = try sattr(n, "coordinate_transformation_mode", if (legacy) "asymmetric" else "half_pixel");
+        view.coordinate_mode = if (eq(coordinates, "asymmetric")) .asymmetric else if (eq(coordinates, "half_pixel")) .half_pixel else if (eq(coordinates, "align_corners")) .align_corners else return error.UnsupportedResizeMode;
+        const rounding = try sattr(n, "nearest_mode", if (legacy) "floor" else "round_prefer_floor");
+        view.nearest_mode = if (eq(rounding, "floor")) .floor else if (eq(rounding, "ceil")) .ceil else if (eq(rounding, "round_prefer_floor")) .round_prefer_floor else if (eq(rounding, "round_prefer_ceil")) .round_prefer_ceil else return error.UnsupportedResizeMode;
+        if (try iattr(n, "antialias", 0) != 0 or try iattr(n, "exclude_outside", 0) != 0 or
+            !eq(try sattr(n, "keep_aspect_ratio_policy", "stretch"), "stretch")) return error.UnsupportedResizeMode;
+        if (opset < 18 and n.attribute("axes") != null) return error.UnsupportedOpset;
+        const axes = try intsAttr(n, "axes");
+        const count = if (axes) |arr| arr.len else src.shape.rank;
+        const scales_slot: usize = if (legacy) 1 else 2;
+        const scales: Floats = if (scales_attr) blk: {
+            var it = (n.attribute("scales") orelse return error.MissingInput).floats();
             var out: Floats = .{};
             while (try it.nextFloat()) |v| try out.append(v);
             break :blk out;
-        } else null;
-        const count = if (axes) |arr| arr.len else ty.shape.rank;
+        } else if (self.operand(n, scales_slot) != null) blk: {
+            const t = try self.foldOperand(n, scales_slot);
+            if (t.dims.len != 1 or t.elem_type != .float) return error.InvalidResizeParameters;
+            break :blk try tensorFloats(t);
+        } else .{};
+        const sizes: Ints = if (self.operand(n, 3) != null) blk: {
+            const t = try self.foldOperand(n, 3);
+            if (t.dims.len != 1 or t.elem_type != .int64) return error.InvalidResizeParameters;
+            break :blk try tensorInts(t);
+        } else .{};
+        // ROI does not participate in any supported coordinate transform.
+        if (!legacy and self.inputTensor(n, 1) != null) _ = try self.foldOperand(n, 1);
+        const use_sizes = sizes.len != 0;
+        if (use_sizes == (scales.len != 0)) return error.InvalidResizeParameters;
+        if (count == 0 or (if (use_sizes) sizes.len else scales.len) != count) return error.ShapeMismatch;
+        var ty = src;
         var seen: [ir.max_rank]bool = @splat(false);
-        const keep_policy = try sattr(n, "keep_aspect_ratio_policy", "stretch");
-        const use_sizes = if (sizes) |v| v.len != 0 else false;
-        const use_scales = if (scales) |v| v.len != 0 else false;
-        if (use_sizes and sizes.?.len != count) return error.ShapeMismatch;
-        if (use_scales and scales.?.len != count) return error.ShapeMismatch;
-        if (use_sizes and use_scales) return error.InvalidResizeParameters;
-        var aspect_scale: ?f64 = null;
-        if (use_sizes and !eq(keep_policy, "stretch")) {
-            const min_policy = eq(keep_policy, "not_larger");
-            if (!min_policy and !eq(keep_policy, "not_smaller")) return error.InvalidResizeParameters;
-            var factor: f64 = if (min_policy) std.math.inf(f64) else 0;
-            for (0..count) |j| {
-                const ax = if (axes) |arr| try axisIndex(arr.items[j], ty.shape.rank) else j;
-                const dim = ty.shape.dims[ax];
-                if (dim != .static or dim.static == 0) break;
-                const ratio = @as(f64, @floatFromInt(sizes.?.items[j])) / @as(f64, @floatFromInt(dim.static));
-                factor = if (min_policy) @min(factor, ratio) else @max(factor, ratio);
-            } else aspect_scale = factor;
-        }
         for (0..count) |j| {
-            const ax = if (axes) |arr| try axisIndex(arr.items[j], ty.shape.rank) else j;
+            const ax = if (axes) |arr| try axisIndex(arr.items[j], src.shape.rank) else j;
             if (seen[ax]) return error.DuplicateAxis;
             seen[ax] = true;
-            const d = ty.shape.dims[ax];
-            if (use_sizes) {
-                if (eq(keep_policy, "stretch")) {
-                    ty.shape.dims[ax] = .{ .static = std.math.cast(u64, sizes.?.items[j]) orelse return error.InvalidDimension };
-                } else if (aspect_scale) |factor| {
-                    ty.shape.dims[ax] = .{ .static = try scaledDim(d.static, factor, true) };
-                } else ty.shape.dims[ax] = try self.intern("");
-            } else if (use_scales) {
-                const scale = scales.?.items[j];
+            const dim = src.shape.dims[ax];
+            if (!use_sizes and ax < 2) {
+                if (scales.items[j] != 1) return error.UnsupportedResizeShape;
+                continue;
+            }
+            const size = if (use_sizes) std.math.cast(u64, sizes.items[j]) orelse return error.InvalidDimension else blk: {
+                const scale = scales.items[j];
                 if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidResizeParameters;
-                if (scale != 1) ty.shape.dims[ax] = if (d == .static) .{ .static = try scaledDim(d.static, scale, false) } else try self.intern("");
-            } else ty.shape.dims[ax] = try self.intern("");
+                if (dim != .static) return error.UnsupportedResizeShape;
+                const target = @as(f64, @floatFromInt(dim.static)) * scale;
+                if (!std.math.isFinite(target) or target < 1 or target > 1 << 22) return error.InvalidDimension;
+                // The IR reconstructs scales from shapes, and has no field
+                // for a fractional target extent. Only align_corners ignores
+                // the declared scale after rounding the output extent.
+                if (view.coordinate_mode != .align_corners and target != @floor(target)) return error.UnsupportedResizeScale;
+                break :blk @as(u64, @intFromFloat(target));
+            };
+            if (size == 0 or size > 1 << 22) return error.InvalidDimension;
+            if (ax < 2 and (dim != .static or dim.static != size)) return error.UnsupportedResizeShape;
+            ty.shape.dims[ax] = .{ .static = size };
         }
-        _ = try self.extended(source, 0, ty, ext_op);
+        var uniform: ?u16 = null;
+        var same_factor = true;
+        for (src.shape.slice()[2..], ty.shape.slice()[2..]) |input, output| {
+            if (input != .static or input.static == 0 or input.static > 1 << 22) return error.UnsupportedResizeShape;
+            if (output.static % input.static != 0) {
+                same_factor = false;
+                continue;
+            }
+            const factor = std.math.cast(u16, output.static / input.static) orelse {
+                same_factor = false;
+                continue;
+            };
+            if (uniform) |prior| same_factor = same_factor and prior == factor else uniform = factor;
+        }
+        if (same_factor) view.scale_factor = uniform orelse 1;
+        _ = try self.emit(n.outputs[0], ty, .{ .pad_slice_reshape = view }, &.{x});
     }
 
     fn shapeOf(self: *Builder, source: usize) !void {
@@ -1832,6 +2113,15 @@ const Builder = struct {
     }
 };
 
+fn onlyAttrs(node: Node, accepted: []const []const u8) !void {
+    for (node.attributes, 0..) |attr, i| {
+        for (node.attributes[0..i]) |earlier| if (eq(earlier.name, attr.name)) return error.InvalidAttribute;
+        for (accepted) |key| {
+            if (eq(attr.name, key)) break;
+        } else return error.UnsupportedAttribute;
+    }
+}
+
 fn iattr(node: Node, key: []const u8, default: i64) !i64 {
     const at = node.attribute(key) orelse return default;
     return at.integer orelse error.InvalidAttribute;
@@ -1840,6 +2130,12 @@ fn iattr(node: Node, key: []const u8, default: i64) !i64 {
 fn fattr(node: Node, key: []const u8, default: f32) !f32 {
     const at = node.attribute(key) orelse return default;
     return at.float orelse error.InvalidAttribute;
+}
+
+fn normEpsilon(node: Node) !f32 {
+    const epsilon = try fattr(node, "epsilon", 0.00001);
+    if (!std.math.isFinite(epsilon) or epsilon < 0) return error.InvalidAttribute;
+    return epsilon;
 }
 
 fn sattr(node: Node, key: []const u8, default: []const u8) ![]const u8 {
@@ -2060,23 +2356,20 @@ fn sliceLength(size: u64, start: i64, end: i64, step: i64) u64 {
     return @intCast(@divFloor(@max(@as(i128, 0), a - z) + stride - 1, stride));
 }
 
-fn scaledDim(dim: u64, factor: f64, round: bool) !u64 {
-    const value = @as(f64, @floatFromInt(dim)) * factor;
-    if (!std.math.isFinite(value) or value < 0 or value >= 0x1p64) return error.InvalidDimension;
-    return @intFromFloat(if (round) @round(value) else @floor(value));
-}
-
 const Window = struct { conv: ir.ConvAttr, kernel: [3]u64, shape: ir.Shape, needs_extension: bool };
 
-fn window(b: *Builder, node: Node, x: ir.Shape, weights: ?ir.Shape, ceil: bool) !Window {
+fn window(b: *Builder, node: Node, x: ir.Shape, weights: ?ir.Shape, ceil: bool, transposed: bool) !Window {
     if (x.rank < 3 or x.rank > 5) return error.ShapeMismatch;
     if (weights) |w| if (w.rank != x.rank) return error.ShapeMismatch;
     const spatial = x.rank - 2;
     const kernel = try intsAttr(node, "kernel_shape");
     const strides = try intsAttr(node, "strides");
     const dilations = try intsAttr(node, "dilations");
-    const pads = try intsAttr(node, "pads");
-    for ([_]?Ints{ kernel, strides, dilations }) |list| if (list) |p| {
+    const output_shape = if (transposed) try intsAttr(node, "output_shape") else null;
+    const output_padding = if (transposed) try intsAttr(node, "output_padding") else null;
+    // When output_shape is supplied ONNX ignores explicit pads entirely.
+    const pads = if (output_shape == null) try intsAttr(node, "pads") else null;
+    for ([_]?Ints{ kernel, strides, dilations, output_shape, output_padding }) |list| if (list) |p| {
         if (p.len != spatial) return error.ShapeMismatch;
     };
     if (pads) |p| if (p.len != spatial * 2) return error.ShapeMismatch;
@@ -2084,12 +2377,25 @@ fn window(b: *Builder, node: Node, x: ir.Shape, weights: ?ir.Shape, ceil: bool) 
     var conv: ir.ConvAttr = .{
         .spatial_rank = spatial,
         .groups = try positiveU32(try iattr(node, "group", 1)),
+        .transposed = transposed,
     };
     var out = x;
     if (weights) |w| {
-        out.dims[1] = w.dims[0];
-        if (w.dims[1] == .static) try sameDim(x.dims[1], .{ .static = try std.math.mul(u64, w.dims[1].static, conv.groups) });
-        if (w.dims[0] == .static and w.dims[0].static % conv.groups != 0) return error.ShapeMismatch;
+        const c = x.dims[1];
+        const w0 = w.dims[0];
+        const w1 = w.dims[1];
+        if (c == .static and (c.static == 0 or c.static % conv.groups != 0)) return error.ShapeMismatch;
+        if (w0 == .static and (w0.static == 0 or w0.static % conv.groups != 0)) return error.ShapeMismatch;
+        if (w1 == .static and w1.static == 0) return error.ShapeMismatch;
+        if (transposed) {
+            try sameDim(c, w0);
+            out.dims[1] = if (w1 == .static)
+                .{ .static = try std.math.mul(u64, w1.static, conv.groups) }
+            else if (conv.groups == 1) w1 else try b.intern("");
+        } else {
+            out.dims[1] = w0;
+            if (w1 == .static) try sameDim(c, .{ .static = try std.math.mul(u64, w1.static, conv.groups) });
+        }
     }
     const auto_pad = try sattr(node, "auto_pad", "NOTSET");
     const same_upper = eq(auto_pad, "SAME_UPPER");
@@ -2101,6 +2407,7 @@ fn window(b: *Builder, node: Node, x: ir.Shape, weights: ?ir.Shape, ceil: bool) 
     var kernel_dims: [3]u64 = @splat(1);
     for (0..spatial) |i| {
         const d = x.dims[2 + i];
+        if (weights != null and d == .static and d.static == 0) return error.InvalidDimension;
         const width: u64 = if (kernel) |k| try positiveU32(k.items[i]) else blk: {
             const kd = weights.?.dims[i + 2];
             if (kd != .static or kd.static == 0) return error.DynamicKernelShape;
@@ -2115,7 +2422,42 @@ fn window(b: *Builder, node: Node, x: ir.Shape, weights: ?ir.Shape, ceil: bool) 
         var p1: u32 = if (pads) |p| std.math.cast(u32, p.items[i + spatial]) orelse return error.InvalidPadding else 0;
         conv.strides[i] = stride;
         conv.dilations[i] = dilation;
-        if (same_upper or same_lower) {
+        if (transposed) {
+            const extra = if (output_padding) |p| std.math.cast(u32, p.items[i]) orelse return error.InvalidPadding else 0;
+            if (extra >= @max(stride, dilation)) return error.InvalidPadding;
+            conv.output_padding[i] = extra;
+            const tail = effective + extra;
+            if (output_shape != null or same_upper or same_lower) {
+                // SAME produces input * stride. When output_shape is explicit,
+                // any mode other than SAME_UPPER puts an odd pad at the start.
+                const total = if (output_shape) |target| blk: {
+                    const size = std.math.cast(u64, target.items[i]) orelse return error.InvalidDimension;
+                    if (size == 0) return error.InvalidDimension;
+                    if (d != .static) return error.DynamicConvTransposeOutputShape;
+                    out.dims[i + 2] = .{ .static = size };
+                    break :blk @as(i128, stride) * (d.static - 1) + tail - size;
+                } else blk: {
+                    if (d == .static) {
+                        out.dims[i + 2] = .{ .static = try std.math.mul(u64, d.static, stride) };
+                    } else if (stride != 1) {
+                        out.dims[i + 2] = try b.intern("");
+                    }
+                    break :blk tail - stride;
+                };
+                // Negative padding (extending the implicit output) is not
+                // representable in ConvAttr; do not silently clamp it.
+                if (total < 0) return error.InvalidPadding;
+                const low = @divFloor(total, 2);
+                p0 = std.math.cast(u32, if (same_upper) low else total - low) orelse return error.InvalidPadding;
+                p1 = std.math.cast(u32, total - p0) orelse return error.InvalidPadding;
+            } else if (d == .static) {
+                const size = @as(i128, stride) * (d.static - 1) + tail - p0 - p1;
+                if (size <= 0) return error.InvalidDimension;
+                out.dims[i + 2] = .{ .static = std.math.cast(u64, size) orelse return error.InvalidDimension };
+            } else if (stride != 1 or tail != @as(i128, p0) + p1 + 1) {
+                out.dims[i + 2] = try b.intern("");
+            }
+        } else if (same_upper or same_lower) {
             var total: i128 = 0;
             if (d == .static) {
                 const dim: i128 = d.static;
@@ -2136,6 +2478,7 @@ fn window(b: *Builder, node: Node, x: ir.Shape, weights: ?ir.Shape, ceil: bool) 
             const numerator = input + p0 + p1 - effective;
             var size = @divFloor(numerator + (if (ceil) @as(i128, stride) - 1 else 0), stride) + 1;
             if (ceil and size > 0 and (size - 1) * stride >= input + p0) size -= 1;
+            if (weights != null and size <= 0) return error.InvalidDimension;
             out.dims[i + 2] = .{ .static = std.math.cast(u64, @max(0, size)) orelse return error.InvalidDimension };
         } else if (stride != 1 or @as(i128, p0) + p1 != effective - 1 or ceil) {
             out.dims[i + 2] = try b.intern("");

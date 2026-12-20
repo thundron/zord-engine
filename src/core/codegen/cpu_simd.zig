@@ -27,7 +27,7 @@ pub const Buffers = struct {
     /// The legacy sdpa_decode tag still reads rhs and values as f32 slices.
     packed_k: []const u8 = &.{},
     packed_v: []const u8 = &.{},
-    /// Gather/expert indices, or scalar position for cache_append and Sdpa.position_slot.
+    /// Gather/expert indices, raw i32 scatter indices, or a cache position.
     indices: []const u32 = &.{},
     /// Runtime key count for a kernel compiled with Sdpa.runtime_visible.
     visible: ?u32 = null,
@@ -264,7 +264,7 @@ pub fn run(spec: KernelSpec, b: Buffers) Error!void {
     return runCodegen(spec.codegen(), b);
 }
 
-/// Execute the full v2.1 operator contract with caller-owned buffers.
+/// Execute the full operator contract with caller-owned buffers.
 pub fn runCodegen(spec: CodegenSpec, b: Buffers) Error!void {
     const n: usize = try spec.outputLen();
     if (spec == .tensor) return tensor(spec.tensor, b, n);
@@ -275,6 +275,7 @@ pub fn runCodegen(spec: CodegenSpec, b: Buffers) Error!void {
         .matvec_quant => |p| p.n,
         .matmul_tiled => |p| p.n,
         .conv2d_direct => |p| p.out_c,
+        .conv_nd => |p| p.out_c,
         .elementwise => |p| if (p.channels == 0) p.count else p.channels,
         else => 0,
     };
@@ -311,6 +312,23 @@ pub fn runCodegen(spec: CodegenSpec, b: Buffers) Error!void {
             if (b.input.len < @as(usize, p.batch) * p.in_c * p.in_h * p.in_w or
                 b.rhs.len < @as(usize, p.out_c) * (p.in_c / p.groups) * p.kh * p.kw) return error.InvalidBufferSize;
             conv(p, b, ep);
+        },
+        .conv_nd => |p| {
+            const l = try p.layout();
+            if (b.input.len < l.input_len or b.rhs.len < l.weight_len) return error.InvalidBufferSize;
+            if (p.attr.transposed) convNd(true, p, l, b, ep) else convNd(false, p, l, b, ep);
+        },
+        .fft => |p| {
+            const l = try p.layout();
+            if (b.input.len < l.input_len) return error.InvalidBufferSize;
+            fft(p, l, b);
+        },
+        .scatter_add => |p| try scatterAdd(p, b),
+        .loop_region => |p| try loopRegion(p, b, n),
+        .upsample_nd => |p| {
+            const l = try p.layout();
+            if (b.input.len < l.input_len) return error.InvalidBufferSize;
+            upsampleNd(p, l, b);
         },
         .elementwise => |p| {
             const rhs_len = switch (p.op) {
@@ -718,6 +736,404 @@ fn conv(p: contract.Conv2d, b: Buffers, ep: Epilogue) void {
         const i = ((batch * p.out_c + oc) * oh + oy) * ow + ox;
         b.out[i] = ep.apply(@reduce(.Add, acc) + tail, i, oc);
     };
+}
+
+// Map an output coordinate and filter tap to an input coordinate. A
+// transposed convolution gathers only positions that land on the stride grid.
+fn convNdCoord(comptime transposed: bool, out: usize, tap: usize, stride: usize, pad: usize, input: usize) ?usize {
+    const pos = if (transposed) out + pad else out * stride + tap;
+    const base = if (transposed) tap else pad;
+    if (pos < base) return null;
+    const offset = pos - base;
+    if (transposed and offset % stride != 0) return null;
+    const x = if (transposed) offset / stride else offset;
+    return if (x < input) x else null;
+}
+
+fn convNdRow(comptime transposed: bool, dst: []f32, src: []const f32, w: f32, tap: usize, stride: usize, pad: usize) void {
+    if (stride == 1) {
+        // Both directions have a contiguous valid span at unit stride, even
+        // for a dilated filter. Never multiply a padded zero by the weight.
+        const plus = if (transposed) pad else tap;
+        const minus = if (transposed) tap else pad;
+        const sx = plus -| minus;
+        const dx = minus -| plus;
+        const count = @min(src.len -| sx, dst.len -| dx);
+        var j: usize = 0;
+        while (count - j >= lanes) : (j += lanes) {
+            store(dst, dx + j, @mulAdd(Vec, load(src, sx + j), broadcast(w), load(dst, dx + j)));
+        }
+        for (j..count) |x| dst[dx + x] = @mulAdd(f32, src[sx + x], w, dst[dx + x]);
+    } else {
+        for (dst, 0..) |*y, x| {
+            const ix = convNdCoord(transposed, x, tap, stride, pad, src.len) orelse continue;
+            y.* = @mulAdd(f32, src[ix], w, y.*);
+        }
+    }
+}
+
+fn convNd(comptime transposed: bool, p: contract.ConvNd, l: contract.ConvNd.Layout, b: Buffers, ep: Epilogue) void {
+    const icg = p.in_c / p.attr.groups;
+    const ocg = p.out_c / p.attr.groups;
+    const last = p.attr.spatial_rank - 1;
+    const iw = l.in_spatial[last];
+    const ow = l.out_spatial[last];
+    const kw = l.kernel[last];
+    @memset(b.out[0..l.output_len], 0);
+    for (0..p.batch) |batch| for (0..p.out_c) |oc| {
+        const out_base = (batch * p.out_c + oc) * l.out_plane;
+        const dst = b.out[out_base..][0..l.out_plane];
+        for (0..icg) |c| {
+            const ic = oc / ocg * icg + c;
+            const in_base = (batch * p.in_c + ic) * l.in_plane;
+            const filter = if (transposed) ic * ocg + oc % ocg else oc * icg + c;
+            const w_base = filter * l.kernel_plane;
+            for (0..l.kernel_plane / kw) |kr| {
+                rows: for (0..l.out_plane / ow) |row| {
+                    var out_coords = row;
+                    var kernel_coords = kr;
+                    var input_row: usize = 0;
+                    var input_stride: usize = iw;
+                    var axis = last;
+                    while (axis > 0) {
+                        axis -= 1;
+                        const x = out_coords % l.out_spatial[axis];
+                        const tap = (kernel_coords % l.kernel[axis]) * p.attr.dilations[axis];
+                        const ix = convNdCoord(transposed, x, tap, p.attr.strides[axis], p.attr.pads[axis], l.in_spatial[axis]) orelse continue :rows;
+                        input_row += ix * input_stride;
+                        input_stride *= l.in_spatial[axis];
+                        out_coords /= l.out_spatial[axis];
+                        kernel_coords /= l.kernel[axis];
+                    }
+                    const src = b.input[in_base + input_row ..][0..iw];
+                    for (0..kw) |kx| {
+                        convNdRow(transposed, dst[row * ow ..][0..ow], src, b.rhs[w_base + kr * kw + kx], kx * p.attr.dilations[last], p.attr.strides[last], p.attr.pads[last]);
+                    }
+                }
+            }
+        }
+        if (ep.chain.len != 0) for (dst, 0..) |*y, i| {
+            y.* = ep.apply(y.*, out_base + i, oc);
+        };
+    };
+}
+
+const Complex = struct { re: f32, im: f32 };
+
+// Reduce 2*pi*k/n by integer quadrants, then evaluate on [0, pi/2).
+// The Taylor remainders are well below f32 rounding error on that interval;
+// unlike compiler trig intrinsics, this needs no external libm symbols.
+fn fftPhase(k: usize, n: usize) struct { sin: f64, cos: f64 } {
+    const turns = 4 * k;
+    const x = (std.math.pi / 2.0) * @as(f64, @floatFromInt(turns % n)) / @as(f64, @floatFromInt(n));
+    const z = x * x;
+    const s = [8]f64{ 1.0 / 355687428096000.0, -1.0 / 1307674368000.0, 1.0 / 6227020800.0, -1.0 / 39916800.0, 1.0 / 362880.0, -1.0 / 5040.0, 1.0 / 120.0, -1.0 / 6.0 };
+    const c = [8]f64{ 1.0 / 20922789888000.0, -1.0 / 87178291200.0, 1.0 / 479001600.0, -1.0 / 3628800.0, 1.0 / 40320.0, -1.0 / 720.0, 1.0 / 24.0, -1.0 / 2.0 };
+    var s_poly: f64 = 0;
+    var c_poly: f64 = 0;
+    inline for (s, c) |sc, cc| {
+        s_poly = z * s_poly + sc;
+        c_poly = z * c_poly + cc;
+    }
+    const sin = x * (1 + z * s_poly);
+    const cos = 1 + z * c_poly;
+    return switch (turns / n) {
+        0 => .{ .sin = sin, .cos = cos },
+        1 => .{ .sin = cos, .cos = -sin },
+        2 => .{ .sin = -sin, .cos = -cos },
+        3 => .{ .sin = -cos, .cos = sin },
+        else => unreachable,
+    };
+}
+
+// Iterative decimation in time. Input is loaded in bit-reversed order, and
+// each butterfly overwrites its two operands; output is in natural order.
+fn fftButterflies(data: []Complex, twiddles: []const Complex, n: usize) void {
+    var half_size: usize = 1;
+    while (half_size < data.len) : (half_size *= 2) {
+        const size = 2 * half_size;
+        // Sample the N-point phase table at the stride for this stage.
+        const phase_step = n / size;
+        var base: usize = 0;
+        while (base < data.len) : (base += size) {
+            for (0..half_size) |j| {
+                const w = twiddles[j * phase_step];
+                const a = data[base + j];
+                const b = data[base + j + half_size];
+                const re = b.re * w.re - b.im * w.im;
+                const im = b.re * w.im + b.im * w.re;
+                data[base + j] = .{ .re = a.re + re, .im = a.im + im };
+                data[base + j + half_size] = .{ .re = a.re - re, .im = a.im - im };
+            }
+        }
+    }
+}
+
+// Join the short odd-radix set of partial DFTs for one natural-order bin.
+// A half-turn negates the phase, so the butterflies and join can share the
+// same half-size table without extra scratch space or per-frame trig.
+fn fftBin(data: []const Complex, twiddles: []const Complex, k: usize, r: usize, q: usize) Complex {
+    if (q == 1) return data[k];
+    const offset = k % r;
+    var sum = data[offset];
+    for (1..q) |o| {
+        const v = data[o * r + offset];
+        const phase = o * k % data.len;
+        const second_half = phase >= twiddles.len;
+        const w = twiddles[if (second_half) phase - twiddles.len else phase];
+        const re = v.re * w.re - v.im * w.im;
+        const im = v.re * w.im + v.im * w.re;
+        if (!second_half) {
+            sum.re += re;
+            sum.im += im;
+        } else {
+            sum.re -= re;
+            sum.im -= im;
+        }
+    }
+    return sum;
+}
+
+fn fft(p: contract.Fft, l: contract.Fft.Layout, b: Buffers) void {
+    const n: usize = l.n;
+    var window_buf: [contract.Fft.max_len]f32 = undefined;
+    const window = window_buf[0..n];
+    if (p.attr.window == .hann and n > 1) {
+        for (window, 0..) |*w, i| {
+            // sin(pi*i/N)^2 is the periodic Hann, without cancellation at 0.
+            const s = fftPhase(i, 2 * n).sin;
+            w.* = @floatCast(s * s);
+        }
+    } else @memset(window, 1);
+    var twiddle_buf: [contract.Fft.max_len / 2]Complex = undefined;
+    const twiddles = twiddle_buf[0 .. n / 2];
+    for (twiddles, 0..) |*w, k| {
+        const phase = fftPhase(k, n);
+        w.* = .{ .re = @floatCast(phase.cos), .im = @floatCast(if (p.attr.inverse) phase.sin else -phase.sin) };
+    }
+    if (p.attr.inverse) {
+        fftFrames(true, p, l, b, window, twiddles);
+    } else fftFrames(false, p, l, b, window, twiddles);
+}
+
+fn fftFrames(comptime inverse: bool, p: contract.Fft, l: contract.Fft.Layout, b: Buffers, window: []const f32, twiddles: []const Complex) void {
+    const n: usize = l.n;
+    const r: usize = l.radix2_len;
+    const q: usize = l.odd_radix;
+    const components: usize = l.components;
+    const time_words = @as(usize, l.signal_len) * components;
+    const freq_words = 2 * @as(usize, l.bins);
+    const reverse_shift: u5 = if (r == 1) 0 else @intCast(@clz(l.radix2_len - 1));
+    var frame_buf: [contract.Fft.max_len]Complex = undefined;
+    const data = frame_buf[0..n];
+    // Inverse normalization is a rolling ring: once no future frame can
+    // reach a sample, divide by the window-square sum and free its slot.
+    var square_buf: [if (inverse) contract.Fft.max_len else 0]f32 = undefined;
+    for (0..p.batch) |batch| {
+        const time_base = batch * time_words;
+        if (inverse) {
+            @memset(b.out[time_base..][0..time_words], 0);
+            @memset(square_buf[0..n], 0);
+        }
+        for (0..p.frames) |frame| {
+            const start = frame * l.hop;
+            const freq_base = (batch * p.frames + frame) * freq_words;
+            // Split by residue modulo Q, bit-reversing within each R-point block.
+            for (0..n) |i| {
+                const group = if (q == 1) 0 else i % q;
+                const index: u32 = @intCast(if (q == 1) i else i / q);
+                const j = group * r + (@bitReverse(index) >> reverse_shift);
+                if (inverse) {
+                    const mirror = i >= l.bins;
+                    const bin = if (mirror) n - i else i;
+                    const k = freq_base + 2 * bin;
+                    const im = if (components == 1 and (i == 0 or i == n / 2)) 0 else b.input[k + 1];
+                    data[j] = .{ .re = b.input[k], .im = if (mirror) -im else im };
+                } else {
+                    const k = time_base + (start + i) * components;
+                    data[j] = .{ .re = b.input[k] * window[i], .im = if (components == 1) 0 else b.input[k + 1] * window[i] };
+                }
+            }
+            for (0..q) |o| fftButterflies(data[o * r ..][0..r], twiddles, n);
+            if (inverse) {
+                const scale = 1 / float(n);
+                for (window, 0..) |w, i| {
+                    const v = fftBin(data, twiddles, i, r, q);
+                    const k = time_base + (start + i) * components;
+                    b.out[k] += v.re * scale * w;
+                    if (components == 2) b.out[k + 1] += v.im * scale * w;
+                    const slot = if (q == 1) (start + i) & (n - 1) else (start + i) % n;
+                    square_buf[slot] += w * w;
+                }
+                const done = if (frame + 1 == p.frames) n else @min(l.hop, l.n);
+                for (start..start + done) |i| {
+                    const slot = if (q == 1) i & (n - 1) else i % n;
+                    const norm = square_buf[slot];
+                    square_buf[slot] = 0;
+                    const k = time_base + i * components;
+                    b.out[k] = if (norm == 0) 0 else b.out[k] / norm;
+                    if (components == 2) b.out[k + 1] = if (norm == 0) 0 else b.out[k + 1] / norm;
+                }
+            } else {
+                for (0..l.bins) |i| {
+                    const v = fftBin(data, twiddles, i, r, q);
+                    b.out[freq_base + 2 * i] = v.re;
+                    b.out[freq_base + 2 * i + 1] = v.im;
+                }
+            }
+        }
+    }
+}
+
+fn scatterIndex(raw: u32, width: u32) ?usize {
+    const wrapped = if (raw & 0x80000000 != 0) raw +% width else raw;
+    return if (wrapped < width) wrapped else null;
+}
+
+fn scatterAdd(p: contract.ScatterAdd, b: Buffers) Error!void {
+    const base_len, const update_len, const index_len = try p.inputLengths();
+    if (b.input.len < base_len or b.rhs.len < update_len or b.indices.len < index_len) return error.InvalidBufferSize;
+    @memcpy(b.out[0..base_len], b.input[0..base_len]);
+    // Increasing update order preserves the exact addition sequence for each
+    // destination. Vectorize only across independent inner lanes.
+    for (0..p.outer) |outer| for (0..p.updates) |u| {
+        const row = outer * p.updates + u;
+        const update = row * p.inner;
+        const dst = outer * p.width * p.inner;
+        if (p.shared_indices) {
+            const col = scatterIndex(b.indices[row], p.width) orelse continue;
+            const base = dst + col * p.inner;
+            var j: usize = 0;
+            while (p.inner - j >= lanes) : (j += lanes) {
+                store(b.out, base + j, load(b.out, base + j) + load(b.rhs, update + j));
+            }
+            for (j..p.inner) |i| b.out[base + i] += b.rhs[update + i];
+        } else {
+            for (0..p.inner) |i| {
+                const col = scatterIndex(b.indices[update + i], p.width) orelse continue;
+                b.out[dst + col * p.inner + i] += b.rhs[update + i];
+            }
+        }
+    };
+}
+
+fn loopRegionChunk(comptime T: type, p: contract.LoopRegion, b: Buffers, i: usize) T {
+    var carry = if (T == Vec) load(b.input, i) else b.input[i];
+    var operands: [contract.LoopRegion.max_steps]T = undefined;
+    var offset: usize = 0;
+    for (p.steps[0..p.step_count], 0..) |step, j| if (step == .binary) {
+        operands[j] = if (T == Vec) load(b.rhs, offset + i) else b.rhs[offset + i];
+        offset += p.width;
+    };
+    const zero: T = if (T == Vec) broadcast(0) else 0;
+    for (0..p.trips) |_| for (p.steps[0..p.step_count], 0..) |step, j| {
+        carry = switch (step) {
+            .unary => |op| switch (op) {
+                .neg => -carry,
+                .abs => @abs(carry),
+                .relu => @max(carry, zero),
+                else => unreachable,
+            },
+            .binary => |op| switch (op) {
+                .add => carry + operands[j],
+                .sub => carry - operands[j],
+                .mul => carry * operands[j],
+                .div => carry / operands[j],
+                .max => @max(carry, operands[j]),
+                .min => @min(carry, operands[j]),
+                .pow => unreachable,
+            },
+        };
+    };
+    return carry;
+}
+
+fn loopRegion(p: contract.LoopRegion, b: Buffers, n: usize) Error!void {
+    if (b.input.len < n or b.rhs.len < try bufferProduct(n, p.invariantCount())) return error.InvalidBufferSize;
+    if (p.trips == 0) {
+        @memcpy(b.out[0..n], b.input[0..n]);
+        return;
+    }
+    var i: usize = 0;
+    while (n - i >= lanes) : (i += lanes) store(b.out, i, loopRegionChunk(Vec, p, b, i));
+    for (i..n) |j| b.out[j] = loopRegionChunk(f32, p, b, j);
+}
+
+const SampleAxis = struct {
+    lo: usize,
+    hi: usize,
+    fraction: f32 = 0,
+
+    fn nearest(attr: ir.ViewAttr, j: u32, i: u32, o: u32) SampleAxis {
+        // Layout bounds 2*I*O to i32 max; no intermediate needs a wider integer.
+        const num, const den = switch (attr.coordinate_mode) {
+            .asymmetric => .{ j * i, o },
+            .half_pixel => .{ ((2 * j + 1) * i) -| o, 2 * o },
+            .align_corners => .{ j * (i - 1), @max(1, o - 1) },
+        };
+        const q = num / den;
+        const r = num % den;
+        const round_up = switch (attr.nearest_mode) {
+            .floor => false,
+            .ceil => r != 0,
+            .round_prefer_floor => r > den - r,
+            .round_prefer_ceil => r >= den - r,
+        };
+        const index = @min(q + @intFromBool(round_up), i - 1);
+        return .{ .lo = index, .hi = index };
+    }
+
+    fn at(attr: ir.ViewAttr, x: usize, input: u32, output: u32) SampleAxis {
+        if (attr.kind == .upsample_nearest) return nearest(attr, @intCast(x), input, output);
+        const i: u64 = input;
+        const o: u64 = output;
+        const pos: u64 = x;
+        const num, const den = switch (attr.coordinate_mode) {
+            .asymmetric => .{ pos * i, o },
+            .half_pixel => .{ ((2 * pos + 1) * i) -| o, 2 * o },
+            .align_corners => .{ pos * (i - 1), @max(1, o - 1) },
+        };
+        const clamped = @min(num, (i - 1) * den);
+        const lo: usize = @intCast(clamped / den);
+        const rem = clamped % den;
+        return .{ .lo = lo, .hi = lo + @intFromBool(rem != 0), .fraction = float(@intCast(rem)) / float(@intCast(den)) };
+    }
+
+    fn blend(s: SampleAxis, lo: f32, hi: f32) f32 {
+        return (1 - s.fraction) * lo + s.fraction * hi;
+    }
+};
+
+fn sampleLine(src: []const f32, z: SampleAxis) f32 {
+    const lo = src[z.lo];
+    return if (z.lo == z.hi) lo else z.blend(lo, src[z.hi]);
+}
+
+fn samplePlane(src: []const f32, pitch: usize, y: SampleAxis, z: SampleAxis) f32 {
+    const lo = sampleLine(src[y.lo * pitch ..], z);
+    return if (y.lo == y.hi) lo else y.blend(lo, sampleLine(src[y.hi * pitch ..], z));
+}
+
+fn upsampleNd(p: contract.UpsampleNd, l: contract.UpsampleNd.Layout, b: Buffers) void {
+    const pitch: usize = l.input[2];
+    const slab = @as(usize, l.input[1]) * pitch;
+    for (0..p.planes) |plane| {
+        const src = b.input[plane * l.in_plane ..][0..l.in_plane];
+        const dst = b.out[plane * l.out_plane ..][0..l.out_plane];
+        var i: usize = 0;
+        for (0..l.output[0]) |x| {
+            const a = SampleAxis.at(p.attr, x, l.input[0], l.output[0]);
+            for (0..l.output[1]) |y| {
+                const m = SampleAxis.at(p.attr, y, l.input[1], l.output[1]);
+                for (0..l.output[2]) |z| {
+                    const c = SampleAxis.at(p.attr, z, l.input[2], l.output[2]);
+                    const lo = samplePlane(src[a.lo * slab ..], pitch, m, c);
+                    dst[i] = if (a.lo == a.hi) lo else a.blend(lo, samplePlane(src[a.hi * slab ..], pitch, m, c));
+                    i += 1;
+                }
+            }
+        }
+    }
 }
 
 fn orthTransform(p: contract.OrthTransform, b: Buffers) void {

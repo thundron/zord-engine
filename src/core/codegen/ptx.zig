@@ -7,7 +7,8 @@
 //! order: pass the address of a host-side u64 device-address value per slot,
 //! omitting holes (e.g. gather uses 0,1,3). All actual device addresses are
 //! at least 4-byte aligned. No output may alias input. Convolution uses NCHW /
-//! grouped OIHW; 1D is the same kernel with unit height and no vertical pad.
+//! grouped weights (OI for forward, IO for transposed, then spatial axes).
+//! Inverse FFT reads and writes slot 0 during overlap-add.
 //! Matrices/KV are little-endian and use the exact shared codec payloads (no
 //! inter-row or trailing padding required). X/Q and outputs are FP32 except
 //! where the shared contract specifies raw u32. I2_S uses the shared packed
@@ -146,7 +147,18 @@ const Plan = struct {
                 blocks = ceilDiv(output, block / warp_size);
                 mask = if (p.weighted_reduce) 0b11111 else 0b01111;
             },
-            .conv2d_direct => mask = 0b0111,
+            .conv2d_direct, .conv_nd => mask = 0b0111,
+            .fft => |p| {
+                // One private FFT array per active thread. A warp-sized CTA
+                // limits per-CTA local memory pressure for long transforms.
+                block = warp_size;
+                blocks = ceilDiv((try p.layout()).work_items, block);
+            },
+            .scatter_add => mask = 0b1111,
+            .loop_region => |p| if (p.invariantCount() != 0) {
+                mask = 0b0111;
+            },
+            .upsample_nd => {},
             .elementwise => |p| {
                 // log/exp alone cannot lower pow for signed bases or the
                 // full set of special cases in the shared operator.
@@ -270,6 +282,11 @@ pub fn emitCodegen(allocator: std.mem.Allocator, spec: CodegenSpec, options: Opt
         .grouped_matmul => |p| try emitGrouped(&s, p, plan.output),
         .elementwise => |p| try emitElementwise(&s, p),
         .conv2d_direct => |p| try emitConv(&s, p, plan.output),
+        .conv_nd => |p| try emitConvNd(&s, p),
+        .fft => |p| try emitFft(&s, p),
+        .scatter_add => |p| try emitScatterAdd(&s, p, plan.output),
+        .loop_region => |p| try emitLoopRegion(&s, p),
+        .upsample_nd => |p| try emitUpsampleNd(&s, p),
         .reduce_norm => |p| try emitReduce(&s, p),
         .orth_transform => |p| try emitOrth(&s, p),
         .scan_linear => |p| try emitScan(&s, p),
@@ -297,12 +314,16 @@ const Source = struct {
     }
 
     fn scalarIndex(s: *Source, count: u32) !void {
+        return s.threadIndex(scalar_block, count);
+    }
+
+    fn threadIndex(s: *Source, block: u32, count: u32) !void {
         return s.print(
             \\    mad.lo.u32 %r0, %r0, {d}, %r1;
             \\    setp.ge.u32 %p0, %r0, {d};
             \\    @%p0 bra DONE;
             \\
-        , .{ scalar_block, count });
+        , .{ block, count });
     }
 
     fn warpIndex(s: *Source, count: u32) !void {
@@ -919,6 +940,428 @@ fn emitConv(s: *Source, p: contract.Conv2d, count: u32) !void {
     try finish(s, p.epilogue, "%r4");
 }
 
+fn emitConvNd(s: *Source, p: contract.ConvNd) !void {
+    const l = try p.layout();
+    const group_in = p.in_c / p.attr.groups;
+    const group_out = p.out_c / p.attr.groups;
+    const taps = group_in * l.kernel_plane;
+    try s.scalarIndex(l.output_len);
+    // r4 = output channel for the epilogue, r5 = first input channel
+    // (including batch), r6 = output position, r7 = weight channel/base.
+    try s.print(
+        \\    div.u32 %r3, %r0, {d};
+        \\    rem.u32 %r4, %r3, {d};
+        \\    div.u32 %r3, %r3, {d};
+        \\    div.u32 %r5, %r4, {d};
+        \\    mul.lo.u32 %r5, %r5, {d};
+        \\    mad.lo.u32 %r5, %r3, {d}, %r5;
+        \\    rem.u32 %r6, %r0, {d};
+        \\
+    , .{ l.out_plane, p.out_c, p.out_c, group_out, group_in, p.in_c, l.out_plane });
+    if (p.attr.transposed) try s.print(
+        \\    div.u32 %r7, %r4, {d};
+        \\    mul.lo.u32 %r7, %r7, {d};
+        \\    rem.u32 %r8, %r4, {d};
+        \\
+    , .{ group_out, group_in, group_out }) else try s.print(
+        \\    mul.lo.u32 %r7, %r4, {d};
+        \\
+    , .{taps});
+    const rank = p.attr.spatial_rank;
+    const out_coord = [_][]const u8{ "%r12", "%r13", "%r14" };
+    const k_coord = [_][]const u8{ "%r15", "%r16", "%r17" };
+    var axis = rank;
+    while (axis > 0) {
+        axis -= 1;
+        try s.print("    rem.u32 {s}, %r6, {d};\n    div.u32 %r6, %r6, {d};\n", .{ out_coord[axis], l.out_spatial[axis], l.out_spatial[axis] });
+        if (p.attr.transposed) try s.print("    add.s32 {s}, {s}, {d};\n", .{ out_coord[axis], out_coord[axis], p.attr.pads[axis] }) else try s.print(
+            "    mul.lo.s32 {s}, {s}, {d};\n    sub.s32 {s}, {s}, {d};\n",
+            .{ out_coord[axis], out_coord[axis], p.attr.strides[axis], out_coord[axis], out_coord[axis], p.attr.pads[axis] },
+        );
+    }
+    try s.print(
+        \\    mov.f32 %f0, 0f00000000;
+        \\    mov.u32 %r9, 0;
+        \\CONV_ND_TAP:
+        \\    rem.u32 %r10, %r9, {d};
+        \\    mov.u32 %r11, %r10;
+        \\
+    , .{l.kernel_plane});
+    axis = rank;
+    while (axis > 0) {
+        axis -= 1;
+        try s.print("    rem.u32 {s}, %r11, {d};\n    div.u32 %r11, %r11, {d};\n", .{ k_coord[axis], l.kernel[axis], l.kernel[axis] });
+    }
+    try s.print("    div.u32 %r18, %r9, {d};\n    add.u32 %r19, %r5, %r18;\n", .{l.kernel_plane});
+    for (0..rank) |d| {
+        try s.print("    mul.lo.s32 %r6, {s}, {d};\n", .{ k_coord[d], p.attr.dilations[d] });
+        if (p.attr.transposed) {
+            // Gather only taps whose inverse stride maps to an input pixel.
+            try s.print(
+                \\    sub.s32 %r6, {s}, %r6;
+                \\    setp.lt.s32 %p0, %r6, 0;
+                \\    @%p0 bra CONV_ND_NEXT;
+                \\    rem.u32 %r11, %r6, {d};
+                \\    setp.ne.u32 %p0, %r11, 0;
+                \\    @%p0 bra CONV_ND_NEXT;
+                \\    div.u32 %r6, %r6, {d};
+                \\
+            , .{ out_coord[d], p.attr.strides[d], p.attr.strides[d] });
+        } else try s.print("    add.s32 %r6, {s}, %r6;\n", .{out_coord[d]});
+        // Forward coordinates are bounded signed values; the unsigned
+        // comparison also rejects negative coordinates in one instruction.
+        try s.print(
+            \\    setp.ge.u32 %p0, %r6, {d};
+            \\    @%p0 bra CONV_ND_NEXT;
+            \\    mad.lo.u32 %r19, %r19, {d}, %r6;
+            \\
+        , .{ l.in_spatial[d], l.in_spatial[d] });
+    }
+    if (p.attr.transposed) try s.print(
+        \\    add.u32 %r18, %r7, %r18;
+        \\    mad.lo.u32 %r18, %r18, {d}, %r8;
+        \\    mad.lo.u32 %r18, %r18, {d}, %r10;
+        \\
+    , .{ group_out, l.kernel_plane }) else try s.write("    add.u32 %r18, %r7, %r9;\n");
+    try s.load("f32", "%f1", 1, "%r19");
+    try s.load("f32", "%f2", 2, "%r18");
+    try s.print(
+        \\    fma.rn.f32 %f0, %f1, %f2, %f0;
+        \\CONV_ND_NEXT:
+        \\    add.u32 %r9, %r9, 1;
+        \\    setp.lt.u32 %p0, %r9, {d};
+        \\    @%p0 bra CONV_ND_TAP;
+        \\
+    , .{taps});
+    try finish(s, p.epilogue, "%r4");
+}
+
+/// Periodic Hann = sin(pi*i/N)^2. Use its symmetry to avoid subtraction
+/// of close floats at either edge. N=1 is the identity by contract.
+fn fftWindow(s: *Source, p: contract.Fft, dst: []const u8, sample: []const u8) !void {
+    const n = p.attr.fft_len;
+    if (p.attr.window == .none or n == 1) return s.literal(dst, 1);
+    try s.print(
+        \\    sub.u32 %r14, {d}, {s};
+        \\    min.u32 %r14, %r14, {s};
+        \\    cvt.rn.f32.u32 {s}, %r14;
+        \\    mul.rn.f32 {s}, {s}, 0f{x:0>8};
+        \\    sin.approx.f32 {s}, {s};
+        \\    mul.rn.f32 {s}, {s}, {s};
+        \\
+    , .{ n, sample, sample, dst, dst, dst, bits(std.math.pi / @as(f32, @floatFromInt(n))), dst, dst, dst, dst, dst });
+}
+
+/// Map natural-order r6 to r7: split by residue, then bit-reverse within
+/// each contiguous radix-2 block for DIT butterflies.
+fn fftLoadIndex(s: *Source, l: contract.Fft.Layout) !void {
+    const r = l.radix2_len;
+    if (r == 1) return s.write("    mov.u32 %r7, 0;\n");
+    const mixed = l.odd_radix != 1;
+    if (mixed) try s.print("    div.u32 %r7, %r6, {d};\n", .{l.odd_radix});
+    try s.print("    brev.b32 %r7, {s};\n    shr.u32 %r7, %r7, {d};\n", .{ if (mixed) "%r7" else "%r6", 32 - @as(u32, @ctz(r)) });
+    if (mixed) try s.print("    rem.u32 %r8, %r6, {d};\n    mad.lo.u32 %r7, %r8, {d}, %r7;\n", .{ l.odd_radix, r });
+}
+
+/// In-place radix-2 DIT. Each stage divides the radix-2 block size, so the
+/// same pair indexing covers all N/2 pairs without crossing blocks.
+fn fftButterflies(s: *Source, l: contract.Fft.Layout, inverse: bool) !void {
+    if (l.radix2_len == 1) return;
+    try s.print(
+        \\    mov.u32 %r11, 2;
+        \\FFT_STAGE:
+        \\    shr.u32 %r12, %r11, 1;
+        \\    sub.u32 %r13, %r12, 1;
+        \\    cvt.rn.f32.u32 %f10, %r11;
+        \\    div.rn.f32 %f10, 0f{x:0>8}, %f10;
+        \\    mov.u32 %r6, 0;
+        \\FFT_BUTTERFLY:
+        \\    and.b32 %r7, %r6, %r13;
+        \\    sub.u32 %r8, %r6, %r7;
+        \\    mad.lo.u32 %r8, %r8, 2, %r7;
+        \\    add.u32 %r9, %r8, %r12;
+        \\    cvt.rn.f32.u32 %f6, %r7;
+        \\    mul.rn.f32 %f6, %f6, %f10;
+        \\    sin.approx.f32 %f7, %f6;
+        \\    cos.approx.f32 %f6, %f6;
+        \\    mad.wide.u32 %a, %r8, 8, %fft;
+        \\    mad.wide.u32 %wide, %r9, 8, %fft;
+        \\    ld.local.f32 %f0, [%a];
+        \\    ld.local.f32 %f1, [%a+4];
+        \\    ld.local.f32 %f2, [%wide];
+        \\    ld.local.f32 %f3, [%wide+4];
+        \\    mul.rn.f32 %f4, %f3, %f7;
+        \\    neg.f32 %f4, %f4;
+        \\    fma.rn.f32 %f4, %f2, %f6, %f4;
+        \\    mul.rn.f32 %f5, %f3, %f6;
+        \\    fma.rn.f32 %f5, %f2, %f7, %f5;
+        \\    add.rn.f32 %f8, %f0, %f4;
+        \\    add.rn.f32 %f9, %f1, %f5;
+        \\    sub.rn.f32 %f0, %f0, %f4;
+        \\    sub.rn.f32 %f1, %f1, %f5;
+        \\    st.local.f32 [%a], %f8;
+        \\    st.local.f32 [%a+4], %f9;
+        \\    st.local.f32 [%wide], %f0;
+        \\    st.local.f32 [%wide+4], %f1;
+        \\    add.u32 %r6, %r6, 1;
+        \\    setp.lt.u32 %p0, %r6, {d};
+        \\    @%p0 bra FFT_BUTTERFLY;
+        \\    shl.b32 %r11, %r11, 1;
+        \\    setp.le.u32 %p0, %r11, {d};
+        \\    @%p0 bra FFT_STAGE;
+        \\
+    , .{ bits(if (inverse) 2 * std.math.pi else -2 * std.math.pi), l.n / 2, l.radix2_len });
+}
+
+/// Read bin/sample k (r6) into f0/f1. The odd-radix join rotates each
+/// block's k % R by its residue phase exp(±2πi*(o*k % N)/N).
+fn fftRead(s: *Source, p: contract.Fft, l: contract.Fft.Layout) !void {
+    const complex_output = !p.attr.inverse or !p.attr.real_input;
+    if (l.odd_radix == 1) {
+        try s.write("    mad.wide.u32 %a, %r6, 8, %fft;\n    ld.local.f32 %f0, [%a];\n");
+        if (complex_output) try s.write("    ld.local.f32 %f1, [%a+4];\n");
+        return;
+    }
+    const tau: f64 = if (p.attr.inverse) 2 * std.math.pi else -2 * std.math.pi;
+    try s.literal("%f0", 0);
+    if (complex_output) try s.literal("%f1", 0);
+    try s.print(
+        \\    and.b32 %r8, %r6, {d};
+        \\    mov.u32 %r7, 0;
+        \\FFT_JOIN:
+        \\    mad.lo.u32 %r9, %r7, {d}, %r8;
+        \\    mad.wide.u32 %a, %r9, 8, %fft;
+        \\    ld.local.f32 %f2, [%a];
+        \\    ld.local.f32 %f3, [%a+4];
+        \\    mul.lo.u32 %r9, %r7, %r6;
+        \\    rem.u32 %r9, %r9, {d};
+        \\    cvt.rn.f32.u32 %f6, %r9;
+        \\    mul.rn.f32 %f6, %f6, 0f{x:0>8};
+        \\    sin.approx.f32 %f7, %f6;
+        \\    cos.approx.f32 %f6, %f6;
+        \\    mul.rn.f32 %f4, %f3, %f7;
+        \\    neg.f32 %f4, %f4;
+        \\    fma.rn.f32 %f4, %f2, %f6, %f4;
+        \\    add.rn.f32 %f0, %f0, %f4;
+        \\
+    , .{ l.radix2_len - 1, l.radix2_len, l.n, bits(@floatCast(tau / @as(f64, @floatFromInt(l.n)))) });
+    if (complex_output) try s.write(
+        \\    mul.rn.f32 %f5, %f3, %f6;
+        \\    fma.rn.f32 %f5, %f2, %f7, %f5;
+        \\    add.rn.f32 %f1, %f1, %f5;
+        \\
+    );
+    try s.print(
+        \\    add.u32 %r7, %r7, 1;
+        \\    setp.lt.u32 %p0, %r7, {d};
+        \\    @%p0 bra FFT_JOIN;
+        \\
+    , .{l.odd_radix});
+}
+
+fn emitFft(s: *Source, p: contract.Fft) !void {
+    const l = try p.layout();
+    try s.threadIndex(warp_size, l.work_items);
+    try s.write("    mov.u64 %fft, fft_data;\n");
+    if (p.attr.inverse) return emitIfft(s, p, l);
+    try s.print(
+        \\    div.u32 %r3, %r0, {d};
+        \\    rem.u32 %r5, %r0, {d};
+        \\    mul.lo.u32 %r5, %r5, {d};
+        \\    mad.lo.u32 %r3, %r3, {d}, %r5;
+        \\    mul.lo.u32 %r3, %r3, {d};
+        \\    mul.lo.u32 %r4, %r0, {d};
+        \\    mov.u32 %r6, 0;
+        \\FFT_LOAD:
+        \\    mad.lo.u32 %r8, %r6, {d}, %r3;
+        \\
+    , .{ p.frames, p.frames, l.hop, l.signal_len, l.components, 2 * l.bins, l.components });
+    try s.load("f32", "%f0", 1, "%r8");
+    if (p.attr.real_input) try s.literal("%f1", 0) else try s.write("    ld.global.f32 %f1, [%a+4];\n");
+    if (p.attr.window == .hann and l.n != 1) {
+        try fftWindow(s, p, "%f2", "%r6");
+        try s.write("    mul.rn.f32 %f0, %f0, %f2;\n");
+        if (!p.attr.real_input) try s.write("    mul.rn.f32 %f1, %f1, %f2;\n");
+    }
+    try fftLoadIndex(s, l);
+    try s.print(
+        \\    mad.wide.u32 %a, %r7, 8, %fft;
+        \\    st.local.f32 [%a], %f0;
+        \\    st.local.f32 [%a+4], %f1;
+        \\    add.u32 %r6, %r6, 1;
+        \\    setp.lt.u32 %p0, %r6, {d};
+        \\    @%p0 bra FFT_LOAD;
+        \\
+    , .{l.n});
+    try fftButterflies(s, l, false);
+    try s.write("    mov.u32 %r6, 0;\nFFT_STORE:\n");
+    try fftRead(s, p, l);
+    try s.print(
+        \\    mad.lo.u32 %r8, %r6, 2, %r4;
+        \\    mad.wide.u32 %a, %r8, 4, %buf0;
+        \\    st.global.f32 [%a], %f0;
+        \\    st.global.f32 [%a+4], %f1;
+        \\    add.u32 %r6, %r6, 1;
+        \\    setp.lt.u32 %p0, %r6, {d};
+        \\    @%p0 bra FFT_STORE;
+        \\
+    , .{l.bins});
+}
+
+fn emitIfft(s: *Source, p: contract.Fft, l: contract.Fft.Layout) !void {
+    const words = l.signal_len * l.components;
+    try s.print(
+        \\    mul.lo.u32 %r3, %r0, {d};
+        \\    mov.u32 %r6, 0;
+        \\    mov.f32 %f0, 0f00000000;
+        \\IFFT_ZERO:
+        \\    add.u32 %r7, %r3, %r6;
+        \\    mad.wide.u32 %a, %r7, 4, %buf0;
+        \\    st.global.f32 [%a], %f0;
+        \\    add.u32 %r6, %r6, 1;
+        \\    setp.lt.u32 %p0, %r6, {d};
+        \\    @%p0 bra IFFT_ZERO;
+        \\    mov.u32 %r4, 0;
+        \\IFFT_FRAME:
+        \\    mul.lo.u32 %r5, %r4, {d};
+        \\    mad.lo.u32 %r10, %r0, {d}, %r4;
+        \\    mul.lo.u32 %r10, %r10, {d};
+        \\    mov.u32 %r6, 0;
+        \\IFFT_LOAD:
+        \\    mov.u32 %r7, %r6;
+        \\
+    , .{ words, words, l.hop, p.frames, 2 * l.bins });
+    if (p.attr.real_input) try s.print(
+        \\    setp.ge.u32 %p1, %r6, {d};
+        \\    @%p1 sub.u32 %r7, {d}, %r6;
+        \\
+    , .{ l.bins, l.n });
+    try s.write(
+        \\    mad.lo.u32 %r8, %r7, 2, %r10;
+        \\    mad.wide.u32 %a, %r8, 4, %buf1;
+        \\    ld.global.f32 %f0, [%a];
+        \\    ld.global.f32 %f1, [%a+4];
+        \\
+    );
+    if (p.attr.real_input) {
+        try s.write("    @%p1 neg.f32 %f1, %f1;\n    setp.eq.u32 %p2, %r6, 0;\n");
+        // Self-conjugate bins have no imaginary component in a real spectrum.
+        if (l.n != 1) try s.print("    setp.eq.or.u32 %p2, %r6, {d}, %p2;\n", .{l.n / 2});
+        try s.write("    @%p2 mov.f32 %f1, 0f00000000;\n");
+    }
+    try fftLoadIndex(s, l);
+    try s.print(
+        \\    mad.wide.u32 %a, %r7, 8, %fft;
+        \\    st.local.f32 [%a], %f0;
+        \\    st.local.f32 [%a+4], %f1;
+        \\    add.u32 %r6, %r6, 1;
+        \\    setp.lt.u32 %p0, %r6, {d};
+        \\    @%p0 bra IFFT_LOAD;
+        \\
+    , .{l.n});
+    try fftButterflies(s, l, true);
+    const scale = bits(1 / @as(f32, @floatFromInt(l.n)));
+    try s.write("    mov.u32 %r6, 0;\nIFFT_ADD:\n");
+    try fftRead(s, p, l);
+    try s.print("    mul.rn.f32 %f0, %f0, 0f{x:0>8};\n", .{scale});
+    if (!p.attr.real_input) try s.print("    mul.rn.f32 %f1, %f1, 0f{x:0>8};\n", .{scale});
+    if (p.attr.window == .hann and l.n != 1) {
+        try fftWindow(s, p, "%f2", "%r6");
+        try s.write("    mul.rn.f32 %f0, %f0, %f2;\n");
+        if (!p.attr.real_input) try s.write("    mul.rn.f32 %f1, %f1, %f2;\n");
+    }
+    try s.print(
+        \\    add.u32 %r8, %r5, %r6;
+        \\    mad.lo.u32 %r8, %r8, {d}, %r3;
+        \\    mad.wide.u32 %a, %r8, 4, %buf0;
+        \\    ld.global.f32 %f2, [%a];
+        \\    add.rn.f32 %f0, %f0, %f2;
+        \\    st.global.f32 [%a], %f0;
+        \\
+    , .{l.components});
+    if (!p.attr.real_input) try s.write(
+        \\    ld.global.f32 %f3, [%a+4];
+        \\    add.rn.f32 %f1, %f1, %f3;
+        \\    st.global.f32 [%a+4], %f1;
+        \\
+    );
+    try s.print(
+        \\    add.u32 %r6, %r6, 1;
+        \\    setp.lt.u32 %p0, %r6, {d};
+        \\    @%p0 bra IFFT_ADD;
+        \\    add.u32 %r4, %r4, 1;
+        \\    setp.lt.u32 %p0, %r4, {d};
+        \\    @%p0 bra IFFT_FRAME;
+        \\
+    , .{ l.n, p.frames });
+    try ifftNormalize(s, p, l);
+}
+
+/// Recompute the denominator from only the covering frames. This needs no
+/// per-signal scratch and costs O(signal_len + frames*N), even with gaps.
+fn ifftNormalize(s: *Source, p: contract.Fft, l: contract.Fft.Layout) !void {
+    try s.print(
+        \\    mov.u32 %r6, 0;
+        \\IFFT_NORMALIZE:
+        \\    mov.u32 %r7, 0;
+        \\    setp.ge.u32 %p0, %r6, {d};
+        \\    @%p0 sub.u32 %r7, %r6, {d};
+        \\    @%p0 div.u32 %r7, %r7, {d};
+        \\    @%p0 add.u32 %r7, %r7, 1;
+        \\    div.u32 %r9, %r6, {d};
+        \\    add.u32 %r9, %r9, 1;
+        \\    min.u32 %r9, %r9, {d};
+        \\
+    , .{ l.n, l.n, l.hop, l.hop, p.frames });
+    if (p.attr.window == .hann and l.n != 1) {
+        try s.print(
+            \\    mov.f32 %f2, 0f00000000;
+            \\    setp.ge.u32 %p0, %r7, %r9;
+            \\    @%p0 bra IFFT_NORM_WRITE;
+            \\IFFT_NORM_TAP:
+            \\    mul.lo.u32 %r11, %r7, {d};
+            \\    sub.u32 %r11, %r6, %r11;
+            \\
+        , .{l.hop});
+        try fftWindow(s, p, "%f3", "%r11");
+        try s.write(
+            \\    fma.rn.f32 %f2, %f3, %f3, %f2;
+            \\    add.u32 %r7, %r7, 1;
+            \\    setp.lt.u32 %p0, %r7, %r9;
+            \\    @%p0 bra IFFT_NORM_TAP;
+            \\IFFT_NORM_WRITE:
+            \\
+        );
+    } else try s.write(
+        \\    sub.u32 %r9, %r9, %r7;
+        \\    cvt.rn.f32.u32 %f2, %r9;
+        \\
+    );
+    try s.print(
+        \\    mad.lo.u32 %r8, %r6, {d}, %r3;
+        \\    mad.wide.u32 %a, %r8, 4, %buf0;
+        \\    setp.eq.f32 %p0, %f2, 0f00000000;
+        \\    ld.global.f32 %f0, [%a];
+        \\    @%p0 mov.f32 %f0, 0f00000000;
+        \\    @!%p0 div.rn.f32 %f0, %f0, %f2;
+        \\    st.global.f32 [%a], %f0;
+        \\
+    , .{l.components});
+    if (!p.attr.real_input) try s.write(
+        \\    ld.global.f32 %f1, [%a+4];
+        \\    @%p0 mov.f32 %f1, 0f00000000;
+        \\    @!%p0 div.rn.f32 %f1, %f1, %f2;
+        \\    st.global.f32 [%a+4], %f1;
+        \\
+    );
+    try s.print(
+        \\    add.u32 %r6, %r6, 1;
+        \\    setp.lt.u32 %p0, %r6, {d};
+        \\    @%p0 bra IFFT_NORMALIZE;
+        \\
+    , .{l.signal_len});
+}
+
 /// PTX base-two transcendental operations are approximate; do not mark the
 /// rest of the computation FTZ or enable contraction implicitly.
 fn exp(s: *Source, dst: []const u8, src: []const u8) !void {
@@ -1081,6 +1524,213 @@ fn finish(s: *Source, ep: contract.EpilogueChain, channel: []const u8) !void {
     try s.store("f32", "%f0", "%r0");
 }
 
+fn binary(s: *Source, op: contract.ir.BinaryKind) !void {
+    try s.print("    {s}.f32 %f0, %f0, %f1;\n", .{switch (op) {
+        .add => "add.rn",
+        .sub => "sub.rn",
+        .mul => "mul.rn",
+        .div => "div.rn",
+        .max => "max",
+        .min => "min",
+        .pow => unreachable,
+    }});
+}
+
+fn emitLoopRegion(s: *Source, p: contract.LoopRegion) !void {
+    try s.scalarIndex(p.width);
+    try s.load("f32", "%f0", 1, "%r0");
+    if (p.trips != 0) {
+        try s.write("    mov.u32 %r3, 0;\nLOOP_REGION_BODY:\n");
+        var invariant: u32 = 0;
+        for (p.steps[0..p.step_count]) |step| switch (step) {
+            .unary => |op| try unary(s, op),
+            .binary => |op| {
+                try s.print("    add.u32 %r4, %r0, {d};\n", .{invariant * p.width});
+                try s.load("f32", "%f1", 2, "%r4");
+                try binary(s, op);
+                invariant += 1;
+            },
+        };
+        try s.print(
+            \\    add.u32 %r3, %r3, 1;
+            \\    setp.lt.u32 %p0, %r3, {d};
+            \\    @%p0 bra LOOP_REGION_BODY;
+            \\
+        , .{p.trips});
+    }
+    try s.store("f32", "%f0", "%r0");
+}
+
+fn emitScatterAdd(s: *Source, p: contract.ScatterAdd, count: u32) !void {
+    try s.scalarIndex(count);
+    try s.load("f32", "%f0", 1, "%r0");
+    try s.print(
+        \\    div.u32 %r3, %r0, {d};
+        \\    rem.u32 %r4, %r3, {d};
+        \\    div.u32 %r3, %r3, {d};
+        \\    mul.lo.u32 %r3, %r3, {d};
+        \\    rem.u32 %r5, %r0, {d};
+        \\    mov.u32 %r6, 0;
+        \\SCATTER_ADD_UPDATE:
+        \\    add.u32 %r7, %r3, %r6;
+        \\    mad.lo.u32 %r8, %r7, {d}, %r5;
+        \\
+    , .{ p.inner, p.width, p.width, p.updates, p.inner, p.inner });
+    try s.load("s32", "%r9", 3, if (p.shared_indices) "%r7" else "%r8");
+    // Adding the positive width once cannot overflow signed i32 when
+    // the index is negative. Equality with this lane also checks bounds.
+    try s.print(
+        \\    setp.lt.s32 %p0, %r9, 0;
+        \\    @%p0 add.s32 %r9, %r9, {d};
+        \\    setp.ne.u32 %p0, %r9, %r4;
+        \\    @%p0 bra SCATTER_ADD_NEXT;
+        \\
+    , .{p.width});
+    try s.load("f32", "%f1", 2, "%r8");
+    try s.print(
+        \\    add.rn.f32 %f0, %f0, %f1;
+        \\SCATTER_ADD_NEXT:
+        \\    add.u32 %r6, %r6, 1;
+        \\    setp.lt.u32 %p0, %r6, {d};
+        \\    @%p0 bra SCATTER_ADD_UPDATE;
+        \\
+    , .{p.updates});
+    try s.store("f32", "%f0", "%r0");
+}
+
+/// Exact nearest coordinate for output index r4. Layout bounds 2*I*O,
+/// so both the numerator and denominator fit in u32 even for half-pixel.
+fn upsampleNearestAxis(s: *Source, attr: contract.ir.ViewAttr, in: u32, out: u32, dst: []const u8) !void {
+    const den = switch (attr.coordinate_mode) {
+        .asymmetric => blk: {
+            try s.print("    mul.lo.u32 %r5, %r4, {d};\n", .{in});
+            break :blk out;
+        },
+        .half_pixel => blk: {
+            try s.print(
+                \\    mad.lo.u32 %r5, %r4, 2, 1;
+                \\    mul.lo.u32 %r5, %r5, {d};
+                \\    max.u32 %r5, %r5, {d};
+                \\    sub.u32 %r5, %r5, {d};
+                \\
+            , .{ in, out, out });
+            break :blk 2 * out;
+        },
+        .align_corners => blk: {
+            try s.print("    mul.lo.u32 %r5, %r4, {d};\n", .{in - 1});
+            break :blk @max(1, out - 1);
+        },
+    };
+    try s.print("    div.u32 {s}, %r5, {d};\n", .{ dst, den });
+    if (attr.nearest_mode != .floor) {
+        try s.print("    rem.u32 %r5, %r5, {d};\n", .{den});
+        switch (attr.nearest_mode) {
+            .floor => unreachable,
+            .ceil => try s.write("    setp.ne.u32 %p0, %r5, 0;\n"),
+            .round_prefer_floor, .round_prefer_ceil => {
+                try s.print("    sub.u32 %r6, {d}, %r5;\n    setp.{s}.u32 %p0, %r5, %r6;\n", .{
+                    den, if (attr.nearest_mode == .round_prefer_floor) "gt" else "ge",
+                });
+            },
+        }
+        try s.print("    @%p0 add.u32 {s}, {s}, 1;\n", .{ dst, dst });
+    }
+    try s.print("    min.u32 {s}, {s}, {d};\n", .{ dst, dst, in - 1 });
+}
+
+fn emitUpsampleNd(s: *Source, p: contract.UpsampleNd) !void {
+    const l = try p.layout();
+    const rank = p.spatial_rank;
+    const linear = p.attr.kind == .upsample_linear;
+    const low = [_][]const u8{ "%r10", "%r11", "%r12" };
+    const delta = [_][]const u8{ "%r13", "%r14", "%r15" };
+    const w_lo = [_][]const u8{ "%f4", "%f5", "%f6" };
+    const w_hi = [_][]const u8{ "%f7", "%f8", "%f9" };
+    try s.scalarIndex(l.output_len);
+    try s.print("    div.u32 %r8, %r0, {d};\n    rem.u32 %r3, %r0, {d};\n", .{ l.out_plane, l.out_plane });
+    var axis = rank;
+    while (axis > 0) {
+        axis -= 1;
+        const in = l.input[axis];
+        const out = l.output[axis];
+        try s.print("    rem.u32 %r4, %r3, {d};\n    div.u32 %r3, %r3, {d};\n", .{ out, out });
+        if (!linear) {
+            try upsampleNearestAxis(s, p.attr, in, out, low[axis]);
+            continue;
+        }
+        // Keep the linear coordinate rational until the lower index and
+        // interpolation fraction are extracted. This path uses 64-bit math.
+        const den = switch (p.attr.coordinate_mode) {
+            .asymmetric => blk: {
+                try s.print("    mul.wide.u32 %wide, %r4, {d};\n", .{in});
+                break :blk out;
+            },
+            .half_pixel => blk: {
+                try s.print(
+                    \\    mov.s64 %wide, {d};
+                    \\    mad.wide.u32 %wide, %r4, {d}, %wide;
+                    \\    max.s64 %wide, %wide, 0;
+                    \\
+                , .{ @as(i64, in) - out, 2 * in });
+                break :blk 2 * out;
+            },
+            .align_corners => blk: {
+                try s.print("    mul.wide.u32 %wide, %r4, {d};\n", .{in - 1});
+                break :blk @max(1, out - 1);
+            },
+        };
+        try s.print(
+            \\    min.u64 %wide, %wide, {d};
+            \\    div.u64 %a, %wide, {d};
+            \\    cvt.u32.u64 {s}, %a;
+            \\
+        , .{ @as(u64, in - 1) * den, den, low[axis] });
+        try s.print(
+            \\    mul.wide.u32 %a, {s}, {d};
+            \\    sub.u64 %wide, %wide, %a;
+            \\    cvt.u32.u64 %r5, %wide;
+            \\
+        , .{ low[axis], den });
+        try s.print(
+            \\    setp.lt.u32 %p0, {s}, {d};
+            \\    selp.u32 {s}, 1, 0, %p0;
+            \\    cvt.rn.f32.u32 {s}, %r5;
+            \\    div.rn.f32 {s}, {s}, 0f{x:0>8};
+            \\    sub.rn.f32 {s}, 0f3f800000, {s};
+            \\
+        , .{ low[axis], in - 1, delta[axis], w_hi[axis], w_hi[axis], w_hi[axis], bits(@floatFromInt(den)), w_lo[axis], w_hi[axis] });
+    }
+    for (0..rank) |d| try s.print("    mad.lo.u32 %r8, %r8, {d}, {s};\n", .{ l.input[d], low[d] });
+    if (!linear) {
+        try s.load("f32", "%f0", 1, "%r8");
+    } else {
+        var strides: [3]u32 = undefined;
+        var stride: u32 = 1;
+        axis = rank;
+        while (axis > 0) {
+            axis -= 1;
+            strides[axis] = stride;
+            stride *= l.input[axis];
+        }
+        try s.literal("%f0", 0);
+        for (0..@as(u8, 1) << @as(u3, @intCast(rank))) |corner| {
+            var idx: []const u8 = "%r8";
+            for (0..rank) |d| {
+                const high = corner & (@as(usize, 1) << @intCast(d)) != 0;
+                if (high) {
+                    try s.print("    mad.lo.u32 %r16, {s}, {d}, {s};\n", .{ delta[d], strides[d], idx });
+                    idx = "%r16";
+                }
+                const weight = if (high) w_hi[d] else w_lo[d];
+                if (d == 0) try s.print("    mov.f32 %f2, {s};\n", .{weight}) else try s.print("    mul.rn.f32 %f2, %f2, {s};\n", .{weight});
+            }
+            try s.load("f32", "%f1", 1, idx);
+            try s.write("    fma.rn.f32 %f0, %f1, %f2, %f0;\n");
+        }
+    }
+    try s.store("f32", "%f0", "%r0");
+}
+
 fn emitElementwise(s: *Source, p: contract.Elementwise) !void {
     try s.scalarIndex(p.count);
     const lhs = p.lhsBroadcast();
@@ -1092,15 +1742,7 @@ fn emitElementwise(s: *Source, p: contract.Elementwise) !void {
             const rhs = p.rhsBroadcast();
             try s.print("    div.u32 %r3, %r0, {d};\n    rem.u32 %r3, %r3, {d};\n", .{ rhs.repeat, rhs.period });
             try s.load("f32", "%f1", 2, "%r3");
-            try s.print("    {s}.f32 %f0, %f0, %f1;\n", .{switch (op) {
-                .add => "add.rn",
-                .sub => "sub.rn",
-                .mul => "mul.rn",
-                .div => "div.rn",
-                .max => "max",
-                .min => "min",
-                .pow => unreachable,
-            }});
+            try binary(s, op);
         },
         .rope => |width| {
             try s.print(
@@ -1364,6 +2006,10 @@ fn emitReduce(s: *Source, p: contract.Reduce) !void {
 }
 
 fn emitPrivateRegisters(s: *Source, spec: CodegenSpec) !void {
+    if (spec == .fft) {
+        try s.print("    .reg .b64 %fft;\n    .local .align 8 .b8 fft_data[{d}];\n", .{8 * spec.fft.attr.fft_len});
+        return;
+    }
     const width = switch (spec) {
         .scan_linear => |p| p.state_width,
         .orth_transform => |p| p.width(),

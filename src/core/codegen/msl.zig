@@ -43,6 +43,229 @@ pub const Conv2d = struct {
         return .{ try outDim(self.in_h, self.kh, self.stride[0], self.pad[0]), try outDim(self.in_w, self.kw, self.stride[1], self.pad[1]) };
     }
 };
+/// Dense N,C,spatial tensors, with spatial axes ordered slow to fast.
+/// Forward weights are [out_c,in_c/groups,k...]; transposed weights are
+/// [in_c,out_c/groups,k...]. Only the first spatial_rank entries are active.
+/// Pads follow ConvAttr's fixed [begin0,begin1,begin2,end0,end1,end2] layout.
+pub const ConvNd = struct {
+    attr: ir.ConvAttr,
+    batch: u32 = 1,
+    in_c: u32,
+    out_c: u32,
+    input: [3]u32,
+    kernel: [3]u32,
+    epilogue: EpilogueChain = .{},
+
+    pub const Layout = struct {
+        in_spatial: [3]u32,
+        kernel: [3]u32,
+        out_spatial: [3]u32,
+        in_plane: u32,
+        kernel_plane: u32,
+        out_plane: u32,
+        input_len: u32,
+        weight_len: u32,
+        output_len: u32,
+    };
+
+    pub fn layout(p: ConvNd) Error!Layout {
+        const rank = p.attr.spatial_rank;
+        const groups = p.attr.groups;
+        if (rank == 0 or rank > 3 or groups == 0 or p.in_c % groups != 0 or p.out_c % groups != 0) return error.InvalidShape;
+        var input: [3]u32 = @splat(1);
+        var kernel: [3]u32 = @splat(1);
+        var output: [3]u32 = @splat(1);
+        for (0..rank) |d| {
+            input[d] = p.input[d];
+            kernel[d] = p.kernel[d];
+            const stride = p.attr.strides[d];
+            const dilation = p.attr.dilations[d];
+            const extension = p.attr.output_padding[d];
+            if (input[d] == 0 or kernel[d] == 0 or stride == 0 or dilation == 0) return error.InvalidShape;
+            const extent = 1 + @as(u64, kernel[d] - 1) * dilation;
+            const padding = @as(u64, p.attr.pads[d]) + p.attr.pads[d + 3];
+            // Bound every intermediate coordinate used by the i32 shader
+            // indexing, not only the final output size.
+            const limit = std.math.maxInt(i32);
+            if (extent > limit or padding > limit or input[d] > limit or stride > limit or dilation > limit) return error.InvalidShape;
+            const size = if (p.attr.transposed) blk: {
+                if (extension >= @max(stride, dilation)) return error.InvalidShape;
+                const full = @as(u64, input[d] - 1) * stride + extent + extension;
+                if (full > limit or full <= padding) return error.InvalidShape;
+                break :blk full - padding;
+            } else blk: {
+                const full = @as(u64, input[d]) + padding;
+                if (extension != 0 or full < extent or full > limit) return error.InvalidShape;
+                break :blk (full - extent) / stride + 1;
+            };
+            output[d] = @intCast(size);
+        }
+        const in_plane = try product(&input);
+        const kernel_plane = try product(&kernel);
+        const out_plane = try product(&output);
+        return .{
+            .in_spatial = input,
+            .kernel = kernel,
+            .out_spatial = output,
+            .in_plane = in_plane,
+            .kernel_plane = kernel_plane,
+            .out_plane = out_plane,
+            .input_len = try product(&.{ p.batch, p.in_c, in_plane }),
+            .weight_len = try product(&.{ p.out_c, p.in_c / groups, kernel_plane }),
+            .output_len = try product(&.{ p.batch, p.out_c, out_plane }),
+        };
+    }
+};
+
+/// Valid (not centered) STFT frames of length N, spaced by hop. The signal
+/// length is N+(frames-1)*hop unless the forward input has a partial tail.
+/// Complex data are interleaved pairs.
+/// Inverse reconstructs the omitted conjugate bins for real signals, scales
+/// by 1/N and normalizes windowed overlap-add (zero if uncovered).
+pub const Fft = struct {
+    pub const max_len = ir.FftAttr.max_len;
+    attr: ir.FftAttr,
+    batch: u32 = 1,
+    frames: u32 = 1,
+    signal_len: u32 = 0, // default = full frames' span
+
+    pub const Layout = struct {
+        n: u32,
+        radix2_len: u32, // contiguous transform size per residue of odd_radix
+        odd_radix: u32,
+        hop: u32,
+        signal_len: u32, // samples, not words
+        bins: u32,
+        components: u32, // words per time-domain sample
+        input_len: u32,
+        output_len: u32,
+        work_items: u32,
+    };
+
+    pub fn layout(p: Fft) Error!Layout {
+        const n = p.attr.fft_len;
+        const hop = if (p.attr.hop_length == 0) n else p.attr.hop_length;
+        if (!ir.FftAttr.supportsLength(n) or p.frames == 0) return error.InvalidShape;
+        const radix2_len = @as(u32, 1) << @as(u5, @intCast(@ctz(n)));
+        const span = @as(u64, p.frames - 1) * hop + n;
+        if (span >= std.math.maxInt(u32)) return error.InvalidShape;
+        const signal_len: u32 = if (p.signal_len == 0) @intCast(span) else p.signal_len;
+        if (signal_len < span or (p.attr.inverse and signal_len != span) or signal_len - span >= hop) return error.InvalidShape;
+        const bins = if (p.attr.real_input) n / 2 + 1 else n;
+        const components: u32 = if (p.attr.real_input) 1 else 2;
+        const frame_items = try product(&.{ p.batch, p.frames });
+        const time_words = try product(&.{ p.batch, signal_len, components });
+        const frequency_words = try product(&.{ frame_items, bins, 2 });
+        return .{
+            .n = n,
+            .radix2_len = radix2_len,
+            .odd_radix = n / radix2_len,
+            .hop = hop,
+            .signal_len = signal_len,
+            .bins = bins,
+            .components = components,
+            .input_len = if (p.attr.inverse) frequency_words else time_words,
+            .output_len = if (p.attr.inverse) time_words else frequency_words,
+            .work_items = if (p.attr.inverse) p.batch else frame_items,
+        };
+    }
+};
+
+/// Base [outer,width,inner] in slot 1, updates [outer,updates,inner] in
+/// slot 2, i32 indices in slot 3. Shared indices have shape [outer,updates];
+/// otherwise they match updates. Negative indices wrap once; other invalid
+/// indices contribute nothing. Fold in increasing update order per output.
+pub const ScatterAdd = struct {
+    outer: u32 = 1,
+    width: u32,
+    inner: u32 = 1,
+    updates: u32,
+    shared_indices: bool = false,
+
+    pub fn inputLengths(p: ScatterAdd) Error![3]u32 {
+        if (p.width > std.math.maxInt(i32)) return error.InvalidShape;
+        return .{
+            try product(&.{ p.outer, p.width, p.inner }),
+            try product(&.{ p.outer, p.updates, p.inner }),
+            try product(&.{ p.outer, p.updates, if (p.shared_indices) 1 else p.inner }),
+        };
+    }
+};
+
+pub const LoopStep = union(enum) { unary: ir.UnaryKind, binary: ir.BinaryKind };
+/// Counted, single-carry, elementwise region. Slot 1 is the initial carry;
+/// slot 2 packs one dense invariant per binary step in body order. A zero
+/// trip count copies the initial carry. Work items are independent lanes.
+pub const LoopRegion = struct {
+    pub const max_steps = 8;
+    width: u32,
+    trips: u32,
+    step_count: u8,
+    steps: [max_steps]LoopStep = @splat(.{ .unary = .neg }),
+
+    pub fn invariantCount(p: LoopRegion) u32 {
+        var count: u32 = 0;
+        for (p.steps[0..p.step_count]) |step| count += @intFromBool(step == .binary);
+        return count;
+    }
+
+    pub fn outputLen(p: LoopRegion) Error!u32 {
+        if (p.step_count == 0 or p.step_count > max_steps or p.trips == std.math.maxInt(u32)) return error.InvalidShape;
+        for (p.steps[0..p.step_count]) |step| switch (step) {
+            .unary => |op| switch (op) {
+                .neg, .abs, .relu => {},
+                else => return error.UnsupportedKernel,
+            },
+            .binary => |op| if (op == .pow) return error.UnsupportedKernel,
+        };
+        _ = try product(&.{ p.width, @max(1, p.invariantCount()) });
+        return p.width;
+    }
+};
+
+/// Dense nearest or separable linear spatial resampling. Leading dimensions
+/// (e.g. batch and channel) are folded into independent contiguous planes.
+pub const UpsampleNd = struct {
+    attr: ir.ViewAttr,
+    spatial_rank: u8,
+    planes: u32,
+    input: [3]u32,
+    output: [3]u32,
+
+    pub const Layout = struct {
+        input: [3]u32,
+        output: [3]u32,
+        in_plane: u32,
+        out_plane: u32,
+        input_len: u32,
+        output_len: u32,
+    };
+
+    pub fn layout(p: UpsampleNd) Error!Layout {
+        if ((p.attr.kind != .upsample_nearest and p.attr.kind != .upsample_linear) or p.spatial_rank < 2 or p.spatial_rank > 3) return error.InvalidShape;
+        var input: [3]u32 = @splat(1);
+        var output: [3]u32 = @splat(1);
+        for (0..p.spatial_rank) |d| {
+            // Bound f32 interpolation coordinates; nearest uses a rational
+            // numerator and denominator to preserve ties on every backend.
+            if (p.input[d] > 1 << 22 or p.output[d] > 1 << 22 or
+                (p.attr.kind == .upsample_nearest and 2 * @as(u64, p.input[d]) * p.output[d] > std.math.maxInt(i32))) return error.InvalidShape;
+            input[d] = p.input[d];
+            output[d] = p.output[d];
+        }
+        const in_plane = try product(&input);
+        const out_plane = try product(&output);
+        return .{
+            .input = input,
+            .output = output,
+            .in_plane = in_plane,
+            .out_plane = out_plane,
+            .input_len = try product(&.{ p.planes, in_plane }),
+            .output_len = try product(&.{ p.planes, out_plane }),
+        };
+    }
+};
+
 pub const ElementOp = union(enum) {
     unary: ir.UnaryKind,
     binary: ir.BinaryKind,
@@ -308,6 +531,11 @@ pub const CodegenSpec = union(enum) {
     scan_linear: ScanLinear,
     orth_transform: OrthTransform,
     sdpa: Attention,
+    conv_nd: ConvNd,
+    fft: Fft,
+    scatter_add: ScatterAdd,
+    loop_region: LoopRegion,
+    upsample_nd: UpsampleNd,
     gather: Gather,
     tensor: Tensor,
     probe_bandwidth: u32,
@@ -318,6 +546,7 @@ pub const CodegenSpec = union(enum) {
             .matvec_quant => |p| p.epilogue,
             .matmul_tiled => |p| p.epilogue,
             .conv2d_direct => |p| p.epilogue,
+            .conv_nd => |p| p.epilogue,
             .elementwise => |p| p.epilogue,
             else => .{},
         };
@@ -420,6 +649,11 @@ pub const CodegenSpec = union(enum) {
                 _ = try product(&.{ p.rows, p.width });
                 break :blk try product(&.{ p.count, p.width });
             },
+            .conv_nd => |p| (try p.layout()).output_len,
+            .fft => |p| (try p.layout()).output_len,
+            .scatter_add => |p| (try p.inputLengths())[0],
+            .loop_region => |p| try p.outputLen(),
+            .upsample_nd => |p| (try p.layout()).output_len,
             .tensor => |p| try p.outputLen(),
             .probe_bandwidth => |n| try product(&.{n}),
             .probe_fma => |p| blk: {
@@ -429,6 +663,200 @@ pub const CodegenSpec = union(enum) {
         };
     }
 };
+
+/// Map a multimodal IR node to the backend-independent launch contract.
+/// Values that need packing (loop invariants) and convolution epilogue values
+/// are not implicit aliases: the caller materializes/binds them before launch.
+/// This does not change the stable KernelSpec used by the legacy runtime.
+pub const Multimodal = struct {
+    spec: CodegenSpec,
+    /// Value bound to each of slots 1..3, or invalid_id for an unused slot.
+    inputs: [3]ir.ValueId = @splat(ir.invalid_id),
+    /// For loops only, concatenate these values into slot 2 in body order.
+    invariants: [LoopRegion.max_steps]ir.ValueId = @splat(ir.invalid_id),
+    /// A loop dispatch includes its body; these nodes aren't dispatched separately.
+    body: ?struct { start: ir.NodeId, end: ir.NodeId } = null,
+};
+
+const StaticShape = struct {
+    rank: u8,
+    dims: [ir.max_rank]u32 = @splat(1),
+
+    fn slice(s: *const StaticShape) []const u32 {
+        return s.dims[0..s.rank];
+    }
+
+    fn eql(a: *const StaticShape, b: *const StaticShape) bool {
+        return std.mem.eql(u32, a.slice(), b.slice());
+    }
+};
+
+fn dimValue(d: ir.Dim, symbols: []const u64) Error!u32 {
+    const n = switch (d) {
+        .static => |x| x,
+        .symbolic => |x| if (x < symbols.len) symbols[x] else return error.InvalidShape,
+    };
+    return std.math.cast(u32, n) orelse error.InvalidShape;
+}
+
+fn getShape(g: *const ir.Graph, id: ir.ValueId, symbols: []const u64, dtype: ir.DType) Error!StaticShape {
+    if (id >= g.values.items.len) return error.InvalidShape;
+    const t = g.values.items[id];
+    if (t.dtype != dtype) return error.UnsupportedKernel;
+    if (t.shape.rank > ir.max_rank) return error.InvalidShape;
+    var result: StaticShape = .{ .rank = t.shape.rank };
+    for (t.shape.slice(), 0..) |d, i| result.dims[i] = try dimValue(d, symbols);
+    _ = try product(result.slice());
+    return result;
+}
+
+fn spatial3(dims: []const u32) [3]u32 {
+    var r: [3]u32 = @splat(1);
+    @memcpy(r[0..dims.len], dims);
+    return r;
+}
+
+pub fn lowerMultimodal(g: *const ir.Graph, id: ir.NodeId, symbols: []const u64) Error!Multimodal {
+    if (id >= g.nodes.items.len) return error.InvalidShape;
+    const node = g.nodes.items[id];
+    if (node.id != id or node.input_count == 0 or node.input_count > ir.max_inputs) return error.InvalidShape;
+    for (node.inputSlice()) |input| if (input >= g.values.items.len or input == node.output) return error.InvalidShape;
+    const src = try getShape(g, node.inputs[0], symbols, .f32);
+    const dst = try getShape(g, node.output, symbols, .f32);
+    if (node.op != .conv_nd and node.epilogue.len != 0) return error.UnsupportedKernel;
+    var lowered: Multimodal = .{ .spec = undefined };
+    lowered.inputs[0] = node.inputs[0];
+    lowered.spec = switch (node.op) {
+        .conv_nd => |attr| blk: {
+            if (node.input_count != 2 or attr.spatial_rank < 1 or attr.spatial_rank > 3 or attr.groups == 0) return error.InvalidShape;
+            const w = try getShape(g, node.inputs[1], symbols, .f32);
+            if (src.rank != attr.spatial_rank + 2 or dst.rank != src.rank or w.rank != src.rank or src.dims[0] != dst.dims[0]) return error.InvalidShape;
+            const p: ConvNd = .{
+                .attr = attr,
+                .batch = src.dims[0],
+                .in_c = src.dims[1],
+                .out_c = dst.dims[1],
+                .input = spatial3(src.slice()[2..]),
+                .kernel = spatial3(w.slice()[2..]),
+                .epilogue = node.epilogue,
+            };
+            const oc = dst.dims[1];
+            const ic = src.dims[1];
+            const w0 = if (attr.transposed) ic else oc;
+            const w1 = if (attr.transposed) oc / attr.groups else ic / attr.groups;
+            const l = try p.layout();
+            if (w.dims[0] != w0 or w.dims[1] != w1 or !std.mem.eql(u32, dst.slice()[2..], l.out_spatial[0..attr.spatial_rank])) return error.InvalidShape;
+            try validateEpilogue(node.epilogue);
+            for (node.epilogue.slice()) |op| {
+                const value = bindingValue(op) orelse continue;
+                if (value == node.output) return error.InvalidShape;
+                const s = try getShape(g, value, symbols, .f32);
+                if (try product(s.slice()) != (if (op == .add_residual) l.output_len else oc)) return error.InvalidShape;
+            }
+            lowered.inputs[1] = node.inputs[1];
+            break :blk .{ .conv_nd = p };
+        },
+        .fft => |attr| blk: {
+            if (node.input_count != 1) return error.InvalidShape;
+            const time = if (attr.inverse) dst else src;
+            const freq = if (attr.inverse) src else dst;
+            // [B,L] (also [B,L,1]) for real, [B,L,2] for complex; spectrum
+            // is always [B,frames,bins,2].
+            if (freq.rank != 4 or freq.dims[3] != 2 or time.rank < 2 or time.rank > 3 or time.dims[0] != freq.dims[0] or
+                time.dims[2] != @as(u32, if (attr.real_input) 1 else 2)) return error.InvalidShape;
+            const p: Fft = .{ .attr = attr, .batch = time.dims[0], .frames = freq.dims[1], .signal_len = time.dims[1] };
+            if ((try p.layout()).bins != freq.dims[2]) return error.InvalidShape;
+            break :blk .{ .fft = p };
+        },
+        .scatter_add => |attr| blk: {
+            if (node.input_count != 3 or !src.eql(&dst)) return error.InvalidShape;
+            const axis = if (attr.axis < 0) @as(i16, src.rank) + attr.axis else attr.axis;
+            if (axis < 0 or axis >= src.rank) return error.InvalidShape;
+            const d: usize = @intCast(axis);
+            // IR/ONNX argument order is base, indices, updates.
+            const idx = try getShape(g, node.inputs[1], symbols, .i32);
+            const updates = try getShape(g, node.inputs[2], symbols, .f32);
+            if (updates.rank != src.rank or !std.mem.eql(u32, updates.slice()[0..d], src.slice()[0..d]) or
+                !std.mem.eql(u32, updates.slice()[d + 1 ..], src.slice()[d + 1 ..])) return error.InvalidShape;
+            const p: ScatterAdd = .{
+                .outer = try product(src.slice()[0..d]),
+                .width = src.dims[d],
+                .inner = try product(src.slice()[d + 1 ..]),
+                .updates = updates.dims[d],
+                .shared_indices = attr.shared_indices,
+            };
+            const lengths = try p.inputLengths();
+            if (attr.shared_indices) {
+                if (try product(idx.slice()) != lengths[2]) return error.InvalidShape;
+            } else if (!idx.eql(&updates)) return error.InvalidShape;
+            lowered.inputs[1] = node.inputs[2];
+            lowered.inputs[2] = node.inputs[1];
+            break :blk .{ .scatter_add = p };
+        },
+        .pad_slice_reshape => |attr| blk: {
+            if (attr.kind != .upsample_nearest and attr.kind != .upsample_linear) return error.UnsupportedKernel;
+            if (node.input_count != 1 or (src.rank != 4 and src.rank != 5) or src.rank != dst.rank or
+                !std.mem.eql(u32, src.slice()[0..2], dst.slice()[0..2])) return error.InvalidShape;
+            break :blk .{ .upsample_nd = .{
+                .attr = attr,
+                .spatial_rank = src.rank - 2,
+                .planes = try product(src.slice()[0..2]),
+                .input = spatial3(src.slice()[2..]),
+                .output = spatial3(dst.slice()[2..]),
+            } };
+        },
+        .loop_region => |attr| blk: {
+            if (!src.eql(&dst) or attr.trips_sym >= symbols.len or attr.body_end > id or
+                attr.body_start >= attr.body_end or attr.body_end - attr.body_start > LoopRegion.max_steps) return error.InvalidShape;
+            const body = g.nodes.items[attr.body_start..attr.body_end];
+            var p: LoopRegion = .{
+                .width = try product(src.slice()),
+                .trips = std.math.cast(u32, symbols[attr.trips_sym]) orelse return error.InvalidShape,
+                .step_count = @intCast(body.len),
+            };
+            var carry = node.inputs[0];
+            var ordinal: usize = 0;
+            for (body, attr.body_start.., 0..) |step, step_id, i| {
+                if (step.id != step_id or step.inputs[0] != carry or step.output == carry or step.output == node.output or step.epilogue.len != 0) return error.InvalidShape;
+                const next = try getShape(g, step.output, symbols, .f32);
+                if (!next.eql(&src) or std.mem.findScalar(ir.ValueId, node.inputSlice(), step.output) != null) return error.InvalidShape;
+                // No escapes or other definitions: the value is only the
+                // carry input of the next node (or the region's final carry).
+                for (g.nodes.items, 0..) |consumer, consumer_id| {
+                    if (consumer_id == step_id) continue;
+                    if (consumer.output == step.output or consumer.input_count > ir.max_inputs) return error.InvalidShape;
+                    for (consumer.inputSlice(), 0..) |v, j| if (v == step.output and
+                        !(consumer_id == step_id + 1 and consumer_id < attr.body_end and j == 0)) return error.InvalidShape;
+                }
+                if (std.mem.findScalar(ir.ValueId, g.graph_outputs.items, step.output) != null or
+                    std.mem.findScalar(ir.ValueId, g.graph_inputs.items, step.output) != null) return error.InvalidShape;
+                p.steps[i] = switch (step.op) {
+                    .unary => |op| if (step.input_count == 1) .{ .unary = op } else return error.InvalidShape,
+                    .binary => |op| binary: {
+                        if (step.input_count != 2 or std.mem.findScalar(ir.ValueId, node.inputSlice()[1..], step.inputs[1]) == null) return error.InvalidShape;
+                        const invariant = try getShape(g, step.inputs[1], symbols, .f32);
+                        if (!invariant.eql(&src)) return error.InvalidShape;
+                        lowered.invariants[ordinal] = step.inputs[1];
+                        ordinal += 1;
+                        break :binary .{ .binary = op };
+                    },
+                    else => return error.UnsupportedKernel,
+                };
+                carry = step.output;
+            }
+            // Captures must be available before entering the body; inner
+            // nodes (or later nodes) cannot produce the initial carry/RHS.
+            for (g.nodes.items[attr.body_start..]) |producer| {
+                if (std.mem.findScalar(ir.ValueId, node.inputSlice(), producer.output) != null) return error.InvalidShape;
+            }
+            lowered.body = .{ .start = attr.body_start, .end = attr.body_end };
+            break :blk .{ .loop_region = p };
+        },
+        else => return error.UnsupportedKernel,
+    };
+    _ = try lowered.spec.outputLen();
+    return lowered;
+}
 
 fn outDim(input: u32, kernel: u32, stride: u32, pad: u32) Error!u32 {
     const padded = @as(u64, input) + 2 * @as(u64, pad);
@@ -584,6 +1012,7 @@ pub fn dispatchCodegen(spec: CodegenSpec, simd_width: u32) Error!Dispatch {
             .groups = .{ p.queries * p.q_heads, if (p.pass == .partial) p.splits else 1, 1 },
             .local = .{ simd_width, 1, 1 },
         },
+        .fft => |p| return .{ .groups = .{ ceilDiv((try p.layout()).work_items, simd_width), 1, 1 }, .local = .{ simd_width, 1, 1 } },
         .probe_bandwidth => return .{ .groups = .{ ceilDiv(ceilDiv(n, 4), simd_width), 1, 1 }, .local = .{ simd_width, 1, 1 } },
         .tensor => |p| return .{ .groups = .{ ceilDiv(p.workItems(n), simd_width), 1, 1 }, .local = .{ simd_width, 1, 1 } },
         else => {},
@@ -611,7 +1040,7 @@ pub fn emit(allocator: std.mem.Allocator, spec: KernelSpec) (Error || std.mem.Al
     return emitCodegen(allocator, spec.codegen());
 }
 
-/// In-memory emission for the full v2.1 operator contract.
+/// In-memory emission for the full lowered operator contract.
 pub fn emitCodegen(allocator: std.mem.Allocator, spec: CodegenSpec) (Error || std.mem.Allocator.Error)![]u8 {
     _ = try dispatchCodegen(spec, 32);
     var s: Source = .{ .allocator = allocator };
@@ -642,6 +1071,11 @@ pub fn emitCodegen(allocator: std.mem.Allocator, spec: CodegenSpec) (Error || st
         .scan_linear => |p| try emitScan(&s, p),
         .orth_transform => |p| try emitOrth(&s, p),
         .sdpa => |p| try emitAttention(&s, p),
+        .conv_nd => |p| try emitConvNd(&s, p),
+        .fft => |p| try emitFft(&s, p),
+        .scatter_add => |p| try emitScatterAdd(&s, p),
+        .loop_region => |p| try emitLoopRegion(&s, p),
+        .upsample_nd => |p| try emitUpsampleNd(&s, p),
         .tensor => |p| try emitTensor(&s, p),
         .gather => |p| {
             try s.constant("WIDTH", p.width);
@@ -1095,6 +1529,304 @@ fn emitConv(s: *Source, p: Conv2d) !void {
         \\
     );
     try finish(s, p.epilogue, b, "i", "oc");
+}
+
+fn emitConvNd(s: *Source, p: ConvNd) !void {
+    const l = try p.layout();
+    const b = try epilogueBindings(p.epilogue);
+    try s.write(
+        \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
+        \\                        device const float* w [[buffer(2)]], uint i [[thread_position_in_grid]]
+    );
+    // The comma after the grid builtin is added by epiArguments if needed.
+    try epiArguments(s, b);
+    try s.print(
+        \\) {{
+        \\    if (i >= {d}u) return;
+        \\    const uint oc = i / {d}u % {d}u, n = i / {d}u;
+        \\    const uint first = (oc / {d}u) * {d}u;
+        \\    uint pos = i % {d}u;
+        \\
+    , .{ l.output_len, l.out_plane, p.out_c, l.out_plane * p.out_c, p.out_c / p.attr.groups, p.in_c / p.attr.groups, l.out_plane });
+    var axis = p.attr.spatial_rank;
+    while (axis > 0) {
+        axis -= 1;
+        try s.print("    const int o{d} = int(pos % {d}u); pos /= {d}u;\n", .{ axis, l.out_spatial[axis], l.out_spatial[axis] });
+    }
+    try s.print(
+        \\    float v = 0.0f;
+        \\    for (uint c = 0; c < {d}u; ++c) {{
+        \\        const uint ic = first + c;
+        \\        for (uint k = 0; k < {d}u; ++k) {{
+        \\            uint kp = k;
+        \\
+    , .{ p.in_c / p.attr.groups, l.kernel_plane });
+    axis = p.attr.spatial_rank;
+    while (axis > 0) {
+        axis -= 1;
+        try s.print("            const int k{d} = int(kp % {d}u); kp /= {d}u;\n", .{ axis, l.kernel[axis], l.kernel[axis] });
+        if (p.attr.transposed) {
+            try s.print("            int x{d} = o{d} + {d} - k{d} * {d};\n", .{ axis, axis, p.attr.pads[axis], axis, p.attr.dilations[axis] });
+            try s.print("            if (x{d} < 0 || x{d} % {d} != 0) continue;\n            x{d} /= {d};\n", .{ axis, axis, p.attr.strides[axis], axis, p.attr.strides[axis] });
+        } else {
+            try s.print("            const int x{d} = o{d} * {d} + k{d} * {d} - {d};\n            if (x{d} < 0) continue;\n", .{ axis, axis, p.attr.strides[axis], axis, p.attr.dilations[axis], p.attr.pads[axis], axis });
+        }
+        try s.print("            if (uint(x{d}) >= {d}u) continue;\n", .{ axis, l.in_spatial[axis] });
+    }
+    try s.print("            uint xi = n * {d}u + ic;\n", .{p.in_c});
+    for (0..p.attr.spatial_rank) |d| try s.print("            xi = xi * {d}u + uint(x{d});\n", .{ l.in_spatial[d], d });
+    if (p.attr.transposed) {
+        const channels = p.out_c / p.attr.groups;
+        try s.print("            const uint wi = (ic * {d}u + oc % {d}u) * {d}u + k;\n", .{ channels, channels, l.kernel_plane });
+    } else {
+        try s.print("            const uint wi = (oc * {d}u + c) * {d}u + k;\n", .{ p.in_c / p.attr.groups, l.kernel_plane });
+    }
+    try s.write("            v = fma(x[xi], w[wi], v);\n        }\n    }\n");
+    try finish(s, p.epilogue, b, "i", "oc");
+}
+
+fn emitFft(s: *Source, p: Fft) !void {
+    const l = try p.layout();
+    try s.constant("N", l.n);
+    try s.constant("HOP", l.hop);
+    try s.constant("SIGNAL", l.signal_len);
+    try s.constant("FRAMES", p.frames);
+    try s.constant("BINS", l.bins);
+    try s.constant("COMPS", l.components);
+    try s.constant("ITEMS", l.work_items);
+    try s.constant("RADIX2", l.radix2_len);
+    if (l.radix2_len != 1) try s.constant("LOG_R", @ctz(l.radix2_len));
+    try s.write("constant float TAU = 6.283185307179586f;\n");
+    const sign = if (p.attr.inverse) "" else "-";
+    if (l.odd_radix != 1) {
+        try s.constant("ODD", l.odd_radix);
+        try s.print(
+            \\inline float2 fft_bin(thread const float2* a, uint k) {{
+            \\    float2 sum = a[k % RADIX2];
+            \\    for (uint o = 1u; o < ODD; ++o) {{
+            \\        float angle = {s}TAU * float((o*k) % N) / float(N);
+            \\        float re = cos(angle), im = sin(angle);
+            \\        float2 x = a[o*RADIX2 + k%RADIX2];
+            \\        sum += float2(x.x*re-x.y*im, x.x*im+x.y*re);
+            \\    }}
+            \\    return sum;
+            \\}}
+            \\
+        , .{sign});
+    }
+    if (p.attr.window == .hann and l.n > 1) {
+        // sin² is the periodic Hann window and stays well-conditioned near
+        // the endpoints (1-cos loses significant bits when N is large).
+        try s.write("inline float win(uint j) { float u = sin((0.5f*TAU / float(N))*float(min(j,N-j))); return u*u; }\n");
+    } else try s.write("inline float win(uint) { return 1.0f; }\n");
+    try s.print(
+        \\inline void butterflies(thread float2* a) {{
+        \\    for (uint half_width = 1u; half_width < RADIX2; half_width <<= 1u) {{
+        \\        for (uint j = 0; j < N/2u; ++j) {{
+        \\            uint k = j % half_width, u = 2u*(j-k) + k, v = u + half_width;
+        \\            float angle = {s}TAU * float(k) / float(2u*half_width);
+        \\            float re = cos(angle), im = sin(angle);
+        \\            float2 b = a[v], t = float2(b.x*re-b.y*im, b.x*im+b.y*re), x = a[u];
+        \\            a[u] = x + t;
+        \\            a[v] = x - t;
+        \\        }}
+        \\    }}
+        \\}}
+        \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
+        \\                        uint i [[thread_position_in_grid]]) {{
+        \\    if (i >= ITEMS) return;
+        \\    thread float2 a[{d}];
+        \\
+    , .{ sign, l.n });
+    const reverse = if (l.odd_radix != 1)
+        "(j%ODD)*RADIX2 + (reverse_bits(j/ODD) >> (32u-LOG_R))"
+    else if (l.n == 1) "j" else "reverse_bits(j) >> (32u-LOG_R)";
+    const result = if (l.odd_radix == 1) "a[j]" else "fft_bin(a, j)";
+    if (!p.attr.inverse) {
+        try s.print(
+            \\    uint offset = (i / FRAMES)*SIGNAL + (i % FRAMES)*HOP;
+            \\    for (uint j = 0; j < N; ++j) {{
+            \\        uint src = (offset + j)*COMPS;
+            \\        a[{s}] = float2(x[src], {s}) * win(j);
+            \\    }}
+            \\    butterflies(a);
+            \\    for (uint j = 0; j < BINS; ++j) {{
+            \\        uint dest = 2u*(i*BINS + j);
+            \\        float2 v = {s};
+            \\        out[dest] = v.x; out[dest+1u] = v.y;
+            \\    }}
+            \\}}
+            \\
+        , .{ reverse, if (p.attr.real_input) "0.0f" else "x[src+1u]", result });
+        return;
+    }
+    try s.print(
+        \\    uint start = i * SIGNAL * COMPS;
+        \\    for (uint j = 0; j < SIGNAL*COMPS; ++j) out[start+j] = 0.0f;
+        \\    for (uint frame = 0; frame < FRAMES; ++frame) {{
+        \\        for (uint j = 0; j < N; ++j) {{
+        \\            bool mirror = j >= BINS;
+        \\            uint src = 2u*((i*FRAMES + frame)*BINS + (mirror ? N-j : j));
+        \\            float im = {s};
+        \\            a[{s}] = float2(x[src], mirror ? -im : im);
+        \\        }}
+        \\        butterflies(a);
+        \\        for (uint j = 0; j < N; ++j) {{
+        \\            uint dest = start + (frame*HOP + j)*COMPS;
+        \\            float2 v = {s} * (win(j) / float(N));
+        \\            out[dest] += v.x;
+        \\
+    , .{ if (p.attr.real_input) "(j == 0u || j == N/2u) ? 0.0f : x[src+1u]" else "x[src+1u]", reverse, result });
+    if (!p.attr.real_input) try s.write("            out[dest+1u] += v.y;\n");
+    try s.write(
+        \\        }
+        \\    }
+        \\    for (uint j = 0; j < SIGNAL; ++j) {
+        \\        uint first = j < N ? 0u : (j-N)/HOP + 1u;
+        \\        uint last = min(FRAMES-1u, j/HOP);
+        \\        float norm = 0.0f;
+        \\        for (uint frame = first; frame <= last; ++frame) {
+        \\            float a = win(j-frame*HOP); norm += a*a;
+        \\        }
+        \\        if (norm != 0.0f) {
+        \\            uint dest = start + j*COMPS;
+        \\            for (uint c = 0; c < COMPS; ++c) out[dest+c] /= norm;
+        \\        }
+        \\    }
+        \\}
+        \\
+    );
+}
+
+fn emitScatterAdd(s: *Source, p: ScatterAdd) !void {
+    try s.constant("COUNT", (try p.inputLengths())[0]);
+    try s.constant("WIDTH", p.width);
+    try s.constant("INNER", p.inner);
+    try s.constant("UPDATES", p.updates);
+    try s.print(
+        \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
+        \\                        device const float* updates [[buffer(2)]], device const int* ids [[buffer(3)]],
+        \\                        uint i [[thread_position_in_grid]]) {{
+        \\    if (i >= COUNT) return;
+        \\    uint row = i / (WIDTH*INNER), lane = i % INNER;
+        \\    int slot = int(i / INNER % WIDTH);
+        \\    float v = x[i];
+        \\    for (uint j = row*UPDATES; j < (row+1u)*UPDATES; ++j) {{
+        \\        uint k = j*INNER + lane;
+        \\        int idx = ids[{s}];
+        \\        if (idx < 0) idx += int(WIDTH);
+        \\        if (idx == slot) v += updates[k];
+        \\    }}
+        \\    out[i] = v;
+        \\}}
+        \\
+    , .{if (p.shared_indices) "j" else "k"});
+}
+
+fn emitLoopRegion(s: *Source, p: LoopRegion) !void {
+    try s.constant("WIDTH", p.width);
+    try s.constant("TRIPS", p.trips);
+    try s.write("kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]]");
+    if (p.invariantCount() != 0) try s.write(", device const float* y [[buffer(2)]]");
+    try s.write(
+        \\, uint i [[thread_position_in_grid]]) {
+        \\    if (i >= WIDTH) return;
+        \\    float v = x[i];
+        \\    for (uint t = 0; t < TRIPS; ++t) {
+        \\
+    );
+    var ordinal: u32 = 0;
+    for (p.steps[0..p.step_count]) |step| switch (step) {
+        .unary => |op| {
+            try s.write("        v = ");
+            try unaryExpr(s, op, "v");
+            try s.write(";\n");
+        },
+        .binary => |op| {
+            const base = ordinal * p.width;
+            ordinal += 1;
+            switch (op) {
+                .min, .max => try s.print("        v = {s}(v, y[{d}u+i]);\n", .{ @tagName(op), base }),
+                .add, .sub, .mul, .div => {
+                    const symbol: u8 = switch (op) {
+                        .add => '+',
+                        .sub => '-',
+                        .mul => '*',
+                        .div => '/',
+                        else => unreachable,
+                    };
+                    try s.print("        v {c}= y[{d}u+i];\n", .{ symbol, base });
+                },
+                .pow => unreachable,
+            }
+        },
+    };
+    try s.write("    }\n    out[i] = v;\n}\n");
+}
+
+fn emitUpsampleNd(s: *Source, p: UpsampleNd) !void {
+    const l = try p.layout();
+    try s.constant("COUNT", l.output_len);
+    try s.constant("OUT_PLANE", l.out_plane);
+    try s.constant("IN_PLANE", l.in_plane);
+    const linear = p.attr.kind == .upsample_linear;
+    if (linear) {
+        const expr: []const u8 = switch (p.attr.coordinate_mode) {
+            .asymmetric => "float(j) * (float(in_n) / float(out_n))",
+            .half_pixel => "(float(j) + 0.5f) * (float(in_n) / float(out_n)) - 0.5f",
+            .align_corners => "out_n <= 1u ? 0.0f : float(j) * (float(in_n-1u) / float(out_n-1u))",
+        };
+        try s.print("inline float zord_coord(uint j, uint in_n, uint out_n) {{ return clamp({s}, 0.0f, float(in_n-1u)); }}\n", .{expr});
+    } else {
+        try s.write("inline uint zord_nearest(uint j, uint in_n, uint out_n) {\n");
+        try s.write(switch (p.attr.coordinate_mode) {
+            .asymmetric => "    uint num = j*in_n, den = out_n;\n",
+            .half_pixel => "    uint num = uint(max(0, int((2u*j+1u)*in_n)-int(out_n))), den = 2u*out_n;\n",
+            .align_corners => "    uint num = j*(in_n-1u), den = max(1u, out_n-1u);\n",
+        });
+        try s.write("    uint q = num/den;\n");
+        if (p.attr.nearest_mode != .floor) {
+            try s.write("    uint r = num%den;\n");
+            try s.write(switch (p.attr.nearest_mode) {
+                .floor => unreachable,
+                .ceil => "    q += uint(r != 0u);\n",
+                .round_prefer_floor => "    q += uint(r > den-r);\n",
+                .round_prefer_ceil => "    q += uint(r >= den-r);\n",
+            });
+        }
+        try s.write("    return min(q, in_n-1u);\n}\n");
+    }
+    try s.write(
+        \\kernel void zord_kernel(device float* out [[buffer(0)]], device const float* x [[buffer(1)]],
+        \\                        uint i [[thread_position_in_grid]]) {
+        \\    if (i >= COUNT) return;
+        \\    uint pos = i % OUT_PLANE, base = (i / OUT_PLANE)*IN_PLANE;
+        \\
+    );
+    var axis = p.spatial_rank;
+    while (axis > 0) {
+        axis -= 1;
+        if (linear) {
+            try s.print("    float f{d} = zord_coord(pos % {d}u, {d}u, {d}u); pos /= {d}u;\n", .{ axis, l.output[axis], l.input[axis], l.output[axis], l.output[axis] });
+            try s.print("    uint a{d} = uint(f{d}), b{d} = min(a{d}+1u, {d}u); float t{d} = f{d}-float(a{d});\n", .{ axis, axis, axis, axis, l.input[axis] - 1, axis, axis, axis });
+        } else try s.print("    uint a{d} = zord_nearest(pos % {d}u, {d}u, {d}u); pos /= {d}u;\n", .{ axis, l.output[axis], l.input[axis], l.output[axis], l.output[axis] });
+    }
+    if (!linear) {
+        try s.write("    uint src = 0u;\n");
+        for (0..p.spatial_rank) |d| try s.print("    src = src * {d}u + a{d};\n", .{ l.input[d], d });
+        try s.write("    out[i] = x[base+src];\n}\n");
+        return;
+    }
+    try s.write("    float value = 0.0f;\n");
+    for (0..@as(u32, 1) << @as(u5, @intCast(p.spatial_rank))) |corner| {
+        try s.write("    { uint src = 0u; float weight = 1.0f;\n");
+        for (0..p.spatial_rank) |d| {
+            const high = corner & (@as(usize, 1) << @as(u3, @intCast(d))) != 0;
+            try s.print("      src = src * {d}u + {c}{d}; weight *= {s}t{d};\n", .{ l.input[d], @as(u8, if (high) 'b' else 'a'), d, if (high) "" else "1.0f-", d });
+        }
+        try s.write("      if (weight != 0.0f) value += weight*x[base+src]; }\n");
+    }
+    try s.write("    out[i] = value;\n}\n");
 }
 
 fn emitElementwise(s: *Source, p: Elementwise) !void {

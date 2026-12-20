@@ -9,6 +9,7 @@ const gguf = @import("gguf.zig");
 const zgraph = @import("zgraph.zig");
 const onnx = @import("onnx.zig");
 const safetensors = @import("safetensors_graph.zig");
+const codegen = @import("../core/codegen/msl.zig");
 const t = std.testing;
 
 fn fixtureGraph() !ir.Graph {
@@ -36,7 +37,7 @@ fn fixtureGraph() !ir.Graph {
     const configurations = [_]ir.Op{
         .{ .matmul = .{ .accumulate_f32 = false } },
         .{ .grouped_matmul = .{ .transpose_b = false, .groups_axis = 2 } },
-        .{ .conv_nd = .{ .pads = .{ 1, 2, 3, 4, 5, 6 }, .dilations = .{ 3, 2, 1 }, .groups = 7, .transposed = true } },
+        .{ .conv_nd = .{ .pads = .{ 1, 2, 3, 4, 5, 6 }, .dilations = .{ 3, 2, 1 }, .groups = 7, .transposed = true, .output_padding = .{ 1, 2, 3 } } },
         .{ .unary = .rsqrt },
         .{ .binary = .pow },
         .{ .where = {} },
@@ -44,11 +45,11 @@ fn fixtureGraph() !ir.Graph {
         .{ .reduce_sum = .{ .axis = -3, .keep_dims = false } },
         .{ .reduce_max = .{ .axis = 1 } },
         .{ .scan_linear = .{ .reverse = true, .delta_rule = true } },
-        .{ .fft = .{ .inverse = true, .real_input = false, .fft_len = 2048 } },
+        .{ .fft = .{ .inverse = true, .real_input = false, .fft_len = 2048, .hop_length = 512, .window = .hann } },
         .{ .gather = .{ .axis = -2 } },
-        .{ .scatter_add = .{ .axis = 3 } },
+        .{ .scatter_add = .{ .axis = 3, .shared_indices = true } },
         .{ .topk = .{ .k = 7, .sorted = false } },
-        .{ .pad_slice_reshape = .{ .kind = .transpose, .perm = .{ 1, 0, 2, 3, 4, 5 }, .axis = 1, .scale_factor = 3 } },
+        .{ .pad_slice_reshape = .{ .kind = .upsample_nearest, .perm = .{ 1, 0, 2, 3, 4, 5 }, .axis = 1, .scale_factor = 3, .coordinate_mode = .half_pixel, .nearest_mode = .round_prefer_ceil } },
         .{ .sdpa = .{ .causal = false, .scale = @bitCast(@as(u32, 0x7fc0_9876)), .softcap = -0.0, .sliding_window = 512, .kv_heads = 8 } },
         .{ .orth_transform = .{ .kind = .had128, .inverse = true } },
         .{ .codec_unpack = .{ .codec_id = 24, .target_dtype = .bf16 } },
@@ -83,6 +84,7 @@ test "zgraph binary and named JSON preserve all active IR fields" {
     defer graph.deinit();
     const bytes = try zgraph.encodeBinary(a, &graph);
     defer a.free(bytes);
+    try t.expectEqualStrings("ZGRF\x02", bytes[0..5]);
     var binary = try zgraph.decodeBinary(a, bytes);
     defer binary.deinit();
     const text = try zgraph.encodeJson(a, &graph);
@@ -91,7 +93,12 @@ test "zgraph binary and named JSON preserve all active IR fields" {
     var json = try zgraph.decodeJson(a, text);
     defer json.deinit();
     for ([_]*ir.Graph{ &binary, &json }) |actual| {
-        try actual.validate();
+        try expectSsa(actual);
+        try t.expectEqualDeep(graph.nodes.items[2].op, actual.nodes.items[2].op);
+        try t.expectEqualDeep(graph.nodes.items[10].op, actual.nodes.items[10].op);
+        try t.expectEqualDeep(graph.nodes.items[12].op, actual.nodes.items[12].op);
+        try t.expectEqualDeep(graph.nodes.items[14].op, actual.nodes.items[14].op);
+        try t.expectEqualDeep(graph.nodes.items[21].op, actual.nodes.items[21].op);
         // Binary equality includes all active IR fields, signed zero, NaN and
         // infinity bits without comparing undefined padding or inactive slots.
         const reconstructed = try zgraph.encodeBinary(a, actual);
@@ -110,8 +117,8 @@ test "zgraph bounds checks before allocation and rejects malformed input" {
     try t.expectError(error.InvalidEncoding, zgraph.decodeBinary(a, "ZGRF\x01\x80\x00\x00\x00\x00"));
     try t.expectError(error.TruncatedGraph, zgraph.decodeBinary(a, "ZGRF\x01\xff\xff\xff\x07\x00\x00\x00"));
     try t.expectError(error.TrailingData, zgraph.decodeBinary(a, "ZGRF\x01\x00\x00\x00\x00\x00"));
-    try t.expectError(error.UnsupportedVersion, zgraph.decodeBinary(a, "ZGRF\x02"));
-    try t.expectError(error.UnsupportedVersion, zgraph.decodeJson(a, "{\"version\":2,\"values\":[],\"nodes\":[],\"inputs\":[],\"outputs\":[]}"));
+    try t.expectError(error.UnsupportedVersion, zgraph.decodeBinary(a, "ZGRF\x03"));
+    try t.expectError(error.UnsupportedVersion, zgraph.decodeJson(a, "{\"version\":3,\"values\":[],\"nodes\":[],\"inputs\":[],\"outputs\":[]}"));
     graph.nodes.items[0].input_count = ir.max_inputs + 1;
     try t.expectError(error.InvalidGraph, zgraph.encodeBinary(a, &graph));
     try t.expectError(error.InvalidGraph, zgraph.encodeJson(a, &graph));
@@ -161,8 +168,89 @@ test "zgraph reads handwritten JSON and has a stable v1 byte encoding" {
     try t.expectError(error.InvalidEncoding, zgraph.decodeBinary(a, &invalid));
 }
 
-/// Core validate is currently a reference-range check; assert topology and
-/// exactly one SSA definition per produced value as well on real lowerings.
+test "zgraph reads legacy op payloads and still emits v1 when extensions are defaulted" {
+    const a = t.allocator;
+    const prefix = "ZGRF\x01" ++ "\x02\x01\x01\x01" ++ // counts
+        "\x00\x00\x00\x00\x00\x00\x00\x00" ++ // scalar f32 input, ValueId 0
+        "\x01\x00\x02\x00\x00\x00\x00\x00" ++ // scalar f32 activation, ValueId 1
+        "\x00"; // NodeId 0
+    const suffix = "\x01\x01\x00\x00" ++ "\x00\x01"; // result, operands, epilogue, graph io
+    inline for (.{
+        .{ "\x02\x02\x01\x01\x01\x00\x00\x00\x00\x00\x00\x01\x01\x01\x01\x01", ir.Op{ .conv_nd = .{ .transposed = true, .output_padding = @splat(0) } } },
+        .{ "\x0a\x00\x01\x08", ir.Op{ .fft = .{ .fft_len = 8, .hop_length = 0, .window = .none } } },
+        .{ "\x0c\xff", ir.Op{ .scatter_add = .{ .axis = -1, .shared_indices = false } } },
+        .{ "\x0e\x05\x00\x01\x02\x03\x04\x05\x00\x02", ir.Op{ .pad_slice_reshape = .{ .kind = .upsample_nearest, .scale_factor = 2, .coordinate_mode = .asymmetric, .nearest_mode = .floor } } },
+    }) |case| {
+        const bytes = prefix ++ case[0] ++ suffix;
+        var graph = try zgraph.decodeBinary(a, bytes);
+        defer graph.deinit();
+        try t.expectEqualDeep(case[1], graph.nodes.items[0].op);
+        const text = try zgraph.encodeJson(a, &graph);
+        defer a.free(text);
+        try t.expect(std.mem.startsWith(u8, text, "{\"version\":1,"));
+        for ([_][]const u8{ "output_padding", "hop_length", "window", "shared_indices", "coordinate_mode", "nearest_mode" }) |field|
+            try t.expect(std.mem.indexOf(u8, text, field) == null);
+        var restored = try zgraph.decodeJson(a, text);
+        defer restored.deinit();
+        const reconstructed = try zgraph.encodeBinary(a, &restored);
+        defer a.free(reconstructed);
+        try t.expectEqualSlices(u8, bytes, reconstructed);
+    }
+}
+
+test "zgraph v2 FFT payload has stable field offsets" {
+    const a = t.allocator;
+    const golden = "ZGRF\x02\x02\x01\x01\x01" ++ // counts
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x02\x00\x00\x00\x00\x00" ++ // values
+        "\x00\x0a\x00\x01\x08\x03\x01" ++ // FFT node, forward/real, length 8, hop 3, Hann
+        "\x01\x01\x00\x00\x00\x01";
+    var graph = try zgraph.decodeBinary(a, golden);
+    defer graph.deinit();
+    try t.expectEqualDeep(ir.FftAttr{ .fft_len = 8, .hop_length = 3, .window = .hann }, graph.nodes.items[0].op.fft);
+    const bytes = try zgraph.encodeBinary(a, &graph);
+    defer a.free(bytes);
+    try t.expectEqualSlices(u8, golden, bytes);
+    const json = try zgraph.encodeJson(a, &graph);
+    defer a.free(json);
+    const header = "{\"version\":";
+    try t.expect(std.mem.startsWith(u8, json, header ++ "2,"));
+    json[header.len] = '1';
+    try t.expectError(error.InvalidGraph, zgraph.decodeJson(a, json));
+}
+
+test "zgraph rejects invalid SSA on write and read, including epilogue dependencies" {
+    const a = t.allocator;
+    var graph = try fixtureGraph();
+    defer graph.deinit();
+    const first = &graph.nodes.items[0];
+    const second = &graph.nodes.items[1];
+    const operand = first.inputs[0];
+    first.inputs[0] = second.output; // use before definition
+    try t.expectError(error.InvalidGraph, zgraph.encodeBinary(a, &graph));
+    first.inputs[0] = operand;
+    const saved_op = first.epilogue.ops[1];
+    first.epilogue.ops[1] = .{ .add_bias = second.output };
+    graph.values.items[second.output].kind = .state; // a later producer is not an implicit binding
+    try t.expectError(error.InvalidGraph, zgraph.encodeJson(a, &graph));
+    first.epilogue.ops[1] = saved_op;
+    const node_id = second.id;
+    second.id = first.id; // IDs must match their array indices
+    try t.expectError(error.InvalidGraph, zgraph.encodeJson(a, &graph));
+    second.id = node_id;
+    // Duplicate the terminal result with no resulting undefined or late use.
+    _ = try graph.addNode(.{ .unary = .neg }, &.{operand}, graph.graph_outputs.items[0]);
+    try t.expectError(error.InvalidGraph, zgraph.encodeBinary(a, &graph));
+
+    try t.expectError(error.InvalidGraph, zgraph.decodeBinary(
+        a,
+        "ZGRF\x01\x01\x00\x00\x01" ++ "\x00\x00\x02\x00\x00\x00\x00\x00" ++ "\x00",
+    ));
+    try t.expectError(error.InvalidGraph, zgraph.decodeJson(a,
+        \\{"version":1,"values":[{"id":0,"dtype":"f32","shape":[]}],"nodes":[],"inputs":[],"outputs":[0]}
+    ));
+}
+
+/// Assert ordered SSA on frontend lowerings independently of serialization.
 fn expectSsa(graph: *const ir.Graph) !void {
     try graph.validate();
     const known = try t.allocator.alloc(bool, graph.values.items.len);
@@ -772,11 +860,65 @@ const ShapeDigest = struct {
     }
 };
 
-// Keep the fixture independent of the frontend wire decoder. These fields
-// all have one-byte tags and lengths, unlike the actual model assets.
+// Build independent, small in-memory protobuf fixtures. The model and graph
+// lengths can span multiple bytes even for only one or two nodes.
+fn protoVarint(comptime n: u64) []const u8 {
+    if (n < 128) return &.{@intCast(n)};
+    return &[_]u8{@as(u8, @truncate(n & 127)) | 128} ++ protoVarint(n >> 7);
+}
+
 fn protoMessage(comptime field: u8, comptime data: []const u8) []const u8 {
-    comptime std.debug.assert(field > 0 and field < 16 and data.len < 128);
-    return &[_]u8{ field << 3 | 2, data.len } ++ data;
+    return protoVarint(@as(u64, field) << 3 | 2) ++ protoVarint(data.len) ++ data;
+}
+
+fn protoInt(comptime field: u8, comptime n: i64) []const u8 {
+    return protoVarint(@as(u64, field) << 3) ++ protoVarint(@bitCast(n));
+}
+
+fn protoAttrInt(comptime name: []const u8, comptime n: i64) []const u8 {
+    return protoMessage(5, protoMessage(1, name) ++ protoInt(3, n) ++ protoInt(20, 2));
+}
+
+fn protoAttrInts(comptime name: []const u8, comptime values: []const i64) []const u8 {
+    var data: []const u8 = &.{};
+    for (values) |n| data = data ++ protoVarint(@bitCast(n));
+    return protoMessage(5, protoMessage(1, name) ++ protoMessage(8, data) ++ protoInt(20, 7));
+}
+
+fn protoAttrString(comptime name: []const u8, comptime text: []const u8) []const u8 {
+    return protoMessage(5, protoMessage(1, name) ++ protoMessage(4, text) ++ protoInt(20, 3));
+}
+
+fn protoValue(comptime field: u8, comptime name: []const u8, comptime dtype: onnx.ElementType, comptime dims: []const i64) []const u8 {
+    var shape: []const u8 = &.{};
+    // Zero entries are unknown dimensions rather than shape hints; exercise
+    // inference and avoid supplying the answer in the output declaration.
+    for (dims) |d| shape = shape ++ protoMessage(1, if (d == 0) "" else protoInt(1, d));
+    const tensor = protoInt(1, @backingInt(dtype)) ++ protoMessage(2, shape);
+    return protoMessage(field, protoMessage(1, name) ++ protoMessage(2, protoMessage(1, tensor)));
+}
+
+fn protoInitializer(comptime name: []const u8, comptime dtype: onnx.ElementType, comptime dims: []const i64, comptime data: []const u8) []const u8 {
+    var shape: []const u8 = &.{};
+    for (dims) |d| shape = shape ++ protoInt(1, d);
+    return protoMessage(5, shape ++ protoInt(2, @backingInt(dtype)) ++ protoMessage(8, name) ++ protoMessage(9, data));
+}
+
+fn protoI64Initializer(comptime name: []const u8, comptime dims: []const i64, comptime values: []const i64) []const u8 {
+    var data: [8 * values.len]u8 = undefined;
+    for (values, 0..) |v, i| std.mem.writeInt(i64, data[8 * i ..][0..8], v, .little);
+    return protoInitializer(name, .int64, dims, &data);
+}
+
+fn protoNode(comptime op: []const u8, comptime inputs: []const []const u8, comptime outputs: []const []const u8, comptime attrs: []const u8) []const u8 {
+    var ports: []const u8 = &.{};
+    for (inputs) |name| ports = ports ++ protoMessage(1, name);
+    for (outputs) |name| ports = ports ++ protoMessage(2, name);
+    return protoMessage(1, ports ++ protoMessage(4, op) ++ attrs);
+}
+
+fn protoModel(comptime opset: i64, comptime graph: []const u8) []const u8 {
+    return protoInt(1, 9) ++ protoMessage(8, protoInt(2, opset)) ++ protoMessage(7, protoMessage(2, "fixture") ++ graph);
 }
 
 test "ONNX mixed packed/unpacked scalar fields and a typed Relu graph" {
@@ -807,6 +949,217 @@ test "ONNX mixed packed/unpacked scalar fields and a typed Relu graph" {
     try expectSsa(graph);
     try t.expectEqual(ir.UnaryKind.relu, graph.nodes.items[0].op.unary);
     try t.expectEqual(ir.Shape.fromStatic(&.{2}), graph.values.items[graph.graph_outputs.items[0]].shape);
+}
+
+fn expectOutputShape(graph: *const ir.Graph, slot: usize, dims: []const u64) !void {
+    const value = graph.values.items[graph.graph_outputs.items[slot]];
+    try t.expectEqual(ir.Shape.fromStatic(dims), value.shape);
+    try t.expectEqual(ir.DType.f32, value.dtype);
+}
+
+fn expectFrontendRoundTrip(graph: *const ir.Graph) !void {
+    const a = t.allocator;
+    const binary = try zgraph.encodeBinary(a, graph);
+    defer a.free(binary);
+    var from_binary = try zgraph.decodeBinary(a, binary);
+    defer from_binary.deinit();
+    const json = try zgraph.encodeJson(a, graph);
+    defer a.free(json);
+    var from_json = try zgraph.decodeJson(a, json);
+    defer from_json.deinit();
+    for ([_]*ir.Graph{ &from_binary, &from_json }) |restored| {
+        try expectSsa(restored);
+        try t.expectEqualSlices(ir.ValueId, graph.graph_inputs.items, restored.graph_inputs.items);
+        try t.expectEqualSlices(ir.ValueId, graph.graph_outputs.items, restored.graph_outputs.items);
+        try t.expectEqual(graph.nodes.items.len, restored.nodes.items.len);
+        for (graph.nodes.items, restored.nodes.items) |before, after| {
+            try t.expectEqualDeep(before.op, after.op);
+            try t.expectEqualSlices(ir.ValueId, before.inputSlice(), after.inputSlice());
+            try t.expectEqual(before.output, after.output);
+            switch (after.op) {
+                .conv_nd, .fft, .scatter_add => {},
+                .pad_slice_reshape => |p| if (p.kind != .upsample_linear and p.kind != .upsample_nearest) continue,
+                else => continue,
+            }
+            const kernel = try codegen.lowerMultimodal(restored, after.id, &.{});
+            try t.expectEqual(restored.values.items[after.output].shape.staticElems().?, try kernel.spec.outputLen());
+        }
+        for (graph.graph_outputs.items) |id| try t.expectEqualDeep(graph.values.items[id], restored.values.items[id]);
+    }
+}
+
+test "ONNX native ConvTranspose carries grouped asymmetric 1D, 2D and 3D geometry into ZGraph" {
+    @setEvalBranchQuota(10000);
+    inline for (1..4) |rank| {
+        const x = [_]i64{ 1, 4, 4, 5, 6 };
+        const w = [_]i64{ 4, 3, 3, 2, 2 };
+        const output = [_]u64{ 1, 6, 9, 13, 13 };
+        const head = [_]i64{ 1, 2, 0 };
+        const tail = [_]i64{ 2, 1, 1 };
+        const strides = [_]i64{ 2, 3, 2 };
+        const dilations = [_]i64{ 2, 1, 2 };
+        const extension = [_]i64{ 1, 2, 1 };
+        const model = comptime protoModel(17, protoNode(
+            "ConvTranspose",
+            &.{ "x", "w" },
+            &.{"y"},
+            protoAttrInt("group", 2) ++ protoAttrInts("strides", (&strides)[0..rank]) ++
+                protoAttrInts("dilations", (&dilations)[0..rank]) ++ protoAttrInts("output_padding", (&extension)[0..rank]) ++
+                protoAttrInts("pads", (&head)[0..rank] ++ (&tail)[0..rank]),
+        ) ++ protoValue(11, "x", .float, (&x)[0 .. rank + 2]) ++ protoValue(11, "w", .float, (&w)[0 .. rank + 2]) ++
+            protoValue(12, "y", .float, &@as([rank + 2]i64, @splat(0))));
+        var lowered = try onnx.lower(t.allocator, model);
+        defer lowered.deinit();
+        const graph = try lowered.nativeGraph();
+        try t.expectEqual(@as(usize, 1), graph.nodes.items.len);
+        const conv = graph.nodes.items[0].op.conv_nd;
+        try t.expectEqual(@as(u8, rank), conv.spatial_rank);
+        try t.expectEqual(@as(u32, 2), conv.groups);
+        try t.expect(conv.transposed);
+        inline for (0..3) |axis| {
+            try t.expectEqual(@as(u32, if (axis < rank) strides[axis] else 1), conv.strides[axis]);
+            try t.expectEqual(@as(u32, if (axis < rank) dilations[axis] else 1), conv.dilations[axis]);
+            try t.expectEqual(@as(u32, if (axis < rank) extension[axis] else 0), conv.output_padding[axis]);
+            try t.expectEqual(@as(u32, if (axis < rank) head[axis] else 0), conv.pads[axis]);
+            try t.expectEqual(@as(u32, if (axis < rank) tail[axis] else 0), conv.pads[axis + 3]);
+        }
+        try expectOutputShape(graph, 0, (&output)[0 .. rank + 2]);
+        try expectFrontendRoundTrip(graph);
+    }
+}
+
+test "ONNX ScatterElements add stays per-element and rejects replacement reduction" {
+    @setEvalBranchQuota(5000);
+    const values = comptime protoValue(11, "x", .float, &.{ 2, 5 }) ++ protoValue(11, "indices", .int32, &.{ 2, 3 }) ++
+        protoValue(11, "updates", .float, &.{ 2, 3 }) ++ protoValue(12, "y", .float, &.{ 0, 0 });
+    const input_names = &.{ "x", "indices", "updates" };
+    const additive = comptime protoModel(17, protoNode(
+        "ScatterElements",
+        input_names,
+        &.{"y"},
+        protoAttrInt("axis", -1) ++ protoAttrString("reduction", "add"),
+    ) ++ values);
+    var lowered = try onnx.lower(t.allocator, additive);
+    defer lowered.deinit();
+    const graph = try lowered.nativeGraph();
+    try t.expectEqual(@as(usize, 1), graph.nodes.items.len);
+    const node = graph.nodes.items[0];
+    try t.expectEqual(@as(i8, 1), node.op.scatter_add.axis);
+    try t.expect(!node.op.scatter_add.shared_indices);
+    try t.expectEqualSlices(ir.ValueId, graph.graph_inputs.items, node.inputSlice());
+    try expectOutputShape(graph, 0, &.{ 2, 5 });
+    try expectFrontendRoundTrip(graph);
+    const replace = comptime protoModel(17, protoNode("ScatterElements", input_names, &.{"y"}, "") ++ values);
+    try t.expectError(error.UnsupportedScatterReduction, onnx.lower(t.allocator, replace));
+}
+
+test "ONNX STFT periodic Hann ignores its unused tail without copying the input" {
+    @setEvalBranchQuota(5000);
+    const model = comptime protoModel(17, protoNode("STFT", &.{ "signal", "step", "window", "length" }, &.{"spectrum"}, "") ++
+        protoValue(11, "signal", .float, &.{ 2, 11, 1 }) ++ protoValue(12, "spectrum", .float, &.{ 0, 0, 0, 0 }) ++
+        protoI64Initializer("step", &.{}, &.{3}) ++ protoI64Initializer("length", &.{}, &.{4}) ++
+        protoInitializer("window", .float, &.{4}, "\x00\x00\x00\x00\x00\x00\x00\x3f\x00\x00\x80\x3f\x00\x00\x00\x3f"));
+    var lowered = try onnx.lower(t.allocator, model);
+    defer lowered.deinit();
+    const graph = try lowered.nativeGraph();
+    try t.expectEqual(@as(usize, 1), graph.nodes.items.len);
+    const fft = graph.nodes.items[0];
+    try t.expectEqualSlices(ir.ValueId, graph.graph_inputs.items, fft.inputSlice());
+    const kernel = try codegen.lowerMultimodal(graph, fft.id, &.{});
+    try t.expectEqual(@as(u32, 11), (try kernel.spec.fft.layout()).signal_len);
+    try t.expectEqualDeep(ir.FftAttr{ .fft_len = 4, .hop_length = 3, .window = .hann }, fft.op.fft);
+    try expectOutputShape(graph, 0, &.{ 2, 3, 3, 2 });
+    try expectFrontendRoundTrip(graph);
+}
+
+test "ONNX STFT lowers a 400-sample frame to the mixed-radix kernel" {
+    @setEvalBranchQuota(5000);
+    const model = comptime protoModel(17, protoNode("STFT", &.{ "signal", "step", "", "length" }, &.{"spectrum"}, "") ++
+        protoValue(11, "signal", .float, &.{ 2, 901, 1 }) ++ protoValue(12, "spectrum", .float, &.{ 0, 0, 0, 0 }) ++
+        protoI64Initializer("step", &.{}, &.{160}) ++ protoI64Initializer("length", &.{}, &.{400}));
+    var lowered = try onnx.lower(t.allocator, model);
+    defer lowered.deinit();
+    const graph = try lowered.nativeGraph();
+    try expectOutputShape(graph, 0, &.{ 2, 4, 201, 2 });
+    try expectFrontendRoundTrip(graph);
+    const kernel = try codegen.lowerMultimodal(graph, 0, &.{});
+    const l = try kernel.spec.fft.layout();
+    try t.expectEqual(@as(u32, 16), l.radix2_len);
+    try t.expectEqual(@as(u32, 25), l.odd_radix);
+}
+
+test "ONNX LayerNormalization feeds Resize and retains f32 statistics" {
+    @setEvalBranchQuota(10000);
+    const dims = &.{ 0, 0, 0, 0 };
+    const model = comptime protoModel(17, protoNode(
+        "LayerNormalization",
+        &.{ "x", "scale", "bias" },
+        &.{ "y", "mean", "invstd" },
+        protoAttrInt("axis", -2),
+    ) ++ protoNode(
+        "Resize",
+        &.{ "y", "", "", "sizes" },
+        &.{"resized"},
+        protoAttrString("mode", "nearest") ++ protoAttrString("coordinate_transformation_mode", "half_pixel") ++
+            protoAttrString("nearest_mode", "round_prefer_ceil"),
+    ) ++ protoI64Initializer("sizes", &.{4}, &.{ 1, 2, 6, 8 }) ++
+        protoValue(11, "x", .float, &.{ 1, 2, 3, 4 }) ++ protoValue(11, "scale", .float, &.{ 3, 4 }) ++ protoValue(11, "bias", .float, &.{ 3, 4 }) ++
+        protoValue(12, "y", .float, dims) ++ protoValue(12, "mean", .float, dims) ++ protoValue(12, "invstd", .float, dims) ++ protoValue(12, "resized", .float, dims));
+    var lowered = try onnx.lower(t.allocator, model);
+    defer lowered.deinit();
+    const graph = try lowered.nativeGraph();
+    try expectOutputShape(graph, 0, &.{ 1, 2, 3, 4 });
+    try expectOutputShape(graph, 1, &.{ 1, 2, 1, 1 });
+    try expectOutputShape(graph, 2, &.{ 1, 2, 1, 1 });
+    try expectOutputShape(graph, 3, &.{ 1, 2, 6, 8 });
+    for (graph.nodes.items) |node| {
+        if (node.output == graph.graph_outputs.items[2]) {
+            try t.expectEqual(ir.UnaryKind.rsqrt, node.op.unary);
+            break;
+        }
+    } else return error.MissingInvStdProducer;
+    const resize = graph.nodes.items[graph.nodes.items.len - 1];
+    try t.expectEqual(graph.graph_outputs.items[3], resize.output);
+    try t.expectEqualSlices(ir.ValueId, graph.graph_outputs.items[0..1], resize.inputSlice());
+    try t.expectEqualDeep(ir.ViewAttr{
+        .kind = .upsample_nearest,
+        .scale_factor = 2,
+        .coordinate_mode = .half_pixel,
+        .nearest_mode = .round_prefer_ceil,
+    }, resize.op.pad_slice_reshape);
+    try expectFrontendRoundTrip(graph);
+}
+
+test "ONNX GroupNormalization uses groupwise reductions before trilinear Resize" {
+    @setEvalBranchQuota(10000);
+    const model = comptime protoModel(21, protoNode(
+        "GroupNormalization",
+        &.{ "x", "scale", "bias" },
+        &.{"y"},
+        protoAttrInt("num_groups", 2),
+    ) ++ protoNode(
+        "Resize",
+        &.{ "y", "", "", "sizes" },
+        &.{"resized"},
+        protoAttrString("mode", "linear") ++ protoAttrString("coordinate_transformation_mode", "align_corners"),
+    ) ++ protoI64Initializer("sizes", &.{5}, &.{ 2, 4, 3, 5, 9 }) ++
+        protoValue(11, "x", .float, &.{ 2, 4, 2, 3, 5 }) ++ protoValue(11, "scale", .float, &.{4}) ++
+        protoValue(11, "bias", .float, &.{4}) ++ protoValue(12, "resized", .float, &.{ 0, 0, 0, 0, 0 }));
+    var lowered = try onnx.lower(t.allocator, model);
+    defer lowered.deinit();
+    const graph = try lowered.nativeGraph();
+    const first = graph.nodes.items[0];
+    try t.expectEqual(codegen.ir.ViewAttr{ .kind = .reshape }, first.op.pad_slice_reshape);
+    try t.expectEqual(ir.Shape.fromStatic(&.{ 2, 2, 60 }), graph.values.items[first.output].shape);
+    var reductions: usize = 0;
+    for (graph.nodes.items) |node| if (node.op == .reduce_sum) {
+        try t.expectEqual(@as(i8, 2), node.op.reduce_sum.axis);
+        try t.expectEqual(ir.Shape.fromStatic(&.{ 2, 2, 1 }), graph.values.items[node.output].shape);
+        reductions += 1;
+    };
+    try t.expectEqual(@as(usize, 2), reductions);
+    try expectOutputShape(graph, 0, &.{ 2, 4, 3, 5, 9 });
+    try expectFrontendRoundTrip(graph);
 }
 
 const ResNetExpected = struct {
