@@ -408,6 +408,8 @@ pub const MatrixOptions = struct {
     rate_x2: u32,
     backend: Backend = .cpu,
     seed: u64 = 42,
+    /// Enable RMS balancing, rate gain, and per-column FP16 refitting.
+    /// A second encode is scored against the original one-pass encoder.
     apply_out_scales: bool = true,
     /// Total CPU workers including the caller. Zero selects the CPU count;
     /// larger values are capped at the CPU count and useful parallel work.
@@ -424,8 +426,9 @@ pub const Matrix = struct {
     rate_x2: u32,
     backend: Backend,
     /// Native EXL3 tensors: I16 [K/16,N/16,8*rate_x2], then three F16 vectors.
-    /// `suh`/`svh` are independent signs. `out_scales` applies after inverse
-    /// Hadamard, and is all ones when the scale refit is disabled.
+    /// `suh` holds signed input magnitudes; `svh` holds independent signs.
+    /// `out_scales` applies after inverse Hadamard, and both sets of
+    /// magnitudes are one when the scale refit is disabled.
     trellis: []u16,
     suh: []f16,
     svh: []f16,
@@ -453,129 +456,41 @@ fn matrixSize(k: usize, n: usize) !usize {
 /// LDLQ and per-channel FP16 scale refit use the same CPU workers as CPU encoding.
 pub fn quantizeMatrix(a: Allocator, weights: []const f32, k: usize, n: usize, options: MatrixOptions) !Matrix {
     const words = try wordsPerTile(options.rate_x2);
-    try validateBackend(options.backend);
-    const len = try matrixSize(k, n);
-    if (weights.len != len) return error.InvalidMatrixShape;
-    for (weights) |weight| if (!std.math.isFinite(weight)) return error.NonFiniteInput;
+    return quantizeMatrixWith(a, weights, k, n, options, words, .{ .guarded = matrixGain(options.rate_x2) });
+}
 
+const MatrixSearch = union(enum) { legacy, tuned: f32, guarded: f32 };
+
+// The 65,536 mul1 states are shared by all rates (mean -0.001931,
+// variance 1.000621, kurtosis 2.703049). The paths the trellis can select
+// are rate dependent. These are the best guarded mean SQNR gains on the
+// 0.01 grid in the opt-in matrix gain sweep below, not codebook multipliers.
+fn matrixGain(rate: u32) f32 {
+    return switch (rate) {
+        2 => 1.23,
+        3 => 1.00,
+        4 => 0.99,
+        5 => 0.97,
+        6 => 0.90,
+        7 => 0.91,
+        8 => 0.90,
+        10 => 0.83,
+        12 => 0.82,
+        else => unreachable,
+    };
+}
+
+fn allocMatrix(a: Allocator, k: usize, n: usize, words: usize, options: MatrixOptions) !Matrix {
     const suh = try a.alloc(f16, k);
     errdefer a.free(suh);
     const svh = try a.alloc(f16, n);
     errdefer a.free(svh);
     const out_scales = try a.alloc(f16, n);
     errdefer a.free(out_scales);
-    const trellis = try a.alloc(u16, len / tile_values * words);
-    errdefer a.free(trellis);
+    const trellis = try a.alloc(u16, k * n / tile_values * words);
     var prng = std.Random.DefaultPrng.init(options.seed);
     for (suh) |*sign| sign.* = if (prng.random().boolean()) 1 else -1;
     for (svh) |*sign| sign.* = if (prng.random().boolean()) 1 else -1;
-
-    const stripe_tiles = n / tile_edge;
-    var workers: Workers = undefined;
-    try workers.init(a, options.threads, stripe_tiles);
-    defer workers.deinit(a);
-    if (options.apply_out_scales) applyRowScales(weights, k, n, suh);
-    const gram = if (options.hessian) |input| try Gram.init(a, input, suh, &workers) else null;
-    defer if (gram) |g| g.deinit(a);
-    const transformed = try a.dupe(f32, weights);
-    defer a.free(transformed);
-    if (options.apply_out_scales) {
-        divideRowMagnitudes(transformed, k, n, suh);
-        workers.run(stripe_tiles, Normalize{ .weights = transformed, .n = n }, Normalize.run);
-    }
-    signedBasis(transformed, n, suh, svh, false, &workers);
-    for (transformed) |value| if (!std.math.isFinite(value)) return error.NonFiniteTransformedInput;
-
-    const base = try a.alloc(f32, len);
-    defer a.free(base);
-    const total_tiles = len / tile_values;
-    const non_ldlq_batch_tiles: usize = if (gram == null) @min(total_tiles, 16384) else stripe_tiles;
-    const samples = try a.alloc(f32, non_ldlq_batch_tiles * tile_values);
-    defer a.free(samples);
-    var encoder = try Encoder.init(a, options.backend, non_ldlq_batch_tiles, workers.size());
-    defer encoder.deinit(a);
-    const feedback = if (gram != null) try a.alloc(f64, len) else null;
-    defer if (feedback) |e| a.free(e);
-
-    if (gram == null) {
-        // Without LDLQ feedback, all row stripes are independent: batch up to 16K tiles
-        // per GPU submission instead of submitting one synchronous command buffer per stripe!
-        const row_stripes = k / tile_edge;
-        const stripes_per_chunk = @max(@as(usize, 1), non_ldlq_batch_tiles / stripe_tiles);
-        var s0: usize = 0;
-        while (s0 < row_stripes) {
-            const s1 = @min(row_stripes, s0 + stripes_per_chunk);
-            const n_stripes = s1 - s0;
-            const n_tiles = n_stripes * stripe_tiles;
-            var invalid = std.atomic.Value(bool).init(false);
-            for (0..n_stripes) |ds| {
-                const start = (s0 + ds) * tile_edge;
-                workers.run(stripe_tiles, Gather{
-                    .transformed = transformed,
-                    .n = n,
-                    .start = start,
-                    .feedback = null,
-                    .lower = null,
-                    .samples = samples[ds * stripe_tiles * tile_values ..][0 .. stripe_tiles * tile_values],
-                    .invalid = &invalid,
-                }, Gather.run);
-            }
-            if (invalid.load(.monotonic)) return error.NonFiniteTransformedInput;
-            const chunk_words = trellis[s0 * stripe_tiles * words ..][0 .. n_tiles * words];
-            try encoder.encode(samples[0 .. n_tiles * tile_values], options.rate_x2, chunk_words, &workers);
-            for (0..n_stripes) |ds| {
-                const start = (s0 + ds) * tile_edge;
-                const stripe = start * n;
-                const stripe_words = chunk_words[ds * stripe_tiles * words ..][0 .. stripe_tiles * words];
-                workers.run(stripe_tiles, Decode{
-                    .trellis = stripe_words,
-                    .rate = options.rate_x2,
-                    .output = base[stripe..],
-                    .n = n,
-                    .transformed = transformed[stripe..],
-                    .feedback = null,
-                }, Decode.run);
-            }
-            s0 = s1;
-        }
-    } else {
-        var end = k;
-        while (end > 0) {
-            const start = end - tile_edge;
-            const stripe = start * n;
-            var invalid = std.atomic.Value(bool).init(false);
-            workers.run(stripe_tiles, Gather{
-                .transformed = transformed,
-                .n = n,
-                .start = start,
-                .feedback = feedback,
-                .lower = gram.?.lower,
-                .samples = samples,
-                .invalid = &invalid,
-            }, Gather.run);
-            if (invalid.load(.monotonic)) return error.NonFiniteTransformedInput;
-            const stripe_words = trellis[(start / tile_edge) * stripe_tiles * words ..][0 .. stripe_tiles * words];
-            try encoder.encode(samples, options.rate_x2, stripe_words, &workers);
-            workers.run(stripe_tiles, Decode{
-                .trellis = stripe_words,
-                .rate = options.rate_x2,
-                .output = base[stripe..],
-                .n = n,
-                .transformed = transformed[stripe..],
-                .feedback = feedback.?[stripe..],
-            }, Decode.run);
-            end = start;
-        }
-    }
-    signedBasis(base, n, suh, svh, true, &workers);
-    if (options.apply_out_scales) {
-        workers.run(stripe_tiles, FitScales{ .weights = weights, .base = base, .h = if (gram) |g| g.normalized else null, .scales = out_scales }, FitScales.run);
-    } else @memset(out_scales, 1);
-    // Preserve row-major reduction order, independently of worker count.
-    var quality: Quality = .{};
-    for (0..k) |r| {
-        for (weights[r * n ..][0..n], base[r * n ..][0..n], out_scales) |w, q, scale| quality.add(w, q * @as(f32, scale));
-    }
     return .{
         .allocator = a,
         .k = k,
@@ -586,9 +501,203 @@ pub fn quantizeMatrix(a: Allocator, weights: []const f32, k: usize, n: usize, op
         .suh = suh,
         .svh = svh,
         .out_scales = out_scales,
-        .sqnr_db = quality.db(),
+        .sqnr_db = undefined,
     };
 }
+
+fn quantizeMatrixWith(a: Allocator, weights: []const f32, k: usize, n: usize, options: MatrixOptions, words: usize, search: MatrixSearch) !Matrix {
+    try validateBackend(options.backend);
+    const len = try matrixSize(k, n);
+    if (weights.len != len) return error.InvalidMatrixShape;
+    for (weights) |weight| if (!std.math.isFinite(weight)) return error.NonFiniteInput;
+    if (options.hessian) |input| if (input.len != try std.math.mul(usize, k, k)) return error.InvalidHessianShape;
+
+    var result = try allocMatrix(a, k, n, words, options);
+    errdefer result.deinit();
+    const stripe_tiles = n / tile_edge;
+    var workers: Workers = undefined;
+    try workers.init(a, options.threads, stripe_tiles);
+    defer workers.deinit(a);
+    const batch_tiles: usize = if (options.hessian == null) @min(len / tile_values, 16384) else stripe_tiles;
+    var encoder = try Encoder.init(a, options.backend, batch_tiles, workers.size());
+    defer encoder.deinit(a);
+    const transformed = try a.alloc(f32, len);
+    defer a.free(transformed);
+    const base = try a.alloc(f32, len);
+    defer a.free(base);
+    const samples = try a.alloc(f32, batch_tiles * tile_values);
+    defer a.free(samples);
+    const row_rms = if (options.apply_out_scales) try a.alloc(f64, k) else null;
+    defer if (row_rms) |rows| a.free(rows);
+    const stats = if (row_rms) |rows| RowStats.measure(weights, n, rows, &workers) else null;
+    var gram: ?Gram = null;
+    defer if (gram) |g| g.deinit(a);
+    const work: MatrixWork = .{
+        .weights = weights,
+        .transformed = transformed,
+        .base = base,
+        .samples = samples,
+        .encoder = &encoder,
+        .workers = &workers,
+        .stats = stats,
+        .hessian = options.hessian,
+        .gram = &gram,
+    };
+    const compare = search == .guarded and stats != null and stats.?.global != 0 and
+        (search.guarded != 1 or stats.?.max > 1.15 * stats.?.min);
+    const baseline = try work.encode(&result, words, if (search == .tuned) search.tuned else null, if (compare) std.math.inf(f64) else null, null);
+    if (compare and baseline.plain != 0) {
+        // Fit and score both payloads rather than assuming a corpus-wide
+        // optimum cannot regress on a specific layer. The workspace and
+        // backend buffers are reused; only the better payload is serialized.
+        var candidate = allocMatrix(a, k, n, words, options) catch return result;
+        defer candidate.deinit();
+        const score = work.encode(&candidate, words, search.guarded, baseline.plain, result.suh) catch |err| switch (err) {
+            error.OutOfMemory, error.NonFiniteTransformedInput, error.IndefiniteHessian => return result,
+            else => return err,
+        };
+        // A damped factorization can succeed for a nearly indefinite input.
+        // Keep the incumbent if its undamped metric is unreliable.
+        if (score.weighted >= 0 and score.plain <= baseline.plain and score.weighted <= baseline.weighted and
+            (score.plain < baseline.plain or score.weighted < baseline.weighted)) std.mem.swap(Matrix, &result, &candidate);
+    }
+    return result;
+}
+
+const MatrixWork = struct {
+    weights: []const f32,
+    transformed: []f32,
+    base: []f32,
+    samples: []f32,
+    encoder: *Encoder,
+    workers: *Workers,
+    stats: ?RowStats,
+    hessian: ?[]const f32,
+    gram: *?Gram,
+
+    const Score = struct { plain: f64, weighted: f64 };
+
+    fn encode(self: MatrixWork, matrix: *Matrix, words: usize, gain: ?f32, max_plain: ?f64, previous_suh: ?[]const f16) !Score {
+        const a = matrix.allocator;
+        const n = matrix.n;
+        const stripe_tiles = n / tile_edge;
+        @memcpy(self.transformed, self.weights);
+        if (self.stats) |stats| applyRowScales(self.transformed, n, matrix.suh, stats, gain != null, self.workers);
+        if (self.hessian) |input| {
+            // An unchanged row transform (or the scalar-identity shortcut)
+            // can reuse the incumbent's original and rotated Gram factors.
+            if (previous_suh == null or (self.gram.* != null and !std.mem.eql(f16, previous_suh.?, matrix.suh))) {
+                if (self.gram.*) |old| old.deinit(a);
+                self.gram.* = null;
+                self.gram.* = try Gram.init(a, input, matrix.suh, self.workers);
+            }
+        }
+        const gram = self.gram.*;
+        signedBasis(self.transformed, n, matrix.suh, matrix.svh, false, self.workers);
+        // Keep targets and decoded trellis values in the same units for
+        // LDLQ feedback. The inverse gain is implicit in the FP16 scale refit.
+        const sigma = if (self.stats != null) gain orelse 1 else 1;
+        for (self.transformed) |*value| {
+            value.* *= sigma;
+            if (!std.math.isFinite(value.*)) return error.NonFiniteTransformedInput;
+        }
+
+        const feedback = if (gram != null) try a.alloc(f64, self.weights.len) else null;
+        defer if (feedback) |e| a.free(e);
+        const batch_cap_tiles = self.samples.len / tile_values;
+        if (gram == null and batch_cap_tiles > stripe_tiles) {
+            const row_stripes = matrix.k / tile_edge;
+            const stripes_per_chunk = @max(@as(usize, 1), batch_cap_tiles / stripe_tiles);
+            var s0: usize = 0;
+            while (s0 < row_stripes) {
+                const s1 = @min(row_stripes, s0 + stripes_per_chunk);
+                const n_stripes = s1 - s0;
+                const n_tiles = n_stripes * stripe_tiles;
+                var invalid = std.atomic.Value(bool).init(false);
+                for (0..n_stripes) |ds| {
+                    const start = (s0 + ds) * tile_edge;
+                    self.workers.run(stripe_tiles, Gather{
+                        .transformed = self.transformed,
+                        .n = n,
+                        .start = start,
+                        .feedback = null,
+                        .lower = null,
+                        .samples = self.samples[ds * stripe_tiles * tile_values ..][0 .. stripe_tiles * tile_values],
+                        .invalid = &invalid,
+                    }, Gather.run);
+                }
+                if (invalid.load(.monotonic)) return error.NonFiniteTransformedInput;
+                const chunk_words = matrix.trellis[s0 * stripe_tiles * words ..][0 .. n_tiles * words];
+                try self.encoder.encode(self.samples[0 .. n_tiles * tile_values], matrix.rate_x2, chunk_words, self.workers);
+                for (0..n_stripes) |ds| {
+                    const start = (s0 + ds) * tile_edge;
+                    const stripe = start * n;
+                    const stripe_words = chunk_words[ds * stripe_tiles * words ..][0 .. stripe_tiles * words];
+                    self.workers.run(stripe_tiles, Decode{
+                        .trellis = stripe_words,
+                        .rate = matrix.rate_x2,
+                        .output = self.base[stripe..],
+                        .n = n,
+                        .transformed = self.transformed[stripe..],
+                        .feedback = null,
+                    }, Decode.run);
+                }
+                s0 = s1;
+            }
+        } else {
+            var end = matrix.k;
+            while (end > 0) {
+                const start = end - tile_edge;
+                const stripe = start * n;
+                var invalid = std.atomic.Value(bool).init(false);
+                self.workers.run(stripe_tiles, Gather{
+                    .transformed = self.transformed,
+                    .n = n,
+                    .start = start,
+                    .feedback = feedback,
+                    .lower = if (gram) |g| g.lower else null,
+                    .samples = self.samples[0 .. stripe_tiles * tile_values],
+                    .invalid = &invalid,
+                }, Gather.run);
+                if (invalid.load(.monotonic)) return error.NonFiniteTransformedInput;
+                const stripe_words = matrix.trellis[(start / tile_edge) * stripe_tiles * words ..][0 .. stripe_tiles * words];
+                try self.encoder.encode(self.samples[0 .. stripe_tiles * tile_values], matrix.rate_x2, stripe_words, self.workers);
+                self.workers.run(stripe_tiles, Decode{
+                    .trellis = stripe_words,
+                    .rate = matrix.rate_x2,
+                    .output = self.base[stripe..],
+                    .n = n,
+                    .transformed = self.transformed[stripe..],
+                    .feedback = if (feedback) |e| e[stripe..] else null,
+                }, Decode.run);
+                end = start;
+            }
+        }
+        signedBasis(self.base, n, matrix.suh, matrix.svh, true, self.workers);
+        if (self.stats != null) {
+            self.workers.run(stripe_tiles, FitScales{ .weights = self.weights, .base = self.base, .h = if (gram) |g| g.normalized else null, .scales = matrix.out_scales }, FitScales.run);
+        } else @memset(matrix.out_scales, 1);
+        // Score the actual FP32 reconstruction, in decoder multiplication
+        // order and with the stored (already rounded) FP16 metadata.
+        var quality: Quality = .{};
+        for (0..matrix.k) |r| {
+            const off = r * n;
+            for (self.weights[off..][0..n], self.base[off..][0..n], matrix.out_scales, 0..) |w, q, scale, c| {
+                const decoded = q * @as(f32, scale);
+                quality.add(w, decoded);
+                if (max_plain != null and feedback != null) feedback.?[off + c] = @as(f64, w) - decoded;
+            }
+        }
+        matrix.sqnr_db = quality.db();
+        return .{
+            .plain = quality.noise,
+            .weighted = if (gram != null and max_plain != null and quality.noise <= max_plain.?)
+                try weightedPower(a, feedback.?, gram.?.normalized, n, self.workers)
+            else
+                quality.noise,
+        };
+    }
+};
 
 /// Decode a matrix back to contiguous [K,N] weights using its actual packed
 /// tensor payload and FP16 metadata. This is a CPU reference, not a Metal QMM.
@@ -689,39 +798,116 @@ const Decode = struct {
     }
 };
 
-fn applyRowScales(weights: []const f32, k: usize, n: usize, suh: []f16) void {
-    var total_sq: f64 = 0;
-    var min_rms: f64 = std.math.inf(f64);
-    var max_rms: f64 = 0;
-    for (0..k) |r| {
-        var row_sq: f64 = 0;
-        for (weights[r * n ..][0..n]) |v| row_sq += @as(f64, v) * @as(f64, v);
-        total_sq += row_sq;
-        const rms = @sqrt(row_sq / @as(f64, @floatFromInt(n)));
-        if (rms > 0) {
-            min_rms = @min(min_rms, rms);
-            max_rms = @max(max_rms, rms);
+fn sumSquares(values: []const f32) f64 {
+    var sum: f64 = 0;
+    for (values) |v| sum += @as(f64, v) * @as(f64, v);
+    return sum;
+}
+
+fn rowMagnitude(sign: f16, magnitude: f64) f16 {
+    // Round exactly as the original one-pass encoder, including the f32 cast.
+    const clamped: f32 = @floatCast(std.math.clamp(magnitude, 0.125, 8.0));
+    return @floatCast(if (sign < 0) -clamped else clamped);
+}
+
+const RowStats = struct {
+    rms: []f64,
+    global: f64,
+    min: f64,
+    max: f64,
+
+    fn measure(weights: []const f32, n: usize, rms: []f64, workers: *Workers) RowStats {
+        const Scan = struct {
+            weights: []const f32,
+            n: usize,
+            squares: []f64,
+
+            fn run(self: @This(), _: usize, first: usize, last: usize) void {
+                for (first..last) |r| self.squares[r] = sumSquares(self.weights[r * self.n ..][0..self.n]);
+            }
+        };
+        workers.run(rms.len, Scan{ .weights = weights, .n = n, .squares = rms }, Scan.run);
+        var total: f64 = 0;
+        var low = std.math.inf(f64);
+        var high: f64 = 0;
+        for (rms) |*value| {
+            total += value.*;
+            value.* = @sqrt(value.* / @as(f64, @floatFromInt(n)));
+            if (value.* > 0) {
+                low = @min(low, value.*);
+                high = @max(high, value.*);
+            }
         }
+        return .{ .rms = rms, .global = @sqrt(total / @as(f64, @floatFromInt(weights.len))), .min = low, .max = high };
     }
-    const global_rms = @sqrt(total_sq / @as(f64, @floatFromInt(k * n)));
-    if (global_rms == 0 or max_rms <= min_rms * 1.25) return;
-    for (0..k) |r| {
-        var row_sq: f64 = 0;
-        for (weights[r * n ..][0..n]) |v| row_sq += @as(f64, v) * @as(f64, v);
-        const rms = @sqrt(row_sq / @as(f64, @floatFromInt(n)));
-        const rel = std.math.clamp(rms / global_rms, 0.125, 8.0);
-        const sign: f32 = if (@as(f32, suh[r]) < 0) -1.0 else 1.0;
-        suh[r] = @floatCast(sign * @as(f32, @floatCast(rel)));
+};
+
+fn applyRowScales(values: []f32, n: usize, suh: []f16, stats: RowStats, balance: bool, workers: *Workers) void {
+    const heterogeneous = stats.max > stats.min * (if (balance) @as(f64, 1.15) else 1.25);
+    if (heterogeneous) {
+        // A common multiplier is free (column normalization cancels it).
+        // If possible, center a spread that would otherwise hit either FP16
+        // magnitude limit so subsequent passes have room to move both ways.
+        const gauge = if (balance and stats.max <= 64 * stats.min and
+            (stats.min < 0.125 * stats.global or stats.max > 8 * stats.global))
+            @sqrt(stats.min * stats.max)
+        else
+            stats.global;
+        for (suh, stats.rms) |*scale, rms| scale.* = rowMagnitude(scale.*, rms / gauge);
+        divideRowMagnitudes(values, n, suh, workers);
+    }
+    const columns: Normalize = .{ .weights = values, .n = n };
+    workers.run(n / tile_edge, columns, Normalize.run);
+    if (!balance or !heterogeneous) return;
+
+    // Sinkhorn on elementwise squares: three more row/column RMS passes.
+    // Each row update uses the ratio of the actual FP16 magnitudes, so the
+    // cumulative transform (including clipping) is reproducible by the decoder.
+    // Column multipliers commute with the row multipliers; only their final
+    // product matters and FitScales recovers it without storing extra metadata.
+    const rows: RowBalance = .{ .values = values, .n = n, .suh = suh };
+    for (1..4) |_| {
+        workers.run(suh.len, rows, RowBalance.run);
+        workers.run(n / tile_edge, columns, Normalize.run);
     }
 }
 
-fn divideRowMagnitudes(values: []f32, k: usize, n: usize, suh: []const f16) void {
-    for (0..k) |r| {
-        const mag = @abs(@as(f32, suh[r]));
-        if (mag == 1.0 or mag == 0.0) continue;
-        const inv: f32 = 1.0 / mag;
-        for (values[r * n ..][0..n]) |*v| v.* *= inv;
+const RowBalance = struct {
+    values: []f32,
+    n: usize,
+    suh: []f16,
+
+    fn run(self: RowBalance, _: usize, first: usize, last: usize) void {
+        for (first..last) |r| {
+            const row = self.values[r * self.n ..][0..self.n];
+            const rms = @sqrt(sumSquares(row) / @as(f64, @floatFromInt(self.n)));
+            if (rms == 0) continue;
+            const old = self.suh[r];
+            const new = rowMagnitude(old, @abs(@as(f64, old)) * rms);
+            if (new == old) continue;
+            self.suh[r] = new;
+            const ratio = @as(f32, old) / @as(f32, new);
+            for (row) |*v| v.* *= ratio;
+        }
     }
+};
+
+fn divideRowMagnitudes(values: []f32, n: usize, suh: []const f16, workers: *Workers) void {
+    const Divide = struct {
+        values: []f32,
+        n: usize,
+        suh: []const f16,
+
+        fn run(self: @This(), _: usize, first: usize, last: usize) void {
+            for (first..last) |r| {
+                const mag = @abs(@as(f32, self.suh[r]));
+                if (mag == 1.0) continue;
+                const inv: f32 = 1.0 / mag;
+                for (self.values[r * self.n ..][0..self.n]) |*v| v.* *= inv;
+            }
+        }
+    };
+    workers.run(suh.len, Divide{ .values = values, .n = n, .suh = suh }, Divide.run);
 }
 
 const Normalize = struct {
@@ -954,6 +1140,40 @@ fn addFeedback(lower: []const f64, feedback: []f64, k: usize, n: usize, start: u
     }
 }
 
+fn weightedPower(a: Allocator, residual: []const f64, h: []const f64, n: usize, workers: *Workers) !f64 {
+    const parts = try a.alloc(f64, n / tile_edge);
+    defer a.free(parts);
+    const Job = struct {
+        residual: []const f64,
+        h: []const f64,
+        n: usize,
+        parts: []f64,
+        const V = @Vector(tile_edge, f64);
+
+        fn run(self: @This(), _: usize, first: usize, last: usize) void {
+            const k = self.residual.len / self.n;
+            for (first..last) |tile| {
+                const c = tile * tile_edge;
+                var total: V = @splat(0);
+                for (0..k) |r| {
+                    const e: V = self.residual[r * self.n + c ..][0..tile_edge].*;
+                    var dot = e * @as(V, @splat(self.h[r * k + r]));
+                    for (0..r) |j| {
+                        const other: V = self.residual[j * self.n + c ..][0..tile_edge].*;
+                        dot += other * @as(V, @splat(2 * self.h[r * k + j]));
+                    }
+                    total += e * dot;
+                }
+                self.parts[tile] = @reduce(.Add, total);
+            }
+        }
+    };
+    workers.run(parts.len, Job{ .residual = residual, .h = h, .n = n, .parts = parts }, Job.run);
+    var result: f64 = 0;
+    for (parts) |part| result += part;
+    return result;
+}
+
 const FitScales = struct {
     weights: []const f32,
     base: []const f32,
@@ -1066,6 +1286,307 @@ fn independentState(words: []const u16, rate_x2: u32, i: usize) u16 {
 fn testSamples(samples: []f32, seed: u64) void {
     var prng = std.Random.DefaultPrng.init(seed);
     for (samples) |*value| value.* = prng.random().floatNorm(f32);
+}
+
+const AccuracyInput = enum { gaussian, heavy_tailed, heterogeneous };
+
+fn accuracyWeights(weights: []f32, n: usize, seed: u64, distribution: AccuracyInput) void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    const k = weights.len / n;
+    for (0..k) |r| {
+        const row = weights[r * n ..][0..n];
+        for (row, 0..) |*w, c| {
+            const z = rng.floatNorm(f32);
+            w.* = switch (distribution) {
+                .gaussian => z,
+                .heavy_tailed => blk: {
+                    var chi_sq: f32 = 0;
+                    for (0..3) |_| {
+                        const x = rng.floatNorm(f32);
+                        chi_sq += x * x;
+                    }
+                    break :blk z / @sqrt(@max(chi_sq / 3, 0.01));
+                },
+                // Non-separable: even after accounting for a 10:1 row and
+                // 5:1 column RMS spread, the off-diagonal quadrants are quieter.
+                .heterogeneous => z * (if (r < k / 2) @as(f32, 1) else 0.1) *
+                    (if (c < n / 2) @as(f32, 1) else 0.2) *
+                    (if ((r < k / 2) == (c < n / 2)) @as(f32, 1) else 0.5),
+            };
+        }
+    }
+}
+
+fn accuracyGram(h: []f32, comptime k: usize, seed: u64) void {
+    const features = 8;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    var x: [k][features]f32 = undefined;
+    for (&x) |*row| for (row) |*v| {
+        v.* = rng.floatNorm(f32) * 0.125;
+    };
+    for (0..k) |r| for (0..k) |c| {
+        var dot: f32 = if (r == c) 0.75 + 0.5 * @as(f32, @floatFromInt(r % 17)) / 16.0 else 0;
+        for (x[r], x[c]) |u, v| dot += u * v;
+        h[r * k + c] = dot;
+    };
+}
+
+fn accuracyScore(matrix: Matrix, weights: []const f32, decoded: []f32, h: ?[]const f32, h64: []f64, residual: []f64) ![2]f64 {
+    try dequantizeMatrix(matrix, decoded);
+    var quality: Quality = .{};
+    for (weights, decoded, residual) |w, q, *e| {
+        quality.add(w, q);
+        e.* = @as(f64, w) - q;
+    }
+    try std.testing.expectEqual(matrix.sqnr_db, quality.db());
+    const gram = h orelse return .{ quality.db(), quality.db() };
+    for (gram, h64) |v, *d| d.* = v;
+    var serial: Workers = .{};
+    const noise = try weightedPower(matrix.allocator, residual, h64, matrix.n, &serial);
+    for (weights, residual) |w, *d| d.* = w;
+    const signal = try weightedPower(matrix.allocator, residual, h64, matrix.n, &serial);
+    return .{ quality.db(), 10 * @log10(signal / noise) };
+}
+
+test "Sinkhorn balances rectangular weights before Hadamard and improves on plain signs" {
+    const a = std.testing.allocator;
+    const k = 256;
+    const n = 128;
+    const weights = try a.alloc(f32, k * n);
+    defer a.free(weights);
+    const normalized = try a.alloc(f32, k * n);
+    defer a.free(normalized);
+    accuracyWeights(weights, n, 137, .heterogeneous);
+    var serial: Workers = .{};
+    var rms: [k]f64 = undefined;
+    const stats = RowStats.measure(weights, n, &rms, &serial);
+    var row_error: [2]f64 = undefined;
+    for ([_]bool{ false, true }, &row_error) |balance, *max_error| {
+        @memcpy(normalized, weights);
+        var suh: [k]f16 = undefined;
+        for (&suh, 0..) |*s, r| s.* = if (r % 2 == 0) 1 else -1;
+        applyRowScales(normalized, n, &suh, stats, balance, &serial);
+        max_error.* = 0;
+        for (0..k) |r| {
+            const row_rms = @sqrt(sumSquares(normalized[r * n ..][0..n]) / n);
+            max_error.* = @max(max_error.*, @abs(row_rms - 1));
+            try std.testing.expectEqual(r % 2 != 0, suh[r] < 0);
+            try std.testing.expect(@abs(suh[r]) >= 0.125 and @abs(suh[r]) <= 8);
+        }
+        for (0..n) |c| {
+            var col_sq: f64 = 0;
+            for (0..k) |r| {
+                const v: f64 = normalized[r * n + c];
+                col_sq += v * v;
+            }
+            try std.testing.expectApproxEqAbs(@as(f64, 1), @sqrt(col_sq / k), 1e-7);
+        }
+    }
+    if (row_error[1] >= 0.02 or row_error[1] >= 0.25 * row_error[0])
+        std.debug.print("max row RMS errors (one vs four passes): {any}\n", .{row_error});
+    try std.testing.expect(row_error[1] < 0.02 and row_error[1] < 0.25 * row_error[0]);
+
+    var opt: MatrixOptions = .{ .rate_x2 = 4, .backend = if (has_metal) .metal else .cpu, .apply_out_scales = false };
+    var signs = try quantizeMatrix(a, weights, k, n, opt);
+    defer signs.deinit();
+    opt.apply_out_scales = true;
+    var balanced = try quantizeMatrixWith(a, weights, k, n, opt, try wordsPerTile(opt.rate_x2), .{ .tuned = matrixGain(opt.rate_x2) });
+    defer balanced.deinit();
+    if (balanced.sqnr_db <= signs.sqnr_db + 2.0 or std.c.getenv("ZORD_QUANTIZE_ACCURACY_REPORT") != null)
+        std.debug.print("max row RMS error {d:.6} -> {d:.6}; SQNR vs plain signs {d:.6} -> {d:.6} dB\n", .{ row_error[0], row_error[1], signs.sqnr_db, balanced.sqnr_db });
+    try std.testing.expect(balanced.sqnr_db > signs.sqnr_db + 2.0);
+}
+
+test "row balancing preserves uniform signs, clips cumulative magnitudes, and handles zeros" {
+    const a = std.testing.allocator;
+    const k = 128;
+    const n = 128;
+    const values = try a.alloc(f32, k * n);
+    defer a.free(values);
+    var stats: [k]f64 = undefined;
+    var suh: [k]f16 = @splat(-1);
+    var serial: Workers = .{};
+
+    @memset(values, 0);
+    applyRowScales(values, n, &suh, RowStats.measure(values, n, &stats, &serial), true, &serial);
+    try std.testing.expectEqual(@as(f32, 0), values[0]);
+    @memset(values, 1.0);
+    @memset(values[0..n], 1.14);
+    applyRowScales(values, n, &suh, RowStats.measure(values, n, &stats, &serial), true, &serial);
+    for (suh) |s| try std.testing.expectEqual(@as(f16, -1), s);
+    @memset(values, 1.0);
+    @memset(values[0..n], 1e5);
+    @memset(values[n..][0..n], 0);
+    applyRowScales(values, n, &suh, RowStats.measure(values, n, &stats, &serial), true, &serial);
+    try std.testing.expectEqual(@as(f16, -8), suh[0]);
+    try std.testing.expectEqual(@as(f16, -0.125), suh[1]);
+    try std.testing.expectEqual(@as(f16, -0.125), suh[2]);
+    for (values[n..][0..n]) |v| try std.testing.expectEqual(@as(f32, 0), v);
+}
+
+// Set ZORD_QUANTIZE_ACCURACY_REPORT=1 for all held-out distributions, or
+// ZORD_QUANTIZE_ACCURACY_REPORT=cpu to report them on the CPU backend.
+test "matrix SQNR matches its packed payload and never regresses at any rate" {
+    const a = std.testing.allocator;
+    const k = 128;
+    const n = 128;
+    const weights = try a.alloc(f32, k * n);
+    defer a.free(weights);
+    const h = try a.alloc(f32, k * k);
+    defer a.free(h);
+    const decoded = try a.alloc(f32, k * n);
+    defer a.free(decoded);
+    const residual = try a.alloc(f64, k * n);
+    defer a.free(residual);
+    const h64 = try a.alloc(f64, k * k);
+    defer a.free(h64);
+    accuracyGram(h, k, 211);
+    const report_mode = std.c.getenv("ZORD_QUANTIZE_ACCURACY_REPORT");
+    const report = report_mode != null;
+    const force_cpu = if (report_mode) |mode| std.mem.eql(u8, std.mem.span(mode), "cpu") else false;
+    const backend: Backend = if (has_metal and !force_cpu) .metal else .cpu;
+    const distributions = std.enums.values(AccuracyInput);
+    for (supported_rates_x2, 0..) |rate, index| {
+        const words = try wordsPerTile(rate);
+        var avg: [2][3]f64 = @splat(@splat(0));
+        var min_delta = std.math.inf(f64);
+        var used_std: f64 = 0;
+        var used_tails: f64 = 0;
+        const count = if (report) distributions.len else 1;
+        for (0..count) |i| {
+            const d = if (report) i else index % distributions.len;
+            accuracyWeights(weights, n, 300 + d, distributions[d]);
+            for ([_]?[]const f32{ null, h }, 0..) |gram, j| {
+                const opt: MatrixOptions = .{ .rate_x2 = rate, .backend = backend, .hessian = gram };
+                var baseline = try quantizeMatrixWith(a, weights, k, n, opt, words, .legacy);
+                defer baseline.deinit();
+                var matrix = try quantizeMatrix(a, weights, k, n, opt);
+                defer matrix.deinit();
+                try std.testing.expectEqual(k * n / tile_values * words, matrix.trellis.len);
+                try std.testing.expectEqual(k, matrix.suh.len);
+                try std.testing.expectEqual(n, matrix.out_scales.len);
+                try std.testing.expectEqualSlices(f16, baseline.svh, matrix.svh);
+                const before = try accuracyScore(baseline, weights, decoded, gram, h64, residual);
+                const after = try accuracyScore(matrix, weights, decoded, gram, h64, residual);
+                if (after[0] < before[0] or after[1] < before[1])
+                    std.debug.print("rate_x2={d} {s} LDLQ={any}: {any} -> {any} dB\n", .{ rate, @tagName(distributions[d]), gram != null, before, after });
+                try std.testing.expect(after[0] >= before[0] and after[1] >= before[1]);
+                min_delta = @min(min_delta, after[0] - before[0], after[1] - before[1]);
+                avg[0][j] += before[0];
+                avg[1][j] += after[0];
+                if (j == 1) {
+                    avg[0][2] += before[1];
+                    avg[1][2] += after[1];
+                }
+                if (report and d == 0 and j == 0) {
+                    try dequantizeTiles(matrix.trellis, rate, decoded);
+                    var sum: f64 = 0;
+                    var square: f64 = 0;
+                    var tails: f64 = 0;
+                    for (decoded) |q| {
+                        sum += q;
+                        square += @as(f64, q) * q;
+                        tails += @floatFromInt(@intFromBool(@abs(q) > 2));
+                    }
+                    const mean = sum / (k * n);
+                    used_std = @sqrt(square / (k * n) - mean * mean);
+                    used_tails = 100 * tails / (k * n);
+                }
+            }
+        }
+        if (report) {
+            const samples: f64 = @floatFromInt(count);
+            std.debug.print("rate_x2={d} {d:.6} -> {d:.6} / {d:.6} -> {d:.6} / {d:.6} -> {d:.6}; min {d:.6}; visited std {d:.6}, |q|>2: {d:.6}%\n", .{
+                rate, avg[0][0] / samples, avg[1][0] / samples, avg[0][1] / samples, avg[1][1] / samples, avg[0][2] / samples, avg[1][2] / samples, min_delta, used_std, used_tails,
+            });
+        }
+    }
+}
+
+// Reproduce with -Doptimize=ReleaseFast -Dtest-filter='matrix gain sweep'
+// and ZORD_QUANTIZE_GAIN_SWEEP=1. The centers bracket the peaks found on a
+// coarse 0.60..1.55 grid. Score post-FP16, giving equal weight to plain SQNR
+// (without and with LDLQ) and Hessian-weighted SQNR (with LDLQ).
+test "matrix gain sweep (opt-in)" {
+    if (std.c.getenv("ZORD_QUANTIZE_GAIN_SWEEP") == null) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const k = 128;
+    const n = 256;
+    const weights = try a.alloc(f32, k * n);
+    defer a.free(weights);
+    const h = try a.alloc(f32, k * k);
+    defer a.free(h);
+    const decoded = try a.alloc(f32, k * n);
+    defer a.free(decoded);
+    const residual = try a.alloc(f64, k * n);
+    defer a.free(residual);
+    const h64 = try a.alloc(f64, k * k);
+    defer a.free(h64);
+    accuracyGram(h, k, 91);
+    for (supported_rates_x2, [_]usize{ 115, 100, 105, 105, 90, 95, 90, 90, 85 }) |rate, center| {
+        std.debug.print("rate {d}\n", .{rate});
+        const words = try wordsPerTile(rate);
+        var baseline: [2][3][2][2]f64 = undefined;
+        for (0..26) |point| {
+            const gain = if (point == 0) 0 else @as(f32, @floatFromInt(center - 13 + point)) / 100;
+            var mean: f64 = 0;
+            var guarded: f64 = 0;
+            var floor = std.math.inf(f64);
+            var plain: f64 = 0;
+            var weighted_plain: f64 = 0;
+            var weighted: f64 = 0;
+            var wins: usize = 0;
+            for (0..2) |rep| {
+                accuracyGram(h, k, 91 + rep);
+                for (std.enums.values(AccuracyInput), 0..) |d, i| {
+                    accuracyWeights(weights, n, 100 + i + 10 * rep, d);
+                    for ([_]?[]const f32{ null, h }, 0..) |gram, j| {
+                        const opt: MatrixOptions = .{ .rate_x2 = rate, .backend = if (has_metal) .metal else .cpu, .hessian = gram };
+                        var matrix = try quantizeMatrixWith(a, weights, k, n, opt, words, if (point == 0) .legacy else .{ .tuned = gain });
+                        defer matrix.deinit();
+                        const s = try accuracyScore(matrix, weights, decoded, gram, h64, residual);
+                        if (point == 0) baseline[rep][i][j] = s;
+                        const p = s[0] - baseline[rep][i][j][0];
+                        const w = s[1] - baseline[rep][i][j][1];
+                        mean += s[0] + (if (j == 1) s[1] else 0);
+                        if (j == 0) plain += p else {
+                            weighted_plain += p;
+                            weighted += w;
+                        }
+                        floor = @min(floor, p, w);
+                        wins += @intFromBool(p >= 0 and w >= 0);
+                        if (p >= 0 and w >= 0) guarded += p + (if (j == 1) w else 0);
+                    }
+                }
+            }
+            std.debug.print("{d:.2} mean {d:.5} guarded {d:.5} deltas {d:.4} {d:.4} {d:.4}; min {d:.4} wins {d}\n", .{ gain, mean / 18, guarded / 18, plain / 6, weighted_plain / 6, weighted / 6, floor, wins });
+        }
+    }
+}
+
+test "matrix SQNR guard retains the original payload when a gain loses" {
+    const a = std.testing.allocator;
+    const k = 128;
+    const n = 128;
+    const weights = try a.alloc(f32, k * n);
+    defer a.free(weights);
+    accuracyWeights(weights, n, 179, .heavy_tailed);
+    const opt: MatrixOptions = .{ .rate_x2 = 2, .backend = if (has_metal) .metal else .cpu };
+    const words = try wordsPerTile(opt.rate_x2);
+    var baseline = try quantizeMatrixWith(a, weights, k, n, opt, words, .legacy);
+    defer baseline.deinit();
+    var tuned = try quantizeMatrixWith(a, weights, k, n, opt, words, .{ .tuned = 0.4 });
+    defer tuned.deinit();
+    try std.testing.expect(tuned.sqnr_db < baseline.sqnr_db);
+    var guarded = try quantizeMatrixWith(a, weights, k, n, opt, words, .{ .guarded = 0.4 });
+    defer guarded.deinit();
+    try std.testing.expectEqual(baseline.sqnr_db, guarded.sqnr_db);
+    try std.testing.expectEqualSlices(u16, baseline.trellis, guarded.trellis);
+    try std.testing.expectEqualSlices(f16, baseline.suh, guarded.suh);
+    try std.testing.expectEqualSlices(f16, baseline.svh, guarded.svh);
+    try std.testing.expectEqualSlices(f16, baseline.out_scales, guarded.out_scales);
 }
 
 test "CPU trellis SQNR and independent circular decode at every encoder rate" {
