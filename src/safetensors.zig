@@ -141,6 +141,7 @@ pub const File = struct {
     tensors: TensorMap,
     metadata_entries: MetadataMap,
     arena: std.heap.ArenaAllocator,
+    is_mapped: bool = false,
 
     pub fn open(allocator: Allocator, path: []const u8) !File {
         const source = try RegularFile.open(allocator, path);
@@ -148,7 +149,23 @@ pub const File = struct {
         if (source.size < 8) return error.TruncatedHeader;
         const mapping = try source.map();
         errdefer RegularFile.unmap(mapping);
-        return parse(allocator, mapping);
+        var file = try parse(allocator, mapping);
+        file.is_mapped = true;
+        return file;
+    }
+
+    pub fn adviseSequential(self: *const File) void {
+        if (!is_windows and self.is_mapped and self.mapping.len > 0) {
+            posix.madvise(@constCast(self.mapping.ptr), self.mapping.len, posix.MADV.SEQUENTIAL) catch {};
+        }
+    }
+
+    /// Release clean file-backed page-cache residency after copying weights into
+    /// separate device buffers, preventing duplicate RAM pressure on large models.
+    pub fn releasePages(self: *const File) void {
+        if (!is_windows and self.is_mapped and self.mapping.len > 0) {
+            posix.madvise(@constCast(self.mapping.ptr), self.mapping.len, posix.MADV.DONTNEED) catch {};
+        }
     }
 
     pub fn deinit(self: *File) void {

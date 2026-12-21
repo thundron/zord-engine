@@ -131,25 +131,12 @@ float decode_e8m0(uint bits) {
     return F(bits == 255u ? 0x7fc00000u : (bits == 0u ? 0x00400000u : bits << 23u));
 }
 
-float mul1(uint state) {
+inline float mul1(uint state) {
     uint x = state * 0x83dcd12du;
-    uint sum = (x & 255u) + ((x >> 8u) & 255u) + ((x >> 16u) & 255u) + (x >> 24u);
-    // The FMA result is an integer times 2^-18. Round the integer to
-    // 11 significant bits with ties-to-even, independently of half pack
-    // rounding modes. Small results are already representable as binary16.
-    int numerator = int((1024u + sum) * 1774u) - 1329 * 2048;
-    uint magnitude = uint(abs(numerator));
-    if (magnitude == 0u) return 0.0f;
-    uint shift = uint(max(0, (31 - int(clz(magnitude))) - 10));
-    if (shift != 0u) {
-        uint retained = magnitude >> shift;
-        uint halfway = 1u << (shift - 1u);
-        uint remainder = magnitude & ((1u << shift) - 1u);
-        if (remainder > halfway || (remainder == halfway && (retained & 1u) != 0u)) ++retained;
-        magnitude = retained << shift;
-    }
-    float rounded = float(magnitude) * (1.0f / 262144.0f);
-    return numerator < 0 ? -rounded : rounded;
+    uint pairs = (x & 0x00ff00ffu) + ((x >> 8u) & 0x00ff00ffu);
+    uint sum = (pairs & 65535u) + (pairs >> 16u);
+    half a = as_type<half>(ushort(0x6400u + sum));
+    return float(metal::fma(a, as_type<half>(ushort(0x1eee)), as_type<half>(ushort(0xc931))));
 }
 
 struct DecodeOps { uint a, b, c, d, e, f, g, flags; };
@@ -180,18 +167,62 @@ kernel void deepseek_v41_ops(
         uint groups = (width + block - 1u) / block;
         uint slot = group / groups;
         uint tile = group % groups;
+        bool ext = (flags & 4096u) != 0u;
+        device const uint* hdr = ext ? extra : weights;
         uint m = 0u;
         if (c != 0u) {
             uint id = R(slot);
             if (id < d || id - d >= e) return;
-            m = W(id - d);
+            m = ext ? hdr[id] : hdr[id - d];
         }
-        uint encoding = W(m);
-        uint rate = W(m + 1u);
-        uint data = m + W(m + 2u);
-        uint xi = g + ((flags & 512u) != 0u ? 0u : slot * a);
+        uint encoding = hdr[m];
+        uint rate = hdr[m + 1u];
+        uint data = ext ? hdr[m + 2u] : (m + hdr[m + 2u]);
+        uint xi = ((flags & 8192u) != 0u || (flags & 512u) != 0u) ? g : (g + slot * a);
         uint yi = slot * b;
         if (op == 2u) {
+            if ((flags & 8192u) != 0u) {
+                // One full 32-lane SIMDgroup per output row for small-N dense projections.
+                uint row = group;
+                if (row >= b) return;
+                PRECISE float sum = 0.0f;
+                if (encoding == 4u) {
+                    uint scales = m + hdr[m + 5u];
+                    uint srow = (row >> 5) * rate;
+                    for (uint j = lane; j < a; j += 32u) {
+                        uint at = j * b + row;
+                        uint si = srow + (j >> 5);
+                        uint wc = (W(data + (at >> 2)) >> ((at & 3u) * 8u)) & 255u;
+                        uint sc = (W(scales + (si >> 2)) >> ((si & 3u) * 8u)) & 255u;
+                        sum += X(xi + j) * (decode_e4m3(wc) * decode_e8m0(sc));
+                    }
+                } else if (encoding == 0u) {
+                    for (uint j = lane; j < a; j += 32u) {
+                        sum += X(xi + j) * F(W(data + j * b + row));
+                    }
+                } else if (encoding == 1u) {
+                    for (uint j = lane; j < a; j += 32u) {
+                        uint at = j * b + row;
+                        uint code = (W(data + (at >> 1)) >> ((at & 1u) * 16u)) & 65535u;
+                        sum += X(xi + j) * F(code << 16u);
+                    }
+                } else {
+                    for (uint j = lane; j < a; j += 32u) {
+                        uint at = j * b + row;
+                        uint code = (W(data + (at >> 1)) >> ((at & 1u) * 16u)) & 65535u;
+                        sum += X(xi + j) * H(code);
+                    }
+                }
+                sum = simd_sum(sum);
+                if (lane == 0u) {
+                    if ((flags & 2048u) != 0u) {
+                        STORE(f + row, cast_output(sum, bf));
+                    } else {
+                        STORE(row, sum);
+                    }
+                }
+                return;
+            }
             uint row = tile * 32u + lane;
             if (row >= b) return;
             PRECISE float sum = 0.0f;
@@ -213,24 +244,59 @@ kernel void deepseek_v41_ops(
                     sum += X(xi + j) * w;
                 }
             } else {
-                uint words = 4u * rate;
-                uint bits = words * 32u;
-                for (uint kt = 0u; kt < a / 16u; ++kt) {
-                    uint ring = data + (kt * (b / 16u) + row / 16u) * words;
-                    for (uint j = 0u; j < 16u; ++j) {
-                        uint ring_lane = (row & 7u) * 4u + (j >> 2u);
-                        uint code = 4u * ((row >> 3u) & 1u) + (j & 2u) + (j & 1u);
-                        // The reference visits each lane before moving to
-                        // the next pair of inputs; keep that FMA order.
-                        uint take = (bits + ring_lane * words + (code + 1u) * rate / 2u - 16u) % bits;
-                        uint k = take / 32u;
-                        uint shift = take & 31u;
-                        uint hi = W(ring + k);
-                        uint state = shift <= 16u ? hi >> (16u - shift) :
-                            (hi << (shift - 16u)) | (W(ring + ((k + 1u) % words)) >> (48u - shift));
-                        uint col = 2u * (j >> 2u) + (j & 1u) + 4u * (j & 2u);
-                        sum = fma(Z(slot * a + kt * 16u + col), mul1(state & 65535u), sum);
+                const uint words = 4u * rate;
+                const uint bits = words * 32u;
+                const uint row_lo = (row & 7u) * 4u;
+                const uint code_base = 4u * ((row >> 3u) & 1u);
+                const uint base_c = ((code_base + 1u) * rate) >> 1;
+                const uint d1 = (((code_base + 2u) * rate) >> 1) - base_c;
+                const uint d2 = (((code_base + 3u) * rate) >> 1) - base_c;
+                const uint d3 = (((code_base + 4u) * rate) >> 1) - base_c;
+                const uint s1 = 48u - d1;
+                const uint s2 = 48u - d2;
+                const uint s3 = 48u - d3;
+                uint k0_g[4], k1_g[4], k2_g[4], off_g[4];
+                #pragma unroll
+                for (uint g = 0u; g < 4u; ++g) {
+                    uint b0 = bits + (row_lo + g) * words + base_c - 16u;
+                    if (b0 >= bits) b0 -= bits;
+                    if (b0 >= bits) b0 -= bits;
+                    uint k0 = b0 >> 5;
+                    uint k1 = k0 + 1u == words ? 0u : k0 + 1u;
+                    uint k2 = k1 + 1u == words ? 0u : k1 + 1u;
+                    k0_g[g] = k0;
+                    k1_g[g] = k1;
+                    k2_g[g] = k2;
+                    off_g[g] = b0 & 31u;
+                }
+                const uint tile_stride = (b >> 4) * words;
+                uint ring = data + (row >> 4) * words;
+                const uint z_base = slot * a;
+                for (uint kt = 0u; kt < a; kt += 16u) {
+                    float zv = (lane < 16u) ? Z(z_base + kt + lane) : 0.0f;
+                    #pragma unroll
+                    for (uint g = 0u; g < 4u; ++g) {
+                        uint off0 = off_g[g];
+                        uint w0 = W(ring + k0_g[g]);
+                        uint w1 = W(ring + k1_g[g]);
+                        uint hi = off0 ? ((w0 << off0) | (w1 >> (32u - off0))) : w0;
+                        uint lo;
+                        if (off0 == 0u) {
+                            lo = w1;
+                        } else if (off0 + d3 > 48u) {
+                            uint w2 = W(ring + k2_g[g]);
+                            lo = (w1 << off0) | (w2 >> (32u - off0));
+                        } else {
+                            lo = w1 << off0;
+                        }
+                        ulong w64 = (ulong(hi) << 32) | ulong(lo);
+                        ushort c0 = ushort(g * 2u);
+                        sum = fma(simd_shuffle(zv, c0), mul1(uint(w64 >> 48u)), sum);
+                        sum = fma(simd_shuffle(zv, ushort(c0 + 1u)), mul1(uint(w64 >> s1) & 65535u), sum);
+                        sum = fma(simd_shuffle(zv, ushort(c0 + 8u)), mul1(uint(w64 >> s2) & 65535u), sum);
+                        sum = fma(simd_shuffle(zv, ushort(c0 + 9u)), mul1(uint(w64 >> s3) & 65535u), sum);
                     }
+                    ring += tile_stride;
                 }
             }
             if ((flags & 2048u) != 0u) {
@@ -248,10 +314,10 @@ kernel void deepseek_v41_ops(
             return;
         }
         uint base = tile * 128u;
-        uint meta = W(m + (op == 1u ? 3u : 4u));
+        uint meta = hdr[m + (op == 1u ? 3u : 4u)];
         for (uint j = lane; j < 128u; j += 32u) {
             uint at = base + j;
-            had[j] = op == 1u ? X(xi + at) * F(W(m + meta + at)) : X(yi + at);
+            had[j] = op == 1u ? X(xi + at) * F(hdr[m + meta + at]) : X(yi + at);
         }
         SYNC();
         for (uint step = 1u; step < 128u; step *= 2u) {
@@ -264,17 +330,17 @@ kernel void deepseek_v41_ops(
             }
             SYNC();
         }
-        uint scale = W(m + 5u);
-        uint bias = W(m + 6u);
+        uint scale = hdr[m + 5u];
+        uint bias = hdr[m + 6u];
         for (uint j = lane; j < 128u; j += 32u) {
             uint at = base + j;
             PRECISE float v = had[j] * 0.08838834764831844f;
             if (op == 1u) {
                 STORE(slot * a + at, v);
             } else {
-                v *= F(W(m + meta + at));
-                if (scale != none) v *= F(W(m + scale + at));
-                if (bias != none) v += F(W(m + bias + at));
+                v *= F(hdr[m + meta + at]);
+                if (scale != none) v *= F(hdr[m + scale + at]);
+                if (bias != none) v += F(hdr[m + bias + at]);
                 STORE(f + yi + at, cast_output(v, bf));
             }
         }
@@ -438,11 +504,13 @@ kernel void deepseek_v41_ops(
             STORE_ID(0u, id);
         }
     } else if (op == 11u) {
-        if (lane == 0u) {
-            PRECISE float sum = 0.0f;
-            for (uint j = 0u; j < a; ++j) sum += X(j) * X(j);
-            had[0] = 1.0f / sqrt(sum / float(a) + F(g));
+        PRECISE float sum = 0.0f;
+        for (uint j = lane; j < a; j += 32u) {
+            float v = X(j);
+            sum += v * v;
         }
+        sum = simd_sum(sum);
+        if (lane == 0u) had[0] = 1.0f / sqrt(sum / float(a) + F(g));
         SYNC();
         for (uint j = lane; j < a; j += 32u) {
             PRECISE float value = (X(j) * had[0]) * F(W(j));
@@ -450,17 +518,20 @@ kernel void deepseek_v41_ops(
         }
     } else if (op == 12u) {
         uint offset = group * a;
+        PRECISE float dot = 0.0f;
+        PRECISE float qnorm = 0.0f;
+        PRECISE float knorm = 0.0f;
+        for (uint j = offset + lane; j < offset + a; j += 32u) {
+            float x0 = X(j);
+            float k0 = Z(j);
+            dot += ((x0 * F(W(j))) * F(R(j))) * k0;
+            qnorm += x0 * x0;
+            knorm += k0 * k0;
+        }
+        dot = simd_sum(dot);
+        qnorm = simd_sum(qnorm);
+        knorm = simd_sum(knorm);
         if (lane == 0u) {
-            PRECISE float dot = 0.0f;
-            PRECISE float qnorm = 0.0f;
-            PRECISE float knorm = 0.0f;
-            for (uint j = offset; j < offset + a; ++j) {
-                float x0 = X(j);
-                float k0 = Z(j);
-                dot += ((x0 * F(W(j))) * F(R(j))) * k0;
-                qnorm += x0 * x0;
-                knorm += k0 * k0;
-            }
             float qi = 1.0f / sqrt(qnorm / float(a) + F(g));
             float ki = 1.0f / sqrt(knorm / float(a) + F(g));
             dot *= (qi * ki) * (1.0f / sqrt(float(a)));
