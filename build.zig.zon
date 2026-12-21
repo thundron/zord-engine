@@ -1,0 +1,19 @@
+.{
+    .name = .zord_engine,
+    .version = "1.27.4",
+    .fingerprint = 0x51e583046b8bf750,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .libjarv = .{
+            .url = "git+https://github.com/axelerontech/libjarv.git#a30a8be6881de5e28279e0ccbc635e3dc97fbd85",
+            .hash = "libjarv-0.1.0-dIygnRchAwDDtko7Adj_hh9IYymvpiZJhdx9aKRV27R6",
+        },
+    },
+    .paths = .{
+        "LICENSE",
+        "README.md",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

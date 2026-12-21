@@ -8,6 +8,7 @@ const sampling = @import("sampling.zig");
 const stream = @import("text_stream.zig");
 const speculative = @import("speculative.zig");
 const vision = @import("vision_cli.zig");
+const tui_monitor = @import("tui_monitor.zig");
 const Qwen4Encoder = @import("vision.zig").Qwen4Encoder;
 const builtin = @import("builtin");
 const has_metal = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
@@ -306,6 +307,7 @@ pub const Service = struct {
     model_id: []const u8,
     model_family: []const u8,
     model: Backend,
+    live: tui_monitor.LiveTelemetry = .{},
     thread: ?std.Thread = null,
     running: [scheduler_mod.max_slots]?*Job = @splat(null),
     sample_work: sampling.Work,
@@ -378,6 +380,8 @@ pub const Service = struct {
     /// callback; returning an error cancels inference and drains the ticket.
     pub fn generate(self: *Service, a: Allocator, request: Request, sink: ?Sink) !Result {
         const started = Clock.now(self.queue.io, .awake);
+        _ = self.live.active_requests.fetchAdd(1, .acq_rel);
+        defer self.live.finishRequest();
         var local_control: Control = .{};
         const control = request.control orelse &local_control;
         if (control.isCancelled()) return error.Canceled;
@@ -401,14 +405,19 @@ pub const Service = struct {
         const text_ids = try self.model.encode(a, prompt);
         defer a.free(text_ids);
         if (control.isCancelled()) return error.Canceled;
-        var prepared: ?Visual = if (media.len != 0) self.prepareVisual(text_ids, media, control) catch |err| {
-            switch (@as(anyerror, err)) {
-                error.FileNotFound, error.AccessDenied, error.NotDir, error.NotRegularFile => {
-                    if (self.model.options.root) |root| checkVisionPath(self.queue.io, a, root) catch {};
-                },
-                else => {},
-            }
-            return err;
+        var prepared: ?Visual = if (media.len != 0) blk: {
+            self.live.beginVision(media.len);
+            const vis = self.prepareVisual(text_ids, media, control) catch |err| {
+                switch (@as(anyerror, err)) {
+                    error.FileNotFound, error.AccessDenied, error.NotDir, error.NotRegularFile => {
+                        if (self.model.options.root) |root| checkVisionPath(self.queue.io, a, root) catch {};
+                    },
+                    else => {},
+                }
+                return err;
+            };
+            self.live.endVision(media.len);
+            break :blk vis;
         } else null;
         defer if (prepared) |*p| p.deinit(self.a);
         if (control.isCancelled()) return error.Canceled;
@@ -677,6 +686,7 @@ pub const Service = struct {
                 if (job.kind == .generation) {
                     const gen = &job.kind.generation;
                     gen.stats.prefix_matched_tokens = job.cursor;
+                    self.live.beginPrefill(job.ids.len, job.cursor, gen.limit);
                     if (gen.on_start) |observer| observer.notify(observer.context, .{
                         .prompt_tokens = job.ids.len,
                         .prefix_matched_tokens = job.cursor,
@@ -697,6 +707,7 @@ pub const Service = struct {
                 },
                 .generation => |*gen| {
                     gen.next = try gen.select(&self.model, lane, self.sample_work);
+                    self.live.beginDecode(gen.in_think);
                     if (gen.output() == .greedy and gen.media == null and self.model.options.speculation != .off) {
                         gen.draft = try speculative.Drafter.init(a, @intCast(self.model.options.context), 2);
                         try gen.draft.?.start(job.ids);
@@ -725,6 +736,7 @@ pub const Service = struct {
                     if (self.cancelled(job)) return error.Canceled;
                     gen.stats.accepted += verified.accepted;
                     gen.stats.proposed += verified.proposed;
+                    self.live.recordSpec(verified.accepted, verified.proposed);
                     for (verified.tokens[0..verified.count]) |token| if (try self.emit(job, token)) return true;
                     try drafter.commit(verified.tokens[0..verified.count]);
                     gen.next = verified.winner;
@@ -751,7 +763,9 @@ pub const Service = struct {
         const stats = if (job.kind == .generation) &job.kind.generation.stats else null;
         const start = if (stats != null) Clock.now(self.queue.io, .awake) else undefined;
         defer if (stats) |s| {
-            s.prefilled_tokens += job.cursor - initial;
+            const delta = job.cursor - initial;
+            s.prefilled_tokens += delta;
+            self.live.addPrefill(delta);
             s.prefill_elapsed += seconds(start, Clock.now(self.queue.io, .awake));
         };
         const end = @min(job.cursor + std.math.clamp(self.prefill_chunk, 1, default_prefill_chunk), job.ids.len);
@@ -866,6 +880,7 @@ pub const Service = struct {
                 gen.force_close_think = false;
                 gen.stats.think_loop_broken = true;
             }
+            self.live.recordToken(gen.in_think, forced_close);
             if (!gen.text.stopped and gen.count < gen.limit) {
                 gen.noteThoughtToken(token, piece, self.model.close_think_token, self.think_loop_breaker);
                 if (gen.sampling.hasPenalties()) {

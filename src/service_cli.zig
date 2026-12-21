@@ -8,6 +8,7 @@ const user_config = @import("user_config.zig");
 pub const Mode = enum { chat, serve };
 pub const usage =
     \\  zord-engine serve [--host 127.0.0.1] [--port 8000] [--workers 64] [--quiet|--no-quiet]
+    \\                    [--log-format auto|tui|plain|json | --plain | --json]
     \\                    [--max-queue-depth 32] [--max-batch-size 1..16]
     \\  zord-engine chat [--prompt TEXT] [--system TEXT] [--max-tokens 4096] [--thinking]
     \\  Both: [--model DIR] [--tokenizer DIR|FILE] [--hple FILE] [--vision|--no-vision]
@@ -106,6 +107,7 @@ fn resolve(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
             opt.server_options.port = settings.port orelse opt.server_options.port;
             opt.server_options.workers = settings.workers orelse opt.server_options.workers;
             opt.server_options.quiet = settings.quiet orelse opt.server_options.quiet;
+            opt.server_options.log_format = settings.log_format orelse opt.server_options.log_format;
             opt.max_queue = settings.max_queue_depth orelse opt.max_queue;
             opt.server_options.config_source = file.path orelse if (environment.used) "environment" else if (argv.len != 0) "CLI" else "defaults";
         },
@@ -148,6 +150,9 @@ const Arguments = struct {
         @"prefill-chunk",
         quiet,
         @"no-quiet",
+        @"log-format",
+        plain,
+        json,
         temperature,
         @"top-p",
         @"top-k",
@@ -167,6 +172,7 @@ const Arguments = struct {
                 .@"prefix-cache-size" => .prefix_cache_size,
                 .@"prefix-cache-mb" => .prefix_cache_mb,
                 .@"prefill-chunk" => .prefill_chunk,
+                .@"log-format" => .log_format,
                 .temperature => .temperature,
                 .@"top-p" => .top_p,
                 .@"top-k" => .top_k,
@@ -191,7 +197,7 @@ const Arguments = struct {
             seen.insert(flag);
             switch (flag) {
                 .prompt, .system, .@"max-tokens", .thinking => if (mode != .chat) return error.InvalidArguments,
-                .host, .port, .workers, .@"max-queue-depth", .@"max-batch-size", .quiet, .@"no-quiet" => if (mode != .serve) return error.InvalidArguments,
+                .host, .port, .workers, .@"max-queue-depth", .@"max-batch-size", .quiet, .@"no-quiet", .@"log-format", .plain, .json => if (mode != .serve) return error.InvalidArguments,
                 else => {},
             }
             switch (flag) {
@@ -206,6 +212,10 @@ const Arguments = struct {
                 .quiet, .@"no-quiet" => {
                     if (self.settings.quiet != null) return error.InvalidArguments;
                     self.settings.quiet = flag == .quiet;
+                },
+                .plain, .json => {
+                    if (self.settings.log_format != null) return error.InvalidArguments;
+                    self.settings.log_format = if (flag == .plain) .plain else .json;
                 },
                 .synthetic => self.synthetic = true,
                 .@"synthetic-deepseek" => self.synthetic_deepseek = true,
@@ -223,7 +233,11 @@ const Arguments = struct {
                             if (n == 0 or n >= qwen4_config.max_context) return error.InvalidArguments;
                             self.chat_options.max_tokens = n;
                         },
-                        .vision, .@"no-vision", .@"think-loop-breaker", .@"no-think-loop-breaker", .quiet, .@"no-quiet", .synthetic, .@"synthetic-deepseek", .thinking => unreachable,
+                        .@"log-format" => {
+                            if (self.settings.log_format != null) return error.InvalidArguments;
+                            self.settings.setText(.log_format, value) catch return error.InvalidArguments;
+                        },
+                        .vision, .@"no-vision", .@"think-loop-breaker", .@"no-think-loop-breaker", .quiet, .@"no-quiet", .plain, .json, .synthetic, .@"synthetic-deepseek", .thinking => unreachable,
                         inline else => |f| self.settings.setText(f.setting(), value) catch return error.InvalidArguments,
                     }
                 },

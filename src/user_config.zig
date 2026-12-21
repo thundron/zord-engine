@@ -5,6 +5,7 @@ const std = @import("std");
 const backend = @import("inference_backend.zig");
 const sampling = @import("sampling.zig");
 const qwen4_config = @import("qwen4_config.zig");
+const tui_monitor = @import("tui_monitor.zig");
 const Allocator = std.mem.Allocator;
 const Env = std.process.Environ.Map;
 const Writer = std.Io.Writer;
@@ -26,6 +27,7 @@ pub const Settings = struct {
     think_loop_breaker: ?bool = null,
     prefill_chunk: ?usize = null,
     quiet: ?bool = null,
+    log_format: ?tui_monitor.LogFormat = null,
     workers: ?usize = null,
     max_queue_depth: ?usize = null,
     prefix_cache_size: ?usize = null,
@@ -117,7 +119,7 @@ pub const Settings = struct {
             .max_queue_depth => value <= 4096,
             .prefix_cache_size => value <= 64,
             .prefix_cache_mb => value >= backend.min_prefix_cache_mb and value <= backend.max_prefix_cache_mb,
-            .port, .backend, .speculative, .vision, .think_loop_breaker, .quiet, .top_k => true, // top_k is bounded by the loaded vocabulary.
+            .port, .backend, .speculative, .vision, .think_loop_breaker, .quiet, .log_format, .top_k => true, // top_k is bounded by the loaded vocabulary.
             .temperature, .top_p, .min_p, .presence_penalty, .frequency_penalty, .repetition_penalty => unreachable,
         };
         if (!valid) return error.InvalidSetting;
@@ -197,6 +199,7 @@ fn envName(comptime field: Field) ?[]const u8 {
         .think_loop_breaker => "ZORD_THINK_LOOP_BREAKER",
         .prefill_chunk => "ZORD_PREFILL_CHUNK",
         .quiet => "ZORD_QUIET",
+        .log_format => "ZORD_LOG_FORMAT",
         .prefix_cache_mb => "ZORD_PREFIX_CACHE_MB",
         .temperature => "ZORD_TEMPERATURE",
         .top_p => "ZORD_TOP_P",

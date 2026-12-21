@@ -6,6 +6,7 @@ test {
     _ = @import("service.zig");
     _ = @import("service_cli.zig");
     _ = @import("server_test.zig");
+    _ = @import("tui_monitor.zig");
     _ = @import("chat.zig");
     _ = @import("chat_prompt.zig");
     _ = @import("scheduler.zig");

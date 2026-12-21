@@ -27,8 +27,10 @@ pub fn build(b: *std.Build) void {
         const shaders = vk_build.compileShaders(b, path, vk_options.glslang);
         break :blk vk_build.runtimeModule(b, path, "src/native.zig", target, optimize, vk_options, shaders);
     } else null;
+    const libjarv = b.dependency("libjarv", .{ .target = target, .optimize = optimize });
+    const jarv_term = libjarv.module("term");
     const library: ?std.Build.LazyPath = if (enable_metal) metalLibrary(b) else null;
-    const modules: Modules = .{ .target = target, .optimize = optimize, .io = io, .options = options, .vulkan = runtime, .metal = library };
+    const modules: Modules = .{ .target = target, .optimize = optimize, .io = io, .options = options, .vulkan = runtime, .metal = library, .jarv_term = jarv_term };
 
     const root = modules.create(b, "src/main.zig");
     const exe = b.addExecutable(.{ .name = "zord-engine", .root_module = root, .version = std.SemanticVersion.parse(@import("src/version.zig").number) catch unreachable });
@@ -106,10 +108,12 @@ const Modules = struct {
     options: *std.Build.Step.Options,
     vulkan: ?*std.Build.Module,
     metal: ?std.Build.LazyPath,
+    jarv_term: *std.Build.Module,
 
     fn create(self: Modules, b: *std.Build, source: []const u8) *std.Build.Module {
         const root = b.createModule(.{ .root_source_file = b.path(source), .target = self.target, .optimize = self.optimize, .link_libc = true });
         root.addImport("zord_io", self.io);
+        root.addImport("jarv_term", self.jarv_term);
         root.addOptions("native_options", self.options);
         if (self.vulkan) |module| root.addImport("vulkan_runtime", module);
         if (self.metal) |library| {

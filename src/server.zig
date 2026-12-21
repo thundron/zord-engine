@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const api = @import("http_api.zig");
 const serving = @import("service.zig");
+const tui_monitor = @import("tui_monitor.zig");
 const version = @import("version.zig").number;
 const net = std.Io.net;
 const Allocator = std.mem.Allocator;
@@ -12,6 +13,7 @@ pub const Options = struct {
     port: u16 = 8000,
     workers: usize = 24,
     quiet: bool = false,
+    log_format: tui_monitor.LogFormat = .auto,
     config_source: []const u8 = "built-in defaults",
 };
 
@@ -61,48 +63,91 @@ pub fn run(io: std.Io, a: Allocator, service: anytype, options: Options) !void {
     var queue: std.Io.Queue(net.Stream) = .init(pending);
     var group: std.Io.Group = .init;
     const Worker = PoolWorker(@TypeOf(service));
-    var counters: Lifecycle = .{};
+    const Service = switch (@typeInfo(@TypeOf(service))) {
+        .pointer => |p| p.child,
+        else => @TypeOf(service),
+    };
+    const resolved_format = tui_monitor.resolveFormat(options.log_format);
+    var url_buf: [128]u8 = undefined;
+    const url = std.fmt.bufPrint(&url_buf, "http://{f}", .{listener.socket.address}) catch unreachable;
+    const startup_info: tui_monitor.StartupInfo = .{
+        .version = version,
+        .backend = service.backend,
+        .model = service.model_id,
+        .model_path = if (comptime @hasField(Service, "model")) service.model.options.root else null,
+        .listening = url,
+        .max_context = if (comptime @hasField(Service, "model")) service.model.options.context else 0,
+        .max_batch_size = if (comptime @hasField(Service, "model")) service.model.slots else 0,
+        .prefix_cache_size = if (comptime @hasField(Service, "model")) service.model.options.prefix_cache_size else 0,
+        .prefix_cache_mb = if (comptime @hasField(Service, "model")) service.model.options.prefix_cache_mb else 0,
+        .prefill_chunk = if (comptime @hasField(Service, "prefill_chunk")) service.prefill_chunk else serving.default_prefill_chunk,
+        .workers = options.workers,
+        .config_source = options.config_source,
+        .vision_enabled = if (comptime @hasField(Service, "model")) service.model.options.vision_enabled else false,
+        .lm_head_bits = if (comptime @hasField(Service, "model")) service.model.options.bits else 16,
+        .kv_bits = if (comptime @hasField(Service, "model")) service.model.options.kv_bits else 16,
+        .speculation = if (comptime @hasField(Service, "model")) @tagName(service.model.options.speculation) else "off",
+        .think_loop_breaker = if (comptime @hasField(Service, "think_loop_breaker")) service.think_loop_breaker else true,
+        .default_sampling = if (comptime @hasDecl(Service, "defaultSampling")) service.defaultSampling() else null,
+    };
+    var monitor = tui_monitor.Monitor.init(
+        io,
+        resolved_format,
+        startup_info,
+        if (comptime @hasField(Service, "live")) &service.live else null,
+    );
+    var tui_thread: ?std.Thread = null;
+    var counters: Lifecycle = .{
+        .format = resolved_format,
+        .monitor = if (!options.quiet and resolved_format != .json) &monitor else null,
+    };
     var ctx: Worker = .{ .io = io, .allocator = a, .queue = &queue, .service = service, .lifecycle = if (options.quiet) null else &counters };
     var started = false;
     defer {
         stopping.store(true, .monotonic);
+        if (tui_thread) |t| {
+            t.join();
+            tui_thread = null;
+        }
         queue.close(io);
-        const Service = switch (@typeInfo(@TypeOf(service))) {
-            .pointer => |p| p.child,
-            else => @TypeOf(service),
-        };
         if (comptime @hasDecl(Service, "shutdown")) service.shutdown();
         group.cancel(io);
         while (queue.getOneUncancelable(io)) |stream| stream.close(io) else |_| {}
-        if (started and !options.quiet) logEvent("shutdown", .{
-            .completed = counters.completed.load(.monotonic),
-            .cancelled = counters.cancelled.load(.monotonic),
-            .errors = counters.errors.load(.monotonic),
-        });
+        if (started and !options.quiet) {
+            const done = counters.completed.load(.monotonic);
+            const canc = counters.cancelled.load(.monotonic);
+            const errs = counters.errors.load(.monotonic);
+            if (counters.monitor) |mon| {
+                mon.emitShutdown(done, canc, errs);
+            } else logEvent("shutdown", .{
+                .completed = done,
+                .cancelled = canc,
+                .errors = errs,
+            });
+        }
     }
     for (0..options.workers) |_| try group.concurrent(io, Worker.work, .{&ctx});
     started = true;
     if (!options.quiet) {
-        var url_buf: [128]u8 = undefined;
-        const url = std.fmt.bufPrint(&url_buf, "http://{f}", .{listener.socket.address}) catch unreachable;
-        const Service = switch (@typeInfo(@TypeOf(service))) {
-            .pointer => |p| p.child,
-            else => @TypeOf(service),
-        };
-        logEvent("startup", .{
-            .version = version,
-            .backend = service.backend,
-            .model = service.model_id,
-            .model_path = if (comptime @hasField(Service, "model")) service.model.options.root else null,
-            .max_context = if (comptime @hasField(Service, "model")) service.model.options.context else 0,
-            .default_sampling = if (comptime @hasDecl(Service, "defaultSampling")) service.defaultSampling() else null,
-            .max_batch_size = if (comptime @hasField(Service, "model")) service.model.slots else 0,
-            .prefix_cache_size = if (comptime @hasField(Service, "model")) service.model.options.prefix_cache_size else 0,
-            .prefix_cache_mb = if (comptime @hasField(Service, "model")) service.model.options.prefix_cache_mb else 0,
-            .prefill_chunk = if (comptime @hasField(Service, "prefill_chunk")) service.prefill_chunk else serving.default_prefill_chunk,
-            .listening = url,
-            .workers = options.workers,
-            .config_source = options.config_source,
+        if (counters.monitor) |mon| {
+            mon.emitStartup();
+            if (resolved_format == .tui) {
+                tui_thread = std.Thread.spawn(.{}, tui_monitor.Monitor.runTuiLoop, .{ mon, &stopping }) catch null;
+            }
+        } else logEvent("startup", .{
+            .version = startup_info.version,
+            .backend = startup_info.backend,
+            .model = startup_info.model,
+            .model_path = startup_info.model_path,
+            .max_context = startup_info.max_context,
+            .default_sampling = if (startup_info.default_sampling) |s| roundedSampling(s) else null,
+            .max_batch_size = startup_info.max_batch_size,
+            .prefix_cache_size = startup_info.prefix_cache_size,
+            .prefix_cache_mb = startup_info.prefix_cache_mb,
+            .prefill_chunk = startup_info.prefill_chunk,
+            .listening = startup_info.listening,
+            .workers = startup_info.workers,
+            .config_source = startup_info.config_source,
         });
     }
 
@@ -125,7 +170,7 @@ pub fn run(io: std.Io, a: Allocator, service: anytype, options: Options) !void {
             var buf: [1024]u8 = undefined;
             var writer = ConnectionWriter.init(io, stream, &buf, .fromMilliseconds(200));
             api.sendRawError(&writer.interface, .unavailable) catch {};
-            if (!options.quiet) counters.record("-", "-", .{ .status = .service_unavailable }, false, null);
+            if (!options.quiet) counters.record(0, "-", "-", .{ .status = .service_unavailable }, false, null);
         }
     }
 }
@@ -134,10 +179,32 @@ fn logEvent(event: []const u8, data: anytype) void {
     std.debug.print("zord-engine {s} {f}\n", .{ event, std.json.fmt(data, .{}) });
 }
 
+fn roundedSampling(s: @import("sampling.zig").Options) struct {
+    temperature: f64,
+    top_p: f64,
+    top_k: usize,
+    min_p: f64,
+    presence_penalty: f64,
+    frequency_penalty: f64,
+    repetition_penalty: f64,
+} {
+    return .{
+        .temperature = tui_monitor.round3(s.temperature),
+        .top_p = tui_monitor.round3(s.top_p),
+        .top_k = s.top_k,
+        .min_p = tui_monitor.round3(s.min_p),
+        .presence_penalty = tui_monitor.round3(s.presence_penalty),
+        .frequency_penalty = tui_monitor.round3(s.frequency_penalty),
+        .repetition_penalty = tui_monitor.round3(s.repetition_penalty),
+    };
+}
+
 const Lifecycle = struct {
     completed: std.atomic.Value(usize) = .init(0),
     cancelled: std.atomic.Value(usize) = .init(0),
     errors: std.atomic.Value(usize) = .init(0),
+    format: tui_monitor.LogFormat = .json,
+    monitor: ?*tui_monitor.Monitor = null,
     writer: ?*std.Io.Writer = null,
 
     fn log(self: *const Lifecycle, event: []const u8, data: anytype) void {
@@ -147,7 +214,7 @@ const Lifecycle = struct {
         } else logEvent(event, data);
     }
 
-    fn record(self: *Lifecycle, method: []const u8, path: []const u8, obs: api.Observation, disconnect: bool, err: ?anyerror) void {
+    fn record(self: *Lifecycle, req_id: u64, method: []const u8, path: []const u8, obs: api.Observation, disconnect: bool, err: ?anyerror) void {
         const status = @backingInt(obs.status);
         const event = if (disconnect or (if (err) |e| e == error.Canceled else false)) blk: {
             _ = self.cancelled.fetchAdd(1, .monotonic);
@@ -159,6 +226,10 @@ const Lifecycle = struct {
             _ = self.completed.fetchAdd(1, .monotonic);
             break :blk "complete";
         };
+        if (self.monitor) |mon| {
+            mon.recordComplete(req_id, method, path, obs, disconnect, err);
+            return;
+        }
         self.log(event, .{
             .method = method,
             .path = path,
@@ -169,13 +240,16 @@ const Lifecycle = struct {
             .prefix_cache_skipped = obs.prefix_cache_skipped,
             .visual_cache_hits = obs.visual_cache_hits,
             .visual_cache_misses = obs.visual_cache_misses,
-            .prefill_ms = obs.prefill_elapsed * 1000,
-            .prefill_tok_per_s = obs.prefill_tok_per_s,
+            .prefilled_tokens = obs.prefilled_tokens,
+            .prefill_ms = tui_monitor.round2(obs.prefill_elapsed * 1000),
+            .prefill_tok_per_s = tui_monitor.round2(obs.prefill_tok_per_s),
             .requested_max_tokens = obs.requested_max_tokens,
             .finish_reason = obs.finish_reason,
-            .ttft_ms = obs.ttft * 1000,
+            .ttft_ms = tui_monitor.round2(obs.ttft * 1000),
             .generated_tokens = obs.generated,
-            .decode_tok_per_s = obs.decode_tps,
+            .decode_tok_per_s = tui_monitor.round2(obs.decode_tps),
+            .spec_accepted = obs.spec_accepted,
+            .spec_proposed = obs.spec_proposed,
             .tool_calls = obs.tool_calls,
             .think_loop_broken = obs.think_loop_broken,
             .failure = obs.failure orelse if (err) |e| @errorName(e) else null,
@@ -185,11 +259,16 @@ const Lifecycle = struct {
 
 const RequestLog = struct {
     lifecycle: *Lifecycle,
+    req_id: u64,
     method: []const u8,
     path: []const u8,
 
     fn start(ctx: *const anyopaque, obs: api.Observation.Start) void {
         const self: *const RequestLog = @ptrCast(@alignCast(ctx));
+        if (self.lifecycle.monitor) |mon| {
+            mon.recordRequest(self.req_id, self.method, self.path, obs);
+            return;
+        }
         self.lifecycle.log("request", .{
             .method = self.method,
             .path = self.path,
@@ -200,7 +279,7 @@ const RequestLog = struct {
             .tools = obs.tools,
             .thinking = obs.thinking,
             .reasoning_effort = obs.reasoning_effort,
-            .sampling = obs.sampling,
+            .sampling = roundedSampling(obs.sampling),
         });
     }
 };
@@ -390,7 +469,7 @@ fn serveHttpImpl(io: std.Io, allocator: Allocator, service: anytype, http: *std.
     var req = http.receiveHead() catch |err| {
         if (err == error.HttpConnectionClosing) return;
         const failure: api.Failure = if (err == error.HttpHeadersOversize) .headers_too_large else .bad_framing;
-        if (lifecycle) |log| log.record("-", "-", .{ .status = failure.status, .failure = failure.code }, false, null);
+        if (lifecycle) |log| log.record(0, "-", "-", .{ .status = failure.status, .failure = failure.code }, false, null);
         return api.sendRawError(http.out, failure);
     };
     const path = req.head.target[0 .. std.mem.findScalar(u8, req.head.target, '?') orelse req.head.target.len];
@@ -401,11 +480,12 @@ fn serveHttpImpl(io: std.Io, allocator: Allocator, service: anytype, http: *std.
         @memcpy(log_buf[0..path.len], path);
         break :blk log_buf[0..path.len];
     } else "-";
-    const request_log: ?RequestLog = if (lifecycle) |log| .{ .lifecycle = log, .method = method, .path = log_path } else null;
+    const req_id: u64 = if (lifecycle) |log| (if (log.monitor) |mon| mon.nextRequestId() else 0) else 0;
+    const request_log: ?RequestLog = if (lifecycle) |log| .{ .lifecycle = log, .req_id = req_id, .method = method, .path = log_path } else null;
     var observation: api.Observation = .{};
     if (request_log) |*log| observation.on_start = .{ .context = log, .notify = RequestLog.start };
     var failure: ?anyerror = null;
-    defer if (lifecycle) |log| log.record(method, log_path, observation, if (peer) |p| p.disconnected.load(.acquire) else false, failure);
+    defer if (lifecycle) |log| log.record(req_id, method, log_path, observation, if (peer) |p| p.disconnected.load(.acquire) else false, failure);
     return serveRequest(io, allocator, service, &req, path, if (peer) |p| &p.control else null, &observation) catch |err| {
         failure = err;
         return err;
