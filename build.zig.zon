@@ -1,6 +1,6 @@
 .{
     .name = .zord_engine,
-    .version = "1.27.4",
+    .version = "1.27.5",
     .fingerprint = 0x51e583046b8bf750,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{

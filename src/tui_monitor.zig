@@ -318,6 +318,22 @@ fn cClockGettime(clk_id: c_int, tp: *std.posix.timespec) c_int {
     return clock_gettime(clk_id, tp);
 }
 
+var g_sigwinch_resized = std.atomic.Value(bool).init(false);
+
+fn onSigwinch(_: std.posix.SIG) callconv(.c) void {
+    g_sigwinch_resized.store(true, .release);
+}
+
+fn installSigwinch() void {
+    if (builtin.os.tag == .windows) return;
+    var act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onSigwinch },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.WINCH, &act, null);
+}
+
 fn monotonicClockId() c_int {
     return if (builtin.os.tag.isDarwin()) 6 else 1; // CLOCK_MONOTONIC
 }
@@ -542,10 +558,12 @@ pub const Monitor = struct {
     /// Run the interactive alternate-screen dashboard loop until `stopping` becomes true.
     /// Restores screen, cursor, and raw mode cleanly on exit.
     pub fn runTuiLoop(self: *Monitor, stopping: *std.atomic.Value(bool)) void {
+        installSigwinch();
         var out_buf: [16384]u8 = undefined;
         var stdout = std.Io.File.stdout().writerStreaming(self.io, &out_buf);
         var alt = term.AlternateScreen.init(&stdout.interface) catch return;
         defer {
+            stdout.interface.writeAll("\x1b[?7h") catch {};
             alt.deinit() catch {};
             stdout.interface.flush() catch {};
         }
@@ -559,26 +577,36 @@ pub const Monitor = struct {
         stdout.interface.flush() catch {};
 
         var frame_buf: [32768]u8 = undefined;
+        var prev_cols: usize = 0;
+        var prev_rows: usize = 0;
         while (!stopping.load(.acquire)) {
-            if (!self.paused.load(.acquire)) {
-                const info = term.query();
-                const cols: usize = @max(48, if (info.width > 0) info.width else 100);
-                const rows: usize = @max(14, if (info.height > 0) info.height else 28);
+            const resized_sig = g_sigwinch_resized.swap(false, .acq_rel);
+            const info = term.query();
+            const cols: usize = if (info.width > 0) info.width else 100;
+            const rows: usize = if (info.height > 0) info.height else 28;
+            const size_changed = resized_sig or cols != prev_cols or rows != prev_rows;
+            if (!self.paused.load(.acquire) or size_changed) {
+                prev_cols = cols;
+                prev_rows = rows;
                 var fw = Writer.fixed(&frame_buf);
                 self.renderCurrentFrame(&fw, cols, rows, info.supports_color) catch {};
+                // Synchronized paint + disable auto-wrap so painting column `cols` on
+                // row `rows` never scrolls; clear entire screen on resize to wipe reflow.
+                stdout.interface.writeAll("\x1b[?2026h\x1b[?7l") catch break;
+                if (size_changed) stdout.interface.writeAll("\x1b[2J") catch break;
                 stdout.interface.writeAll("\x1b[H") catch break;
                 var lines = std.mem.splitScalar(u8, fw.buffered(), '\n');
-                var first = true;
-                while (lines.next()) |line| {
-                    if (!first) stdout.interface.writeAll("\r\n") catch break;
-                    first = false;
+                var row_idx: usize = 0;
+                while (lines.next()) |line| : (row_idx += 1) {
+                    if (row_idx >= rows) break;
+                    if (row_idx > 0) stdout.interface.writeAll("\r\n") catch break;
                     stdout.interface.writeAll(line) catch break;
                     stdout.interface.writeAll("\x1b[K") catch break;
                 }
-                stdout.interface.writeAll("\x1b[J") catch break;
+                stdout.interface.writeAll("\x1b[J\x1b[?7h\x1b[?2026l") catch break;
                 stdout.interface.flush() catch break;
             }
-            if (term.readKeyTimeout(200)) |key| {
+            if (term.readKeyTimeout(80)) |key| {
                 switch (key) {
                     'q', 'Q', 3 => { // q or Ctrl-C
                         stopping.store(true, .release);
@@ -655,6 +683,8 @@ pub const Monitor = struct {
 };
 
 /// Pure dashboard frame renderer (unit-tested without a live TTY).
+/// Responsively adapts to ANY `(cols_in, rows_in)` and strictly emits exact
+/// `height` lines of visible width `width` so resizing never clips or wraps.
 pub fn renderFrame(
     writer: *Writer,
     info: StartupInfo,
@@ -669,17 +699,29 @@ pub fn renderFrame(
     color: bool,
     paused: bool,
 ) Writer.Error!void {
-    const width = std.math.clamp(cols_in, 48, 240);
-    const height = std.math.clamp(rows_in, 14, 120);
+    const width = std.math.clamp(cols_in, 20, 240);
+    const height = std.math.clamp(rows_in, 6, 120);
     var line_buf: [512]u8 = undefined;
     var title_buf: [160]u8 = undefined;
+    var emitted_rows: usize = 0;
 
-    // 1. Header box (5 rows)
+    const compact_header = height < 10;
+    const header_rows: usize = if (compact_header) 3 else 5;
+    const show_active = height >= header_rows + 4 + 1;
+    const active_rows: usize = if (show_active) 4 else 0;
+    const show_cache = height >= header_rows + active_rows + 3 + 3 + 1;
+    const cache_rows: usize = if (show_cache) 3 else 0;
+    const fixed_rows = header_rows + active_rows + cache_rows + 1;
+    const show_events = height >= fixed_rows + 3;
+    const ev_box_rows: usize = if (show_events) height - fixed_rows else 0;
+
+    // 1. Header box (5 rows, or 3 compact rows on very short terminals)
     {
         var tw = Writer.fixed(&title_buf);
         tw.print(" ZORD-ENGINE {s} · {s} ", .{ info.version, info.model }) catch {};
         try term.writeBoxTop(writer, tw.buffered(), width, color);
         try writer.writeByte('\n');
+        emitted_rows += 1;
 
         // Line 1: backend · uptime · url · feature pills
         var lw = Writer.fixed(&line_buf);
@@ -699,41 +741,47 @@ pub fn renderFrame(
             const ltxt = std.fmt.bufPrint(&lb, "LM{d}", .{info.lm_head_bits}) catch "LM";
             writePill(&lw, ltxt, .yellow, color);
         }
-        try term.writeBoxRow(writer, lw.buffered(), width, color);
+        try writeBoxRowEllipsis(writer, lw.buffered(), width, color);
         try writer.writeByte('\n');
+        emitted_rows += 1;
 
-        // Line 2: Throughput sparklines & totals
-        lw = Writer.fixed(&line_buf);
-        const last_pre = if (prefill_series.len > 0) prefill_series[prefill_series.len - 1] else 0.0;
-        const last_dec = if (decode_series.len > 0) decode_series[decode_series.len - 1] else 0.0;
-        lw.print(" Prefill {d:.0} tok/s ", .{last_pre}) catch {};
-        if (prefill_series.len > 0) term.writeSparkline(&lw, prefill_series, 10) catch {} else lw.writeAll("··········") catch {};
-        lw.print("   Decode {d:.1} tok/s ", .{last_dec}) catch {};
-        if (decode_series.len > 0) term.writeSparkline(&lw, decode_series, 10) catch {} else lw.writeAll("··········") catch {};
-        lw.print("   Req {d} ok · {d} cancel · {d} err", .{ totals.completed, totals.cancelled, totals.errors }) catch {};
-        try term.writeBoxRow(writer, lw.buffered(), width, color);
-        try writer.writeByte('\n');
+        if (!compact_header) {
+            // Line 2: Throughput sparklines & totals
+            lw = Writer.fixed(&line_buf);
+            const last_pre = if (prefill_series.len > 0) prefill_series[prefill_series.len - 1] else 0.0;
+            const last_dec = if (decode_series.len > 0) decode_series[decode_series.len - 1] else 0.0;
+            lw.print(" Prefill {d:.0} tok/s ", .{last_pre}) catch {};
+            if (prefill_series.len > 0) term.writeSparkline(&lw, prefill_series, 10) catch {} else lw.writeAll("··········") catch {};
+            lw.print("   Decode {d:.1} tok/s ", .{last_dec}) catch {};
+            if (decode_series.len > 0) term.writeSparkline(&lw, decode_series, 10) catch {} else lw.writeAll("··········") catch {};
+            lw.print("   Req {d} ok · {d} cancel · {d} err", .{ totals.completed, totals.cancelled, totals.errors }) catch {};
+            try writeBoxRowEllipsis(writer, lw.buffered(), width, color);
+            try writer.writeByte('\n');
+            emitted_rows += 1;
 
-        // Line 3: Config + default sampling
-        lw = Writer.fixed(&line_buf);
-        if (color) lw.writeAll(term.ansiCode(.dim)) catch {};
-        lw.writeAll(" ctx=") catch {};
-        writeCompactCount(&lw, info.max_context) catch {};
-        lw.print(" · batch={d} · chunk={d} · kv={d}b", .{ info.max_batch_size, info.prefill_chunk, info.kv_bits }) catch {};
-        if (info.default_sampling) |s| {
-            lw.print(" · temp={d:.2} top_p={d:.2} top_k={d}", .{ round2(s.temperature), round2(s.top_p), s.top_k }) catch {};
+            // Line 3: Config + default sampling
+            lw = Writer.fixed(&line_buf);
+            if (color) lw.writeAll(term.ansiCode(.dim)) catch {};
+            lw.writeAll(" ctx=") catch {};
+            writeCompactCount(&lw, info.max_context) catch {};
+            lw.print(" · batch={d} · chunk={d} · kv={d}b", .{ info.max_batch_size, info.prefill_chunk, info.kv_bits }) catch {};
+            if (info.default_sampling) |s| {
+                lw.print(" · temp={d:.2} top_p={d:.2} top_k={d}", .{ round2(s.temperature), round2(s.top_p), s.top_k }) catch {};
+            }
+            lw.print(" · cfg={s}", .{info.config_source}) catch {};
+            if (color) lw.writeAll(term.ansiCode(.reset)) catch {};
+            try writeBoxRowEllipsis(writer, lw.buffered(), width, color);
+            try writer.writeByte('\n');
+            emitted_rows += 1;
         }
-        lw.print(" · cfg={s}", .{info.config_source}) catch {};
-        if (color) lw.writeAll(term.ansiCode(.reset)) catch {};
-        try term.writeBoxRow(writer, lw.buffered(), width, color);
-        try writer.writeByte('\n');
 
         try term.writeBoxBottom(writer, width, color);
         try writer.writeByte('\n');
+        emitted_rows += 1;
     }
 
     // 2. Active Inference box (4 rows)
-    {
+    if (show_active) {
         var tw = Writer.fixed(&title_buf);
         tw.print(" ACTIVE INFERENCE ({d}/{d} slots) ", .{ snap.active_requests, @max(info.max_batch_size, 1) }) catch {};
         try term.writeBoxTop(writer, tw.buffered(), width, color);
@@ -811,16 +859,17 @@ pub fn renderFrame(
             },
         }
 
-        try term.writeBoxRow(writer, lw1.buffered(), width, color);
+        try writeBoxRowEllipsis(writer, lw1.buffered(), width, color);
         try writer.writeByte('\n');
-        try term.writeBoxRow(writer, lw2.buffered(), width, color);
+        try writeBoxRowEllipsis(writer, lw2.buffered(), width, color);
         try writer.writeByte('\n');
         try term.writeBoxBottom(writer, width, color);
         try writer.writeByte('\n');
+        emitted_rows += 4;
     }
 
     // 3. Cache & Totals box (3 rows)
-    {
+    if (show_cache) {
         try term.writeBoxTop(writer, " CACHE & TOTALS ", width, color);
         try writer.writeByte('\n');
         var lw = Writer.fixed(&line_buf);
@@ -839,17 +888,16 @@ pub fn renderFrame(
             lw.print(" · Spec {d:.0}% ({d}/{d})", .{ acc, totals.spec_accepted, totals.spec_proposed }) catch {};
         }
         if (totals.loop_breaks > 0) lw.print(" · Guard {d}", .{totals.loop_breaks}) catch {};
-        try term.writeBoxRow(writer, lw.buffered(), width, color);
+        try writeBoxRowEllipsis(writer, lw.buffered(), width, color);
         try writer.writeByte('\n');
         try term.writeBoxBottom(writer, width, color);
         try writer.writeByte('\n');
+        emitted_rows += 3;
     }
 
     // 4. Live Events box (fills remaining rows above 1-line footer)
-    const used_rows: usize = 5 + 4 + 3 + 1;
-    const ev_box_rows = @max(@as(usize, 3), height -| used_rows);
-    const ev_inner_rows = ev_box_rows - 2;
-    {
+    if (show_events and ev_box_rows >= 3) {
+        const ev_inner_rows = ev_box_rows - 2;
         try term.writeBoxTop(writer, " LIVE EVENTS ", width, color);
         try writer.writeByte('\n');
         for (0..ev_inner_rows) |i| {
@@ -862,10 +910,16 @@ pub fn renderFrame(
                 lw.writeByte(' ') catch {};
                 events[i].writeFormatted(&lw, color) catch {};
             }
-            try term.writeBoxRow(writer, lw.buffered(), width, color);
+            try writeBoxRowEllipsis(writer, lw.buffered(), width, color);
             try writer.writeByte('\n');
         }
         try term.writeBoxBottom(writer, width, color);
+        try writer.writeByte('\n');
+        emitted_rows += ev_box_rows;
+    }
+
+    while (emitted_rows + 1 < height) : (emitted_rows += 1) {
+        try term.fitWrite(writer, "", width);
         try writer.writeByte('\n');
     }
 
@@ -885,6 +939,19 @@ pub fn renderFrame(
         if (color) lw.writeAll(term.ansiCode(.reset)) catch {};
         try term.fitWrite(writer, lw.buffered(), width);
     }
+}
+
+fn writeBoxRowEllipsis(writer: *Writer, content: []const u8, width: usize, color: bool) Writer.Error!void {
+    if (width < 2) return;
+    const inner = width - 2;
+    if (inner <= 2 or term.visibleWidth(content) <= inner -| 1) {
+        return term.writeBoxRow(writer, content, width, color);
+    }
+    var trunc_buf: [576]u8 = undefined;
+    var tw = Writer.fixed(&trunc_buf);
+    term.fitWrite(&tw, content, inner - 2) catch return term.writeBoxRow(writer, content, width, color);
+    tw.writeAll("… ") catch return term.writeBoxRow(writer, content, width, color);
+    return term.writeBoxRow(writer, tw.buffered(), width, color);
 }
 
 fn writePill(writer: *Writer, text: []const u8, tone: term.Color, color: bool) void {
@@ -1003,7 +1070,25 @@ test "tui_monitor renders aligned frame across idle, prefill, and decode stages"
     try t.expect(std.mem.indexOf(u8, out, "temp=1.00 top_p=0.95 top_k=20") != null);
     try t.expect(std.mem.indexOf(u8, out, "Spec 64%") != null);
     var lines = std.mem.splitScalar(u8, out, '\n');
+    var count: usize = 0;
     while (lines.next()) |line| {
         try t.expectEqual(@as(usize, 96), term.visibleWidth(line));
+        count += 1;
+    }
+    try t.expectEqual(@as(usize, 22), count);
+
+    for ([_][2]usize{ .{ 40, 8 }, .{ 60, 14 }, .{ 80, 15 }, .{ 126, 18 } }) |dims| {
+        var rbuf: [16384]u8 = undefined;
+        var rw = Writer.fixed(&rbuf);
+        try renderFrame(&rw, startup, snap, totals, &.{379.0}, &.{49.7}, &.{ev}, 125.0, dims[0], dims[1], false, false);
+        const rout = rw.buffered();
+        try t.expect(std.mem.indexOf(u8, rout, "[q / Ctrl-C]") != null);
+        var rlines = std.mem.splitScalar(u8, rout, '\n');
+        var rcount: usize = 0;
+        while (rlines.next()) |line| {
+            try t.expectEqual(dims[0], term.visibleWidth(line));
+            rcount += 1;
+        }
+        try t.expectEqual(dims[1], rcount);
     }
 }
