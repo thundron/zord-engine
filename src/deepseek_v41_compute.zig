@@ -24,7 +24,7 @@ pub const Driver = union(enum) { metal: Metal, vulkan: Vulkan };
 const Buffer = union(enum) { metal: MetalBuffer, vulkan: VulkanBuffer };
 const Call = ops.Dispatch(Buffer);
 const Scratch = enum { dummy, input, rotated, dots, gate, up, mid, down, routes, out, aux, extra, token, draft_input, markov, hc_mix, hc_pre, collapsed, norm, norm_kv, query_latent, query_normal, raw_kv, query_kv, grouped, residual, engram_q, engram_k, engram_kv, combined, normalized, attn_mix, router_bias };
-const max_slab = 128 * 1024 * 1024;
+const max_slab = 1024 * 1024 * 1024;
 
 const Key = struct {
     ptr: usize,
@@ -136,8 +136,13 @@ const Source = struct {
                 const all_rows = s.rows / 16 * ring_bytes;
                 const offset = first / 16 * ring_bytes;
                 const src = w.trellis.tensor.bytes;
-                for (0..s.cols / 16) |kt|
-                    @memcpy(data[kt * row_bytes ..][0..row_bytes], src[kt * all_rows + offset ..][0..row_bytes]);
+                if (first == 0 and count == s.rows) {
+                    const total_bytes = (s.cols / 16) * row_bytes;
+                    @memcpy(data[0..total_bytes], src[0..total_bytes]);
+                } else {
+                    for (0..s.cols / 16) |kt|
+                        @memcpy(data[kt * row_bytes ..][0..row_bytes], src[kt * all_rows + offset ..][0..row_bytes]);
+                }
                 var pos = (s.cols / 16) * row_bytes;
                 header.rate = w.rate_x2;
                 header.suh = appendMeta(data, &pos, w.suh, 0, s.cols);
@@ -146,6 +151,31 @@ const Source = struct {
                 if (w.bias) |m| header.bias = appendMeta(data, &pos, m, first, count);
             },
         }
+        @memcpy(dst[0..@sizeOf(ops.Matrix)], std.mem.asBytes(&header));
+    }
+
+    fn metaSize(s: Source) !usize {
+        const w = switch (s.data) {
+            .mul1 => |m| m,
+            else => return error.UnsupportedDeviceProjection,
+        };
+        const meta = try std.math.mul(usize, s.cols + s.rows * (@as(usize, 1) + @intFromBool(w.out_scales != null) + @intFromBool(w.bias != null)), 4);
+        return @sizeOf(ops.Matrix) + std.mem.alignForward(usize, meta, 4);
+    }
+
+    fn writeMeta(s: Source, dst: []u8, base_offset: usize) void {
+        const w = s.data.mul1;
+        var header: ops.Matrix = .{
+            .encoding = .mul1,
+            .rate = w.rate_x2,
+            .data = @intCast((w.trellis.tensor.offset - base_offset) / 4),
+        };
+        const data = dst[@sizeOf(ops.Matrix)..];
+        var pos: usize = 0;
+        header.suh = appendMeta(data, &pos, w.suh, 0, s.cols);
+        header.svh = appendMeta(data, &pos, w.svh, 0, s.rows);
+        if (w.out_scales) |m| header.scale = appendMeta(data, &pos, m, 0, s.rows);
+        if (w.bias) |m| header.bias = appendMeta(data, &pos, m, 0, s.rows);
         @memcpy(dst[0..@sizeOf(ops.Matrix)], std.mem.asBytes(&header));
     }
 };
@@ -177,7 +207,16 @@ fn appendMeta(dest: []u8, cursor: *usize, w: checkpoint.FloatView, first: usize,
 }
 
 const BankKey = struct { experts: usize, count: usize, shared: [3]Key };
-const Bank = struct { first: usize, count: usize, weights: [3]Buffer, mul1: [3]bool };
+const ExpertSliceKey = struct { shard: usize, id: usize };
+const Bank = struct {
+    first: usize,
+    count: usize,
+    weights: [3]Buffer,
+    meta: [3]?Buffer = .{ null, null, null },
+    mul1: [3]bool,
+    shard: ?*const checkpoint.Shard = null,
+    per_expert_zero_copy: bool = false,
+};
 
 pub const Compute = struct {
     a: Allocator,
@@ -188,6 +227,7 @@ pub const Compute = struct {
     slab_limit: usize = max_slab,
     native: std.AutoHashMapUnmanaged(Key, Buffer) = .empty,
     banks: std.AutoHashMapUnmanaged(BankKey, []Bank) = .empty,
+    expert_slices: std.AutoHashMapUnmanaged(ExpertSliceKey, Buffer) = .empty,
 
     /// Driver ownership transfers even if setup fails. Model mappings must
     /// outlive the context, including all cache keys and borrowed sources.
@@ -242,6 +282,7 @@ pub const Compute = struct {
         var it = self.banks.valueIterator();
         while (it.next()) |v| self.a.free(v.*);
         self.banks.deinit(self.a);
+        self.expert_slices.deinit(self.a);
         self.native.deinit(self.a);
     }
 
@@ -339,25 +380,75 @@ pub const Compute = struct {
     }
 
     fn emit(self: *Compute, push: ops.Push, groups: usize, slots: [6]Scratch, weight: ?Buffer) !void {
+        try self.emitWithExtra(push, groups, slots, weight, null);
+    }
+
+    fn emitWithExtra(self: *Compute, push: ops.Push, groups: usize, slots: [6]Scratch, weight: ?Buffer, extra: ?Buffer) !void {
+        try self.emitCall(push, groups, slots, weight, extra, true);
+    }
+
+    fn emitCall(self: *Compute, push: ops.Push, groups: usize, slots: [6]Scratch, weight: ?Buffer, extra: ?Buffer, barrier: bool) !void {
         var bs: [6]Buffer = undefined;
         for (&bs, slots) |*b, s| b.* = self.scratch.get(s);
         if (weight) |w| bs[1] = w;
-        try self.commands.append(self.a, .{ .push = push, .groups = try narrow(groups), .bindings = bs });
+        if (extra) |e| bs[4] = e;
+        try self.commands.append(self.a, .{ .push = push, .groups = try narrow(groups), .bindings = bs, .barrier = barrier });
+    }
+
+    const Staging = struct {
+        bytes: []u8,
+        metal: if (has_metal) ?MetalBuffer else ?void = null,
+    };
+
+    fn beginBuffer(self: *Compute, len: usize) !Staging {
+        if (len > self.limit()) return error.DeepSeekDeviceBufferLimit;
+        switch (self.driver) {
+            .metal => |drv| if (has_metal) {
+                const buf = try drv.allocate(len);
+                return .{ .bytes = buf.contents()[0..len], .metal = buf };
+            } else unreachable,
+            .vulkan => if (vulkan.enabled) {
+                return .{ .bytes = try self.a.alloc(u8, len) };
+            } else unreachable,
+        }
+    }
+
+    fn abortBuffer(self: *Compute, s: Staging) void {
+        switch (self.driver) {
+            .metal => if (has_metal) {
+                if (s.metal) |buf| buf.deinit();
+            } else unreachable,
+            .vulkan => if (vulkan.enabled) self.a.free(s.bytes) else unreachable,
+        }
+    }
+
+    fn finishBuffer(self: *Compute, s: Staging) !Buffer {
+        switch (self.driver) {
+            .metal => if (has_metal) {
+                return self.own(.{ .metal = s.metal.? });
+            } else unreachable,
+            .vulkan => if (vulkan.enabled) {
+                defer self.a.free(s.bytes);
+                return self.upload(s.bytes);
+            } else unreachable,
+        }
     }
 
     fn matrix(self: *Compute, source: Source, first: usize, count: usize) !Buffer {
         const k = source.key(first, count);
         if (self.native.get(k)) |b| return b;
         try self.native.ensureUnusedCapacity(self.a, 1);
-        const bytes = try self.a.alloc(u8, try source.size(count));
-        defer self.a.free(bytes);
-        source.write(bytes, first, count);
-        const b = try self.upload(bytes);
+        var staging = try self.beginBuffer(try source.size(count));
+        errdefer self.abortBuffer(staging);
+        source.write(staging.bytes, first, count);
+        const b = try self.finishBuffer(staging);
+        staging.metal = null;
         self.native.putAssumeCapacity(k, b);
         return b;
     }
 
-    fn projectChunk(self: *Compute, w: Buffer, x: Scratch, y: Scratch, k: usize, n: usize, bf: bool, in_offset: usize, out_offset: usize, bank: ?Bank, slots: usize, broadcast: bool, mul1: bool) !void {
+    fn projectChunk(self: *Compute, w: Buffer, meta: ?Buffer, x: Scratch, y: Scratch, k: usize, n: usize, bf: bool, in_offset: usize, out_offset: usize, bank: ?Bank, slots: usize, broadcast: bool, mul1: bool) !void {
+        const ext_flag: u32 = if (meta != null) ops.Push.external_meta else 0;
         var p: ops.Push = .{
             .a = try narrow(k),
             .b = try narrow(n),
@@ -366,15 +457,18 @@ pub const Compute = struct {
             .e = if (bank) |b| try narrow(b.count) else 0,
             .f = try narrow(out_offset),
             .g = try narrow(in_offset),
-            .flags = ops.Push.operation(.project_had, bf) | if (broadcast) ops.Push.broadcast else 0,
+            .flags = ops.Push.operation(.project_had, bf) | ext_flag | if (broadcast) ops.Push.broadcast else 0,
         };
-        if (mul1) try self.emit(p, (k / 128) * slots, .{ x, .dummy, .routes, .dummy, .dummy, .rotated }, w);
+        if (mul1) try self.emitWithExtra(p, (k / 128) * slots, .{ x, .dummy, .routes, .dummy, .dummy, .rotated }, w, meta);
         p.flags = (p.flags & ~@as(u32, 255)) | @backingInt(ops.Op.project_dot);
         if (!mul1) p.flags |= ops.Push.project_direct;
-        try self.emit(p, divUp(n, ops.lanes) * slots, .{ x, .dummy, .routes, .rotated, .dummy, if (mul1) .dots else y }, w);
+        const row_par = has_metal and self.driver == .metal and !mul1 and bank == null and n <= 512 and k >= 256;
+        if (row_par) p.flags |= ops.Push.row_parallel;
+        const dot_groups = if (row_par) n else divUp(n, ops.lanes) * slots;
+        try self.emitWithExtra(p, dot_groups, .{ x, .dummy, .routes, .rotated, .dummy, if (mul1) .dots else y }, w, meta);
         if (mul1) {
             p.flags = (p.flags & ~@as(u32, 255)) | @backingInt(ops.Op.project_finish);
-            try self.emit(p, divUp(n, 128) * slots, .{ .dots, .dummy, .routes, .dummy, .dummy, y }, w);
+            try self.emitWithExtra(p, divUp(n, 128) * slots, .{ .dots, .dummy, .routes, .dummy, .dummy, y }, w, meta);
         }
     }
 
@@ -399,7 +493,7 @@ pub const Compute = struct {
                 n = @max(1, n / block / 2) * block;
             }
             const w = try self.matrix(source, first + offset, n);
-            try self.projectChunk(w, x, y, source.cols, n, bf, in_offset, out_offset + offset, null, 1, false, source.data == .mul1);
+            try self.projectChunk(w, null, x, y, source.cols, n, bf, in_offset, out_offset + offset, null, 1, false, source.data == .mul1);
             offset += n;
         }
     }
@@ -480,16 +574,34 @@ pub const Compute = struct {
     }
 
     pub fn finishLayer(self: *Compute, ffn: forward.Ffn, c: forward.Config, p: math.Precision, residual: []f32, m: hc.Mixes, attn: []const f32) !hc.PreMix {
-        self.commands.clearRetainingCapacity();
-        try self.encodeCombine(.input, .attn_mix, .extra, .combined, c.hidden_size, p);
-        try self.encodePrepare(ffn.hc, .combined, .attn_mix, ffn.norm, c, p, .normalized);
-        try self.encodeMixture(ffn.moe, c, p, .normalized, .extra);
-        try self.encodeCombine(.combined, .hc_mix, .extra, .out, c.hidden_size, p);
+        const banks = try self.getBanks(ffn.moe);
         const mix = m.pre ++ m.post ++ m.comb[0] ++ m.comb[1] ++ m.comb[2] ++ m.comb[3];
-        try self.write(.input, std.mem.sliceAsBytes(residual));
-        try self.write(.attn_mix, std.mem.asBytes(&mix));
-        try self.write(.extra, std.mem.sliceAsBytes(attn));
-        try self.run();
+        if (banks.len > 0 and banks[0].per_expert_zero_copy) {
+            // Stage 1: prepare FFN input and compute top-k routed expert IDs.
+            self.commands.clearRetainingCapacity();
+            try self.encodeCombine(.input, .attn_mix, .extra, .combined, c.hidden_size, p);
+            try self.encodePrepare(ffn.hc, .combined, .attn_mix, ffn.norm, c, p, .normalized);
+            try self.encodeRoute(ffn.moe, c, .normalized);
+            try self.write(.input, std.mem.sliceAsBytes(residual));
+            try self.write(.attn_mix, std.mem.asBytes(&mix));
+            try self.write(.extra, std.mem.sliceAsBytes(attn));
+            try self.run();
+            // Stage 2: bind only the active experts' ~4.2 MiB zero-copy slices.
+            self.commands.clearRetainingCapacity();
+            try self.encodeDynamicExperts(banks, ffn.moe, c, p, .normalized, .extra);
+            try self.encodeCombine(.combined, .hc_mix, .extra, .out, c.hidden_size, p);
+            try self.run();
+        } else {
+            self.commands.clearRetainingCapacity();
+            try self.encodeCombine(.input, .attn_mix, .extra, .combined, c.hidden_size, p);
+            try self.encodePrepare(ffn.hc, .combined, .attn_mix, ffn.norm, c, p, .normalized);
+            try self.encodeMixture(ffn.moe, c, p, .normalized, .extra);
+            try self.encodeCombine(.combined, .hc_mix, .extra, .out, c.hidden_size, p);
+            try self.write(.input, std.mem.sliceAsBytes(residual));
+            try self.write(.attn_mix, std.mem.asBytes(&mix));
+            try self.write(.extra, std.mem.sliceAsBytes(attn));
+            try self.run();
+        }
         try self.read(.out, std.mem.sliceAsBytes(residual));
         if (std.math.isNan(residual[0])) return error.InvalidRouterScore;
         var pre: hc.PreMix = undefined;
@@ -559,6 +671,14 @@ pub const Compute = struct {
         defer banks.deinit(self.a);
         const total = weights.experts.len + 1;
         var first: usize = 0;
+        if (try self.tryZeroCopyRoutedBank(weights.experts)) |zc_bank| {
+            try banks.append(self.a, zc_bank);
+            first = weights.experts.len;
+        } else {
+            adviseRoutedShards(weights.experts, false);
+        }
+        const copied_routed = first == 0;
+        defer if (copied_routed) adviseRoutedShards(weights.experts, true);
         while (first < total) {
             var spans: [3]usize = @splat(0);
             var end = first;
@@ -572,19 +692,27 @@ pub const Compute = struct {
             if (end == first) return error.DeepSeekDeviceBufferLimit;
             const n = end - first;
             var bank: Bank = .{ .first = first, .count = n, .weights = undefined, .mul1 = @splat(false) };
-            for (spans, &bank.weights, 0..) |len, *b, branch| {
-                const bytes = try self.a.alloc(u8, len);
-                defer self.a.free(bytes);
-                var cursor = n * 4;
-                for (first..end, 0..) |id, j| {
-                    const src = (try expertSources(expertAt(weights, id)))[branch];
+            var stagings: [3]?Staging = .{ null, null, null };
+            errdefer for (stagings) |maybe_s| if (maybe_s) |s| self.abortBuffer(s);
+            for (spans, 0..) |len, branch| {
+                stagings[branch] = try self.beginBuffer(len);
+            }
+            var cursors: [3]usize = .{ n * 4, n * 4, n * 4 };
+            for (first..end, 0..) |id, j| {
+                const srcs = try expertSources(expertAt(weights, id));
+                for (srcs, 0..) |src, branch| {
                     bank.mul1[branch] = bank.mul1[branch] or src.data == .mul1;
                     const size = try src.size(src.rows);
-                    std.mem.writeInt(u32, bytes[j * 4 ..][0..4], @intCast(cursor / 4), .little);
-                    src.write(bytes[cursor..][0..size], 0, src.rows);
-                    cursor += size;
+                    const bytes = stagings[branch].?.bytes;
+                    std.mem.writeInt(u32, bytes[j * 4 ..][0..4], @intCast(cursors[branch] / 4), .little);
+                    src.write(bytes[cursors[branch]..][0..size], 0, src.rows);
+                    cursors[branch] += size;
                 }
-                b.* = try self.upload(bytes);
+            }
+            for (&bank.weights, 0..) |*b, branch| {
+                const s = stagings[branch].?;
+                stagings[branch] = null;
+                b.* = try self.finishBuffer(s);
             }
             try banks.append(self.a, bank);
             first = end;
@@ -592,6 +720,276 @@ pub const Compute = struct {
         const result = try banks.toOwnedSlice(self.a);
         self.banks.putAssumeCapacity(key, result);
         return result;
+    }
+
+    /// On Apple Silicon unified memory, wrap a single mmap-backed routed shard
+    /// directly via newBufferWithBytesNoCopy and upload only the compact
+    /// per-expert headers/metadata (~11 MiB per branch instead of ~660 MiB).
+    fn tryZeroCopyRoutedBank(self: *Compute, experts: []const forward.Expert) !?Bank {
+        if (!has_metal or self.driver != .metal or experts.len == 0) return null;
+        const drv = self.driver.metal;
+        if (!drv.device.hasUnifiedMemory()) return null;
+        var common_shard: ?*const checkpoint.Shard = null;
+        var spans: [3]usize = @splat(0);
+        for (experts) |ex| {
+            const srcs = try expertSources(ex);
+            for (srcs, &spans) |s, *span| {
+                const pw = switch (s.data) {
+                    .mul1 => |m| m,
+                    else => return null,
+                };
+                const sh = pw.trellis.shard;
+                if (sh.kind != .routed or !sh.file.is_mapped) return null;
+                if (pw.trellis.tensor.offset % 4 != 0) return null;
+                if (common_shard) |prev| {
+                    if (prev != sh) return null;
+                } else common_shard = sh;
+                span.* += 4 + try s.metaSize();
+            }
+        }
+        const sh = common_shard orelse return null;
+        const mapping = sh.file.mapping;
+        if (mapping.len == 0 or mapping.len > drv.limit()) return null;
+        if (@max(spans[0], spans[1], spans[2]) > self.limit()) return null;
+
+        var stagings: [3]?Staging = .{ null, null, null };
+        errdefer for (stagings) |maybe_s| if (maybe_s) |s| self.abortBuffer(s);
+        for (spans, 0..) |len, branch| stagings[branch] = try self.beginBuffer(len);
+        var cursors: [3]usize = .{ experts.len * 4, experts.len * 4, experts.len * 4 };
+        for (experts, 0..) |ex, j| {
+            const srcs = try expertSources(ex);
+            const range = expertPageRange(srcs, mapping.len);
+            if ((range.end - range.start) / 4 > std.math.maxInt(u32)) return null;
+            for (srcs, 0..) |src, branch| {
+                const size = try src.metaSize();
+                const bytes = stagings[branch].?.bytes;
+                std.mem.writeInt(u32, bytes[j * 4 ..][0..4], @intCast(cursors[branch] / 4), .little);
+                src.writeMeta(bytes[cursors[branch]..][0..size], range.start);
+                cursors[branch] += size;
+            }
+        }
+        var meta_bufs: [3]?Buffer = .{ null, null, null };
+        for (&meta_bufs, 0..) |*mb, branch| {
+            const s = stagings[branch].?;
+            stagings[branch] = null;
+            mb.* = try self.finishBuffer(s);
+        }
+        const dummy = self.scratch.get(.dummy);
+        return .{
+            .first = 0,
+            .count = experts.len,
+            .weights = .{ dummy, dummy, dummy },
+            .meta = meta_bufs,
+            .mul1 = .{ true, true, true },
+            .shard = sh,
+            .per_expert_zero_copy = true,
+        };
+    }
+
+    fn expertPageRange(srcs: [3]Source, map_len: usize) struct { start: usize, end: usize } {
+        var lo: usize = std.math.maxInt(usize);
+        var hi: usize = 0;
+        for (srcs) |s| {
+            const t = s.data.mul1.trellis.tensor;
+            lo = @min(lo, t.offset);
+            hi = @max(hi, t.offset + t.bytes.len);
+        }
+        const page = std.heap.pageSize();
+        return .{
+            .start = std.mem.alignBackward(usize, lo, page),
+            .end = @min(map_len, std.mem.alignForward(usize, hi, page)),
+        };
+    }
+
+    fn getExpertSlice(self: *Compute, sh: *const checkpoint.Shard, ex: forward.Expert, id: usize) !Buffer {
+        const key: ExpertSliceKey = .{ .shard = @intFromPtr(sh), .id = id };
+        if (self.expert_slices.get(key)) |buf| return buf;
+        try self.expert_slices.ensureUnusedCapacity(self.a, 1);
+        const srcs = try expertSources(ex);
+        const range = expertPageRange(srcs, sh.file.mapping.len);
+        const drv = if (has_metal) self.driver.metal else unreachable;
+        const buf = try self.own(.{ .metal = try drv.map(sh.file.mapping[range.start..range.end]) });
+        self.expert_slices.putAssumeCapacity(key, buf);
+        return buf;
+    }
+
+    fn encodeRoute(self: *Compute, weights: forward.Moe, c: forward.Config, x: Scratch) !void {
+        const top = c.num_experts_per_tok;
+        try self.staticProject(try Source.linear(weights.router), 0, weights.experts.len, x, .out, false);
+        try self.emit(.{
+            .a = try narrow(weights.experts.len),
+            .b = try narrow(top),
+            .g = @bitCast(c.routed_scaling_factor),
+            .flags = ops.Push.operation(.route, false) |
+                (if (c.norm_topk_prob) ops.Push.route_normalize else 0) |
+                (if (c.scoring_func == .softmax) ops.Push.route_softmax else 0),
+        }, 1, .{ .out, .router_bias, .dummy, .dummy, .dummy, .routes }, null);
+        try self.write(.router_bias, std.mem.sliceAsBytes(weights.selection_bias));
+    }
+
+    fn encodeDynamicExperts(self: *Compute, banks: []const Bank, weights: forward.Moe, c: forward.Config, p: math.Precision, x: Scratch, out: Scratch) !void {
+        const k = c.hidden_size;
+        const n = c.moe_intermediate_size;
+        const top = c.num_experts_per_tok;
+        const slots = top + 1;
+        const bf = bf16(p);
+        const max_top = @import("deepseek_config.zig").export_top_k_limit;
+        var chosen: [max_top]u32 = undefined;
+        try self.read(.routes, std.mem.sliceAsBytes(chosen[0..top]));
+        var active_ids: [max_top]usize = undefined;
+        var active_bufs: [max_top]Buffer = undefined;
+        var n_active: usize = 0;
+        const zc = banks[0];
+        const sh = zc.shard.?;
+        for (chosen[0..top]) |raw_id| {
+            if (raw_id >= weights.experts.len) continue;
+            const id: usize = @intCast(raw_id);
+            var dup = false;
+            for (active_ids[0..n_active]) |prev| {
+                if (prev == id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            active_ids[n_active] = id;
+            active_bufs[n_active] = try self.getExpertSlice(sh, weights.experts[id], id);
+            n_active += 1;
+        }
+        // Batch all active + shared experts by phase so all 7 slots execute
+        // concurrently across GPU cores with minimal pipeline barriers.
+        try self.encodeDynamicBranch(active_ids[0..n_active], active_bufs[0..n_active], zc.meta[0], banks[1..], 0, x, .gate, k, n, bf, slots, true);
+        try self.encodeDynamicBranch(active_ids[0..n_active], active_bufs[0..n_active], zc.meta[1], banks[1..], 1, x, .up, k, n, bf, slots, true);
+        try self.emit(.{
+            .a = try narrow(n),
+            .b = try narrow(slots),
+            .g = @bitCast(c.swiglu_limit),
+            .flags = ops.Push.operation(.swiglu, bf),
+        }, divUp(n * slots, ops.lanes), .{ .gate, .up, .routes, .dummy, .dummy, .mid }, null);
+        try self.encodeDynamicBranch(active_ids[0..n_active], active_bufs[0..n_active], zc.meta[2], banks[1..], 2, .mid, .down, n, k, bf, slots, false);
+        try self.emit(.{
+            .a = try narrow(k),
+            .b = try narrow(slots),
+            .flags = ops.Push.operation(.reduce, bf),
+        }, divUp(k, ops.lanes), .{ .down, .dummy, .routes, .dummy, .dummy, out }, null);
+    }
+
+    fn encodeDynamicBranch(
+        self: *Compute,
+        active_ids: []const usize,
+        active_bufs: []const Buffer,
+        zc_meta: ?Buffer,
+        rest: []const Bank,
+        branch: usize,
+        x: Scratch,
+        y: Scratch,
+        k: usize,
+        n: usize,
+        bf: bool,
+        slots: usize,
+        broadcast: bool,
+    ) !void {
+        const bcast: u32 = if (broadcast) ops.Push.broadcast else 0;
+        const ext_flag: u32 = if (zc_meta != null) ops.Push.external_meta else 0;
+        // Phase 1: Hadamard input rotation (parallel across disjoint slots).
+        var first_call = true;
+        for (active_ids, active_bufs) |id, w_buf| {
+            const p: ops.Push = .{
+                .a = try narrow(k),
+                .b = try narrow(n),
+                .c = try narrow(slots),
+                .d = try narrow(id),
+                .e = 1,
+                .flags = ops.Push.operation(.project_had, bf) | ext_flag | bcast,
+            };
+            try self.emitCall(p, (k / 128) * slots, .{ x, .dummy, .routes, .dummy, .dummy, .rotated }, w_buf, zc_meta, first_call);
+            first_call = false;
+        }
+        for (rest) |bank| {
+            if (!bank.mul1[branch]) continue;
+            const b_ext: u32 = if (bank.meta[branch] != null) ops.Push.external_meta else 0;
+            const p: ops.Push = .{
+                .a = try narrow(k),
+                .b = try narrow(n),
+                .c = try narrow(slots),
+                .d = try narrow(bank.first),
+                .e = try narrow(bank.count),
+                .flags = ops.Push.operation(.project_had, bf) | b_ext | bcast,
+            };
+            try self.emitCall(p, (k / 128) * slots, .{ x, .dummy, .routes, .dummy, .dummy, .rotated }, bank.weights[branch], bank.meta[branch], first_call);
+            first_call = false;
+        }
+        // Phase 2: EXL3 dot products (all 7 slots run concurrently across GPU cores).
+        first_call = true;
+        for (active_ids, active_bufs) |id, w_buf| {
+            const p: ops.Push = .{
+                .a = try narrow(k),
+                .b = try narrow(n),
+                .c = try narrow(slots),
+                .d = try narrow(id),
+                .e = 1,
+                .flags = ops.Push.operation(.project_dot, bf) | ext_flag | bcast,
+            };
+            try self.emitCall(p, divUp(n, ops.lanes) * slots, .{ x, .dummy, .routes, .rotated, .dummy, .dots }, w_buf, zc_meta, first_call);
+            first_call = false;
+        }
+        for (rest) |bank| {
+            const b_ext: u32 = if (bank.meta[branch] != null) ops.Push.external_meta else 0;
+            const mul1 = bank.mul1[branch];
+            const p: ops.Push = .{
+                .a = try narrow(k),
+                .b = try narrow(n),
+                .c = try narrow(slots),
+                .d = try narrow(bank.first),
+                .e = try narrow(bank.count),
+                .flags = ops.Push.operation(.project_dot, bf) | b_ext | bcast | (if (!mul1) ops.Push.project_direct else 0),
+            };
+            try self.emitCall(p, divUp(n, ops.lanes) * slots, .{ x, .dummy, .routes, .rotated, .dummy, if (mul1) .dots else y }, bank.weights[branch], bank.meta[branch], first_call);
+            first_call = false;
+        }
+        // Phase 3: Output Hadamard finish (parallel across disjoint slots).
+        first_call = true;
+        for (active_ids, active_bufs) |id, w_buf| {
+            const p: ops.Push = .{
+                .a = try narrow(k),
+                .b = try narrow(n),
+                .c = try narrow(slots),
+                .d = try narrow(id),
+                .e = 1,
+                .flags = ops.Push.operation(.project_finish, bf) | ext_flag | bcast,
+            };
+            try self.emitCall(p, divUp(n, 128) * slots, .{ .dots, .dummy, .routes, .dummy, .dummy, y }, w_buf, zc_meta, first_call);
+            first_call = false;
+        }
+        for (rest) |bank| {
+            if (!bank.mul1[branch]) continue;
+            const b_ext: u32 = if (bank.meta[branch] != null) ops.Push.external_meta else 0;
+            const p: ops.Push = .{
+                .a = try narrow(k),
+                .b = try narrow(n),
+                .c = try narrow(slots),
+                .d = try narrow(bank.first),
+                .e = try narrow(bank.count),
+                .flags = ops.Push.operation(.project_finish, bf) | b_ext | bcast,
+            };
+            try self.emitCall(p, divUp(n, 128) * slots, .{ .dots, .dummy, .routes, .dummy, .dummy, y }, bank.weights[branch], bank.meta[branch], first_call);
+            first_call = false;
+        }
+    }
+
+    fn adviseRoutedShards(experts: []const forward.Expert, release: bool) void {
+        var prev_shard: ?*const checkpoint.Shard = null;
+        for (experts) |ex| {
+            inline for (.{ ex.gate, ex.up, ex.down }) |lin| {
+                if (model.packedWeight(lin)) |pw| {
+                    const sh = pw.trellis.shard;
+                    if (sh.kind == .routed and sh != prev_shard) {
+                        if (release) sh.file.releasePages() else sh.file.adviseSequential();
+                        prev_shard = sh;
+                    }
+                }
+            }
+        }
     }
 
     fn encodeMixture(self: *Compute, weights: forward.Moe, c: forward.Config, p: math.Precision, x: Scratch, out: Scratch) !void {
@@ -611,8 +1009,8 @@ pub const Compute = struct {
                 (if (c.scoring_func == .softmax) ops.Push.route_softmax else 0),
         }, 1, .{ .out, .router_bias, .dummy, .dummy, .dummy, .routes }, null);
         for (banks) |bank| {
-            try self.projectChunk(bank.weights[0], x, .gate, k, n, bf, 0, 0, bank, slots, true, bank.mul1[0]);
-            try self.projectChunk(bank.weights[1], x, .up, k, n, bf, 0, 0, bank, slots, true, bank.mul1[1]);
+            try self.projectChunk(bank.weights[0], bank.meta[0], x, .gate, k, n, bf, 0, 0, bank, slots, true, bank.mul1[0]);
+            try self.projectChunk(bank.weights[1], bank.meta[1], x, .up, k, n, bf, 0, 0, bank, slots, true, bank.mul1[1]);
         }
         try self.emit(.{
             .a = try narrow(n),
@@ -620,7 +1018,7 @@ pub const Compute = struct {
             .g = @bitCast(c.swiglu_limit),
             .flags = ops.Push.operation(.swiglu, bf),
         }, divUp(n * slots, ops.lanes), .{ .gate, .up, .routes, .dummy, .dummy, .mid }, null);
-        for (banks) |bank| try self.projectChunk(bank.weights[2], .mid, .down, n, k, bf, 0, 0, bank, slots, false, bank.mul1[2]);
+        for (banks) |bank| try self.projectChunk(bank.weights[2], bank.meta[2], .mid, .down, n, k, bf, 0, 0, bank, slots, false, bank.mul1[2]);
         try self.emit(.{
             .a = try narrow(k),
             .b = try narrow(slots),
@@ -630,10 +1028,21 @@ pub const Compute = struct {
     }
 
     pub fn mixture(self: *Compute, weights: forward.Moe, c: forward.Config, p: math.Precision, x: []const f32, out: []f32) !void {
-        self.commands.clearRetainingCapacity();
-        try self.encodeMixture(weights, c, p, .input, .out);
-        try self.write(.input, std.mem.sliceAsBytes(x));
-        try self.run();
+        const banks = try self.getBanks(weights);
+        if (banks.len > 0 and banks[0].per_expert_zero_copy) {
+            self.commands.clearRetainingCapacity();
+            try self.encodeRoute(weights, c, .input);
+            try self.write(.input, std.mem.sliceAsBytes(x));
+            try self.run();
+            self.commands.clearRetainingCapacity();
+            try self.encodeDynamicExperts(banks, weights, c, p, .input, .out);
+            try self.run();
+        } else {
+            self.commands.clearRetainingCapacity();
+            try self.encodeMixture(weights, c, p, .input, .out);
+            try self.write(.input, std.mem.sliceAsBytes(x));
+            try self.run();
+        }
         try self.read(.out, std.mem.sliceAsBytes(out));
         if (std.math.isNan(out[0])) return error.InvalidRouterScore;
     }

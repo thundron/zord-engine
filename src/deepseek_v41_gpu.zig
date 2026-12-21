@@ -134,15 +134,19 @@ pub const Compute = struct {
         return self.device.copyBuffer(bytes);
     }
 
+    pub fn map(self: Compute, bytes: []const u8) !metal.Buffer {
+        return self.device.mapBuffer(bytes);
+    }
+
     pub fn submit(self: Compute, calls: anytype) !void {
         if (calls.len == 0) return;
         const pool = metal.Pool.init();
         defer pool.deinit();
         const cmd = try self.queue.commandBuffer();
-        const enc = try cmd.encoder();
+        const enc = try cmd.concurrentEncoder();
         enc.setPipeline(self.pipeline);
         for (calls, 0..) |call, i| {
-            if (i != 0) enc.barrier();
+            if (i != 0 and call.barrier) enc.barrier();
             for (call.bindings, 0..) |buffer, index| enc.setBuffer(index, buffer.metal.binding());
             enc.setBytes(6, std.mem.asBytes(&call.push));
             enc.dispatchGroups(.{ .width = call.groups }, .{ .width = ops.lanes });

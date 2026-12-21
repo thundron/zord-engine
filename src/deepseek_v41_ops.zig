@@ -37,6 +37,8 @@ pub const Push = extern struct {
     pub const route_normalize: u32 = 1 << 9;
     pub const route_softmax: u32 = 1 << 10;
     pub const project_direct: u32 = 1 << 11;
+    pub const external_meta: u32 = 1 << 12;
+    pub const row_parallel: u32 = 1 << 13;
 
     pub fn operation(op: Op, bf: bool) u32 {
         return tag | @backingInt(op) | if (bf) bf16 else 0;
@@ -63,6 +65,7 @@ pub fn Dispatch(comptime Buffer: type) type {
         bindings: [6]Buffer,
         groups: u32,
         push: Push,
+        barrier: bool = true,
     };
 }
 
