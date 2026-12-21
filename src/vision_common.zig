@@ -5,6 +5,16 @@ pub const Allocator = std.mem.Allocator;
 pub const Value = std.json.Value;
 pub const Object = std.json.ObjectMap;
 
+/// Cooperative cancellation hook polled between vision blocks/heads.
+pub const CancelToken = struct {
+    ctx: ?*anyopaque = null,
+    check: *const fn (?*anyopaque) bool,
+
+    pub fn isCancelled(self: CancelToken) bool {
+        return self.check(self.ctx);
+    }
+};
+
 pub const Grid = struct {
     t: usize,
     h: usize,
@@ -156,14 +166,43 @@ pub const Linear = struct {
 
     /// Row-major input/output; no aliasing. Decode directly from the mmap, reusing
     /// weights across up to four input rows without materializing FP32 weights.
+    /// Automatically parallelizes large GEMMs across CPU threads when worthwhile.
     pub fn apply(self: Linear, x: []const f32, y: []f32) void {
         const n = x.len / self.from;
         std.debug.assert(x.len == n * self.from and y.len == n * self.to);
+        if (n == 0 or self.to == 0) return;
+        const work = @as(u64, n) * self.to * self.from;
+        const max_threads: usize = if (work >= 512 * 1024 and n >= 8)
+            @min(@min(std.Thread.getCpuCount() catch 1, 16), n / 4)
+        else
+            1;
+        if (max_threads <= 1) {
+            self.applyRange(x, y, 0, n);
+            return;
+        }
+        var handles: [15]std.Thread = undefined;
+        var spawned: usize = 0;
+        const per = ceilDiv(n, max_threads);
+        var start: usize = per;
+        while (start < n and spawned < handles.len) : (start += per) {
+            const end = @min(start + per, n);
+            handles[spawned] = std.Thread.spawn(.{}, Linear.applyRange, .{ self, x, y, start, end }) catch {
+                self.applyRange(x, y, start, n);
+                start = n;
+                break;
+            };
+            spawned += 1;
+        }
+        self.applyRange(x, y, 0, @min(per, n));
+        for (handles[0..spawned]) |t| t.join();
+    }
+
+    fn applyRange(self: Linear, x: []const f32, y: []f32, row_start: usize, row_end: usize) void {
         switch (self.weight.dtype) {
             inline .bf16, .f16, .f32 => |dtype| {
-                var i: usize = 0;
-                while (i + 4 <= n) : (i += 4) self.tile(4, dtype, x[i * self.from ..], y[i * self.to ..]);
-                while (i < n) : (i += 1) self.tile(1, dtype, x[i * self.from ..], y[i * self.to ..]);
+                var i: usize = row_start;
+                while (i + 4 <= row_end) : (i += 4) self.tile(4, dtype, x[i * self.from ..], y[i * self.to ..]);
+                while (i < row_end) : (i += 1) self.tile(1, dtype, x[i * self.from ..], y[i * self.to ..]);
             },
             else => unreachable,
         }
@@ -271,37 +310,124 @@ fn dot(a: []const f32, b: []const f32) f32 {
 /// One noncausal attention span, e.g. one temporal patch or one image.
 /// qkv is [rows,3,heads,head_dim]; phases is [rows,head_dim/2].
 pub fn attend(qkv: []f32, out: []f32, phases: []const AxialPhase, score: []f32, heads: usize, head_dim: usize) void {
+    attendWithCancel(qkv, out, phases, score, heads, head_dim, null) catch unreachable;
+}
+
+pub fn attendWithCancel(
+    qkv: []f32,
+    out: []f32,
+    phases: []const AxialPhase,
+    score: []f32,
+    heads: usize,
+    head_dim: usize,
+    cancel: ?CancelToken,
+) error{Canceled}!void {
     const d = heads * head_dim;
     const half = head_dim / 2;
     const rows = out.len / d;
-    const scores = score[0..rows];
     for (0..rows) |r| {
         const phase = phases[r * half ..][0..half];
         for (0..2 * heads) |h| rotate(qkv[r * 3 * d + h * head_dim ..][0..head_dim], phase);
     }
+    if (cancel) |tok| if (tok.isCancelled()) return error.Canceled;
     const scale = 1 / @sqrt(fl(head_dim));
-    for (0..heads) |h| {
-        const lane = h * head_dim;
-        for (0..rows) |i| {
-            const q = qkv[i * 3 * d + lane ..][0..head_dim];
-            var max_score: f32 = -std.math.inf(f32);
-            for (scores, 0..) |*s, j| {
-                const k = qkv[j * 3 * d + d + lane ..][0..head_dim];
-                s.* = dot(q, k) * scale;
-                max_score = @max(max_score, s.*);
+    const max_threads: usize = if (rows >= 64 and heads > 1)
+        @min(@min(std.Thread.getCpuCount() catch 1, 16), heads)
+    else
+        1;
+    if (max_threads <= 1) {
+        const scores = score[0..rows];
+        for (0..heads) |h| {
+            if (cancel) |tok| if (tok.isCancelled()) return error.Canceled;
+            attendHead(qkv, out, scores, d, head_dim, rows, h, scale);
+        }
+        return;
+    }
+
+    const Worker = struct {
+        qkv: []const f32,
+        out: []f32,
+        d: usize,
+        head_dim: usize,
+        rows: usize,
+        scale: f32,
+        next_head: std.atomic.Value(usize),
+        heads: usize,
+        cancel: ?CancelToken,
+        aborted: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) void {
+            var local_scores: [4096]f32 = undefined;
+            const heap_scores: ?[]f32 = if (ctx.rows > local_scores.len)
+                std.heap.smp_allocator.alloc(f32, ctx.rows) catch null
+            else
+                null;
+            defer if (heap_scores) |s| std.heap.smp_allocator.free(s);
+            const scores: []f32 = if (heap_scores) |s| s else if (ctx.rows <= local_scores.len) local_scores[0..ctx.rows] else return;
+            while (true) {
+                if (ctx.cancel) |tok| if (tok.isCancelled()) {
+                    ctx.aborted.store(true, .release);
+                    return;
+                };
+                const h = ctx.next_head.fetchAdd(1, .monotonic);
+                if (h >= ctx.heads) return;
+                attendHead(ctx.qkv, ctx.out, scores, ctx.d, ctx.head_dim, ctx.rows, h, ctx.scale);
             }
-            var sum: f32 = 0;
-            for (scores) |*s| {
-                s.* = @exp(s.* - max_score);
-                sum += s.*;
-            }
-            const y = out[i * d + lane ..][0..head_dim];
-            @memset(y, 0);
-            for (scores, 0..) |s, j| {
-                const v = qkv[j * 3 * d + 2 * d + lane ..][0..head_dim];
-                const factor = s / sum;
-                for (v, y) |vj, *yj| yj.* = @mulAdd(f32, factor, vj, yj.*);
-            }
+        }
+    };
+
+    var ctx: Worker = .{
+        .qkv = qkv,
+        .out = out,
+        .d = d,
+        .head_dim = head_dim,
+        .rows = rows,
+        .scale = scale,
+        .next_head = .init(0),
+        .heads = heads,
+        .cancel = cancel,
+    };
+    var handles: [15]std.Thread = undefined;
+    var spawned: usize = 0;
+    while (spawned + 1 < max_threads and spawned < handles.len) : (spawned += 1) {
+        handles[spawned] = std.Thread.spawn(.{}, Worker.run, .{&ctx}) catch break;
+    }
+    // Caller thread also processes heads using the caller-provided `score` buffer.
+    const scores = score[0..rows];
+    while (true) {
+        if (cancel) |tok| if (tok.isCancelled()) {
+            ctx.aborted.store(true, .release);
+            break;
+        };
+        const h = ctx.next_head.fetchAdd(1, .monotonic);
+        if (h >= heads) break;
+        attendHead(qkv, out, scores, d, head_dim, rows, h, scale);
+    }
+    for (handles[0..spawned]) |t| t.join();
+    if (ctx.aborted.load(.acquire)) return error.Canceled;
+}
+
+fn attendHead(qkv: []const f32, out: []f32, scores: []f32, d: usize, head_dim: usize, rows: usize, h: usize, scale: f32) void {
+    const lane = h * head_dim;
+    for (0..rows) |i| {
+        const q = qkv[i * 3 * d + lane ..][0..head_dim];
+        var max_score: f32 = -std.math.inf(f32);
+        for (scores, 0..) |*s, j| {
+            const k = qkv[j * 3 * d + d + lane ..][0..head_dim];
+            s.* = dot(q, k) * scale;
+            max_score = @max(max_score, s.*);
+        }
+        var sum: f32 = 0;
+        for (scores) |*s| {
+            s.* = @exp(s.* - max_score);
+            sum += s.*;
+        }
+        const y = out[i * d + lane ..][0..head_dim];
+        @memset(y, 0);
+        for (scores, 0..) |s, j| {
+            const v = qkv[j * 3 * d + 2 * d + lane ..][0..head_dim];
+            const factor = s / sum;
+            for (v, y) |vj, *yj| yj.* = @mulAdd(f32, factor, vj, yj.*);
         }
     }
 }

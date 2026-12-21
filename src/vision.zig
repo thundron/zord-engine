@@ -17,6 +17,7 @@
 //! processing or bit-exact libjpeg parity. Image dimensions/allocations are
 //! bounded; RGBA is converted by discarding alpha, not compositing.
 const common = @import("vision_common.zig");
+pub const CancelToken = common.CancelToken;
 pub const Grid = common.Grid;
 pub const Patches = common.Patches;
 pub const Features = common.Features;

@@ -27,6 +27,7 @@ const peer_poll_interval = std.Io.Duration.fromMilliseconds(100);
 /// Its context lives until generate/embedControlled returns (including cancellation).
 pub const Control = struct {
     cancelled: std.atomic.Value(bool) = .init(false),
+    peer_disconnected: std.atomic.Value(bool) = .init(false),
     probe: ?*const fn (?*anyopaque) bool = null,
     ctx: ?*anyopaque = null,
 
@@ -37,6 +38,25 @@ pub const Control = struct {
             return true;
         };
         return false;
+    }
+
+    pub fn isPeerDisconnected(self: *Control) bool {
+        if (self.peer_disconnected.load(.acquire)) return true;
+        if (self.probe) |probe| if (probe(self.ctx)) {
+            self.peer_disconnected.store(true, .release);
+            self.cancelled.store(true, .release);
+            return true;
+        };
+        return false;
+    }
+
+    fn cancelProbe(ctx: ?*anyopaque) bool {
+        const self: *Control = @ptrCast(@alignCast(ctx.?));
+        return self.isCancelled();
+    }
+
+    pub fn visionCancelToken(self: *Control) @import("vision.zig").CancelToken {
+        return .{ .ctx = self, .check = cancelProbe };
     }
 };
 
@@ -778,7 +798,7 @@ pub const Service = struct {
         const misses = self.visual_cache.misses;
         // The cache can take ownership of encoded feature buffers, so prepare
         // with the service allocator, not a request arena.
-        const p = try vision.prepareManyWithEncoder(self.a, &self.visual_encoder.?, root, cfg, ids, sources[0..media.len], std.math.maxInt(usize), &self.visual_cache);
+        const p = try vision.prepareManyWithEncoder(self.a, &self.visual_encoder.?, root, cfg, ids, sources[0..media.len], std.math.maxInt(usize), &self.visual_cache, control.visionCancelToken());
         return .{ .qwen = .{
             .prepared = p,
             .cache_hits = self.visual_cache.hits - hits,

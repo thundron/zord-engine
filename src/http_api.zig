@@ -1898,8 +1898,11 @@ fn generationFailure(sse: *Sse, err: anyerror) !void {
         sse.obs.failure = "canceled";
         if (!sse.started) {
             sse.obs.status = .service_unavailable;
-        } else if (sse.control == null or !sse.control.?.isCancelled()) {
-            try sse.fail(.{ .status = .service_unavailable, .code = "canceled", .message = "The generation was canceled." });
+        } else if (sse.control == null or !sse.control.?.isPeerDisconnected()) {
+            // Only skip the terminating SSE error/EOF chunk when the peer itself
+            // closed the socket. Server-side cancellation must still finish chunked
+            // framing so HTTP/1.1 clients do not see an invalid EOF state.
+            sse.fail(.{ .status = .service_unavailable, .code = "canceled", .message = "The generation was canceled." }) catch {};
         }
         return err;
     }
@@ -1909,7 +1912,7 @@ fn generationFailure(sse: *Sse, err: anyerror) !void {
         return err;
     }
     var detail: [384]u8 = undefined;
-    try sse.fail(if (err == error.InvalidModelOutput) .invalid_output else serviceFailure(err, sse.usage.*, &detail));
+    try sse.fail(if (err == error.InvalidModelOutput) .invalid_output else if (err == error.OutOfMemory) .internal else serviceFailure(err, sse.usage.*, &detail));
 }
 
 fn finishOutput(parser: *OutputParser, json_mode: bool, result: []const u8) !Output {

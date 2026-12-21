@@ -1006,3 +1006,54 @@ test "server real socket receives tool headers and timed prefill heartbeat then 
     defer a.free(next.text);
     try testing.expectEqual(@as(usize, 1), next.completion_tokens);
 }
+
+test "server-side cancellation after SSE start still terminates HTTP/1.1 chunked framing cleanly" {
+    const api = @import("http_api.zig");
+    const a = testing.allocator;
+    const ServerCancelService = struct {
+        model_id: []const u8 = "local",
+        backend: []const u8 = "synthetic",
+        model_family: []const u8 = "qwen4_moe",
+
+        pub fn metrics(_: *@This()) serving.Metrics {
+            return .{};
+        }
+
+        pub fn embed(_: *@This(), _: std.mem.Allocator, _: []const u8) !serving.Embedding {
+            return error.EmbeddingsUnsupported;
+        }
+
+        pub fn countTokens(_: *@This(), _: std.mem.Allocator, text: []const u8) !usize {
+            return text.len;
+        }
+
+        pub fn generate(_: *@This(), _: std.mem.Allocator, req: serving.Request, sink: ?serving.Sink) !serving.Result {
+            if (sink) |s| try s.write(s.context, "partial response ");
+            // Simulate server-initiated cancellation (e.g. shutdown or timeout)
+            // while the client socket is still open (peer_disconnected == false).
+            if (req.control) |c| c.cancelled.store(true, .release);
+            return error.Canceled;
+        }
+    };
+    var svc: ServerCancelService = .{};
+    const req_bytes = try postRequest(a, chat_path, "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    defer a.free(req_bytes);
+    var in_reader = std.Io.Reader.fixed(req_bytes);
+    var out_buf: [8192]u8 = undefined;
+    var out_writer = std.Io.Writer.fixed(&out_buf);
+    var http: std.http.Server = .init(&in_reader, &out_writer);
+    var control: serving.Control = .{};
+    var head_req = try http.receiveHead();
+    var obs: api.Observation = .{};
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const body_start = std.mem.find(u8, req_bytes, "\r\n\r\n").? + 4;
+    try testing.expectError(error.Canceled, api.handle(testing.io, arena.allocator(), &svc, &head_req, .chat, req_bytes[body_start..], &control, &obs));
+    const wire = out_writer.buffered();
+    try contains(wire, "HTTP/1.1 200 OK");
+    try contains(wire, "transfer-encoding: chunked");
+    try contains(wire, "partial response ");
+    try contains(wire, "\"code\":\"canceled\"");
+    // Must end with valid HTTP/1.1 zero-length terminating chunk so clients never see Invalid EOF state.
+    try testing.expect(std.mem.endsWith(u8, wire, "0\r\n\r\n"));
+}

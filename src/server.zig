@@ -239,6 +239,7 @@ const Peer = struct {
 
     fn cancel(self: *Peer) void {
         self.disconnected.store(true, .release);
+        self.control.peer_disconnected.store(true, .release);
         self.control.cancelled.store(true, .release);
     }
 
@@ -347,12 +348,13 @@ const ConnectionWriter = struct {
             if (splat != 0 and data[data.len - 1].len != 0) break :src data[data.len - 1];
             return 0;
         };
-        // Bounded send after polling writable; keep the individual write small
-        // for std.Io.Threaded's POSIX poll-then-send implementation.
+        // Bounded send after polling writable; keep the individual write modest
+        // for std.Io.Threaded's POSIX poll-then-send implementation while avoiding
+        // excessive batch round-trips on large SSE tool-call payloads.
         const op: std.Io.Operation = .{ .net_write = .{
             .socket_handle = self.stream.socket.handle,
             .header = &.{},
-            .data = &.{src[0..@min(src.len, 1024)]},
+            .data = &.{src[0..@min(src.len, 16384)]},
             .splat = 1,
         } };
         const result = operateTimed(self.io, op, .{ .duration = .{ .raw = self.timeout, .clock = .awake } }) catch |err| return self.failed(err);

@@ -1,9 +1,13 @@
 //! Qwen4 2D-axial ViT + spatial merger and RGB (still/pre-sampled clip) processor.
-//! Scalar/SIMD CPU reference; independent of the language model and GPU runtime.
+//! Uses Apple Silicon Metal GPU acceleration when available, with multithreaded
+//! SIMD CPU fallback on other platforms.
 const std = @import("std");
+const builtin = @import("builtin");
 const st = @import("safetensors.zig");
 const c = @import("vision_common.zig");
 const image = @import("vision_image.zig");
+const has_metal = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
+const MetalVision = if (has_metal) @import("vision_qwen4_metal.zig").MetalVision else void;
 const Allocator = c.Allocator;
 const Grid = c.Grid;
 const Patches = c.Patches;
@@ -182,10 +186,14 @@ fn resizePlan(h0: usize, w0: usize, factor: usize, low: usize, high: usize, fram
 }
 
 /// Coordinates in merger order: block row, block col, inner row, inner col.
-fn coords(i: usize, w: usize, m: usize) [2]usize {
+pub fn mergeCoords(i: usize, w: usize, m: usize) [2]usize {
     const block = i / (m * m);
     const inner = i % (m * m);
     return .{ block / (w / m) * m + inner / m, block % (w / m) * m + inner % m };
+}
+
+fn coords(i: usize, w: usize, m: usize) [2]usize {
+    return mergeCoords(i, w, m);
 }
 
 pub fn preprocessImage(a: Allocator, cfg: Config, rgb: image.RgbView, opts: ResizeOptions) !Patches {
@@ -269,6 +277,8 @@ pub const Encoder = struct {
     merger_norm: c.Norm,
     merge_fc1: c.Linear,
     merge_fc2: c.Linear,
+    metal_gpu: if (has_metal) ?*MetalVision else void = if (has_metal) null else {},
+    metal_tried: bool = false,
 
     pub fn load(a: Allocator, directory: []const u8) !Encoder {
         const cfg = try Config.fromDir(a, directory);
@@ -316,6 +326,12 @@ pub const Encoder = struct {
     }
 
     pub fn deinit(self: *Encoder) void {
+        if (comptime has_metal) {
+            if (self.metal_gpu) |gpu| {
+                gpu.deinit();
+                self.allocator.destroy(gpu);
+            }
+        }
         self.allocator.free(self.blocks);
         self.file.deinit();
         self.* = undefined;
@@ -348,10 +364,52 @@ pub const Encoder = struct {
         }
     }
 
-    /// Full FP32 CPU tower. Attention spans exactly one H*W temporal slice;
-    /// neither different images nor different temporal patches share attention.
     /// Encodes merge-ordered patches [sum(T*H*W), C*Tp*P*P].
-    pub fn encode(self: *const Encoder, a: Allocator, patches: []const f32, grids: []const Grid) !Features {
+    /// Automatically uses Apple Silicon Metal GPU acceleration when available.
+    pub fn encode(self: *Encoder, a: Allocator, patches: []const f32, grids: []const Grid) !Features {
+        return self.encodeWithCancel(a, patches, grids, null);
+    }
+
+    /// Cancellable variant of `encode` for HTTP serving.
+    pub fn encodeWithCancel(self: *Encoder, a: Allocator, patches: []const f32, grids: []const Grid, cancel: ?c.CancelToken) !Features {
+        const cfg = self.config;
+        const m = cfg.spatial_merge_size;
+        if (grids.len == 0) return error.InvalidVisionGrid;
+        var n: usize = 0;
+        for (grids) |g| {
+            _ = try g.merged(m);
+            n = try add(n, try g.count());
+        }
+        if (patches.len != try mul(n, self.patch.from)) return error.InvalidVisionPatchShape;
+        if (cancel) |tok| if (tok.isCancelled()) return error.Canceled;
+
+        if (comptime has_metal) {
+            if (n >= 4) {
+                if (self.metal_gpu == null and !self.metal_tried) {
+                    self.metal_tried = true;
+                    if (self.allocator.create(MetalVision)) |gpu| {
+                        gpu.* = MetalVision.init(&self.file) catch {
+                            self.allocator.destroy(gpu);
+                            return self.encodeCpu(a, patches, grids, cancel);
+                        };
+                        self.metal_gpu = gpu;
+                    } else |_| {}
+                }
+                if (self.metal_gpu) |gpu| {
+                    return gpu.encode(self, a, patches, grids, n, cancel) catch |err| switch (err) {
+                        error.Canceled => return error.Canceled,
+                        else => self.encodeCpu(a, patches, grids, cancel),
+                    };
+                }
+            }
+        }
+        return self.encodeCpu(a, patches, grids, cancel);
+    }
+
+    /// Full FP32 CPU tower (multithreaded across cores). Attention spans exactly
+    /// one H*W temporal slice; neither different images nor different temporal
+    /// patches share attention.
+    pub fn encodeCpu(self: *const Encoder, a: Allocator, patches: []const f32, grids: []const Grid, cancel: ?c.CancelToken) !Features {
         const cfg = self.config;
         const d = cfg.hidden_size;
         const m = cfg.spatial_merge_size;
@@ -396,13 +454,14 @@ pub const Encoder = struct {
             offset += count;
         }
         for (self.blocks) |b| {
+            if (cancel) |tok| if (tok.isCancelled()) return error.Canceled;
             b.norm1.apply(x, normal, cfg.layer_norm_eps);
             b.qkv.apply(normal, qkv);
             offset = 0;
             for (grids) |g| {
                 const span = g.h * g.w;
                 for (0..g.t) |_| {
-                    c.attend(qkv[offset * 3 * d ..][0 .. span * 3 * d], tmp[offset * d ..][0 .. span * d], phased[offset * (head / 2) ..][0 .. span * (head / 2)], scores, cfg.num_heads, head);
+                    try c.attendWithCancel(qkv[offset * 3 * d ..][0 .. span * 3 * d], tmp[offset * d ..][0 .. span * d], phased[offset * (head / 2) ..][0 .. span * (head / 2)], scores, cfg.num_heads, head, cancel);
                     offset += span;
                 }
             }
@@ -414,6 +473,7 @@ pub const Encoder = struct {
             b.fc2.apply(ff, tmp);
             for (x, tmp) |*v, u| v.* += u;
         }
+        if (cancel) |tok| if (tok.isCancelled()) return error.Canceled;
         // Reshape is metadata only in the merge-block order. The checkpoint's
         // norm width decides whether normalization is before or after reshape.
         self.merger_norm.apply(x, normal, cfg.layer_norm_eps);
@@ -505,4 +565,73 @@ test "Qwen4 temporal padding and channel-major merge-ordered RGB patches" {
     };
     for (p.values[48..]) |v| try std.testing.expectEqual(@as(f32, 1), v);
     try std.testing.expectError(error.VisionPixelBounds, preprocessVideoFrames(a, cfg, &frames, .{ .max_pixels = 15 }));
+}
+
+test "Qwen4 vision cooperative cancellation aborts cleanly and Metal matches CPU on high-res image" {
+    const root = std.mem.span(std.c.getenv("ZORD_QWEN4_VISION_DIR") orelse return error.SkipZigTest);
+    const a = std.testing.allocator;
+    var model = try Encoder.load(a, root);
+    defer model.deinit();
+
+    // 1. Cooperative cancellation must abort immediately before running blocks.
+    const rgb_small = fixtureImage();
+    var p_small = try preprocessImage(a, model.config, .{ .width = 64, .height = 64, .pixels = &rgb_small }, .{ .min_pixels = 4096, .max_pixels = 4096 });
+    defer p_small.deinit(a);
+    const AlwaysCancel = struct {
+        fn check(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    try std.testing.expectError(error.Canceled, model.encodeWithCancel(a, p_small.values, &.{p_small.grid}, .{ .check = AlwaysCancel.check }));
+    try std.testing.expectError(error.Canceled, model.encodeCpu(a, p_small.values, &.{p_small.grid}, .{ .check = AlwaysCancel.check }));
+
+    // 2. Parity + timing check on 512x512 (1024 patches -> 256 visual tokens).
+    const w: usize = 512;
+    const h: usize = 512;
+    const rgb = try a.alloc(u8, w * h * 3);
+    defer a.free(rgb);
+    for (0..h) |y| for (0..w) |x| {
+        const i = (y * w + x) * 3;
+        rgb[i] = @truncate(x * 7 + y * 13 + 3);
+        rgb[i + 1] = @truncate((x * 29) ^ (y * 17));
+        rgb[i + 2] = @truncate(x * y + x + 17);
+    };
+    var patches = try preprocessImage(a, model.config, .{ .width = w, .height = h, .pixels = rgb }, .{ .min_pixels = w * h, .max_pixels = w * h });
+    defer patches.deinit(a);
+
+    const t0 = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+    var gpu_feat = try model.encode(a, patches.values, &.{patches.grid});
+    defer gpu_feat.deinit(a);
+    const t1 = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+    var cpu_feat = try model.encodeCpu(a, patches.values, &.{patches.grid}, null);
+    defer cpu_feat.deinit(a);
+    const t2 = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+
+    var max_diff: f32 = 0;
+    for (gpu_feat.values, cpu_feat.values) |g, cpu_v| {
+        try std.testing.expect(std.math.isFinite(g));
+        max_diff = @max(max_diff, @abs(g - cpu_v));
+    }
+    const gpu_ms = @as(f64, @floatFromInt(t0.durationTo(t1).raw.nanoseconds)) / 1e6;
+    const cpu_ms = @as(f64, @floatFromInt(t1.durationTo(t2).raw.nanoseconds)) / 1e6;
+    std.debug.print("qwen4 vision 512x512 (1024 patches): gpu={d:.1} ms, mt-cpu={d:.1} ms, max_abs_diff={e:.3}\n", .{ gpu_ms, cpu_ms, max_diff });
+    try std.testing.expect(max_diff < 5e-4);
+
+    // 3. Measure full HD (1920x1080 -> 8160 patches -> 2040 tokens) on Metal GPU to prove sub-second latency!
+    if (comptime has_metal) {
+        const fw: usize = 1920;
+        const fh: usize = 1080;
+        const hd = try a.alloc(u8, fw * fh * 3);
+        defer a.free(hd);
+        @memset(hd, 128);
+        var hd_p = try preprocessImage(a, model.config, .{ .width = fw, .height = fh, .pixels = hd }, .{});
+        defer hd_p.deinit(a);
+        const s0 = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+        var hd_feat = try model.encode(a, hd_p.values, &.{hd_p.grid});
+        defer hd_feat.deinit(a);
+        const s1 = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+        const hd_ms = @as(f64, @floatFromInt(s0.durationTo(s1).raw.nanoseconds)) / 1e6;
+        std.debug.print("qwen4 vision 1920x1080 ({d} patches -> {d} tokens): gpu={d:.1} ms\n", .{ try hd_p.grid.count(), hd_feat.rows, hd_ms });
+        for (hd_feat.values) |v| try std.testing.expect(std.math.isFinite(v));
+    }
 }

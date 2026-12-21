@@ -145,13 +145,13 @@ fn prepareInternal(a: Allocator, directory: []const u8, cfg: *const config.Confi
     defer if (prefix) |ids| a.free(ids);
     var encoder = try vision.Qwen4Encoder.load(a, directory);
     defer encoder.deinit();
-    return prepareMany(a, &encoder, directory, cfg.hidden_size, tokens, prefix orelse text_ids, &.{attachment}, limit, null);
+    return prepareMany(a, &encoder, directory, cfg.hidden_size, tokens, prefix orelse text_ids, &.{attachment}, limit, null, null);
 }
 
 /// Expand exactly one typed marker triplet for each attachment, in prompt
 /// order. The returned token positions cover the full prompt, not a suffix.
-pub fn prepareManyWithEncoder(a: Allocator, encoder: *const vision.Qwen4Encoder, model_root: []const u8, cfg: *const config.Config, ids: []const u32, attachments: []const Sources, max_prompt: usize, cache: ?*VisualCache) !Prepared {
-    return prepareMany(a, encoder, model_root, cfg.hidden_size, try VisualTokens.fromConfig(cfg), ids, attachments, max_prompt, cache);
+pub fn prepareManyWithEncoder(a: Allocator, encoder: *vision.Qwen4Encoder, model_root: []const u8, cfg: *const config.Config, ids: []const u32, attachments: []const Sources, max_prompt: usize, cache: ?*VisualCache, cancel: ?vision.CancelToken) !Prepared {
+    return prepareMany(a, encoder, model_root, cfg.hidden_size, try VisualTokens.fromConfig(cfg), ids, attachments, max_prompt, cache, cancel);
 }
 
 fn validatePlaceholders(ids: []const u32, attachments: []const Sources, tokens: VisualTokens) !void {
@@ -172,7 +172,7 @@ fn validatePlaceholders(ids: []const u32, attachments: []const Sources, tokens: 
     if (n != attachments.len) return error.InvalidVisionPlaceholder;
 }
 
-fn prepareMany(a: Allocator, encoder: anytype, model_root: []const u8, width: usize, tokens: VisualTokens, ids: []const u32, attachments: []const Sources, max_prompt: usize, cache: ?*VisualCache) !Prepared {
+fn prepareMany(a: Allocator, encoder: anytype, model_root: []const u8, width: usize, tokens: VisualTokens, ids: []const u32, attachments: []const Sources, max_prompt: usize, cache: ?*VisualCache, cancel: ?vision.CancelToken) !Prepared {
     try validatePlaceholders(ids, attachments, tokens);
     if (ids.len > max_prompt) return error.InvalidContextLength;
     const merge = encoder.config.spatial_merge_size;
@@ -190,6 +190,7 @@ fn prepareMany(a: Allocator, encoder: anytype, model_root: []const u8, width: us
     var next_marker: usize = 0;
     var total_rows: usize = 0;
     for (attachments, media) |attachment, *span| {
+        if (cancel) |tok| if (tok.isCancelled()) return error.Canceled;
         const marker = next_marker + std.mem.findScalar(u32, ids[next_marker..], tokens.ids.start).?;
         next_marker = marker + 3;
         const start = try std.math.add(usize, marker + 1, expanded_len - ids.len);
@@ -214,7 +215,15 @@ fn prepareMany(a: Allocator, encoder: anytype, model_root: []const u8, width: us
             }
             rows = try (try patches.grid.merged(merge)).count();
             expanded_len = try addVisualRows(expanded_len, rows, max_prompt);
-            entry = .{ .digest = actual, .grid = patches.grid, .features = try encoder.encode(a, patches.values, &.{patches.grid}) };
+            const EncType = switch (@typeInfo(@TypeOf(encoder))) {
+                .pointer => |p| p.child,
+                else => @TypeOf(encoder),
+            };
+            const features = if (comptime @hasDecl(EncType, "encodeWithCancel"))
+                try encoder.encodeWithCancel(a, patches.values, &.{patches.grid}, cancel)
+            else
+                try encoder.encode(a, patches.values, &.{patches.grid});
+            entry = .{ .digest = actual, .grid = patches.grid, .features = features };
             owned = true;
         }
         if (entry.features.rows != rows or entry.features.width != width or
@@ -567,12 +576,12 @@ test "mixed visual grids expand in prompt order with full multimodal RoPE" {
     const ids = &.{ 9, 101, 102, 103, 7, 101, 104, 103, 101, 102, 103, 8, 101, 104, 103, 6 };
     const media: []const Sources = &.{ .{ .image = image }, .{ .video = &.{ frame, frame, frame } }, .{ .image = test_white }, .{ .video = &.{ image, image } } };
     var encoder: TestEncoder = .{};
-    try t.expectError(error.InvalidVisionPlaceholder, prepareMany(t.allocator, &encoder, "model", 2, test_tokens, ids, media[0..3], 25, null));
-    try t.expectError(error.InvalidVisionPlaceholder, prepareMany(t.allocator, &encoder, "model", 2, test_tokens, ids, &.{ media[1], media[0], media[2], media[3] }, 25, null));
-    try t.expectError(error.InvalidVisionPlaceholder, prepareMany(t.allocator, &encoder, "model", 2, test_tokens, &.{ 101, 102, 102, 103 }, media[0..1], 25, null));
+    try t.expectError(error.InvalidVisionPlaceholder, prepareMany(t.allocator, &encoder, "model", 2, test_tokens, ids, media[0..3], 25, null, null));
+    try t.expectError(error.InvalidVisionPlaceholder, prepareMany(t.allocator, &encoder, "model", 2, test_tokens, ids, &.{ media[1], media[0], media[2], media[3] }, 25, null, null));
+    try t.expectError(error.InvalidVisionPlaceholder, prepareMany(t.allocator, &encoder, "model", 2, test_tokens, &.{ 101, 102, 102, 103 }, media[0..1], 25, null, null));
     try t.expectEqual(0, encoder.calls);
-    try t.expectError(error.InvalidContextLength, prepareMany(t.allocator, &encoder, "model", 2, test_tokens, ids, media, 24, null));
-    var prepared = try prepareMany(t.allocator, &encoder, "model", 2, test_tokens, ids, media, 25, null);
+    try t.expectError(error.InvalidContextLength, prepareMany(t.allocator, &encoder, "model", 2, test_tokens, ids, media, 24, null, null));
+    var prepared = try prepareMany(t.allocator, &encoder, "model", 2, test_tokens, ids, media, 25, null, null);
     defer prepared.deinit(t.allocator);
     try t.expectEqualSlices(u32, &.{ 9, 101, 102, 102, 102, 102, 103, 7, 101, 104, 104, 104, 104, 103, 101, 102, 103, 8, 101, 104, 104, 104, 104, 103, 6 }, prepared.tokens);
     try t.expectEqualSlices(usize, &.{ 2, 3, 4, 5, 9, 10, 11, 12, 15, 19, 20, 21, 22 }, prepared.rows);
@@ -602,11 +611,11 @@ test "visual cache keys exact bytes rather than path or shape, retaining indepen
     defer cache.deinit(a);
     var encoder: TestEncoder = .{};
     const ids = &.{ 101, 102, 103 };
-    var first = try prepareMany(a, &encoder, "model", 2, test_tokens, ids, &.{.{ .image = path }}, 3, &cache);
+    var first = try prepareMany(a, &encoder, "model", 2, test_tokens, ids, &.{.{ .image = path }}, 3, &cache, null);
     defer first.deinit(a);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "image.ppm", .data = "P6\n2 2\n255\n" ++ @as([12]u8, @splat(255)) });
     const both = [_]Sources{ .{ .image = test_black }, .{ .image = path } };
-    var mixed = try prepareMany(a, &encoder, "model", 2, test_tokens, &.{ 101, 102, 103, 101, 102, 103 }, &both, 6, &cache);
+    var mixed = try prepareMany(a, &encoder, "model", 2, test_tokens, &.{ 101, 102, 103, 101, 102, 103 }, &both, 6, &cache, null);
     defer mixed.deinit(a);
     try t.expectEqual(1, cache.hits);
     try t.expectEqual(2, cache.misses);
@@ -617,7 +626,7 @@ test "visual cache keys exact bytes rather than path or shape, retaining indepen
     try t.expect(!std.mem.eql(u8, &mixed.media[0].digest, &mixed.media[1].digest));
     try t.expectEqualSlices(f32, &.{ -1, -1 }, first.features.values);
     try t.expectEqualSlices(f32, &.{ -1, -1, 1, 1 }, mixed.features.values);
-    var last = try prepareMany(a, &encoder, "model", 2, test_tokens, ids, &.{.{ .image = test_white }}, 3, &cache);
+    var last = try prepareMany(a, &encoder, "model", 2, test_tokens, ids, &.{.{ .image = test_white }}, 3, &cache, null);
     defer last.deinit(a);
     try t.expectEqual(2, encoder.calls);
     try t.expectEqual(2, cache.hits);
@@ -630,7 +639,7 @@ test "visual cache refreshes a hit before evicting the oldest entry" {
     defer cache.deinit(t.allocator);
     var encoder: TestEncoder = .{};
     for ([_][]const u8{ "a", "b", "a", "c", "a", "b" }) |root| {
-        var prepared = try prepareMany(t.allocator, &encoder, root, 2, test_tokens, &.{ 101, 102, 103 }, &.{.{ .image = test_black }}, 3, &cache);
+        var prepared = try prepareMany(t.allocator, &encoder, root, 2, test_tokens, &.{ 101, 102, 103 }, &.{.{ .image = test_black }}, 3, &cache, null);
         prepared.deinit(t.allocator);
     }
     try t.expectEqual(2, cache.count);
