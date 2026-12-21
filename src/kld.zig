@@ -120,17 +120,21 @@ const LogSoftmaxStats = struct {
     argmax: u32,
 };
 
-fn computeLogSoftmaxStats(logits: []const f32) LogSoftmaxStats {
+fn computeLogSoftmaxStats(logits: []const f32, mask_like: ?[]const f32) LogSoftmaxStats {
     var max_val: f32 = -std.math.inf(f32);
     var argmax: u32 = 0;
     for (logits, 0..) |v, i| {
+        if (mask_like) |m| if (!std.math.isFinite(m[i])) continue;
+        if (!std.math.isFinite(v)) continue;
         if (v > max_val) {
             max_val = v;
             argmax = @intCast(i);
         }
     }
     var sum: f64 = 0.0;
-    for (logits) |v| {
+    for (logits, 0..) |v, i| {
+        if (mask_like) |m| if (!std.math.isFinite(m[i])) continue;
+        if (!std.math.isFinite(v)) continue;
         sum += @exp(@as(f64, v - max_val));
     }
     return .{
@@ -143,15 +147,16 @@ fn computeLogSoftmaxStats(logits: []const f32) LogSoftmaxStats {
 /// Evaluate exact NLL (and exact full-vocab KLD + top-1/top-5 agreement if
 /// `ref_logits` is provided) for a single next-token prediction position.
 pub fn scorePosition(q_logits: []const f32, ref_logits: ?[]const f32, target: u32) RowMetrics {
-    const qs = computeLogSoftmaxStats(q_logits);
+    const qs = computeLogSoftmaxStats(q_logits, null);
     const nll_q = qs.lse - @as(f64, q_logits[target]);
 
     if (ref_logits) |p_logits| {
-        const ps = computeLogSoftmaxStats(p_logits);
+        const ps = computeLogSoftmaxStats(p_logits, q_logits);
         const nll_p = ps.lse - @as(f64, p_logits[target]);
 
         var kld: f64 = 0.0;
         for (p_logits, q_logits) |pv, qv| {
+            if (!std.math.isFinite(pv) or !std.math.isFinite(qv)) continue;
             const log_p = @as(f64, pv) - ps.lse;
             const p = @exp(log_p);
             if (p > 0.0) {
