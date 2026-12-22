@@ -213,6 +213,13 @@ pub const Backend = struct {
         return ids;
     }
 
+    pub fn encodeNoSpecial(self: *const Backend, a: Allocator, text: []const u8) ![]u32 {
+        if (self.tok) |*tok| return tok.encodeNoSpecial(a, text);
+        const ids = try a.alloc(u32, text.len);
+        for (text, ids) |byte, *id| id.* = byte;
+        return ids;
+    }
+
     pub fn piece(self: *const Backend, id: u32, scratch: *[1]u8) []const u8 {
         if (self.tok) |*tok| return tok.piece(id);
         scratch[0] = @intCast(id);

@@ -170,6 +170,17 @@ pub const Tokenizer = struct {
         return work.ids.toOwnedSlice(allocator);
     }
 
+    /// Encode plain payload text without matching special/added control tokens
+    /// (`allow_special = false`). Prevents user/tool/code content containing
+    /// literal `<think>`, `<tool_call>`, or `<|im_end|>` from emitting special IDs.
+    pub fn encodeNoSpecial(self: *const Tokenizer, allocator: Allocator, text: []const u8) ![]u32 {
+        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+        var work: EncodeWork = .{ .allocator = allocator };
+        defer work.deinit();
+        try self.encodePlain(&work, text);
+        return work.ids.toOwnedSlice(allocator);
+    }
+
     /// Borrow the raw decoded bytes until deinit. May be partial UTF-8;
     /// append adjacent pieces before validating. Unknown IDs return empty.
     pub fn piece(self: *const Tokenizer, id: u32) []const u8 {

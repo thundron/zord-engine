@@ -189,11 +189,23 @@ fn serviceFailure(err: anyerror, usage: inference.ContextUsage, detail: []u8) Fa
             }
             break :blk f;
         },
-        error.InvalidRequest, error.EmptyPrompt, error.EmptyInput, error.InvalidMaxTokens, error.InvalidStopSequence, error.TooManyStopSequences, error.InvalidSamplingParameters, error.ExplicitChatControlToken, error.InvalidUtf8, error.InvalidToolJson, error.InvalidToolName, error.InvalidToolCalls, error.InvalidToolArguments, error.InvalidToolResult, error.InvalidMediaRole, error.TooManyMediaAttachments, error.EmptyMediaPath, error.EmptyVideoFrames => .{
-            .status = .bad_request,
-            .code = "invalid_request",
-            .message = "The model could not accept this request.",
-        },
+        error.InvalidRequest => .{ .status = .bad_request, .code = "invalid_request", .message = "Invalid request." },
+        error.EmptyPrompt, error.EmptyInput => .{ .status = .bad_request, .code = "invalid_request", .message = "Prompt or input must not be empty." },
+        error.InvalidMaxTokens => .{ .status = .bad_request, .code = "invalid_request", .message = "max_tokens must be greater than zero." },
+        error.InvalidStopSequence => .{ .status = .bad_request, .code = "invalid_request", .message = "Invalid stop sequence (must be non-empty valid UTF-8 <= 256 bytes)." },
+        error.TooManyStopSequences => .{ .status = .bad_request, .code = "invalid_request", .message = "Too many stop sequences (maximum 16)." },
+        error.InvalidSamplingParameters => .{ .status = .bad_request, .code = "invalid_request", .message = "Invalid sampling parameters." },
+        error.ExplicitChatControlToken => .{ .status = .bad_request, .code = "invalid_request", .message = "Message content contains a literal chat control token." },
+        error.InvalidUtf8 => .{ .status = .bad_request, .code = "invalid_request", .message = "Request text contains invalid UTF-8." },
+        error.InvalidToolJson => .{ .status = .bad_request, .code = "invalid_request", .message = "Invalid tools JSON payload." },
+        error.InvalidToolName => .{ .status = .bad_request, .code = "invalid_request", .message = "Invalid tool or parameter name." },
+        error.InvalidToolCalls => .{ .status = .bad_request, .code = "invalid_request", .message = "Invalid assistant tool_calls field." },
+        error.InvalidToolArguments => .{ .status = .bad_request, .code = "invalid_request", .message = "Invalid tool call arguments JSON." },
+        error.InvalidToolResult => .{ .status = .bad_request, .code = "invalid_request", .message = "Invalid tool result message." },
+        error.InvalidMediaRole => .{ .status = .bad_request, .code = "invalid_request", .message = "Media attachments are only allowed on user or tool messages." },
+        error.TooManyMediaAttachments => .{ .status = .bad_request, .code = "invalid_request", .message = "Too many media attachments in request." },
+        error.EmptyMediaPath => .{ .status = .bad_request, .code = "invalid_request", .message = "Media attachment path must not be empty." },
+        error.EmptyVideoFrames => .{ .status = .bad_request, .code = "invalid_request", .message = "Video attachment must include at least one frame." },
         error.MultipleMediaAttachments => .{
             .status = .bad_request,
             .code = "unsupported_feature",

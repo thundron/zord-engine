@@ -400,9 +400,19 @@ pub const Service = struct {
             .qwen4_moe => .qwen4,
             .deepseek_v4 => .deepseek_v4,
         };
-        const prompt = try chat.formatWithEffort(a, prompt_family, request.messages, request.thinking, request.reasoning_effort, request.tools, request.json_object);
-        defer a.free(prompt);
-        const text_ids = try self.model.encode(a, prompt);
+        const seg_prompt = try chat.formatSegmentsWithEffort(a, prompt_family, request.messages, request.thinking, request.reasoning_effort, request.tools, request.json_object);
+        defer seg_prompt.deinit(a);
+        var id_list: std.ArrayList(u32) = .empty;
+        defer id_list.deinit(a);
+        for (seg_prompt.segments) |seg| {
+            const chunk = if (seg.allow_special)
+                try self.model.encode(a, seg.text)
+            else
+                try self.model.encodeNoSpecial(a, seg.text);
+            defer a.free(chunk);
+            try id_list.appendSlice(a, chunk);
+        }
+        const text_ids = try id_list.toOwnedSlice(a);
         defer a.free(text_ids);
         if (control.isCancelled()) return error.Canceled;
         var prepared: ?Visual = if (media.len != 0) blk: {

@@ -72,9 +72,75 @@ pub fn format(a: Allocator, family: Family, messages: []const Message, thinking:
     return formatWithEffort(a, family, messages, thinking, null, tools, json_object);
 }
 
+/// One contiguous slice of a rendered chat prompt, tagged with whether the
+/// tokenizer may match literal special/control tokens (`allow_special = true`
+/// for structural template delimiters and media markers, `false` for user/tool/
+/// assistant payloads and tool JSON so literal `<think>` or `<|...>` text is
+/// preserved verbatim without injecting control token IDs or rejecting requests).
+pub const Segment = struct {
+    text: []const u8,
+    allow_special: bool,
+};
+
+pub const SegmentedPrompt = struct {
+    storage: []u8,
+    segments: []Segment,
+
+    pub fn deinit(self: SegmentedPrompt, a: Allocator) void {
+        a.free(self.segments);
+        a.free(self.storage);
+    }
+};
+
+// Bytes 0xFE and 0xFF are invalid UTF-8 and therefore guaranteed absent from
+// every validated payload string and chat template. Used internally to delimit
+// allow_special=false spans before splitting into Segments.
+const seg_begin: u8 = 0xfe;
+const seg_end: u8 = 0xff;
+
+fn writePayload(w: *Writer, text: []const u8, mark_payloads: bool) !void {
+    if (text.len == 0) return;
+    if (mark_payloads) try w.writeByte(seg_begin);
+    try w.writeAll(text);
+    if (mark_payloads) try w.writeByte(seg_end);
+}
+
+fn splitMarkedSegments(a: Allocator, storage: []u8) !SegmentedPrompt {
+    var segs: std.ArrayList(Segment) = .empty;
+    errdefer segs.deinit(a);
+    var in_payload = false;
+    var start: usize = 0;
+    for (storage, 0..) |b, i| {
+        if (b == seg_begin or b == seg_end) {
+            if (i > start) {
+                try segs.append(a, .{ .text = storage[start..i], .allow_special = !in_payload });
+            }
+            in_payload = (b == seg_begin);
+            start = i + 1;
+        }
+    }
+    if (start < storage.len) {
+        try segs.append(a, .{ .text = storage[start..], .allow_special = !in_payload });
+    }
+    return .{ .storage = storage, .segments = try segs.toOwnedSlice(a) };
+}
+
 /// The effort is a template instruction, not a separate decoding token budget.
 /// `thinking` controls whether the template actually opens a reasoning block.
 pub fn formatWithEffort(a: Allocator, family: Family, messages: []const Message, thinking: bool, effort: ?ReasoningEffort, tools: ?[]const u8, json_object: bool) ![]u8 {
+    return formatInternal(a, family, messages, thinking, effort, tools, json_object, false);
+}
+
+/// Segment-wise prompt formatting that allows arbitrary UTF-8 payloads (including
+/// code/tool outputs containing literal `<think>`, `<tool_call>`, or `<|...|>`).
+/// Structural template delimiters have `allow_special = true`; payloads have `false`.
+pub fn formatSegmentsWithEffort(a: Allocator, family: Family, messages: []const Message, thinking: bool, effort: ?ReasoningEffort, tools: ?[]const u8, json_object: bool) !SegmentedPrompt {
+    const marked = try formatInternal(a, family, messages, thinking, effort, tools, json_object, true);
+    errdefer a.free(marked);
+    return splitMarkedSegments(a, marked);
+}
+
+fn formatInternal(a: Allocator, family: Family, messages: []const Message, thinking: bool, effort: ?ReasoningEffort, tools: ?[]const u8, json_object: bool, allow_control_in_payload: bool) ![]u8 {
     const thinking_effort = ReasoningEffort.effective(thinking, effort);
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
@@ -85,17 +151,17 @@ pub fn formatWithEffort(a: Allocator, family: Family, messages: []const Message,
     };
     for (messages) |message| {
         if (message.tool_calls != null and message.role != .assistant) return error.InvalidToolCalls;
-        try validateContent(tmp, family, message);
+        try validateContent(tmp, family, message, allow_control_in_payload);
         if (message.role == .assistant) {
-            if (message.reasoning_content) |reasoning| try validateData(family, reasoning);
+            if (message.reasoning_content) |reasoning| try validateData(family, reasoning, allow_control_in_payload);
         }
     }
     const definitions = try jsonArray(tmp, tools);
     var output: Writer.Allocating = .init(a);
     defer output.deinit();
     switch (family) {
-        .qwen4 => try renderQwen(tmp, &output.writer, messages, thinking_effort, definitions, json_object),
-        .deepseek_v4 => try renderDeepSeek(tmp, &output.writer, messages, thinking_effort, definitions, json_object),
+        .qwen4 => try renderQwen(tmp, &output.writer, messages, thinking_effort, definitions, json_object, allow_control_in_payload),
+        .deepseek_v4 => try renderDeepSeek(tmp, &output.writer, messages, thinking_effort, definitions, json_object, allow_control_in_payload),
     }
     return output.toOwnedSlice();
 }
@@ -142,8 +208,8 @@ fn joinText(a: Allocator, parts: []const Part) ![]const u8 {
     return text.items;
 }
 
-fn validateContent(a: Allocator, family: Family, m: Message) !void {
-    if (m.parts.len == 0) return validateData(family, m.content);
+fn validateContent(a: Allocator, family: Family, m: Message, utf8_only: bool) !void {
+    if (m.parts.len == 0) return validateData(family, m.content, utf8_only);
     var i: usize = 0;
     while (i < m.parts.len) {
         if (m.parts[i] == .media) {
@@ -154,15 +220,16 @@ fn validateContent(a: Allocator, family: Family, m: Message) !void {
         while (i < m.parts.len and m.parts[i] == .text) : (i += 1) {}
         // Adjacent text is emitted without separators: reject control tokens
         // that are spelled across more than one text part, too.
-        try validateData(family, try joinText(a, m.parts[start..i]));
+        try validateData(family, try joinText(a, m.parts[start..i]), utf8_only);
     }
 }
 
 // A flat prompt cannot carry the Qwen Python encoder's `allow_special=false`
-// boundaries. Reject explicit control spellings rather than introducing turns or
-// visual slots from the payload. This is not a defense against semantic injection.
-fn validateData(family: Family, text: []const u8) !void {
+// boundaries. Reject explicit control spellings when flat-rendering; segmented
+// tokenization validates UTF-8 only and encodes payload segments with allow_special=false.
+fn validateData(family: Family, text: []const u8, utf8_only: bool) !void {
     if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+    if (utf8_only) return;
     const controls: []const []const u8 = switch (family) {
         .qwen4 => &.{ "<|", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>", "<tts_" },
         .deepseek_v4 => &.{ "<｜", "</｜", "<think>", "</think>", "<tool_result>", "</tool_result>" },
@@ -211,24 +278,25 @@ fn toolName(a: Allocator, family: Family, tool: Value, function: Value) ![]const
     return std.fmt.allocPrint(a, "{s}::{s}", .{ ns, name });
 }
 
-fn validateJson(family: Family, value: Value, depth: usize) error{ InvalidUtf8, ExplicitChatControlToken, ToolJsonTooDeep }!void {
+fn validateJson(family: Family, value: Value, depth: usize, utf8_only: bool) error{ InvalidUtf8, ExplicitChatControlToken, ToolJsonTooDeep }!void {
     if (depth > 128) return error.ToolJsonTooDeep;
     switch (value) {
-        .string => |text| try validateData(family, text),
-        .array => |values| for (values.items) |v| try validateJson(family, v, depth + 1),
+        .string => |text| try validateData(family, text, utf8_only),
+        .array => |values| for (values.items) |v| try validateJson(family, v, depth + 1, utf8_only),
         .object => |object| for (object.keys(), object.values()) |k, v| {
-            try validateData(family, k);
-            try validateJson(family, v, depth + 1);
+            try validateData(family, k, utf8_only);
+            try validateJson(family, v, depth + 1, utf8_only);
         },
         else => {},
     }
 }
 
-fn writeDefinitions(a: Allocator, w: *Writer, family: Family, tools: []const Value) !void {
+fn writeDefinitions(a: Allocator, w: *Writer, family: Family, tools: []const Value, mark_payloads: bool) !void {
     for (tools) |tool| {
-        try validateJson(family, tool, 0);
+        try validateJson(family, tool, 0, mark_payloads);
         const function = try functionObject(tool);
         const name = try toolName(a, family, tool, function);
+        if (mark_payloads) try w.writeByte(seg_begin);
         switch (family) {
             .qwen4 => {
                 if (std.mem.eql(u8, string(member(tool, "type")) orelse "", "function") and member(tool, "function") != null) {
@@ -251,11 +319,12 @@ fn writeDefinitions(a: Allocator, w: *Writer, family: Family, tools: []const Val
                 try std.json.Stringify.value(Value{ .object = schema }, .{}, w);
             },
         }
+        if (mark_payloads) try w.writeByte(seg_end);
         try w.writeByte('\n');
     }
 }
 
-fn writeCalls(a: Allocator, w: *Writer, family: Family, calls: []const Value) !void {
+fn writeCalls(a: Allocator, w: *Writer, family: Family, calls: []const Value, mark_payloads: bool) !void {
     if (calls.len == 0) return;
     if (family == .deepseek_v4) try w.writeAll("\n\n<｜DSML｜ calls>\n");
     for (calls) |call| {
@@ -266,7 +335,7 @@ fn writeCalls(a: Allocator, w: *Writer, family: Family, calls: []const Value) !v
             try std.json.parseFromSliceLeaky(Value, a, raw_args.string, .{ .parse_numbers = false })
         else if (raw_args == .string) .null else raw_args;
         if (args != .object and args != .null) return error.InvalidToolArguments;
-        try validateJson(family, args, 0);
+        try validateJson(family, args, 0, mark_payloads);
         switch (family) {
             .qwen4 => try w.print("<tool_call>\n<function={s}>\n", .{name}),
             .deepseek_v4 => try w.print("<｜DSML｜ invoke name=\"{s}\">\n", .{name}),
@@ -277,7 +346,13 @@ fn writeCalls(a: Allocator, w: *Writer, family: Family, calls: []const Value) !v
                 .qwen4 => try w.print("<parameter={s}>\n", .{key}),
                 .deepseek_v4 => try w.print("<｜DSML｜ parameter name=\"{s}\" string=\"{s}\">", .{ key, if (value == .string) "true" else "false" }),
             }
-            if (value == .string) try w.writeAll(value.string) else try std.json.Stringify.value(value, .{}, w);
+            if (value == .string) {
+                try writePayload(w, value.string, mark_payloads);
+            } else {
+                if (mark_payloads) try w.writeByte(seg_begin);
+                try std.json.Stringify.value(value, .{}, w);
+                if (mark_payloads) try w.writeByte(seg_end);
+            }
             try w.writeAll(if (family == .qwen4) "\n</parameter>\n" else "</｜DSML｜ parameter>\n");
         };
         if (family == .deepseek_v4 and (args == .null or args.object.count() == 0)) try w.writeByte('\n');
@@ -303,10 +378,10 @@ fn byPosition(_: void, a: OrderedTool, b: OrderedTool) bool {
 const qwen_tools_intro = "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
 const qwen_tools_suffix = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
 
-fn writeContent(w: *Writer, family: Family, m: Message) !void {
+fn writeContent(w: *Writer, family: Family, m: Message, mark_payloads: bool) !void {
     if (m.parts.len != 0) {
         for (m.parts) |part| switch (part) {
-            .text => |text| try w.writeAll(text),
+            .text => |text| try writePayload(w, text, mark_payloads),
             .media => |media| try w.writeAll(mediaMarker(family, media)),
         };
     } else {
@@ -314,7 +389,7 @@ fn writeContent(w: *Writer, family: Family, m: Message) !void {
             try w.writeAll(mediaMarker(family, media));
             if (family == .deepseek_v4 and m.content.len != 0) try w.writeAll("\n\n");
         }
-        try w.writeAll(m.content);
+        try writePayload(w, m.content, mark_payloads);
     }
 }
 
@@ -325,12 +400,12 @@ fn mediaMarker(family: Family, media: Media) []const u8 {
     };
 }
 
-fn renderQwen(a: Allocator, w: *Writer, messages: []const Message, effort: ReasoningEffort, tools: []const Value, json_object: bool) !void {
+fn renderQwen(a: Allocator, w: *Writer, messages: []const Message, effort: ReasoningEffort, tools: []const Value, json_object: bool, mark_payloads: bool) !void {
     const thinking = effort != .none;
     try w.print("<|im_start|>system\nReasoning effort is set to {s}.", .{effort.qwenEffort()});
     if (tools.len != 0) {
         try w.writeAll(qwen_tools_intro);
-        try writeDefinitions(a, w, .qwen4, tools);
+        try writeDefinitions(a, w, .qwen4, tools, mark_payloads);
         try w.writeAll(qwen_tools_suffix);
     }
     if (json_object) {
@@ -358,7 +433,7 @@ fn renderQwen(a: Allocator, w: *Writer, messages: []const Message, effort: Reaso
             if (resolved) std.mem.sort(OrderedTool, ordered, {}, byPosition);
             for (ordered) |tool| {
                 try w.writeAll("<|im_start|>tool\n");
-                try writeContent(w, .qwen4, tool.message);
+                try writeContent(w, .qwen4, tool.message, mark_payloads);
                 try w.writeAll("\n<|im_end|>\n");
             }
             continue;
@@ -366,12 +441,14 @@ fn renderQwen(a: Allocator, w: *Writer, messages: []const Message, effort: Reaso
         i += 1;
         try w.print("<|im_start|>{s}\n", .{if (m.role == .developer) "system" else @tagName(m.role)});
         if (m.role == .assistant) {
-            try w.print("<think>{s}</think>", .{std.mem.trim(u8, m.reasoning_content orelse "", whitespace)});
+            try w.writeAll("<think>");
+            try writePayload(w, std.mem.trim(u8, m.reasoning_content orelse "", whitespace), mark_payloads);
+            try w.writeAll("</think>");
             const text = if (m.parts.len != 0) try joinText(a, m.parts) else m.content;
-            try w.writeAll(std.mem.trim(u8, text, whitespace));
+            try writePayload(w, std.mem.trim(u8, text, whitespace), mark_payloads);
             calls = try jsonArray(a, m.tool_calls);
-            try writeCalls(a, w, .qwen4, calls);
-        } else try writeContent(w, .qwen4, m);
+            try writeCalls(a, w, .qwen4, calls, mark_payloads);
+        } else try writeContent(w, .qwen4, m, mark_payloads);
         try w.writeAll("<|im_end|>\n");
     }
     try w.writeAll(if (thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>");
@@ -390,10 +467,10 @@ fn isSystem(m: Message) bool {
     return m.role == .system or m.role == .developer;
 }
 
-fn writeDsSystemRules(a: Allocator, w: *Writer, tools: []const Value, json_object: bool) !void {
+fn writeDsSystemRules(a: Allocator, w: *Writer, tools: []const Value, json_object: bool, mark_payloads: bool) !void {
     if (tools.len != 0) {
         try w.writeAll(ds_tools_intro);
-        try writeDefinitions(a, w, .deepseek_v4, tools);
+        try writeDefinitions(a, w, .deepseek_v4, tools, mark_payloads);
         try w.writeAll(ds_tools_suffix);
     }
     if (json_object) {
@@ -406,14 +483,14 @@ fn nextAssistant(messages: []const Message, i: usize) bool {
     return i == messages.len or messages[i].role == .assistant;
 }
 
-fn renderDeepSeek(a: Allocator, w: *Writer, messages: []const Message, effort: ReasoningEffort, tools: []const Value, json_object: bool) !void {
+fn renderDeepSeek(a: Allocator, w: *Writer, messages: []const Message, effort: ReasoningEffort, tools: []const Value, json_object: bool, mark_payloads: bool) !void {
     const thinking = effort != .none;
     try w.writeAll("<｜begin▁of▁sentence｜>");
     const leading_system = messages.len != 0 and isSystem(messages[0]);
     const synthetic_system = !leading_system and (tools.len != 0 or json_object);
     if (thinking or leading_system or synthetic_system) try w.writeAll("<｜System｜>");
     if (thinking) try w.print("Reasoning Effort: {d} (range 1-100, the higher the value, the more thorough the reasoning)\n\n", .{effort.flashScore()});
-    if (synthetic_system) try writeDsSystemRules(a, w, tools, json_object);
+    if (synthetic_system) try writeDsSystemRules(a, w, tools, json_object, mark_payloads);
 
     // For turns without supplied reasoning, retain the native template's tag transitions.
     var last_user: usize = 0;
@@ -431,8 +508,8 @@ fn renderDeepSeek(a: Allocator, w: *Writer, messages: []const Message, effort: R
         switch (m.role) {
             .system, .developer => {
                 if (i > 0) try w.writeAll("<｜System｜>");
-                try writeContent(w, .deepseek_v4, m);
-                if (i == 0) try writeDsSystemRules(a, w, tools, json_object);
+                try writeContent(w, .deepseek_v4, m, mark_payloads);
+                if (i == 0) try writeDsSystemRules(a, w, tools, json_object, mark_payloads);
                 i += 1;
             },
             .user, .tool => {
@@ -453,23 +530,23 @@ fn renderDeepSeek(a: Allocator, w: *Writer, messages: []const Message, effort: R
                     if (j != 0) try w.writeAll("\n\n");
                     if (item.role == .tool) {
                         try w.writeAll("<tool_result>");
-                        try writeContent(w, .deepseek_v4, ordered.items[tool_index].message);
+                        try writeContent(w, .deepseek_v4, ordered.items[tool_index].message, mark_payloads);
                         try w.writeAll("</tool_result>");
                         tool_index += 1;
-                    } else try writeContent(w, .deepseek_v4, item);
+                    } else try writeContent(w, .deepseek_v4, item, mark_payloads);
                 }
             },
             .assistant => {
                 if (m.reasoning_content) |reasoning| {
                     if (!opened_thinking) try w.writeAll("<think>");
-                    try w.writeAll(std.mem.trim(u8, reasoning, whitespace));
+                    try writePayload(w, std.mem.trim(u8, reasoning, whitespace), mark_payloads);
                 }
                 if (opened_thinking or m.reasoning_content != null) try w.writeAll("</think>");
                 opened_thinking = false;
-                try writeContent(w, .deepseek_v4, m);
+                try writeContent(w, .deepseek_v4, m, mark_payloads);
                 const new_calls = try jsonArray(a, m.tool_calls);
                 if (new_calls.len != 0) calls = new_calls;
-                try writeCalls(a, w, .deepseek_v4, new_calls);
+                try writeCalls(a, w, .deepseek_v4, new_calls, mark_payloads);
                 try w.writeAll("<｜end▁of▁sentence｜>");
                 i += 1;
                 continue;
@@ -705,4 +782,27 @@ test "collectMedia enforces 32 attachments across roles and validates sources" {
     }
     try t.expectError(error.EmptyVideoFrames, collectMedia(t.allocator, &.{.{ .role = .user, .content = "", .media = .{ .video = &.{} } }}));
     try t.expectError(error.EmptyMediaPath, collectMedia(t.allocator, &.{.{ .role = .tool, .content = "", .media = .{ .video = &.{""} } }}));
+}
+
+test "formatSegmentsWithEffort isolates literal control tokens in tool/user payloads as allow_special=false" {
+    const t = std.testing;
+    const msgs = [_]Message{
+        .{ .role = .user, .content = "run --help" },
+        .{ .role = .tool, .content = "--think-budget N  Max reasoning tokens inside <think>...</think> and <|im_end|>" },
+    };
+    const segs = try formatSegmentsWithEffort(t.allocator, .qwen4, &msgs, false, null, null, false);
+    defer segs.deinit(t.allocator);
+
+    var found_payload = false;
+    var found_structural = false;
+    for (segs.segments) |seg| {
+        if (!seg.allow_special and std.mem.indexOf(u8, seg.text, "<think>...</think>") != null) {
+            found_payload = true;
+        }
+        if (seg.allow_special and std.mem.indexOf(u8, seg.text, "<|im_start|>tool") != null) {
+            found_structural = true;
+        }
+    }
+    try t.expect(found_payload);
+    try t.expect(found_structural);
 }
